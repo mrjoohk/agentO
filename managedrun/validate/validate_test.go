@@ -1,0 +1,459 @@
+package validate_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/internal/gittest"
+	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+)
+
+var ctx = context.Background()
+
+// TestHelperProcess is not a real test: checks re-execute the test binary
+// with GO_WANT_HELPER_PROCESS=1 to get a portable, scriptable command.
+//
+// Modes:
+//
+//	exit N                          exit with code N
+//	sleep SECONDS PIDFILE           start a grandchild that sleeps, write its pid, sleep
+//	junit FILE CASES [COUNTER]      write a JUnit report; CASES like "a:pass,b:fail";
+//	                                with COUNTER, the second call writes CASES2 from env
+//	flaky COUNTER                   fail on the first call, pass afterwards
+//	count COUNTER                   append a line to COUNTER and exit 0
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	args := os.Args
+	for i, a := range args {
+		if a == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+	code := helper(args)
+	os.Exit(code)
+}
+
+func helper(args []string) int {
+	switch args[0] {
+	case "exit":
+		n, _ := strconv.Atoi(args[1])
+		return n
+	case "sleep":
+		secs, _ := strconv.Atoi(args[1])
+		if len(args) > 2 {
+			child := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$", "--", "sleep", args[1])
+			child.Env = os.Environ()
+			if err := child.Start(); err == nil {
+				_ = os.WriteFile(args[2], []byte(strconv.Itoa(child.Process.Pid)), 0o644)
+			}
+		}
+		time.Sleep(time.Duration(secs) * time.Second)
+		return 0
+	case "junit":
+		cases := args[2]
+		if len(args) > 3 && bump(args[3]) > 1 {
+			cases = os.Getenv("CASES2")
+		}
+		failed := writeJUnit(args[1], cases)
+		if failed {
+			return 1
+		}
+		return 0
+	case "flaky":
+		if bump(args[1]) == 1 {
+			return 1
+		}
+		return 0
+	case "count":
+		bump(args[1])
+		return 0
+	case "junit-exit":
+		// junit-exit FILE CASES CODE: write the report, then exit with CODE
+		// whatever the tests said (a coverage gate after the tests).
+		writeJUnit(args[1], args[2])
+		n, _ := strconv.Atoi(args[3])
+		return n
+	case "junit-seq":
+		// junit-seq FILE COUNTER CASES1 CASES2...: the n-th call writes
+		// CASESn (the last one repeats); exits 1 when that report fails.
+		n := bump(args[2])
+		sets := args[3:]
+		if n > len(sets) {
+			n = len(sets)
+		}
+		if writeJUnit(args[1], sets[n-1]) {
+			return 1
+		}
+		return 0
+	case "background":
+		// background PIDFILE: start a child that keeps stdout open, exit 0.
+		child := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$", "--", "sleep", "30")
+		child.Env = os.Environ()
+		child.Stdout = os.Stdout
+		if err := child.Start(); err == nil {
+			_ = os.WriteFile(args[1], []byte(strconv.Itoa(child.Process.Pid)), 0o644)
+		}
+		return 0
+	case "garbage-report":
+		_ = os.MkdirAll(filepath.Dir(args[1]), 0o755)
+		_ = os.WriteFile(args[1], []byte("<testsuite><testcase"), 0o644)
+		return 0
+	}
+	return 2
+}
+
+func bump(counter string) int {
+	b, _ := os.ReadFile(counter)
+	n := strings.Count(string(b), "\n") + 1
+	_ = os.WriteFile(counter, []byte(strings.Repeat("x\n", n)), 0o644)
+	return n
+}
+
+func writeJUnit(path, cases string) bool {
+	var sb strings.Builder
+	sb.WriteString(`<testsuite name="s">`)
+	failed := false
+	for _, c := range strings.Split(cases, ",") {
+		if c == "" {
+			continue
+		}
+		name, st, _ := strings.Cut(c, ":")
+		switch st {
+		case "fail":
+			failed = true
+			fmt.Fprintf(&sb, `<testcase classname="c" name="%s"><failure message="boom %s at line 42"/></testcase>`, name, name)
+		case "skip":
+			fmt.Fprintf(&sb, `<testcase classname="c" name="%s"><skipped/></testcase>`, name)
+		default:
+			fmt.Fprintf(&sb, `<testcase classname="c" name="%s"/>`, name)
+		}
+	}
+	sb.WriteString(`</testsuite>`)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	_ = os.WriteFile(path, []byte(sb.String()), 0o644)
+	return failed
+}
+
+func helperArgv(args ...string) []string {
+	return append([]string{os.Args[0], "-test.run=^TestHelperProcess$", "--"}, args...)
+}
+
+type fixture struct {
+	repo   *gittest.Repo
+	runner validate.Runner
+	commit string
+	tree   string
+}
+
+func newFixture(t *testing.T) fixture {
+	r := gittest.New(t)
+	r.Write(".gitignore", "build/\n")
+	c := r.Commit("with ignore")
+	return fixture{repo: r, commit: c, tree: r.Git("rev-parse", c+"^{tree}"),
+		runner: validate.Runner{Git: r.Runner, Repo: r.Dir, Root: t.TempDir()}}
+}
+
+func (f fixture) run(t *testing.T, id string, p validate.Profile, mod func(*validate.Request)) validate.Result {
+	t.Helper()
+	p.Env = append(p.Env, "GO_WANT_HELPER_PROCESS=1")
+	req := validate.Request{ID: id, Kind: validate.KindCandidate, RunID: "r1", Commit: f.commit, Tree: f.tree, Profile: p}
+	if mod != nil {
+		mod(&req)
+	}
+	res, err := f.runner.Run(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func check(id string, required bool, argv ...string) validate.Check {
+	return validate.Check{ID: id, Required: required, Argv: argv, TimeoutSec: 60}
+}
+
+func TestRunPassFail(t *testing.T) {
+	f := newFixture(t)
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{
+		check("build", true, helperArgv("exit", "0")...),
+		check("lint", false, helperArgv("exit", "1")...),
+	}}, nil)
+	if res.Outcome != validate.Pass || len(res.Warnings) != 1 || res.Checks[1].Status != validate.StatusFail {
+		t.Fatalf("optional failure is a warning: %+v", res)
+	}
+	if _, err := os.Stat(res.Checks[0].LogPath); err != nil {
+		t.Fatalf("log missing: %v", err)
+	}
+	res = f.run(t, "v2", validate.Profile{ID: "p", Checks: []validate.Check{check("build", true, helperArgv("exit", "1")...)}}, nil)
+	if res.Outcome != validate.Fail || res.Reason != validate.ReasonRequiredFailed || len(res.Checks[0].Reruns) != 1 {
+		t.Fatalf("required failure: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(f.runner.Root, "ws", "v2")); !os.IsNotExist(err) {
+		t.Fatal("clean work tree not removed")
+	}
+	res = f.run(t, "v3", validate.Profile{ID: "p", Checks: []validate.Check{check("tool", true, "definitely-not-a-command-xyz")}}, nil)
+	if res.Outcome != validate.Blocked || res.Reason != validate.ReasonInfra {
+		t.Fatalf("missing tool is infra: %+v", res)
+	}
+}
+
+// TestRunTimeoutKillsProcess: a timed-out check loses its whole process
+// tree (process group on POSIX, taskkill /T /F on Windows).
+func TestRunTimeoutKillsProcess(t *testing.T) {
+	f := newFixture(t)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	c := check("slow", true, helperArgv("sleep", "30", pidFile)...)
+	c.TimeoutSec = 1
+	start := time.Now()
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{c}}, nil)
+	if res.Outcome != validate.Blocked || res.Checks[0].Status != validate.StatusTimeout {
+		t.Fatalf("timeout: %+v", res)
+	}
+	if time.Since(start) > 15*time.Second {
+		t.Fatal("timeout did not stop the check promptly")
+	}
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal("grandchild pid missing")
+	}
+	pid, _ := strconv.Atoi(string(b))
+	deadline := time.Now().Add(5 * time.Second)
+	for alive(pid) && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if alive(pid) {
+		t.Fatalf("grandchild %d survived the timeout", pid)
+	}
+}
+
+func TestRunFlakyRequiredBlocked(t *testing.T) {
+	f := newFixture(t)
+	counter := filepath.Join(t.TempDir(), "n")
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{check("unit", true, helperArgv("flaky", counter)...)}}, nil)
+	if res.Outcome != validate.Blocked || res.Reason != validate.ReasonFlaky || !res.Checks[0].Flaky {
+		t.Fatalf("flaky required check: %+v", res)
+	}
+}
+
+func junitCheck(cases, counter string) validate.Check {
+	args := []string{"junit", "build/report.xml", cases}
+	if counter != "" {
+		args = append(args, counter)
+	}
+	c := check("unit", true, helperArgv(args...)...)
+	c.JUnit = []string{"build/*.xml"}
+	return c
+}
+
+func TestRunFlakyQuarantined(t *testing.T) {
+	f := newFixture(t)
+	counter := filepath.Join(t.TempDir(), "n")
+	p := validate.Profile{ID: "p", Checks: []validate.Check{junitCheck("a:pass,b:fail", counter)}, Env: []string{"CASES2=a:pass,b:pass"}}
+	res := f.run(t, "v1", p, func(r *validate.Request) { r.Quarantine = []string{"c::b"} })
+	if res.Outcome != validate.Pass || len(res.Checks[0].FlakyTests) != 1 || len(res.Warnings) != 1 {
+		t.Fatalf("quarantined flaky: %+v", res)
+	}
+	os.Remove(counter)
+	res = f.run(t, "v2", p, nil)
+	if res.Outcome != validate.Blocked || res.Reason != validate.ReasonFlaky {
+		t.Fatalf("not quarantined: %+v", res)
+	}
+}
+
+func TestRunBaselineDiff(t *testing.T) {
+	f := newFixture(t)
+	base := f.run(t, "b", validate.Profile{ID: "p", Checks: []validate.Check{junitCheck("a:pass,b:fail", "")}, Reruns: -1},
+		func(r *validate.Request) { r.Kind = validate.KindBaseline })
+	if !base.Checks[0].HasTests || base.TestCount != 2 {
+		t.Fatalf("baseline: %+v", base)
+	}
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{junitCheck("a:fail,b:fail", "")}, Reruns: -1},
+		func(r *validate.Request) { r.Baseline = &base })
+	if res.Outcome != validate.Fail || res.Reason != validate.ReasonRegression ||
+		strings.Join(res.Diff.New, ",") != "c::a" || strings.Join(res.Diff.Preexisting, ",") != "c::b" {
+		t.Fatalf("regression: %+v %+v", res, res.Diff)
+	}
+	res = f.run(t, "v2", validate.Profile{ID: "p", Checks: []validate.Check{junitCheck("a:pass,b:fail", "")}, Reruns: -1},
+		func(r *validate.Request) { r.Baseline = &base })
+	if res.Outcome != validate.Pass || strings.Join(res.Diff.Preexisting, ",") != "c::b" {
+		t.Fatalf("preexisting only passes: %+v %+v", res, res.Diff)
+	}
+}
+
+func TestRunCountDecrease(t *testing.T) {
+	f := newFixture(t)
+	base := f.run(t, "b", validate.Profile{ID: "p", Checks: []validate.Check{junitCheck("a:pass,b:pass", "")}}, nil)
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{junitCheck("a:pass,b:skip", "")}},
+		func(r *validate.Request) { r.Baseline = &base })
+	if res.Outcome != validate.Fail || res.Reason != validate.ReasonIntegrity || !res.Diff.CountDecreased {
+		t.Fatalf("count decrease: %+v", res)
+	}
+}
+
+func TestRunBaselineFailedNoTests(t *testing.T) {
+	f := newFixture(t)
+	p := validate.Profile{ID: "p", Checks: []validate.Check{check("build", true, helperArgv("exit", "1")...)}, Reruns: -1}
+	base := f.run(t, "b", p, nil)
+	res := f.run(t, "v1", p, func(r *validate.Request) { r.Baseline = &base })
+	if res.Outcome != validate.Blocked || res.Reason != validate.ReasonBaseline {
+		t.Fatalf("baseline failure without tests: %+v", res)
+	}
+}
+
+func TestRunReuse(t *testing.T) {
+	f := newFixture(t)
+	counter := filepath.Join(t.TempDir(), "n")
+	p := validate.Profile{ID: "p", Checks: []validate.Check{check("build", true, helperArgv("count", counter)...)}}
+	first := f.run(t, "v1", p, nil)
+	second := f.run(t, "v2", p, func(r *validate.Request) { r.Prior = []validate.Result{first}; r.Kind = validate.KindIntegration })
+	if second.ReusedFrom != "v1" || second.ID != "v2" || second.Kind != validate.KindIntegration || second.Outcome != validate.Pass {
+		t.Fatalf("reuse: %+v", second)
+	}
+	b, _ := os.ReadFile(counter)
+	if strings.Count(string(b), "\n") != 1 {
+		t.Fatal("reused validation executed the check")
+	}
+	third := f.run(t, "v3", p, func(r *validate.Request) { r.Prior = []validate.Result{first}; r.WorkspaceClass = validate.ClassPooled })
+	if third.ReusedFrom != "" {
+		t.Fatal("a different workspace class must not reuse")
+	}
+}
+
+func TestRunPooledWorkspace(t *testing.T) {
+	f := newFixture(t)
+	p := validate.Profile{ID: "p", Checks: []validate.Check{check("build", true, helperArgv("exit", "0")...)}}
+	mod := func(r *validate.Request) { r.WorkspaceClass = validate.ClassPooled }
+	f.run(t, "v1", p, mod)
+	pool := filepath.Join(f.runner.Root, "pool", "r1")
+	gittest.WriteFile(t, pool, "build/cache.bin", "keep")
+	gittest.WriteFile(t, pool, "stray.txt", "remove")
+	f.run(t, "v2", p, mod)
+	if _, err := os.Stat(filepath.Join(pool, "build", "cache.bin")); err != nil {
+		t.Fatal("pooled work tree must keep ignored build outputs")
+	}
+	if _, err := os.Stat(filepath.Join(pool, "stray.txt")); !os.IsNotExist(err) {
+		t.Fatal("pooled work tree must remove untracked files")
+	}
+}
+
+// A required check that exits non-zero with an all-pass report fails: the
+// exit code is not hidden by the report (review G4).
+func TestRunExitCodeWithPassingReport(t *testing.T) {
+	f := newFixture(t)
+	c := check("unit", true, helperArgv("junit-exit", "build/r.xml", "a:pass,b:pass", "1")...)
+	c.JUnit = []string{"build/r.xml"}
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{c}}, nil)
+	if res.Outcome != validate.Fail || res.Reason != validate.ReasonRequiredFailed {
+		t.Fatalf("no baseline: %+v", res)
+	}
+	base := f.run(t, "b1", validate.Profile{ID: "p", Checks: []validate.Check{withJUnit(check("unit", true, helperArgv("junit", "build/r.xml", "a:pass,b:pass")...))}}, nil)
+	res = f.run(t, "v2", validate.Profile{ID: "p", Checks: []validate.Check{c}}, func(r *validate.Request) { r.Baseline = &base })
+	if res.Outcome != validate.Fail || res.Reason != validate.ReasonRequiredFailed {
+		t.Fatalf("with a passing baseline: %+v", res)
+	}
+}
+
+func withJUnit(c validate.Check) validate.Check {
+	c.JUnit = []string{"build/r.xml"}
+	return c
+}
+
+// A preexisting failure P and a flaky regression R: R fails in the first
+// run only. The check is flaky (blocked), not a pass (review G4).
+func TestRunFlakyNextToPreexisting(t *testing.T) {
+	f := newFixture(t)
+	counter := filepath.Join(t.TempDir(), "n")
+	base := f.run(t, "b1", validate.Profile{ID: "p", Checks: []validate.Check{withJUnit(check("unit", true, helperArgv("junit", "build/r.xml", "p:fail,r:pass")...))}}, nil)
+	c := withJUnit(check("unit", true, helperArgv("junit-seq", "build/r.xml", counter, "p:fail,r:fail", "p:fail,r:pass")...))
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{c}}, func(r *validate.Request) { r.Baseline = &base })
+	if res.Outcome != validate.Blocked || res.Reason != validate.ReasonFlaky || strings.Join(res.Checks[0].FlakyTests, ",") != "c::r" {
+		t.Fatalf("flaky next to preexisting: %+v", res)
+	}
+}
+
+// A check that exits 0 while a background child keeps its output open is a
+// pass with a warning, and the child is ended (review G6): through the
+// check's process group on POSIX, through its job object on Windows (AT19).
+func TestRunBackgroundChild(t *testing.T) {
+	f := newFixture(t)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{check("serve", true, helperArgv("background", pidFile)...)}}, nil)
+	if res.Outcome != validate.Pass || len(res.Warnings) == 0 {
+		t.Fatalf("background child: %+v", res)
+	}
+	b, _ := os.ReadFile(pidFile)
+	pid, _ := strconv.Atoi(string(b))
+	deadline := time.Now().Add(5 * time.Second)
+	for alive(pid) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if alive(pid) {
+		t.Fatalf("background child %d survived", pid)
+	}
+}
+
+// A run stopped by the caller returns the context error, not a verdict.
+func TestRunCancelledByCaller(t *testing.T) {
+	f := newFixture(t)
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	p := validate.Profile{ID: "p", Env: []string{"GO_WANT_HELPER_PROCESS=1"}, Checks: []validate.Check{check("unit", true, helperArgv("exit", "0")...)}}
+	_, err := f.runner.Run(cctx, validate.Request{ID: "v1", Kind: validate.KindCandidate, RunID: "r1", Commit: f.commit, Tree: f.tree, Profile: p})
+	if err == nil {
+		t.Fatal("a cancelled run must return an error")
+	}
+}
+
+// A report that does not parse is reported as a warning.
+func TestRunUnparsedReportWarns(t *testing.T) {
+	f := newFixture(t)
+	c := withJUnit(check("unit", true, helperArgv("garbage-report", "build/r.xml")...))
+	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{c}}, nil)
+	if len(res.Warnings) == 0 || !strings.Contains(strings.Join(res.Warnings, " "), "not parsed") {
+		t.Fatalf("warnings: %v", res.Warnings)
+	}
+}
+
+// AT10: a validation that passed on one platform says nothing about
+// another. The result names where its checks ran, and a runner for another
+// platform does not reuse it: the checks run again there. Each platform
+// reuses only its own results.
+func TestRunDoesNotReuseAcrossPlatforms(t *testing.T) {
+	f := newFixture(t)
+	counter := filepath.Join(t.TempDir(), "n")
+	p := validate.Profile{ID: "p", Checks: []validate.Check{check("build", true, helperArgv("count", counter)...)}}
+	runs := func() int {
+		b, _ := os.ReadFile(counter)
+		return strings.Count(string(b), "\n")
+	}
+	here := f.run(t, "v-here", p, nil)
+	if here.Platform != runtime.GOOS+"/"+runtime.GOARCH || here.Outcome != validate.Pass || runs() != 1 {
+		t.Fatalf("first run: %+v, %d executions", here, runs())
+	}
+	wsl := f
+	wsl.runner.Platform = "linux/amd64 (wsl)"
+	there := wsl.run(t, "v-wsl", p, func(r *validate.Request) { r.Prior = []validate.Result{here} })
+	if there.ReusedFrom != "" || there.Platform != "linux/amd64 (wsl)" || runs() != 2 || there.ReuseKey == here.ReuseKey || there.EnvFingerprint == here.EnvFingerprint {
+		t.Fatalf("a result of another platform was reused: %+v, %d executions", there, runs())
+	}
+	// Each side reuses its own result and keeps its platform.
+	prior := func(r *validate.Request) { r.Prior = []validate.Result{there, here} }
+	again := f.run(t, "v-here-2", p, prior)
+	if again.ReusedFrom != "v-here" || again.Platform != here.Platform || runs() != 2 {
+		t.Fatalf("reuse on this platform: %+v, %d executions", again, runs())
+	}
+	againThere := wsl.run(t, "v-wsl-2", p, prior)
+	if againThere.ReusedFrom != "v-wsl" || againThere.Platform != "linux/amd64 (wsl)" || runs() != 2 {
+		t.Fatalf("reuse on the other platform: %+v, %d executions", againThere, runs())
+	}
+}

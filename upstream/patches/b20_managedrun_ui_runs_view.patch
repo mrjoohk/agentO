@@ -1,0 +1,2337 @@
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 4ed465487..07c58d74e 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1322,6 +1322,127 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-run-host": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Get the host-wide capacity of managed runs: limits, use, memory and waiting work */
++        get: operations["getManagedRunHost"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
++    "/api/v1/managed-run-plans": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** List plan requests to the planning agent */
++        get: operations["listManagedRunPlans"];
++        put?: never;
++        /** Ask the planning agent for a plan from a request package */
++        post: operations["startManagedRunPlan"];
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
++    "/api/v1/managed-run-plans/{planId}": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Get a plan request's state: planning, questions, the created run or the failure */
++        get: operations["getManagedRunPlan"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
++    "/api/v1/managed-run-plans/{planId}/answers": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        get?: never;
++        put?: never;
++        /** Answer the planning agent's questions */
++        post: operations["answerManagedRunPlan"];
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
++    "/api/v1/managed-runs": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** List managed runs with their derived state */
++        get: operations["listManagedRuns"];
++        put?: never;
++        /** Create a managed run from a plan */
++        post: operations["createManagedRun"];
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
++    "/api/v1/managed-runs/{runId}": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Get a managed run's derived state and pending decisions */
++        get: operations["getManagedRun"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
++    "/api/v1/managed-runs/{runId}/commands": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        get?: never;
++        put?: never;
++        /** Send a command (approval, decision, cancel) to a managed run */
++        post: operations["commandManagedRun"];
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/mobile/browser-control": {
+         parameters: {
+             query?: never;
+@@ -4592,6 +4713,9 @@ export interface components {
+             /** @description Sessions that run this harness or own a reviewer that does. */
+             sessionIds?: string[];
+         };
++        AnswerManagedRunPlanRequest: {
++            answers: string[];
++        };
+         AppMemoryResponse: {
+             /** @description False when there was no earlier sample to measure against: cpuPercent is unknown, not zero. */
+             cpuMeasured: boolean;
+@@ -5593,6 +5717,19 @@ export interface components {
+         CreateConversationSideChatResponse: {
+             side: components["schemas"]["SideConversation"];
+         };
++        CreateManagedRunRequest: {
++            /** @description Plan document, managed run plan schema v2. */
++            plan: unknown;
++            projectId: string;
++            requirements: components["schemas"]["ManagedRunRequirements"];
++            /** @description Optional stable run ID; repeating it returns the same run. */
++            runId?: string;
++        };
++        CreateManagedRunResponse: {
++            /** @description Plan check report; a plan with errors cannot be approved. */
++            lint: unknown;
++            runId: string;
++        };
+         CreateReportRequest: {
+             message?: string;
+             note?: string;
+@@ -5982,6 +6119,12 @@ export interface components {
+             /** @description True when the listing hit the entry cap and more subdirectories exist. */
+             truncated?: boolean;
+         };
++        ListManagedRunPlansResponse: {
++            plans: components["schemas"]["ManagedRunPlanResponse"][];
++        };
++        ListManagedRunsResponse: {
++            runs: components["schemas"]["ManagedRunSummary"][];
++        };
+         ListNotificationsResponse: {
+             nextCursor?: string;
+             notifications: components["schemas"]["NotificationResponse"][];
+@@ -6058,6 +6201,155 @@ export interface components {
+             snapshot?: boolean;
+             truncated: boolean;
+         };
++        ManagedRunCommandRequest: {
++            commandId: string;
++            payload?: unknown;
++            /** @enum {string} */
++            type: "propose_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run";
++        };
++        ManagedRunCommandResponse: {
++            /** @description cleanup_run: what was done with each attempt work tree (dry_run, items). A dry run records no fact (seq 0). */
++            cleanup?: unknown;
++            fact: string;
++            lint?: unknown;
++            /** Format: int64 */
++            seq: number;
++        };
++        ManagedRunDecision: {
++            allowedActions: string[];
++            kind: string;
++            reason?: string;
++            /** @enum {string} */
++            scope: "run" | "task";
++            taskId?: string;
++        };
++        ManagedRunHostMemory: {
++            /** Format: int64 */
++            availableMb: number;
++            /** Format: int64 */
++            commitFreeMb: number;
++            /** Format: int64 */
++            commitLimitMb: number;
++            error?: string;
++            /** Format: date-time */
++            measuredAt: string;
++            /** @enum {string} */
++            probe: "ok" | "unknown";
++            /** Format: int64 */
++            totalMb: number;
++        };
++        ManagedRunHostResponse: {
++            /** @description 0 means no host-wide validation limit. */
++            maxValidations: number;
++            /** @description 0 means no host-wide worker limit. */
++            maxWorkers: number;
++            memory?: components["schemas"]["ManagedRunHostMemory"];
++            memoryGate: boolean;
++            /** Format: int64 */
++            minAvailableMb: number;
++            /** Format: int64 */
++            minCommitFreeMb: number;
++            pressure: boolean;
++            /** Format: date-time */
++            pressureAt?: null | string;
++            /** Format: int64 */
++            unsettledMb: number;
++            validationsInUse: number;
++            waiting: components["schemas"]["ManagedRunHostWaiting"][];
++            workersInUse: number;
++        };
++        ManagedRunHostWait: {
++            detail?: string;
++            /** @enum {string} */
++            kind: "worker_start" | "worker_resume" | "validation" | "review";
++            reason: string;
++            /** @enum {string} */
++            scope: "host" | "run";
++            /** Format: date-time */
++            seen: string;
++            /** Format: date-time */
++            since: string;
++            taskId?: string;
++        };
++        ManagedRunHostWaiting: {
++            detail?: string;
++            kind: string;
++            reason: string;
++            runId: string;
++            /** Format: date-time */
++            since: string;
++            taskId?: string;
++        };
++        ManagedRunPlanClarification: {
++            answer: string;
++            question: string;
++        };
++        ManagedRunPlanPackage: {
++            clarifications?: components["schemas"]["ManagedRunPlanClarification"][];
++            notes?: string;
++            packageId: string;
++            requirements: components["schemas"]["ManagedRunPlanRequirement"][];
++            /** @description Request revision; 1 when omitted. */
++            revision?: number;
++            title?: string;
++        };
++        ManagedRunPlanRequirement: {
++            acceptance?: string[];
++            id: string;
++            /** @enum {string} */
++            risk?: "low" | "medium" | "high";
++            text: string;
++        };
++        ManagedRunPlanResponse: {
++            /** @description Whether the plan that went to the run passed the plan check. */
++            approvable: boolean;
++            /** @description Runs of the planning agent for the current request revision. */
++            attempts: number;
++            briefDigest?: string;
++            /** @description Why the request failed, or what the plan check still refuses. */
++            error?: string;
++            id: string;
++            /** @description Plan check report of that plan. */
++            lint?: unknown;
++            projectId: string;
++            /** @description The planning agent's questions while state is needs_input. */
++            questions: string[];
++            request: components["schemas"]["ManagedRunPlanPackage"];
++            /** @description The run the plan went to. */
++            runId?: string;
++            /** Format: date-time */
++            startedAt: string;
++            /** @enum {string} */
++            state: "planning" | "needs_input" | "created" | "failed";
++            /** Format: date-time */
++            updatedAt: string;
++        };
++        ManagedRunRequirements: {
++            ids: string[];
++            packageId: string;
++            revision: number;
++        };
++        ManagedRunResponse: {
++            /** @description Capacity waits: observations beside the derived state, not recorded facts. */
++            hostWaits: components["schemas"]["ManagedRunHostWait"][];
++            pendingDecisions: components["schemas"]["ManagedRunDecision"][];
++            /** @description Derived run and task state. */
++            projection: unknown;
++        };
++        ManagedRunSummary: {
++            allowedActions: string[];
++            blockedReasons: string[];
++            /** @description Tasks of the run waiting for host or run capacity. */
++            hostWaits: number;
++            id: string;
++            /** Format: int64 */
++            lastSeq: number;
++            pendingDecisions: number;
++            phase: string;
++            projectId: string;
++            targetRef: string;
++            waitReason?: string;
++        };
+         MarkAllNotificationsReadRequest: {
+             /** @description Acknowledge exactly these notifications. Omit to acknowledge every unread notification; paginating clients should send the ids they actually rendered so later pages stay unread. */
+             ids?: string[];
+@@ -7293,6 +7585,16 @@ export interface components {
+             idempotencyKey: string;
+             targetAccountId: string;
+         };
++        StartManagedRunPlanRequest: {
++            /** @description What the owner wants changed in the plan shown to them. */
++            feedback?: string;
++            projectId: string;
++            request: components["schemas"]["ManagedRunPlanPackage"];
++            /** @description Optional stable ID; repeating it returns the same plan request. */
++            requestId?: string;
++            /** @description Revise the plan of this unapproved run instead of creating a run. */
++            runId?: string;
++        };
+         StartPreviewServerRequest: {
+             /** @description Named preview configuration. Optional when exactly one configuration exists. */
+             configuration?: string;
+@@ -12068,6 +12370,580 @@ export interface operations {
+             };
+         };
+     };
++    getManagedRunHost: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunHostResponse"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    listManagedRunPlans: {
++        parameters: {
++            query?: {
++                /** @description Only plan requests of this project. */
++                projectId?: string;
++            };
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ListManagedRunPlansResponse"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    startManagedRunPlan: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody: {
++            content: {
++                "application/json": components["schemas"]["StartManagedRunPlanRequest"];
++            };
++        };
++        responses: {
++            /** @description Accepted */
++            202: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunPlanResponse"];
++                };
++            };
++            /** @description Bad Request */
++            400: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    getManagedRunPlan: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Plan request identifier. */
++                planId: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunPlanResponse"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    answerManagedRunPlan: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Plan request identifier. */
++                planId: string;
++            };
++            cookie?: never;
++        };
++        requestBody: {
++            content: {
++                "application/json": components["schemas"]["AnswerManagedRunPlanRequest"];
++            };
++        };
++        responses: {
++            /** @description Accepted */
++            202: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunPlanResponse"];
++                };
++            };
++            /** @description Bad Request */
++            400: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    listManagedRuns: {
++        parameters: {
++            query?: {
++                /** @description Only runs of this project. */
++                projectId?: string;
++            };
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ListManagedRunsResponse"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    createManagedRun: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody: {
++            content: {
++                "application/json": components["schemas"]["CreateManagedRunRequest"];
++            };
++        };
++        responses: {
++            /** @description Created */
++            201: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["CreateManagedRunResponse"];
++                };
++            };
++            /** @description Bad Request */
++            400: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    getManagedRun: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Managed run identifier. */
++                runId: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunResponse"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    commandManagedRun: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Managed run identifier. */
++                runId: string;
++            };
++            cookie?: never;
++        };
++        requestBody: {
++            content: {
++                "application/json": components["schemas"]["ManagedRunCommandRequest"];
++            };
++        };
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunCommandResponse"];
++                };
++            };
++            /** @description Bad Request */
++            400: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     setMobileBrowserRemoteAccess: {
+         parameters: {
+             query?: never;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+new file mode 100644
+index 000000000..173c55f40
+--- /dev/null
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -0,0 +1,197 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { render, screen, waitFor, within } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { ManagedRunsView } from "./ManagedRunsView";
++
++const mocks = vi.hoisted(() => ({
++	get: vi.fn(),
++	post: vi.fn(),
++	runs: [] as Array<Record<string, unknown>>,
++	details: {} as Record<string, unknown>,
++	host: null as Record<string, unknown> | null,
++	listError: null as string | null,
++}));
++
++vi.mock("../lib/api-client", () => ({
++	apiClient: { GET: mocks.get, POST: mocks.post },
++	apiErrorMessage: (error: unknown) => String(error),
++}));
++vi.mock("../lib/platform", async (importOriginal) => ({
++	...await importOriginal<typeof import("../lib/platform")>(),
++	hidesShellTopbar: () => true,
++}));
++vi.mock("../hooks/useWorkspaceQuery", () => ({ useWorkspaceQuery: () => ({ data: [{ id: "demo", name: "Demo" }] }) }));
++
++const host = {
++	maxWorkers: 2, workersInUse: 1, maxValidations: 1, validationsInUse: 0, memoryGate: true, minAvailableMb: 4096, minCommitFreeMb: 8192,
++	memory: { availableMb: 46000, totalMb: 63000, commitLimitMb: 126000, commitFreeMb: 99000, measuredAt: "2026-11-19T00:00:00Z", probe: "ok" },
++	unsettledMb: 0, pressure: false, waiting: [],
++};
++
++function summary(id: string, phase: string, extra: Record<string, unknown> = {}) {
++	return { id, projectId: "demo", targetRef: "refs/heads/main", phase, allowedActions: [], blockedReasons: [], pendingDecisions: 0, hostWaits: 0, lastSeq: 5, ...extra };
++}
++
++function detail(id: string, phase: string, allowed: string[], extra: Record<string, unknown> = {}, rest: Record<string, unknown> = {}) {
++	return {
++		projection: {
++			run: { id, phase, target_ref: "refs/heads/main", allowed_actions: allowed, blocked_reasons: [], plan_digest: "sha256:plan", request_revision: 1, owner_policy_version: "op-1", ...extra },
++			tasks: [
++				{ id: "T01", state: "implementing", turn_open: true, attempt_n: 1 },
++				{ id: "T02", state: "held", hold_reason: "the same failure twice", attempt_n: 2 },
++			],
++		},
++		pendingDecisions: [],
++		hostWaits: [],
++		...rest,
++	};
++}
++
++function renderView() {
++	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++	return render(<ManagedRunsView />, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
++}
++
++describe("ManagedRunsView", () => {
++	beforeEach(() => {
++		mocks.runs = [];
++		mocks.details = {};
++		mocks.host = host;
++		mocks.listError = null;
++		mocks.post.mockReset();
++		mocks.post.mockResolvedValue({ data: { seq: 9, fact: "PlanApproved" }, error: undefined });
++		mocks.get.mockReset();
++		mocks.get.mockImplementation(async (path: string, init?: { params?: { path?: { runId?: string } } }) => {
++			if (path === "/api/v1/managed-runs") return mocks.listError ? { data: undefined, error: mocks.listError } : { data: { runs: mocks.runs }, error: undefined };
++			if (path === "/api/v1/managed-run-host") return { data: mocks.host, error: undefined };
++			if (path === "/api/v1/managed-runs/{runId}") return { data: mocks.details[init?.params?.path?.runId ?? ""], error: undefined };
++			return { data: undefined, error: `unexpected ${path}` };
++		});
++	});
++
++	it("shows the empty state and the host gate", async () => {
++		renderView();
++		expect(screen.getByRole("heading", { name: "Managed runs" })).toBeInTheDocument();
++		expect(await screen.findByText("No managed runs yet")).toBeInTheDocument();
++		const gate = await screen.findByTestId("managed-run-host");
++		expect(gate).toHaveTextContent("Workers 1/2 · validations 0/1");
++		expect(gate).toHaveTextContent("46000 MB free");
++	});
++
++	it("shows a request error near the list", async () => {
++		mocks.listError = "daemon is not ready";
++		renderView();
++		expect(await screen.findByRole("alert")).toHaveTextContent("daemon is not ready");
++	});
++
++	it("lists runs with their phase and what waits for the owner", async () => {
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 }), summary("run-b", "running", { hostWaits: 2 }), summary("run-c", "some_new_phase")];
++		renderView();
++		expect(await screen.findByRole("heading", { name: "run-a" })).toBeInTheDocument();
++		expect(screen.getByText("Awaiting plan approval")).toBeInTheDocument();
++		expect(screen.getByText("Decisions waiting: 1")).toBeInTheDocument();
++		expect(screen.getByText("Waiting for capacity: 2")).toBeInTheDocument();
++		// A phase this build does not know is shown as the daemon names it.
++		expect(screen.getByText("some_new_phase")).toBeInTheDocument();
++		expect(screen.getAllByText("Demo")).toHaveLength(3);
++	});
++
++	it("approves the plan the owner was shown, after a confirmation", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const actions = await screen.findByRole("group", { name: "Run actions" });
++		expect(within(actions).getAllByRole("button").map((button) => button.textContent)).toEqual(["Approve plan", "Cancel run"]);
++		expect(screen.getByText("T01")).toBeInTheDocument();
++		expect(screen.getByText("turn running")).toBeInTheDocument();
++		expect(screen.getByText("the same failure twice")).toBeInTheDocument();
++
++		await user.click(within(actions).getByRole("button", { name: "Approve plan" }));
++		expect(mocks.post).not.toHaveBeenCalled();
++		const dialog = await screen.findByRole("dialog");
++		expect(dialog).toHaveTextContent("Worker sessions start and use your agent subscriptions.");
++		await user.click(within(dialog).getByRole("button", { name: "Approve plan" }));
++
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		const [path, init] = mocks.post.mock.calls[0];
++		expect(path).toBe("/api/v1/managed-runs/{runId}/commands");
++		expect(init.params).toEqual({ path: { runId: "run-a" } });
++		expect(init.body.type).toBe("approve_plan");
++		expect(init.body.payload).toEqual({ plan_digest: "sha256:plan", request_revision: 1, owner_policy_version: "op-1" });
++		expect(init.body.commandId).toMatch(/^[0-9a-f-]{36}$/);
++		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
++	});
++
++	it("approves the apply of the exact final package and shows its risks", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123", package: { risk: { test_count_changes: ["executed tests 1 -> 6"], skip_markers: [], review_independence: ["T01: different_provider"] } } },
++		});
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const risk = await screen.findByRole("region", { name: "Risk summary" });
++		expect(risk).toHaveTextContent("test_count_changes");
++		expect(risk).toHaveTextContent("executed tests 1 -> 6");
++		expect(risk).not.toHaveTextContent("skip_markers");
++
++		await user.click(screen.getByRole("button", { name: "Approve apply" }));
++		const dialog = await screen.findByRole("dialog");
++		expect(dialog).toHaveTextContent("The final package is applied to refs/heads/main.");
++		await user.click(within(dialog).getByRole("button", { name: "Approve apply" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "approve_apply", payload: { package_digest: "sha256:pkg", expected_target_sha: "abc123" } });
++	});
++
++	it("keeps the dialog open with the reason when the daemon refuses", async () => {
++		const user = userEvent.setup();
++		mocks.post.mockResolvedValue({ data: undefined, error: "plan digest does not match" });
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await user.click(await screen.findByRole("button", { name: "Cancel run" }));
++		const dialog = await screen.findByRole("dialog");
++		expect(within(dialog).getByRole("button", { name: "Keep running" })).toBeInTheDocument();
++		await user.click(within(dialog).getByRole("button", { name: "Cancel run" }));
++		expect(await within(dialog).findByRole("alert")).toHaveTextContent("plan digest does not match");
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "cancel", payload: {} });
++	});
++
++	it("cleans up a finished run and reports what was removed and kept", async () => {
++		const user = userEvent.setup();
++		mocks.post.mockResolvedValue({ data: { seq: 30, fact: "WorkspacesCleaned", cleanup: { dry_run: false, items: [
++			{ task_id: "T01", attempt_id: "a1", path: "/w/1", action: "removed" },
++			{ task_id: "T02", attempt_id: "a2", path: "/w/2", action: "kept", reason: "changes that no snapshot of the run holds" },
++		] } }, error: undefined });
++		mocks.runs = [summary("run-a", "applied")];
++		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await user.click(await screen.findByRole("button", { name: "Clean up work trees" }));
++		const dialog = await screen.findByRole("dialog");
++		await user.click(within(dialog).getByRole("button", { name: "Clean up work trees" }));
++		expect(await screen.findByText("Removed 1, kept 1.")).toBeInTheDocument();
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "cleanup_run", payload: {} });
++	});
++
++	it("shows task decisions and capacity waits without offering them as actions", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running", { pendingDecisions: 1, hostWaits: 1 })];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run", "resolve_hold"], { blocked_reasons: ["approve_apply: final package not ready"] }, {
++			pendingDecisions: [{ scope: "task", taskId: "T02", kind: "hold", reason: "the same failure twice", allowedActions: ["resolve_hold"] }],
++			hostWaits: [{ taskId: "T03", kind: "worker_start", scope: "host", reason: "host_workers", detail: "2 of 2 worker slots in use", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" }],
++		});
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const actions = await screen.findByRole("group", { name: "Run actions" });
++		expect(within(actions).getAllByRole("button").map((button) => button.textContent)).toEqual(["Cancel run"]);
++		expect(screen.getByText("T02 needs a decision (hold): the same failure twice")).toBeInTheDocument();
++		expect(screen.getByText(/cannot be made on this screen yet/)).toBeInTheDocument();
++		expect(screen.getByRole("region", { name: "Capacity waits" })).toHaveTextContent("T03 host_workers — 2 of 2 worker slots in use");
++		expect(screen.getByText("approve_apply: final package not ready")).toBeInTheDocument();
++	});
++});
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+new file mode 100644
+index 000000000..ba69cbf0d
+--- /dev/null
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -0,0 +1,270 @@
++import { useState } from "react";
++import { ScrollArea } from "radix-ui";
++import { useTranslation } from "react-i18next";
++import { ChevronRight, ListChecks } from "lucide-react";
++import { Badge } from "./ui/badge";
++import { Button } from "./ui/button";
++import { ConfirmDialog } from "./ConfirmDialog";
++import { topbarProjectLabelClass } from "./TopbarButton";
++import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
++import {
++	projectionOf,
++	useManagedRun,
++	useManagedRunCommand,
++	useManagedRunHost,
++	useManagedRuns,
++	type ManagedRunAction,
++	type ManagedRunHost,
++	type ManagedRunProjection,
++	type ManagedRunSummary,
++} from "../hooks/useManagedRuns";
++import { cn } from "../lib/utils";
++import { hidesShellTopbar } from "../lib/platform";
++
++// The run actions this screen offers, in the order of their buttons. Task
++// decisions (holds, questions, scope) are shown but not decided here yet.
++const RUN_ACTIONS: ManagedRunAction[] = ["approve_plan", "approve_apply", "cleanup_run", "cancel_run"];
++
++const ACTION_KEYS = {
++	approve_plan: "approvePlan",
++	approve_apply: "approveApply",
++	cancel_run: "cancel",
++	cleanup_run: "cleanup",
++} as const satisfies Record<ManagedRunAction, string>;
++
++// Phases in which the run waits for its owner.
++const OWNER_PHASES = new Set(["awaiting_plan_approval", "awaiting_apply_approval", "held", "recovering"]);
++
++function phaseVariant(phase: string): "warning" | "success" | "neutral" | "outline" {
++	if (OWNER_PHASES.has(phase)) return "warning";
++	if (phase === "applied") return "success";
++	if (phase === "cancelled" || phase === "waiting" || phase === "draft") return "neutral";
++	return "outline";
++}
++
++export function ManagedRunsView() {
++	const { t } = useTranslation();
++	const runs = useManagedRuns();
++	const host = useManagedRunHost();
++	const workspaces = useWorkspaceQuery().data ?? [];
++	const showPageTitle = hidesShellTopbar();
++	const [expanded, setExpanded] = useState<string | null>(null);
++	const items = runs.data ?? [];
++
++	return (
++		<div className="flex min-h-0 flex-1 flex-col bg-background">
++			<header className="workspace-topbar-container center-panel-titlebar flex h-toolbar shrink-0 items-center justify-between gap-3 border-b border-border-strong pr-2">
++				<div className="flex min-w-0 items-center gap-2">
++					<h1 className={showPageTitle ? cn(topbarProjectLabelClass, "inline-flex items-center gap-1.5") : "sr-only"}>{showPageTitle ? <ListChecks className="size-icon-md" aria-hidden="true" /> : null}{t("managedRuns.title")}</h1>
++					{!showPageTitle ? <p className="truncate text-xs text-muted-foreground">{t("managedRuns.description")}</p> : null}
++				</div>
++				{host.data ? <HostStatus host={host.data} /> : null}
++			</header>
++			<ScrollArea.Root asChild type="hover" scrollHideDelay={500}>
++				<main className="relative min-h-0 flex-1 overflow-hidden">
++					<ScrollArea.Viewport className="h-full w-full overscroll-contain focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60" tabIndex={0}>
++						<div className="p-4">
++							{runs.isLoading ? <p role="status" className="px-3 py-8 text-center text-sm text-muted-foreground">{t("managedRuns.loading")}</p> : null}
++							{runs.error ? <p role="alert" className="text-sm text-destructive">{runs.error.message}</p> : null}
++							{!runs.isLoading && !runs.error && items.length === 0 ? (
++								<div className="grid min-h-64 place-items-center rounded-xl border border-dashed border-border p-8 text-center">
++									<div>
++										<ListChecks className="mx-auto mb-3 size-8 text-muted-foreground" aria-hidden="true" />
++										<h2 className="font-medium">{t("managedRuns.empty.title")}</h2>
++										<p className="mt-1 text-sm text-muted-foreground">{t("managedRuns.empty.description")}</p>
++									</div>
++								</div>
++							) : null}
++							{items.length > 0 ? (
++								<div className="overflow-hidden rounded-lg border border-border bg-background">
++									<div className="hidden grid-cols-[minmax(0,1fr)_220px_160px] items-center gap-4 border-b border-border bg-muted/20 px-4 py-2 text-[11px] text-muted-foreground lg:grid" aria-hidden="true">
++										<span>{t("managedRuns.column.run")}</span><span>{t("managedRuns.column.phase")}</span><span className="text-right">{t("managedRuns.column.attention")}</span>
++									</div>
++									{items.map((item) => (
++										<ManagedRunRow
++											key={item.id}
++											item={item}
++											projectName={workspaces.find((workspace) => workspace.id === item.projectId)?.name ?? item.projectId}
++											expanded={expanded === item.id}
++											onExpand={() => setExpanded(expanded === item.id ? null : item.id)}
++										/>
++									))}
++								</div>
++							) : null}
++						</div>
++					</ScrollArea.Viewport>
++					<ScrollArea.Scrollbar orientation="vertical" className="z-10 flex w-2 touch-none select-none p-0.5">
++						<ScrollArea.Thumb className="relative flex-1 rounded-full bg-[color-mix(in_srgb,var(--color-scrollbar)_42%,transparent)] hover:bg-[color-mix(in_srgb,var(--color-scrollbar)_56%,transparent)]" />
++					</ScrollArea.Scrollbar>
++				</main>
++			</ScrollArea.Root>
++		</div>
++	);
++}
++
++function HostStatus({ host }: { host: ManagedRunHost }) {
++	const { t } = useTranslation();
++	return (
++		<div className="flex shrink-0 items-center gap-3 pr-2 text-[11px] tabular-nums text-muted-foreground" data-testid="managed-run-host">
++			<span>{t("managedRuns.host.summary", { workers: host.workersInUse, maxWorkers: host.maxWorkers, validations: host.validationsInUse, maxValidations: host.maxValidations })}</span>
++			{host.memory?.probe === "ok" ? <span>{t("managedRuns.host.memory", { available: host.memory.availableMb })}</span> : null}
++			{host.waiting.length > 0 ? <span>{t("managedRuns.host.waiting", { n: host.waiting.length })}</span> : null}
++			{host.pressure ? <Badge variant="warning">{t("managedRuns.host.pressure")}</Badge> : null}
++		</div>
++	);
++}
++
++function ManagedRunRow({ item, projectName, expanded, onExpand }: { item: ManagedRunSummary; projectName: string; expanded: boolean; onExpand: () => void }) {
++	const { t } = useTranslation();
++	const detailId = `managed-run-detail-${item.id}`;
++	// A phase this build does not know yet shows as the daemon names it.
++	const phase = t(`managedRuns.phase.${item.phase}`, { defaultValue: item.phase });
++	return (
++		<article className="border-b border-border last:border-b-0">
++			<div className={cn("grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors motion-reduce:transition-none lg:grid-cols-[minmax(0,1fr)_220px_160px]", expanded ? "bg-muted/30" : "hover:bg-muted/20")}>
++				<button type="button" className="flex min-w-0 items-center gap-2.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60" aria-label={t(expanded ? "managedRuns.hide" : "managedRuns.show", { id: item.id })} aria-expanded={expanded} aria-controls={detailId} onClick={onExpand}>
++					<ChevronRight aria-hidden="true" className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none", expanded && "rotate-90")} />
++					<div className="min-w-0">
++						<h2 className="truncate font-mono text-[13px] font-medium leading-5 text-foreground">{item.id}</h2>
++						<p className="truncate text-[11px] leading-5 text-muted-foreground">{projectName}</p>
++					</div>
++				</button>
++				<div className="col-start-1 pl-6 lg:col-start-auto lg:pl-0"><Badge variant={phaseVariant(item.phase)}>{phase}</Badge></div>
++				<div className="col-start-2 row-start-1 flex flex-col items-end gap-0.5 text-[11px] tabular-nums text-muted-foreground lg:col-start-auto lg:row-start-auto">
++					{item.pendingDecisions > 0 ? <span className="text-foreground">{t("managedRuns.decisions", { n: item.pendingDecisions })}</span> : null}
++					{item.hostWaits > 0 ? <span>{t("managedRuns.hostWaits", { n: item.hostWaits })}</span> : null}
++				</div>
++			</div>
++			{expanded ? <div id={detailId} className="border-t border-border bg-muted/10 px-4 py-4 pl-10"><ManagedRunDetailPanel runId={item.id} /></div> : null}
++		</article>
++	);
++}
++
++function ManagedRunDetailPanel({ runId }: { runId: string }) {
++	const { t } = useTranslation();
++	const detail = useManagedRun(runId);
++	const command = useManagedRunCommand();
++	const [pending, setPending] = useState<ManagedRunAction | null>(null);
++	const [cleanupResult, setCleanupResult] = useState<string | null>(null);
++	const projection = projectionOf(detail.data ?? undefined);
++
++	if (detail.isLoading) return <p role="status" className="text-xs text-muted-foreground">{t("managedRuns.detail.loading")}</p>;
++	if (detail.error) return <p role="alert" className="text-xs text-destructive">{detail.error.message}</p>;
++	if (!projection) return null;
++
++	const run = projection.run;
++	const allowed = RUN_ACTIONS.filter((action) => run.allowed_actions?.includes(action));
++	const taskDecisions = (detail.data?.pendingDecisions ?? []).filter((decision) => decision.scope === "task");
++	const hostWaits = detail.data?.hostWaits ?? [];
++	const confirmKey = pending ? ACTION_KEYS[pending] : null;
++
++	function runAction(action: ManagedRunAction, current: ManagedRunProjection) {
++		setCleanupResult(null);
++		command.mutate({ runId, action, projection: current }, {
++			onSuccess: (result) => {
++				setPending(null);
++				if (result.cleanup) {
++					const removed = result.cleanup.items.filter((entry) => entry.action === "removed").length;
++					const kept = result.cleanup.items.filter((entry) => entry.action === "kept").length;
++					setCleanupResult(t("managedRuns.cleanup.result", { removed, kept }));
++				}
++			},
++		});
++	}
++
++	return (
++		<div className="flex flex-col gap-4 text-xs">
++			<div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
++				{run.target_ref ? <span>{t("managedRuns.detail.target", { ref: run.target_ref })}</span> : null}
++				{run.wait_reason ? <span>{t("managedRuns.detail.waitReason", { reason: run.wait_reason })}</span> : null}
++				{run.hold_reason ? <span className="text-foreground">{t("managedRuns.detail.holdReason", { reason: run.hold_reason })}</span> : null}
++			</div>
++
++			{allowed.length > 0 ? (
++				<div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.actions.label")}>
++					{allowed.map((action) => (
++						<Button key={action} size="sm" variant={action === "approve_plan" || action === "approve_apply" ? "primary" : "outline"} disabled={command.isPending} onClick={() => { command.reset(); setPending(action); }}>
++							{t(`managedRuns.action.${ACTION_KEYS[action]}`)}
++						</Button>
++					))}
++				</div>
++			) : null}
++			{cleanupResult ? <p role="status" className="text-muted-foreground">{cleanupResult}</p> : null}
++			{run.blocked_reasons?.length ? (
++				<div>
++					<h3 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.detail.blocked")}</h3>
++					<ul className="list-none space-y-0.5 p-0">{run.blocked_reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
++				</div>
++			) : null}
++
++			<section aria-label={t("managedRuns.tasks.title")}>
++				<h3 className="mb-2 text-xs font-medium">{t("managedRuns.tasks.title")}</h3>
++				{projection.tasks?.length ? (
++					<div className="divide-y divide-border">
++						{projection.tasks.map((task) => (
++							<div key={task.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
++								<span className="font-mono font-medium">{task.id}</span>
++								<span className="font-mono text-muted-foreground">{task.state}</span>
++								{task.turn_open ? <span className="text-muted-foreground">{t("managedRuns.tasks.turnOpen")}</span> : null}
++								{task.attempt_n ? <span className="tabular-nums text-muted-foreground">{t("managedRuns.tasks.attempt", { n: task.attempt_n })}</span> : null}
++								{task.hold_reason || task.wait_reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{task.hold_reason || task.wait_reason}</span> : null}
++							</div>
++						))}
++					</div>
++				) : <p className="text-muted-foreground">{t("managedRuns.tasks.empty")}</p>}
++			</section>
++
++			{taskDecisions.length > 0 ? (
++				<section aria-label={t("managedRuns.taskDecisions.title")}>
++					<h3 className="mb-2 text-xs font-medium">{t("managedRuns.taskDecisions.title")}</h3>
++					<ul className="list-none space-y-1 p-0">
++						{taskDecisions.map((decision) => <li key={`${decision.taskId}-${decision.kind}`}>{t("managedRuns.taskDecisions.item", { task: decision.taskId ?? "", kind: decision.kind, reason: decision.reason ?? "" })}</li>)}
++					</ul>
++					<p className="mt-1 text-[11px] text-muted-foreground">{t("managedRuns.taskDecisions.hint")}</p>
++				</section>
++			) : null}
++
++			{hostWaits.length > 0 ? (
++				<section aria-label={t("managedRuns.capacity.title")}>
++					<h3 className="mb-2 text-xs font-medium">{t("managedRuns.capacity.title")}</h3>
++					<ul className="list-none space-y-1 p-0 text-muted-foreground">
++						{hostWaits.map((wait) => <li key={`${wait.taskId ?? ""}-${wait.kind}-${wait.reason}`}><span className="font-mono text-foreground">{wait.taskId ?? run.id}</span>{" "}<span className="font-mono">{wait.reason}</span>{wait.detail ? ` — ${wait.detail}` : ""}</li>)}
++					</ul>
++				</section>
++			) : null}
++
++			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} /> : null}
++
++			<ConfirmDialog
++				open={Boolean(pending)}
++				title={confirmKey ? t(`managedRuns.confirm.${confirmKey}.title`) : ""}
++				description={confirmKey ? t(`managedRuns.confirm.${confirmKey}.description`, { ref: run.target_ref ?? "" }) : ""}
++				confirmLabel={confirmKey ? t(`managedRuns.action.${confirmKey}`) : ""}
++				cancelLabel={pending === "cancel_run" ? t("managedRuns.confirm.cancel.keep") : undefined}
++				destructive={pending === "cancel_run"}
++				busy={command.isPending}
++				error={command.error?.message ?? null}
++				onOpenChange={(open) => { if (!open) setPending(null); }}
++				onConfirm={() => { if (pending) runAction(pending, projection); }}
++			/>
++		</div>
++	);
++}
++
++function RiskSummary({ risk }: { risk: Record<string, string[] | undefined> | undefined }) {
++	const { t } = useTranslation();
++	const flagged = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
++	return (
++		<section aria-label={t("managedRuns.risk.title")}>
++			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.risk.title")}</h3>
++			{flagged.length === 0 ? <p className="text-muted-foreground">{t("managedRuns.risk.none")}</p> : (
++				<dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1">
++					{flagged.map(([key, values]) => [
++						<dt key={`${key}-term`} className="font-mono text-muted-foreground">{key}</dt>,
++						<dd key={`${key}-value`} className="m-0">{values.join(", ")}</dd>,
++					])}
++				</dl>
++			)}
++		</section>
++	);
++}
+diff --git a/frontend/src/renderer/components/ShellTopbar.tsx b/frontend/src/renderer/components/ShellTopbar.tsx
+index 5bd315342..b0ce889ee 100644
+--- a/frontend/src/renderer/components/ShellTopbar.tsx
++++ b/frontend/src/renderer/components/ShellTopbar.tsx
+@@ -1,7 +1,7 @@
+ import { useQueryClient } from "@tanstack/react-query";
+ import { useTranslation } from "react-i18next";
+ import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
+-import { Archive, CalendarClock, File, Folder, LayoutDashboard, Plus } from "lucide-react";
++import { Archive, CalendarClock, File, Folder, LayoutDashboard, ListChecks, Plus } from "lucide-react";
+ import { useState, type ReactNode } from "react";
+ import { NotificationCenter } from "./NotificationCenter";
+ import { ProjectBoardActions } from "./ProjectBoardActions";
+@@ -116,6 +116,7 @@ export function ShellTopbar({
+ 	const isSessionRoute = startingOrchestrator || Boolean(params.sessionId);
+ 	const isAutomationsRoute = location.pathname === "/automations";
+ 	const isArtifactsRoute = location.pathname === "/artifacts";
++	const isManagedRunsRoute = location.pathname === "/managed-runs";
+ 	const isStandaloneBoardRoute = location.pathname === "/sessions" || location.pathname === "/sessions/";
+ 	const isOrchestrator = startingOrchestrator || (session ? isOrchestratorSession(session) : false);
+ 	const isInspectorOpen = useUiStore((state) =>
+@@ -128,7 +129,7 @@ export function ShellTopbar({
+ 	// route slug. "Board" is the root-board crumb only.
+ 	const projectId = session?.workspaceId ?? params.projectId;
+ 	const isProjectBoardRoute = !isSessionRoute && Boolean(projectId);
+-	const isRootBoardRoute = !isSessionRoute && !isProjectBoardRoute && !isAutomationsRoute && !isArtifactsRoute && !isStandaloneBoardRoute;
++	const isRootBoardRoute = !isSessionRoute && !isProjectBoardRoute && !isAutomationsRoute && !isArtifactsRoute && !isManagedRunsRoute && !isStandaloneBoardRoute;
+ 	const project = workspaceScope?.project;
+ 	const supportsLocalCues = Boolean(!hostId && project && toProjectKind(project.kind));
+ 	const projectLabel = project?.name ?? session?.workspaceName ?? (projectId ? "" : t("shell.board"));
+@@ -199,6 +200,13 @@ export function ShellTopbar({
+ 							{t("artifacts.title")}
+ 						</span>
+ 					</div>
++				) : isManagedRunsRoute ? (
++					<div className="inline-flex min-w-0 items-center gap-1.5" data-testid="managed-runs-topbar-label">
++						<span className={cn(topbarProjectLabelClass, "inline-flex items-center gap-1.5")}>
++							<ListChecks aria-hidden="true" className="size-icon-md" />
++							{t("managedRuns.title")}
++						</span>
++					</div>
+ 				) : (isProjectBoardRoute && boardActionsInPanel) ||
+ 				  (isMac && isRootBoardRoute && boardActionsInPanel) ||
+ 				  (isStandaloneBoardRoute && boardActionsInPanel) ? null : (
+diff --git a/frontend/src/renderer/components/Sidebar.tsx b/frontend/src/renderer/components/Sidebar.tsx
+index 405e288d7..0cedb0e11 100644
+--- a/frontend/src/renderer/components/Sidebar.tsx
++++ b/frontend/src/renderer/components/Sidebar.tsx
+@@ -24,6 +24,7 @@ import {
+ 	File,
+ 	Folder,
+ 	FolderOpen,
++	ListChecks,
+ 	LogIn,
+ 	LogOut,
+ 	MoreVertical,
+@@ -520,6 +521,7 @@ function useSelection() {
+ 	const goHome = useCallback(() => void navigate({ to: "/" }), [navigate]);
+ 	const goAutomations = useCallback(() => void navigate({ to: "/automations" }), [navigate]);
+ 	const goArtifacts = useCallback(() => void navigate({ to: "/artifacts" }), [navigate]);
++	const goManagedRuns = useCallback(() => void navigate({ to: "/managed-runs" }), [navigate]);
+ 	const goStandaloneBoard = useCallback(() => void navigate({ to: "/sessions" }), [navigate]);
+ 	const goGlobalSettings = useCallback(() => openGlobalSettings(), [openGlobalSettings]);
+ 	const goConnectMobile = useCallback(() => openGlobalSettings("mobile"), [openGlobalSettings]);
+@@ -545,6 +547,7 @@ function useSelection() {
+ 		isHome: pathname === "/",
+ 		isAutomations: pathname === "/automations",
+ 		isArtifacts: pathname === "/artifacts",
++		isManagedRuns: pathname === "/managed-runs",
+ 		activeRemoteHostId: params.hostId,
+ 		activeRemoteProjectId: params.hostId ? params.projectId : undefined,
+ 		activeRemoteSessionId: params.hostId ? params.sessionId : undefined,
+@@ -553,6 +556,7 @@ function useSelection() {
+ 		goHome,
+ 		goAutomations,
+ 		goArtifacts,
++		goManagedRuns,
+ 		goStandaloneBoard,
+ 		// Settings is a modal — open it in place so the current page (session
+ 		// terminal, board, etc.) stays underneath.
+@@ -561,7 +565,7 @@ function useSelection() {
+ 		goSettings,
+ 		goProject,
+ 		goSession,
+-	}), [goArtifacts, goAutomations, goConnectMobile, goGlobalSettings, goHome, goProject, goSession, goSettings, goStandaloneBoard, params.hostId, params.projectId, params.sessionId, pathname]);
++	}), [goArtifacts, goAutomations, goConnectMobile, goGlobalSettings, goHome, goManagedRuns, goProject, goSession, goSettings, goStandaloneBoard, params.hostId, params.projectId, params.sessionId, pathname]);
+ }
+ 
+ // Colour tracks the session's board section, preserving SCM state while the
+@@ -1026,6 +1030,15 @@ export function Sidebar({
+ 							trailing={artifactTotal > 0 ? String(artifactTotal) : undefined}
+ 						/>
+ 					</SidebarMenuItem>
++					<SidebarMenuItem>
++						<SidebarTopNavRow
++							active={selection.isManagedRuns}
++							icon={<ListChecks aria-hidden="true" />}
++							label={t("managedRuns.title")}
++							onClick={selection.goManagedRuns}
++							tooltip={isCollapsed ? t("managedRuns.title") : undefined}
++						/>
++					</SidebarMenuItem>
+ 				</SidebarMenu>
+ 
+ 				{/* Pinned — collapsible; hidden when empty. */}
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+new file mode 100644
+index 000000000..b76102683
+--- /dev/null
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -0,0 +1,135 @@
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import type { components } from "../../api/schema";
++import { apiClient, apiErrorMessage } from "../lib/api-client";
++
++export type ManagedRunSummary = components["schemas"]["ManagedRunSummary"];
++export type ManagedRunDetail = components["schemas"]["ManagedRunResponse"];
++export type ManagedRunDecision = components["schemas"]["ManagedRunDecision"];
++export type ManagedRunHost = components["schemas"]["ManagedRunHostResponse"];
++export type ManagedRunCommandType = components["schemas"]["ManagedRunCommandRequest"]["type"];
++
++// The daemon returns the engine's derived state as it is (snake_case). Only
++// the fields this screen reads are named here.
++export type ManagedRunTask = {
++	id: string;
++	state: string;
++	wait_reason?: string;
++	hold_reason?: string;
++	allowed_actions?: string[];
++	attempt_n?: number;
++	turn_open?: boolean;
++};
++
++export type ManagedRunFinalPackage = {
++	digest: string;
++	expected_target_sha: string;
++	package?: { risk?: Record<string, string[] | undefined> };
++};
++
++export type ManagedRunProjection = {
++	run: {
++		id: string;
++		phase: string;
++		target_ref?: string;
++		wait_reason?: string;
++		hold_reason?: string;
++		allowed_actions?: string[];
++		blocked_reasons?: string[];
++		plan_digest?: string;
++		request_revision?: number;
++		owner_policy_version?: string;
++		final_package?: ManagedRunFinalPackage;
++	};
++	tasks?: ManagedRunTask[];
++};
++
++export type ManagedRunCleanupItem = { task_id: string; attempt_id: string; path: string; action: string; reason?: string };
++export type ManagedRunCleanupReport = { dry_run: boolean; items: ManagedRunCleanupItem[] };
++
++/** What the owner can do with a run from this screen. */
++export type ManagedRunAction = "approve_plan" | "approve_apply" | "cancel_run" | "cleanup_run";
++
++export const managedRunsQueryKey = ["managed-runs"] as const;
++export const managedRunHostQueryKey = ["managed-runs", "host"] as const;
++export const managedRunQueryKey = (runId: string | null) => ["managed-runs", "run", runId] as const;
++
++export function projectionOf(detail: ManagedRunDetail | undefined): ManagedRunProjection | undefined {
++	const projection = detail?.projection as ManagedRunProjection | undefined;
++	return projection?.run ? projection : undefined;
++}
++
++export function useManagedRuns() {
++	return useQuery({
++		queryKey: managedRunsQueryKey,
++		queryFn: async () => {
++			const { data, error } = await apiClient.GET("/api/v1/managed-runs", { params: { query: {} } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data?.runs ?? [];
++		},
++		refetchInterval: 5_000,
++	});
++}
++
++export function useManagedRun(runId: string | null) {
++	return useQuery({
++		queryKey: managedRunQueryKey(runId),
++		queryFn: async () => {
++			if (!runId) return null;
++			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}", { params: { path: { runId } } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ?? null;
++		},
++		enabled: Boolean(runId),
++		refetchInterval: 5_000,
++	});
++}
++
++export function useManagedRunHost() {
++	return useQuery({
++		queryKey: managedRunHostQueryKey,
++		queryFn: async () => {
++			const { data, error } = await apiClient.GET("/api/v1/managed-run-host");
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ?? null;
++		},
++		refetchInterval: 5_000,
++	});
++}
++
++/**
++ * The command for an action, with the preconditions the daemon checks: the
++ * approvals name the exact plan or final package the owner was shown, so an
++ * approval of something that changed meanwhile is refused.
++ */
++export function commandForAction(action: ManagedRunAction, projection: ManagedRunProjection): { type: ManagedRunCommandType; payload: Record<string, unknown> } | null {
++	const run = projection.run;
++	switch (action) {
++		case "approve_plan":
++			if (!run.plan_digest) return null;
++			return { type: "approve_plan", payload: { plan_digest: run.plan_digest, request_revision: run.request_revision ?? 0, owner_policy_version: run.owner_policy_version ?? "" } };
++		case "approve_apply":
++			if (!run.final_package) return null;
++			return { type: "approve_apply", payload: { package_digest: run.final_package.digest, expected_target_sha: run.final_package.expected_target_sha } };
++		case "cancel_run":
++			return { type: "cancel", payload: {} };
++		case "cleanup_run":
++			return { type: "cleanup_run", payload: {} };
++	}
++}
++
++export function useManagedRunCommand() {
++	const client = useQueryClient();
++	return useMutation({
++		mutationFn: async ({ runId, action, projection }: { runId: string; action: ManagedRunAction; projection: ManagedRunProjection }) => {
++			const command = commandForAction(action, projection);
++			if (!command) throw new Error(`${action} is not possible for this run`);
++			const { data, error } = await apiClient.POST("/api/v1/managed-runs/{runId}/commands", {
++				params: { path: { runId } },
++				body: { commandId: crypto.randomUUID(), type: command.type, payload: command.payload },
++			});
++			if (error) throw new Error(apiErrorMessage(error));
++			return { action, cleanup: (data?.cleanup as ManagedRunCleanupReport | undefined) ?? null };
++		},
++		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
++	});
++}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 37d971f5b..450b03b3c 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3579,5 +3579,62 @@
+ 	"share.people.working": "arbeitet",
+ 	"share.people.waiting": "wartet",
+ 	"share.people.idle": "inaktiv",
+-	"board.shared.working": "{{name}} arbeitet"
++	"board.shared.working": "{{name}} arbeitet",
++	"managedRuns.title": "Verwaltete Läufe",
++	"managedRuns.description": "Pläne, Freigaben und Aufgabenstatus verwalteter Läufe.",
++	"managedRuns.loading": "Verwaltete Läufe werden geladen…",
++	"managedRuns.empty.title": "Noch keine verwalteten Läufe",
++	"managedRuns.empty.description": "Ein Lauf erscheint hier, sobald für ein Projekt ein Plan angefordert wurde.",
++	"managedRuns.column.run": "Lauf",
++	"managedRuns.column.phase": "Phase",
++	"managedRuns.column.attention": "Wartet auf dich",
++	"managedRuns.show": "Details von {{id}} anzeigen",
++	"managedRuns.hide": "Details von {{id}} ausblenden",
++	"managedRuns.decisions": "Offene Entscheidungen: {{n}}",
++	"managedRuns.hostWaits": "Warten auf Kapazität: {{n}}",
++	"managedRuns.phase.draft": "Entwurf",
++	"managedRuns.phase.awaiting_plan_approval": "Wartet auf Planfreigabe",
++	"managedRuns.phase.running": "Läuft",
++	"managedRuns.phase.integrating": "Wird integriert",
++	"managedRuns.phase.waiting": "Wartet",
++	"managedRuns.phase.held": "Angehalten",
++	"managedRuns.phase.recovering": "Wird wiederhergestellt",
++	"managedRuns.phase.awaiting_apply_approval": "Wartet auf Freigabe zum Anwenden",
++	"managedRuns.phase.applying": "Wird angewendet",
++	"managedRuns.phase.applied": "Angewendet",
++	"managedRuns.phase.cancelled": "Abgebrochen",
++	"managedRuns.detail.loading": "Lauf wird geladen…",
++	"managedRuns.detail.target": "Ziel: {{ref}}",
++	"managedRuns.detail.waitReason": "Wartet auf: {{reason}}",
++	"managedRuns.detail.holdReason": "Angehalten: {{reason}}",
++	"managedRuns.detail.blocked": "Derzeit nicht möglich",
++	"managedRuns.actions.label": "Aktionen für den Lauf",
++	"managedRuns.action.approvePlan": "Plan freigeben",
++	"managedRuns.action.approveApply": "Anwenden freigeben",
++	"managedRuns.action.cancel": "Lauf abbrechen",
++	"managedRuns.action.cleanup": "Arbeitsverzeichnisse aufräumen",
++	"managedRuns.cleanup.result": "{{removed}} entfernt, {{kept}} behalten.",
++	"managedRuns.tasks.title": "Aufgaben",
++	"managedRuns.tasks.empty": "Der Plan enthält keine Aufgaben.",
++	"managedRuns.tasks.turnOpen": "Turn läuft",
++	"managedRuns.tasks.attempt": "Versuch {{n}}",
++	"managedRuns.taskDecisions.title": "Aufgabenentscheidungen",
++	"managedRuns.taskDecisions.item": "{{task}} braucht eine Entscheidung ({{kind}}): {{reason}}",
++	"managedRuns.taskDecisions.hint": "Aufgabenentscheidungen sind auf diesem Bildschirm noch nicht möglich. Nutze die Befehlszeile oder die API.",
++	"managedRuns.capacity.title": "Warten auf Kapazität",
++	"managedRuns.risk.title": "Risikoübersicht",
++	"managedRuns.risk.none": "Nichts markiert.",
++	"managedRuns.confirm.approvePlan.title": "Diesen Plan freigeben?",
++	"managedRuns.confirm.approvePlan.description": "Worker-Sitzungen starten und nutzen deine Agenten-Abos.",
++	"managedRuns.confirm.approveApply.title": "Diesen Lauf anwenden?",
++	"managedRuns.confirm.approveApply.description": "Das finale Paket wird auf {{ref}} angewendet. Das lässt sich hier nicht rückgängig machen.",
++	"managedRuns.confirm.cancel.title": "Diesen Lauf abbrechen?",
++	"managedRuns.confirm.cancel.description": "Es beginnt keine neue Arbeit. Arbeitsverzeichnisse bleiben, bis sie aufgeräumt werden.",
++	"managedRuns.confirm.cancel.keep": "Weiterlaufen lassen",
++	"managedRuns.confirm.cleanup.title": "Arbeitsverzeichnisse dieses Laufs aufräumen?",
++	"managedRuns.confirm.cleanup.description": "Arbeitsverzeichnisse, deren Änderungen in den Snapshots des Laufs gesichert sind, werden entfernt. Arbeitsverzeichnisse mit ungesicherten Änderungen bleiben.",
++	"managedRuns.host.summary": "Worker {{workers}}/{{maxWorkers}} · Validierungen {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "{{available}} MB frei",
++	"managedRuns.host.waiting": "Wartend: {{n}}",
++	"managedRuns.host.pressure": "Speicherdruck"
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index c71dbdd52..37828efbc 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3560,5 +3560,62 @@
+ 	"share.people.working": "working",
+ 	"share.people.waiting": "in line",
+ 	"share.people.idle": "idle",
+-	"board.shared.working": "{{name}} working"
++	"board.shared.working": "{{name}} working",
++	"managedRuns.title": "Managed runs",
++	"managedRuns.description": "Plans, approvals and task state of managed runs.",
++	"managedRuns.loading": "Loading managed runs…",
++	"managedRuns.empty.title": "No managed runs yet",
++	"managedRuns.empty.description": "A run shows up here once a plan has been requested for a project.",
++	"managedRuns.column.run": "Run",
++	"managedRuns.column.phase": "Phase",
++	"managedRuns.column.attention": "Needs you",
++	"managedRuns.show": "Show details of {{id}}",
++	"managedRuns.hide": "Hide details of {{id}}",
++	"managedRuns.decisions": "Decisions waiting: {{n}}",
++	"managedRuns.hostWaits": "Waiting for capacity: {{n}}",
++	"managedRuns.phase.draft": "Draft",
++	"managedRuns.phase.awaiting_plan_approval": "Awaiting plan approval",
++	"managedRuns.phase.running": "Running",
++	"managedRuns.phase.integrating": "Integrating",
++	"managedRuns.phase.waiting": "Waiting",
++	"managedRuns.phase.held": "On hold",
++	"managedRuns.phase.recovering": "Recovering",
++	"managedRuns.phase.awaiting_apply_approval": "Awaiting apply approval",
++	"managedRuns.phase.applying": "Applying",
++	"managedRuns.phase.applied": "Applied",
++	"managedRuns.phase.cancelled": "Cancelled",
++	"managedRuns.detail.loading": "Loading run…",
++	"managedRuns.detail.target": "Target: {{ref}}",
++	"managedRuns.detail.waitReason": "Waiting for: {{reason}}",
++	"managedRuns.detail.holdReason": "On hold: {{reason}}",
++	"managedRuns.detail.blocked": "Not possible right now",
++	"managedRuns.actions.label": "Run actions",
++	"managedRuns.action.approvePlan": "Approve plan",
++	"managedRuns.action.approveApply": "Approve apply",
++	"managedRuns.action.cancel": "Cancel run",
++	"managedRuns.action.cleanup": "Clean up work trees",
++	"managedRuns.cleanup.result": "Removed {{removed}}, kept {{kept}}.",
++	"managedRuns.tasks.title": "Tasks",
++	"managedRuns.tasks.empty": "The plan has no tasks.",
++	"managedRuns.tasks.turnOpen": "turn running",
++	"managedRuns.tasks.attempt": "attempt {{n}}",
++	"managedRuns.taskDecisions.title": "Task decisions",
++	"managedRuns.taskDecisions.item": "{{task}} needs a decision ({{kind}}): {{reason}}",
++	"managedRuns.taskDecisions.hint": "Task decisions cannot be made on this screen yet. Use the command line or the API.",
++	"managedRuns.capacity.title": "Capacity waits",
++	"managedRuns.risk.title": "Risk summary",
++	"managedRuns.risk.none": "Nothing flagged.",
++	"managedRuns.confirm.approvePlan.title": "Approve this plan?",
++	"managedRuns.confirm.approvePlan.description": "Worker sessions start and use your agent subscriptions.",
++	"managedRuns.confirm.approveApply.title": "Apply this run?",
++	"managedRuns.confirm.approveApply.description": "The final package is applied to {{ref}}. This screen cannot undo it.",
++	"managedRuns.confirm.cancel.title": "Cancel this run?",
++	"managedRuns.confirm.cancel.description": "No new work starts. Work trees stay until they are cleaned up.",
++	"managedRuns.confirm.cancel.keep": "Keep running",
++	"managedRuns.confirm.cleanup.title": "Clean up the work trees of this run?",
++	"managedRuns.confirm.cleanup.description": "Work trees whose changes are saved in the run's snapshots are removed. Work trees with unsaved changes are kept.",
++	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validations {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "{{available}} MB free",
++	"managedRuns.host.waiting": "Waiting: {{n}}",
++	"managedRuns.host.pressure": "Memory pressure"
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index a5a872bd8..60934a259 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3648,5 +3648,62 @@
+ 	"share.people.working": "trabajando",
+ 	"share.people.waiting": "en espera",
+ 	"share.people.idle": "inactivo",
+-	"board.shared.working": "{{name}} trabajando"
++	"board.shared.working": "{{name}} trabajando",
++	"managedRuns.title": "Ejecuciones gestionadas",
++	"managedRuns.description": "Planes, aprobaciones y estado de las tareas de las ejecuciones gestionadas.",
++	"managedRuns.loading": "Cargando ejecuciones gestionadas…",
++	"managedRuns.empty.title": "Aún no hay ejecuciones gestionadas",
++	"managedRuns.empty.description": "Una ejecución aparece aquí cuando se solicita un plan para un proyecto.",
++	"managedRuns.column.run": "Ejecución",
++	"managedRuns.column.phase": "Fase",
++	"managedRuns.column.attention": "Te necesita",
++	"managedRuns.show": "Mostrar detalles de {{id}}",
++	"managedRuns.hide": "Ocultar detalles de {{id}}",
++	"managedRuns.decisions": "Decisiones pendientes: {{n}}",
++	"managedRuns.hostWaits": "Esperando capacidad: {{n}}",
++	"managedRuns.phase.draft": "Borrador",
++	"managedRuns.phase.awaiting_plan_approval": "Esperando aprobación del plan",
++	"managedRuns.phase.running": "En ejecución",
++	"managedRuns.phase.integrating": "Integrando",
++	"managedRuns.phase.waiting": "En espera",
++	"managedRuns.phase.held": "En pausa",
++	"managedRuns.phase.recovering": "Recuperando",
++	"managedRuns.phase.awaiting_apply_approval": "Esperando aprobación para aplicar",
++	"managedRuns.phase.applying": "Aplicando",
++	"managedRuns.phase.applied": "Aplicada",
++	"managedRuns.phase.cancelled": "Cancelada",
++	"managedRuns.detail.loading": "Cargando ejecución…",
++	"managedRuns.detail.target": "Destino: {{ref}}",
++	"managedRuns.detail.waitReason": "Esperando: {{reason}}",
++	"managedRuns.detail.holdReason": "En pausa: {{reason}}",
++	"managedRuns.detail.blocked": "No es posible ahora",
++	"managedRuns.actions.label": "Acciones de la ejecución",
++	"managedRuns.action.approvePlan": "Aprobar plan",
++	"managedRuns.action.approveApply": "Aprobar aplicación",
++	"managedRuns.action.cancel": "Cancelar ejecución",
++	"managedRuns.action.cleanup": "Limpiar árboles de trabajo",
++	"managedRuns.cleanup.result": "Eliminados: {{removed}}; conservados: {{kept}}.",
++	"managedRuns.tasks.title": "Tareas",
++	"managedRuns.tasks.empty": "El plan no tiene tareas.",
++	"managedRuns.tasks.turnOpen": "turno en curso",
++	"managedRuns.tasks.attempt": "intento {{n}}",
++	"managedRuns.taskDecisions.title": "Decisiones de tareas",
++	"managedRuns.taskDecisions.item": "{{task}} necesita una decisión ({{kind}}): {{reason}}",
++	"managedRuns.taskDecisions.hint": "Las decisiones de tareas aún no se pueden tomar en esta pantalla. Usa la línea de comandos o la API.",
++	"managedRuns.capacity.title": "Esperas de capacidad",
++	"managedRuns.risk.title": "Resumen de riesgos",
++	"managedRuns.risk.none": "Nada señalado.",
++	"managedRuns.confirm.approvePlan.title": "¿Aprobar este plan?",
++	"managedRuns.confirm.approvePlan.description": "Se inician sesiones de trabajo que usan tus suscripciones de agentes.",
++	"managedRuns.confirm.approveApply.title": "¿Aplicar esta ejecución?",
++	"managedRuns.confirm.approveApply.description": "El paquete final se aplica a {{ref}}. Esta pantalla no puede deshacerlo.",
++	"managedRuns.confirm.cancel.title": "¿Cancelar esta ejecución?",
++	"managedRuns.confirm.cancel.description": "No se inicia trabajo nuevo. Los árboles de trabajo permanecen hasta que se limpien.",
++	"managedRuns.confirm.cancel.keep": "Seguir ejecutando",
++	"managedRuns.confirm.cleanup.title": "¿Limpiar los árboles de trabajo de esta ejecución?",
++	"managedRuns.confirm.cleanup.description": "Se eliminan los árboles de trabajo cuyos cambios están guardados en las instantáneas de la ejecución. Los que tienen cambios sin guardar se conservan.",
++	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validaciones {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "{{available}} MB libres",
++	"managedRuns.host.waiting": "En espera: {{n}}",
++	"managedRuns.host.pressure": "Presión de memoria"
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 4aca504de..9620bafe7 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3648,5 +3648,62 @@
+ 	"share.people.working": "au travail",
+ 	"share.people.waiting": "en attente",
+ 	"share.people.idle": "inactif",
+-	"board.shared.working": "{{name}} au travail"
++	"board.shared.working": "{{name}} au travail",
++	"managedRuns.title": "Exécutions gérées",
++	"managedRuns.description": "Plans, approbations et état des tâches des exécutions gérées.",
++	"managedRuns.loading": "Chargement des exécutions gérées…",
++	"managedRuns.empty.title": "Aucune exécution gérée pour l'instant",
++	"managedRuns.empty.description": "Une exécution apparaît ici dès qu'un plan a été demandé pour un projet.",
++	"managedRuns.column.run": "Exécution",
++	"managedRuns.column.phase": "Phase",
++	"managedRuns.column.attention": "Vous attend",
++	"managedRuns.show": "Afficher les détails de {{id}}",
++	"managedRuns.hide": "Masquer les détails de {{id}}",
++	"managedRuns.decisions": "Décisions en attente : {{n}}",
++	"managedRuns.hostWaits": "En attente de capacité : {{n}}",
++	"managedRuns.phase.draft": "Brouillon",
++	"managedRuns.phase.awaiting_plan_approval": "En attente d'approbation du plan",
++	"managedRuns.phase.running": "En cours",
++	"managedRuns.phase.integrating": "Intégration",
++	"managedRuns.phase.waiting": "En attente",
++	"managedRuns.phase.held": "En suspens",
++	"managedRuns.phase.recovering": "Récupération",
++	"managedRuns.phase.awaiting_apply_approval": "En attente d'approbation de l'application",
++	"managedRuns.phase.applying": "Application",
++	"managedRuns.phase.applied": "Appliquée",
++	"managedRuns.phase.cancelled": "Annulée",
++	"managedRuns.detail.loading": "Chargement de l'exécution…",
++	"managedRuns.detail.target": "Cible : {{ref}}",
++	"managedRuns.detail.waitReason": "En attente de : {{reason}}",
++	"managedRuns.detail.holdReason": "En suspens : {{reason}}",
++	"managedRuns.detail.blocked": "Impossible pour l'instant",
++	"managedRuns.actions.label": "Actions de l'exécution",
++	"managedRuns.action.approvePlan": "Approuver le plan",
++	"managedRuns.action.approveApply": "Approuver l'application",
++	"managedRuns.action.cancel": "Annuler l'exécution",
++	"managedRuns.action.cleanup": "Nettoyer les arbres de travail",
++	"managedRuns.cleanup.result": "Supprimés : {{removed}} ; conservés : {{kept}}.",
++	"managedRuns.tasks.title": "Tâches",
++	"managedRuns.tasks.empty": "Le plan ne contient aucune tâche.",
++	"managedRuns.tasks.turnOpen": "tour en cours",
++	"managedRuns.tasks.attempt": "tentative {{n}}",
++	"managedRuns.taskDecisions.title": "Décisions sur les tâches",
++	"managedRuns.taskDecisions.item": "{{task}} attend une décision ({{kind}}) : {{reason}}",
++	"managedRuns.taskDecisions.hint": "Les décisions sur les tâches ne sont pas encore possibles sur cet écran. Utilisez la ligne de commande ou l'API.",
++	"managedRuns.capacity.title": "Attentes de capacité",
++	"managedRuns.risk.title": "Résumé des risques",
++	"managedRuns.risk.none": "Rien à signaler.",
++	"managedRuns.confirm.approvePlan.title": "Approuver ce plan ?",
++	"managedRuns.confirm.approvePlan.description": "Des sessions de travail démarrent et utilisent vos abonnements d'agents.",
++	"managedRuns.confirm.approveApply.title": "Appliquer cette exécution ?",
++	"managedRuns.confirm.approveApply.description": "Le paquet final est appliqué à {{ref}}. Cet écran ne permet pas de l'annuler.",
++	"managedRuns.confirm.cancel.title": "Annuler cette exécution ?",
++	"managedRuns.confirm.cancel.description": "Aucun nouveau travail ne démarre. Les arbres de travail restent jusqu'à leur nettoyage.",
++	"managedRuns.confirm.cancel.keep": "Laisser tourner",
++	"managedRuns.confirm.cleanup.title": "Nettoyer les arbres de travail de cette exécution ?",
++	"managedRuns.confirm.cleanup.description": "Les arbres de travail dont les modifications sont enregistrées dans les instantanés de l'exécution sont supprimés. Ceux qui ont des modifications non enregistrées sont conservés.",
++	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validations {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "{{available}} Mo libres",
++	"managedRuns.host.waiting": "En attente : {{n}}",
++	"managedRuns.host.pressure": "Pression mémoire"
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index b6438c58e..ec844cee6 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3579,5 +3579,62 @@
+ 	"share.people.working": "作業中",
+ 	"share.people.waiting": "順番待ち",
+ 	"share.people.idle": "待機中",
+-	"board.shared.working": "{{name}} が作業中"
++	"board.shared.working": "{{name}} が作業中",
++	"managedRuns.title": "管理実行",
++	"managedRuns.description": "管理実行の計画、承認、タスクの状態。",
++	"managedRuns.loading": "管理実行を読み込んでいます…",
++	"managedRuns.empty.title": "管理実行はまだありません",
++	"managedRuns.empty.description": "プロジェクトに計画を依頼すると、ここに実行が表示されます。",
++	"managedRuns.column.run": "実行",
++	"managedRuns.column.phase": "フェーズ",
++	"managedRuns.column.attention": "対応が必要",
++	"managedRuns.show": "{{id}} の詳細を表示",
++	"managedRuns.hide": "{{id}} の詳細を隠す",
++	"managedRuns.decisions": "保留中の決定: {{n}}",
++	"managedRuns.hostWaits": "容量待ち: {{n}}",
++	"managedRuns.phase.draft": "下書き",
++	"managedRuns.phase.awaiting_plan_approval": "計画の承認待ち",
++	"managedRuns.phase.running": "実行中",
++	"managedRuns.phase.integrating": "統合中",
++	"managedRuns.phase.waiting": "待機中",
++	"managedRuns.phase.held": "保留中",
++	"managedRuns.phase.recovering": "復旧中",
++	"managedRuns.phase.awaiting_apply_approval": "適用の承認待ち",
++	"managedRuns.phase.applying": "適用中",
++	"managedRuns.phase.applied": "適用済み",
++	"managedRuns.phase.cancelled": "キャンセル済み",
++	"managedRuns.detail.loading": "実行を読み込んでいます…",
++	"managedRuns.detail.target": "対象: {{ref}}",
++	"managedRuns.detail.waitReason": "待機理由: {{reason}}",
++	"managedRuns.detail.holdReason": "保留理由: {{reason}}",
++	"managedRuns.detail.blocked": "現在はできません",
++	"managedRuns.actions.label": "実行の操作",
++	"managedRuns.action.approvePlan": "計画を承認",
++	"managedRuns.action.approveApply": "適用を承認",
++	"managedRuns.action.cancel": "実行をキャンセル",
++	"managedRuns.action.cleanup": "作業ツリーを整理",
++	"managedRuns.cleanup.result": "削除 {{removed}}、保持 {{kept}}。",
++	"managedRuns.tasks.title": "タスク",
++	"managedRuns.tasks.empty": "計画にタスクがありません。",
++	"managedRuns.tasks.turnOpen": "ターン実行中",
++	"managedRuns.tasks.attempt": "試行 {{n}}",
++	"managedRuns.taskDecisions.title": "タスクの決定",
++	"managedRuns.taskDecisions.item": "{{task}} は決定が必要です ({{kind}}): {{reason}}",
++	"managedRuns.taskDecisions.hint": "タスクの決定はまだこの画面ではできません。コマンドラインまたは API を使ってください。",
++	"managedRuns.capacity.title": "容量待ち",
++	"managedRuns.risk.title": "リスクの要約",
++	"managedRuns.risk.none": "指摘はありません。",
++	"managedRuns.confirm.approvePlan.title": "この計画を承認しますか?",
++	"managedRuns.confirm.approvePlan.description": "ワーカーセッションが開始され、エージェントのサブスクリプションを使用します。",
++	"managedRuns.confirm.approveApply.title": "この実行を適用しますか?",
++	"managedRuns.confirm.approveApply.description": "最終パッケージが {{ref}} に適用されます。この画面では元に戻せません。",
++	"managedRuns.confirm.cancel.title": "この実行をキャンセルしますか?",
++	"managedRuns.confirm.cancel.description": "新しい作業は開始されません。作業ツリーは整理するまで残ります。",
++	"managedRuns.confirm.cancel.keep": "実行を続ける",
++	"managedRuns.confirm.cleanup.title": "この実行の作業ツリーを整理しますか?",
++	"managedRuns.confirm.cleanup.description": "変更が実行のスナップショットに保存されている作業ツリーを削除します。未保存の変更がある作業ツリーは残ります。",
++	"managedRuns.host.summary": "ワーカー {{workers}}/{{maxWorkers}} · 検証 {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "空き {{available}} MB",
++	"managedRuns.host.waiting": "待機: {{n}}",
++	"managedRuns.host.pressure": "メモリ逼迫"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 130ffe9be..fd6ac1268 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3579,5 +3579,62 @@
+ 	"share.people.working": "작업 중",
+ 	"share.people.waiting": "대기 중",
+ 	"share.people.idle": "유휴",
+-	"board.shared.working": "{{name}} 작업 중"
++	"board.shared.working": "{{name}} 작업 중",
++	"managedRuns.title": "관리 실행",
++	"managedRuns.description": "관리 실행의 계획, 승인, 태스크 상태.",
++	"managedRuns.loading": "관리 실행을 불러오는 중…",
++	"managedRuns.empty.title": "아직 관리 실행이 없습니다",
++	"managedRuns.empty.description": "프로젝트에 계획을 요청하면 실행이 여기에 나타납니다.",
++	"managedRuns.column.run": "실행",
++	"managedRuns.column.phase": "단계",
++	"managedRuns.column.attention": "확인 필요",
++	"managedRuns.show": "{{id}} 상세 보기",
++	"managedRuns.hide": "{{id}} 상세 숨기기",
++	"managedRuns.decisions": "결정 대기: {{n}}",
++	"managedRuns.hostWaits": "용량 대기: {{n}}",
++	"managedRuns.phase.draft": "초안",
++	"managedRuns.phase.awaiting_plan_approval": "계획 승인 대기",
++	"managedRuns.phase.running": "실행 중",
++	"managedRuns.phase.integrating": "통합 중",
++	"managedRuns.phase.waiting": "대기 중",
++	"managedRuns.phase.held": "보류",
++	"managedRuns.phase.recovering": "복구 중",
++	"managedRuns.phase.awaiting_apply_approval": "적용 승인 대기",
++	"managedRuns.phase.applying": "적용 중",
++	"managedRuns.phase.applied": "적용됨",
++	"managedRuns.phase.cancelled": "취소됨",
++	"managedRuns.detail.loading": "실행을 불러오는 중…",
++	"managedRuns.detail.target": "대상: {{ref}}",
++	"managedRuns.detail.waitReason": "대기 이유: {{reason}}",
++	"managedRuns.detail.holdReason": "보류 이유: {{reason}}",
++	"managedRuns.detail.blocked": "지금은 할 수 없는 것",
++	"managedRuns.actions.label": "실행 동작",
++	"managedRuns.action.approvePlan": "계획 승인",
++	"managedRuns.action.approveApply": "적용 승인",
++	"managedRuns.action.cancel": "실행 취소",
++	"managedRuns.action.cleanup": "작업 트리 정리",
++	"managedRuns.cleanup.result": "삭제 {{removed}}, 유지 {{kept}}.",
++	"managedRuns.tasks.title": "태스크",
++	"managedRuns.tasks.empty": "계획에 태스크가 없습니다.",
++	"managedRuns.tasks.turnOpen": "turn 진행 중",
++	"managedRuns.tasks.attempt": "시도 {{n}}",
++	"managedRuns.taskDecisions.title": "태스크 결정",
++	"managedRuns.taskDecisions.item": "{{task}}에 결정이 필요합니다 ({{kind}}): {{reason}}",
++	"managedRuns.taskDecisions.hint": "태스크 결정은 아직 이 화면에서 할 수 없습니다. 명령줄이나 API를 쓰세요.",
++	"managedRuns.capacity.title": "용량 대기",
++	"managedRuns.risk.title": "위험 요약",
++	"managedRuns.risk.none": "표시된 항목이 없습니다.",
++	"managedRuns.confirm.approvePlan.title": "이 계획을 승인할까요?",
++	"managedRuns.confirm.approvePlan.description": "worker 세션이 시작되고 에이전트 구독 사용량을 씁니다.",
++	"managedRuns.confirm.approveApply.title": "이 실행을 적용할까요?",
++	"managedRuns.confirm.approveApply.description": "최종 패키지가 {{ref}}에 적용됩니다. 이 화면에서는 되돌릴 수 없습니다.",
++	"managedRuns.confirm.cancel.title": "이 실행을 취소할까요?",
++	"managedRuns.confirm.cancel.description": "새 작업이 시작되지 않습니다. 작업 트리는 정리할 때까지 남습니다.",
++	"managedRuns.confirm.cancel.keep": "계속 실행",
++	"managedRuns.confirm.cleanup.title": "이 실행의 작업 트리를 정리할까요?",
++	"managedRuns.confirm.cleanup.description": "변경이 실행의 스냅숏에 저장된 작업 트리를 지웁니다. 저장 안 된 변경이 있는 작업 트리는 남깁니다.",
++	"managedRuns.host.summary": "worker {{workers}}/{{maxWorkers}} · 검증 {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "여유 {{available}} MB",
++	"managedRuns.host.waiting": "대기: {{n}}",
++	"managedRuns.host.pressure": "메모리 압박"
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 4835b162a..434f17bf7 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3648,5 +3648,62 @@
+ 	"share.people.working": "trabalhando",
+ 	"share.people.waiting": "na fila",
+ 	"share.people.idle": "ocioso",
+-	"board.shared.working": "{{name}} trabalhando"
++	"board.shared.working": "{{name}} trabalhando",
++	"managedRuns.title": "Execuções gerenciadas",
++	"managedRuns.description": "Planos, aprovações e estado das tarefas das execuções gerenciadas.",
++	"managedRuns.loading": "Carregando execuções gerenciadas…",
++	"managedRuns.empty.title": "Ainda não há execuções gerenciadas",
++	"managedRuns.empty.description": "Uma execução aparece aqui quando um plano é solicitado para um projeto.",
++	"managedRuns.column.run": "Execução",
++	"managedRuns.column.phase": "Fase",
++	"managedRuns.column.attention": "Precisa de você",
++	"managedRuns.show": "Mostrar detalhes de {{id}}",
++	"managedRuns.hide": "Ocultar detalhes de {{id}}",
++	"managedRuns.decisions": "Decisões pendentes: {{n}}",
++	"managedRuns.hostWaits": "Aguardando capacidade: {{n}}",
++	"managedRuns.phase.draft": "Rascunho",
++	"managedRuns.phase.awaiting_plan_approval": "Aguardando aprovação do plano",
++	"managedRuns.phase.running": "Em execução",
++	"managedRuns.phase.integrating": "Integrando",
++	"managedRuns.phase.waiting": "Aguardando",
++	"managedRuns.phase.held": "Em espera",
++	"managedRuns.phase.recovering": "Recuperando",
++	"managedRuns.phase.awaiting_apply_approval": "Aguardando aprovação para aplicar",
++	"managedRuns.phase.applying": "Aplicando",
++	"managedRuns.phase.applied": "Aplicada",
++	"managedRuns.phase.cancelled": "Cancelada",
++	"managedRuns.detail.loading": "Carregando execução…",
++	"managedRuns.detail.target": "Destino: {{ref}}",
++	"managedRuns.detail.waitReason": "Aguardando: {{reason}}",
++	"managedRuns.detail.holdReason": "Em espera: {{reason}}",
++	"managedRuns.detail.blocked": "Não é possível agora",
++	"managedRuns.actions.label": "Ações da execução",
++	"managedRuns.action.approvePlan": "Aprovar plano",
++	"managedRuns.action.approveApply": "Aprovar aplicação",
++	"managedRuns.action.cancel": "Cancelar execução",
++	"managedRuns.action.cleanup": "Limpar árvores de trabalho",
++	"managedRuns.cleanup.result": "Removidas: {{removed}}; mantidas: {{kept}}.",
++	"managedRuns.tasks.title": "Tarefas",
++	"managedRuns.tasks.empty": "O plano não tem tarefas.",
++	"managedRuns.tasks.turnOpen": "turno em andamento",
++	"managedRuns.tasks.attempt": "tentativa {{n}}",
++	"managedRuns.taskDecisions.title": "Decisões de tarefas",
++	"managedRuns.taskDecisions.item": "{{task}} precisa de uma decisão ({{kind}}): {{reason}}",
++	"managedRuns.taskDecisions.hint": "As decisões de tarefas ainda não podem ser tomadas nesta tela. Use a linha de comando ou a API.",
++	"managedRuns.capacity.title": "Esperas por capacidade",
++	"managedRuns.risk.title": "Resumo de riscos",
++	"managedRuns.risk.none": "Nada sinalizado.",
++	"managedRuns.confirm.approvePlan.title": "Aprovar este plano?",
++	"managedRuns.confirm.approvePlan.description": "As sessões de trabalho começam e usam suas assinaturas de agentes.",
++	"managedRuns.confirm.approveApply.title": "Aplicar esta execução?",
++	"managedRuns.confirm.approveApply.description": "O pacote final é aplicado a {{ref}}. Esta tela não pode desfazer isso.",
++	"managedRuns.confirm.cancel.title": "Cancelar esta execução?",
++	"managedRuns.confirm.cancel.description": "Nenhum trabalho novo começa. As árvores de trabalho ficam até serem limpas.",
++	"managedRuns.confirm.cancel.keep": "Continuar executando",
++	"managedRuns.confirm.cleanup.title": "Limpar as árvores de trabalho desta execução?",
++	"managedRuns.confirm.cleanup.description": "As árvores de trabalho cujas alterações estão salvas nos snapshots da execução são removidas. As que têm alterações não salvas são mantidas.",
++	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validações {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "{{available}} MB livres",
++	"managedRuns.host.waiting": "Aguardando: {{n}}",
++	"managedRuns.host.pressure": "Pressão de memória"
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 9e4ea4b47..261d06ffa 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3561,5 +3561,62 @@
+ 	"share.people.working": "工作中",
+ 	"share.people.waiting": "排队中",
+ 	"share.people.idle": "空闲",
+-	"board.shared.working": "{{name}} 工作中"
++	"board.shared.working": "{{name}} 工作中",
++	"managedRuns.title": "托管运行",
++	"managedRuns.description": "托管运行的计划、审批和任务状态。",
++	"managedRuns.loading": "正在加载托管运行…",
++	"managedRuns.empty.title": "还没有托管运行",
++	"managedRuns.empty.description": "为项目请求计划后,运行会显示在这里。",
++	"managedRuns.column.run": "运行",
++	"managedRuns.column.phase": "阶段",
++	"managedRuns.column.attention": "需要你处理",
++	"managedRuns.show": "显示 {{id}} 的详情",
++	"managedRuns.hide": "隐藏 {{id}} 的详情",
++	"managedRuns.decisions": "待决定: {{n}}",
++	"managedRuns.hostWaits": "等待容量: {{n}}",
++	"managedRuns.phase.draft": "草稿",
++	"managedRuns.phase.awaiting_plan_approval": "等待批准计划",
++	"managedRuns.phase.running": "运行中",
++	"managedRuns.phase.integrating": "集成中",
++	"managedRuns.phase.waiting": "等待中",
++	"managedRuns.phase.held": "已搁置",
++	"managedRuns.phase.recovering": "恢复中",
++	"managedRuns.phase.awaiting_apply_approval": "等待批准应用",
++	"managedRuns.phase.applying": "应用中",
++	"managedRuns.phase.applied": "已应用",
++	"managedRuns.phase.cancelled": "已取消",
++	"managedRuns.detail.loading": "正在加载运行…",
++	"managedRuns.detail.target": "目标: {{ref}}",
++	"managedRuns.detail.waitReason": "等待原因: {{reason}}",
++	"managedRuns.detail.holdReason": "搁置原因: {{reason}}",
++	"managedRuns.detail.blocked": "当前无法执行",
++	"managedRuns.actions.label": "运行操作",
++	"managedRuns.action.approvePlan": "批准计划",
++	"managedRuns.action.approveApply": "批准应用",
++	"managedRuns.action.cancel": "取消运行",
++	"managedRuns.action.cleanup": "清理工作树",
++	"managedRuns.cleanup.result": "已删除 {{removed}},保留 {{kept}}。",
++	"managedRuns.tasks.title": "任务",
++	"managedRuns.tasks.empty": "计划中没有任务。",
++	"managedRuns.tasks.turnOpen": "回合进行中",
++	"managedRuns.tasks.attempt": "第 {{n}} 次尝试",
++	"managedRuns.taskDecisions.title": "任务决定",
++	"managedRuns.taskDecisions.item": "{{task}} 需要决定 ({{kind}}): {{reason}}",
++	"managedRuns.taskDecisions.hint": "任务决定暂时无法在此界面完成。请使用命令行或 API。",
++	"managedRuns.capacity.title": "容量等待",
++	"managedRuns.risk.title": "风险摘要",
++	"managedRuns.risk.none": "没有标记的项目。",
++	"managedRuns.confirm.approvePlan.title": "批准此计划?",
++	"managedRuns.confirm.approvePlan.description": "工作会话将启动并使用你的代理订阅额度。",
++	"managedRuns.confirm.approveApply.title": "应用此运行?",
++	"managedRuns.confirm.approveApply.description": "最终包将应用到 {{ref}}。此界面无法撤销。",
++	"managedRuns.confirm.cancel.title": "取消此运行?",
++	"managedRuns.confirm.cancel.description": "不会再开始新的工作。工作树会保留到清理为止。",
++	"managedRuns.confirm.cancel.keep": "继续运行",
++	"managedRuns.confirm.cleanup.title": "清理此运行的工作树?",
++	"managedRuns.confirm.cleanup.description": "更改已保存在运行快照中的工作树会被删除。有未保存更改的工作树会保留。",
++	"managedRuns.host.summary": "工作进程 {{workers}}/{{maxWorkers}} · 验证 {{validations}}/{{maxValidations}}",
++	"managedRuns.host.memory": "可用 {{available}} MB",
++	"managedRuns.host.waiting": "等待: {{n}}",
++	"managedRuns.host.pressure": "内存压力"
+ }
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index ebda11bf9..48e8e0a5b 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -106,6 +106,13 @@ const ROUTE_TEMPLATES = [
+ 	"/api/v1/import",
+ 	"/api/v1/imports/prepare-git",
+ 	"/api/v1/imports/validate",
++	"/api/v1/managed-runs",
++	"/api/v1/managed-runs/{runId}",
++	"/api/v1/managed-runs/{runId}/commands",
++	"/api/v1/managed-run-host",
++	"/api/v1/managed-run-plans",
++	"/api/v1/managed-run-plans/{planId}",
++	"/api/v1/managed-run-plans/{planId}/answers",
+ 	"/api/v1/notifications",
+ 	"/api/v1/notifications/{id}",
+ 	"/api/v1/notifications/read-all",
+@@ -161,6 +168,8 @@ const RESOURCE_SEGMENTS = new Set([
+ 	"workspaces",
+ 	"prs",
+ 	"orchestrators",
++	"managed-runs",
++	"managed-run-plans",
+ ]);
+ 
+ // Match a path against one template. `{param}` matches any single segment
+diff --git a/frontend/src/renderer/routeTree.gen.ts b/frontend/src/renderer/routeTree.gen.ts
+index e3544ba5b..7d8fd1402 100644
+--- a/frontend/src/renderer/routeTree.gen.ts
++++ b/frontend/src/renderer/routeTree.gen.ts
+@@ -15,6 +15,7 @@ import { Route as ShellTerminalsRouteImport } from './routes/_shell.terminals'
+ import { Route as ShellSettingsRouteImport } from './routes/_shell.settings'
+ import { Route as ShellSessionsRouteImport } from './routes/_shell.sessions'
+ import { Route as ShellNewRouteImport } from './routes/_shell.new'
++import { Route as ShellManagedRunsRouteImport } from './routes/_shell.managed-runs'
+ import { Route as ShellAutomationsRouteImport } from './routes/_shell.automations'
+ import { Route as ShellArtifactsRouteImport } from './routes/_shell.artifacts'
+ import { Route as ShellSessionsIndexRouteImport } from './routes/_shell.sessions.index'
+@@ -55,6 +56,11 @@ const ShellNewRoute = ShellNewRouteImport.update({
+   path: '/new',
+   getParentRoute: () => ShellRoute,
+ } as any)
++const ShellManagedRunsRoute = ShellManagedRunsRouteImport.update({
++  id: '/managed-runs',
++  path: '/managed-runs',
++  getParentRoute: () => ShellRoute,
++} as any)
+ const ShellAutomationsRoute = ShellAutomationsRouteImport.update({
+   id: '/automations',
+   path: '/automations',
+@@ -115,6 +121,7 @@ export interface FileRoutesByFullPath {
+   '/': typeof ShellIndexRoute
+   '/artifacts': typeof ShellArtifactsRoute
+   '/automations': typeof ShellAutomationsRoute
++  '/managed-runs': typeof ShellManagedRunsRoute
+   '/new': typeof ShellNewRoute
+   '/sessions': typeof ShellSessionsRouteWithChildren
+   '/settings': typeof ShellSettingsRoute
+@@ -131,6 +138,7 @@ export interface FileRoutesByFullPath {
+ export interface FileRoutesByTo {
+   '/artifacts': typeof ShellArtifactsRoute
+   '/automations': typeof ShellAutomationsRoute
++  '/managed-runs': typeof ShellManagedRunsRoute
+   '/new': typeof ShellNewRoute
+   '/settings': typeof ShellSettingsRoute
+   '/terminals': typeof ShellTerminalsRoute
+@@ -149,6 +157,7 @@ export interface FileRoutesById {
+   '/_shell': typeof ShellRouteWithChildren
+   '/_shell/artifacts': typeof ShellArtifactsRoute
+   '/_shell/automations': typeof ShellAutomationsRoute
++  '/_shell/managed-runs': typeof ShellManagedRunsRoute
+   '/_shell/new': typeof ShellNewRoute
+   '/_shell/sessions': typeof ShellSessionsRouteWithChildren
+   '/_shell/settings': typeof ShellSettingsRoute
+@@ -169,6 +178,7 @@ export interface FileRouteTypes {
+     | '/'
+     | '/artifacts'
+     | '/automations'
++    | '/managed-runs'
+     | '/new'
+     | '/sessions'
+     | '/settings'
+@@ -185,6 +195,7 @@ export interface FileRouteTypes {
+   to:
+     | '/artifacts'
+     | '/automations'
++    | '/managed-runs'
+     | '/new'
+     | '/settings'
+     | '/terminals'
+@@ -202,6 +213,7 @@ export interface FileRouteTypes {
+     | '/_shell'
+     | '/_shell/artifacts'
+     | '/_shell/automations'
++    | '/_shell/managed-runs'
+     | '/_shell/new'
+     | '/_shell/sessions'
+     | '/_shell/settings'
+@@ -265,6 +277,13 @@ declare module '@tanstack/react-router' {
+       preLoaderRoute: typeof ShellNewRouteImport
+       parentRoute: typeof ShellRoute
+     }
++    '/_shell/managed-runs': {
++      id: '/_shell/managed-runs'
++      path: '/managed-runs'
++      fullPath: '/managed-runs'
++      preLoaderRoute: typeof ShellManagedRunsRouteImport
++      parentRoute: typeof ShellRoute
++    }
+     '/_shell/automations': {
+       id: '/_shell/automations'
+       path: '/automations'
+@@ -355,6 +374,7 @@ const ShellSessionsRouteWithChildren = ShellSessionsRoute._addFileChildren(
+ interface ShellRouteChildren {
+   ShellArtifactsRoute: typeof ShellArtifactsRoute
+   ShellAutomationsRoute: typeof ShellAutomationsRoute
++  ShellManagedRunsRoute: typeof ShellManagedRunsRoute
+   ShellNewRoute: typeof ShellNewRoute
+   ShellSessionsRoute: typeof ShellSessionsRouteWithChildren
+   ShellSettingsRoute: typeof ShellSettingsRoute
+@@ -371,6 +391,7 @@ interface ShellRouteChildren {
+ const ShellRouteChildren: ShellRouteChildren = {
+   ShellArtifactsRoute: ShellArtifactsRoute,
+   ShellAutomationsRoute: ShellAutomationsRoute,
++  ShellManagedRunsRoute: ShellManagedRunsRoute,
+   ShellNewRoute: ShellNewRoute,
+   ShellSessionsRoute: ShellSessionsRouteWithChildren,
+   ShellSettingsRoute: ShellSettingsRoute,
+diff --git a/frontend/src/renderer/routes/_shell.managed-runs.tsx b/frontend/src/renderer/routes/_shell.managed-runs.tsx
+new file mode 100644
+index 000000000..30a20e45a
+--- /dev/null
++++ b/frontend/src/renderer/routes/_shell.managed-runs.tsx
+@@ -0,0 +1,4 @@
++import { createFileRoute } from "@tanstack/react-router";
++import { ManagedRunsView } from "../components/ManagedRunsView";
++
++export const Route = createFileRoute("/_shell/managed-runs")({ component: ManagedRunsView });

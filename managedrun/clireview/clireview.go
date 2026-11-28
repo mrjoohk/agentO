@@ -1,0 +1,187 @@
+// Package clireview runs the managed run's independent review as one
+// headless run of a coding CLI (CL-55): in the engine's snapshot work tree,
+// with the managed environment, the brief on standard input and the result
+// object at the end of standard output. The CLI's own permission settings
+// keep it read-only (Claude: read-tool allowlist and write denylist; Codex:
+// read-only sandbox); the engine checks the snapshot and the git
+// configuration after the review either way, so a write voids the review.
+package clireview
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+	"github.com/aoagents/agent-orchestrator/managedrun/review"
+	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+)
+
+// DefaultTimeout bounds one review run.
+const DefaultTimeout = 20 * time.Minute
+
+// maxOutput caps the standard output kept from a review run; the result
+// object is at its end, so the beginning is dropped first.
+const maxOutput = 4 << 20
+
+// Command is how one reviewer binding is run.
+type Command struct {
+	// Argv is the program and its arguments; the brief goes to standard
+	// input.
+	Argv []string
+	// Timeout bounds the run (default DefaultTimeout).
+	Timeout time.Duration
+}
+
+// ReadTools are the tools a Claude Code reviewer may use without asking.
+var ReadTools = []string{"Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git status:*)"}
+
+// WriteTools are denied to a Claude Code reviewer as defence in depth.
+var WriteTools = []string{"Edit", "Write", "NotebookEdit", "Bash(git push:*)", "Bash(git commit:*)", "Bash(git checkout:*)",
+	"Bash(git reset:*)", "Bash(git config:*)"}
+
+// Claude is a headless Claude Code reviewer: print mode, the default
+// permission mode (so the lists are enforced and anything else is refused
+// without a prompt), read tools allowed, write tools denied.
+func Claude(bin string) Command {
+	if bin == "" {
+		bin = "claude"
+	}
+	return Command{Argv: []string{bin, "-p", "--output-format", "text", "--permission-mode", "default",
+		"--allowedTools", strings.Join(ReadTools, ","), "--disallowedTools", strings.Join(WriteTools, ",")}}
+}
+
+// Codex is a headless Codex reviewer in the read-only sandbox, reading the
+// brief from standard input.
+func Codex(bin string) Command {
+	if bin == "" {
+		bin = "codex"
+	}
+	return Command{Argv: []string{bin, "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--color", "never", "-"}}
+}
+
+// Reviewer implements engine.Reviewer.
+type Reviewer struct {
+	// Commands maps the engine's reviewer binding to its command.
+	Commands map[string]Command
+}
+
+var _ engine.Reviewer = Reviewer{}
+
+// Review implements engine.Reviewer. A run that fails, times out or ends
+// without a result object is an error; the engine records it as an invalid
+// review.
+func (r Reviewer) Review(ctx context.Context, req engine.ReviewRequest) (review.Result, error) {
+	c, ok := r.Commands[req.Binding]
+	if !ok || len(c.Argv) == 0 {
+		return review.Result{}, fmt.Errorf("clireview: no command for reviewer binding %q", req.Binding)
+	}
+	if req.Workspace == "" {
+		return review.Result{}, errors.New("clireview: no snapshot work tree")
+	}
+	out, err := Exec(ctx, c, req.Binding, req.Workspace, req.Env, review.RenderBrief(req.Brief))
+	if err != nil {
+		return review.Result{}, err
+	}
+	res, ok := review.ParseResult(out)
+	if !ok {
+		return review.Result{}, fmt.Errorf("clireview: %s ended without a result object: %s", req.Binding, lastLines(out, 5))
+	}
+	return res, nil
+}
+
+// Planner implements engine.Planner with the same headless commands
+// (B18, CL-71): the brief on standard input, the answer on standard
+// output, in a detached work tree at the base commit.
+type Planner struct {
+	// Commands maps the planner binding to its command.
+	Commands map[string]Command
+}
+
+var _ engine.Planner = Planner{}
+
+// Plan implements engine.Planner. The answer is returned as written; the
+// engine reads the proposal from it.
+func (p Planner) Plan(ctx context.Context, req engine.PlanRequest) (string, error) {
+	c, ok := p.Commands[req.Binding]
+	if !ok || len(c.Argv) == 0 {
+		return "", fmt.Errorf("clireview: no command for planner binding %q", req.Binding)
+	}
+	if req.Workspace == "" {
+		return "", errors.New("clireview: no work tree to plan in")
+	}
+	return Exec(ctx, c, req.Binding, req.Workspace, req.Env, req.Brief)
+}
+
+// Exec runs one headless command in dir with env (the engine's managed
+// environment, never the daemon's own: the CLI reads code a worker or a
+// stranger wrote) and stdin, and returns its standard output. A failure
+// and a timeout are errors; the process tree is ended either way.
+func Exec(ctx context.Context, c Command, binding, dir string, env []string, stdin string) (string, error) {
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := validate.Command(cctx, c.Argv[0], c.Argv[1:]...)
+	cmd.Dir = dir
+	cmd.Env = append([]string{}, env...)
+	cmd.Stdin = strings.NewReader(stdin)
+	var stdout headTail
+	var stderr tail
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.WaitDelay = 5 * time.Second
+	validate.PrepareTree(cmd)
+	err := cmd.Run()
+	validate.KillTree(cmd)
+	switch {
+	case ctx.Err() != nil:
+		return stdout.String(), ctx.Err()
+	case errors.Is(cctx.Err(), context.DeadlineExceeded):
+		return stdout.String(), fmt.Errorf("clireview: %s did not finish within %s", binding, timeout)
+	case err != nil && !errors.Is(err, exec.ErrWaitDelay):
+		return stdout.String(), fmt.Errorf("clireview: %s: %w: %s", binding, err, stderr.String())
+	}
+	return stdout.String(), nil
+}
+
+// headTail keeps the last maxOutput bytes written.
+type headTail struct{ b []byte }
+
+func (h *headTail) Write(p []byte) (int, error) {
+	h.b = append(h.b, p...)
+	if len(h.b) > maxOutput {
+		h.b = append([]byte{}, h.b[len(h.b)-maxOutput:]...)
+	}
+	return len(p), nil
+}
+
+func (h *headTail) String() string { return string(h.b) }
+
+// tail keeps the last 4 KiB written (error output for the message).
+type tail struct{ b bytes.Buffer }
+
+func (t *tail) Write(p []byte) (int, error) {
+	t.b.Write(p)
+	if t.b.Len() > 4096 {
+		rest := append([]byte{}, t.b.Bytes()[t.b.Len()-4096:]...)
+		t.b.Reset()
+		t.b.Write(rest)
+	}
+	return len(p), nil
+}
+
+func (t *tail) String() string { return strings.TrimSpace(t.b.String()) }
+
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " | ")
+}

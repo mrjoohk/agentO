@@ -1,0 +1,93 @@
+{
+  "schema_version": "managed-run/v2-proposal",
+  "project_id": "<registered-project-id>",
+  "host_id": "<observed-local-host-id>",
+  "request": { "package_id": "<request-package-id>", "revision": 3 },
+  "policy": {
+    "owner_policy_version": "<owner-policy-version>",
+    "guidance_snapshot_id": "<guidance-snapshot-id>"
+  },
+  "base": {
+    "target_ref": "<selected-local-target-ref>",
+    "expected_target_sha": "<observed-commit-sha>",
+    "baseline_validation_id": "<baseline-validation-run-id>"
+  },
+  "publication": { "allow_push": false, "allow_deploy": false },
+  "providers": {
+    "allowed_bindings": ["configured-primary-cli", "configured-review-cli"],
+    "allow_paid_api_fallback": false,
+    "max_concurrent_per_account": { "configured-primary-cli": 2 }
+  },
+  "limits": {
+    "max_parallel_workers": 2,
+    "max_tasks": 12,
+    "run_agent_minutes": 240,
+    "run_validation_minutes": 240,
+    "max_integration_rounds": 3,
+    "max_planning_rounds": 3,
+    "wait_expiry_hours": 72
+  },
+  "validation": {
+    "flaky_required_check": "blocked",
+    "quarantined_tests": []
+  },
+  "integration": {
+    "queue": "serial",
+    "commit_shape": "squash_per_task_with_trailers",
+    "downstream_start_default": "after_integration_validation",
+    "integration_profile_id": "project-native-smoke",
+    "final_profile_id": "project-native-full",
+    "final_workspace_class": "clean"
+  },
+  "apply": { "mode": "auto" },
+  "resources": {
+    "dependency-lockfile": { "paths": ["package-lock.json", "Directory.Packages.props"] }
+  },
+  "artifacts": [
+    {
+      "id": "A-contract-v1",
+      "kind": "interface",
+      "producer": "T01",
+      "paths": ["src/contracts/**"],
+      "checks": ["contract-tests"],
+      "freeze": "on_adoption"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T01",
+      "requirement_ids": ["REQ-001"],
+      "goal": "공통 인터페이스 확정",
+      "completion_criteria": [
+        { "id": "T01-C1", "text": "<관찰 가능한 완료 조건>", "verify": { "kind": "auto", "check": "contract-tests" } }
+      ],
+      "depends_on": [],
+      "produces": ["A-contract-v1"],
+      "write_scope": ["src/contracts/**"],
+      "exclusive_resources": [],
+      "protected_paths_allowed": [],
+      "role": { "worker": "implementer", "allowed_bindings": ["configured-primary-cli"] },
+      "validation_profile_id": "project-native",
+      "review": { "policy": "independent_session", "provider_must_differ": false },
+      "risk": "medium",
+      "limits": { "repair_rounds": 2, "reopen": 1, "agent_minutes": 60 }
+    },
+    {
+      "id": "T02",
+      "requirement_ids": ["REQ-001", "REQ-002"],
+      "goal": "백엔드 구현",
+      "completion_criteria": [
+        { "id": "T02-C1", "text": "<관찰 가능한 완료 조건>", "verify": { "kind": "auto", "check": "backend-tests", "tests": ["<test-id-pattern>"] } },
+        { "id": "T02-C2", "text": "<자동화할 수 없는 확인>", "verify": { "kind": "manual" } }
+      ],
+      "depends_on": [{ "task": "T01", "kind": "contract", "artifact": "A-contract-v1" }],
+      "write_scope": ["src/backend/**"],
+      "exclusive_resources": ["dependency-lockfile"],
+      "validation_profile_id": "project-native",
+      "review": { "policy": "independent_session" },
+      "risk": "high",
+      "test_first": true,
+      "limits": { "repair_rounds": 2, "agent_minutes": 60 }
+    }
+  ]
+}

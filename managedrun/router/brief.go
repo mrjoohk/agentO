@@ -1,0 +1,319 @@
+package router
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+)
+
+// MaxBriefBytes is the repair brief size cap (draft 10.5).
+const MaxBriefBytes = 16 << 10
+
+// TestFailure is a failing test in a brief.
+type TestFailure struct {
+	ID      string `json:"id"`
+	Message string `json:"message,omitempty"`
+}
+
+// CheckFailure is a failing check in a brief.
+type CheckFailure struct {
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	LogTail string `json:"log_tail,omitempty"`
+}
+
+// BriefInput is everything a brief is built from.
+type BriefInput struct {
+	RunID, TaskID, AttemptID string
+	Round                    int
+	Action                   string
+	Class                    Class
+	Reason                   string
+	Goal                     string
+	Criteria                 []string
+	WriteScope               []string
+	Extensions               []string
+	NewFailures              []TestFailure
+	FailedChecks             []CheckFailure
+	Findings                 []FindingRef
+	ScopeViolations          []string
+	ConflictPaths            []string
+	Remaining                map[string]int64
+	RulesDigest              string
+	// Clarifications are the requester's answers to the task's questions,
+	// oldest first.
+	Clarifications []Clarification
+}
+
+// Clarification is one question a worker asked and the requester's answer
+// (answer_clarification). It is part of the requirement from then on.
+type Clarification struct {
+	Question        string `json:"question"`
+	Answer          string `json:"answer"`
+	RequestRevision int    `json:"request_revision,omitempty"`
+}
+
+// WriteClarifications renders the clarifications section of a worker
+// instruction ("" when there are none).
+func WriteClarifications(cs []Clarification) string {
+	if len(cs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## 요구자 확인 사항\n작업 중 받은 답이다. 요구의 일부이며, 목표가 정하지 않았거나 물어보라고 한 것은 이 답을 따른다.\n")
+	for _, c := range cs {
+		if c.RequestRevision > 0 {
+			fmt.Fprintf(&b, "- 질문: %s\n  답(요구 revision %d): %s\n", c.Question, c.RequestRevision, c.Answer)
+		} else {
+			fmt.Fprintf(&b, "- 질문: %s\n  답: %s\n", c.Question, c.Answer)
+		}
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+// Brief is the instruction text sent to the worker.
+type Brief struct {
+	Text      string        `json:"text"`
+	Digest    digest.Digest `json:"digest"`
+	Bytes     int           `json:"bytes"`
+	Truncated bool          `json:"truncated"`
+}
+
+// ReportFormat is the completion report the worker must leave. With no rules
+// digest configured the field is left out: an empty "rules_digest":"" in the
+// template made real workers fill it with a summary of the rules (B12 F7).
+func ReportFormat(rulesDigest string) string {
+	digestField, digestRule := "", ""
+	if rulesDigest != "" {
+		b, _ := json.Marshal(rulesDigest)
+		digestField = `,"rules_digest":` + string(b)
+		digestRule = "\nrules_digest에는 위 값을 한 글자도 바꾸지 말고 그대로 적어라(요약이나 설명을 넣지 마라)."
+	}
+	return fmt.Sprintf(`작업을 마치면 아래 JSON 한 개로 완료 보고를 남겨라(코드 블록 없이 마지막 메시지로).
+{"status":"done|blocked|needs_input","summary":"무엇을 바꿨는지","self_checks":[],"open_issues":[],"contract_concerns":[{"artifact":"산출물 ID","problem":"맞지 않는 점","evidence":"근거(파일:줄, 실패 메시지)"}],"scope_extension":[]%s}%s
+범위 밖 경로가 꼭 필요하면 그 파일은 바꾸지 말고 status를 blocked로 하고 scope_extension에 경로를 적어라(소유자가 승인하면 이어서 하라는 지시가 온다). 요구가 모호하면 status를 needs_input으로 하고 질문을 summary에 적어라.
+사용하는 계약 산출물에 결함이 있으면 산출물을 고치지 말고 status를 blocked로 하고 contract_concerns에 근거와 함께 적어라. 결함이 없으면 contract_concerns는 빈 배열이다.`, digestField, digestRule)
+}
+
+// BuildRepairBrief writes the brief. Sections and list order are fixed; if
+// the text exceeds MaxBriefBytes, log tails shrink first, then messages,
+// then minor findings, and an omission note is added.
+func BuildRepairBrief(in BriefInput) Brief {
+	in = normalizeInput(in)
+	levels := []func(*BriefInput){
+		func(*BriefInput) {},
+		func(b *BriefInput) { shrinkLogs(b, 20) },
+		func(b *BriefInput) { shrinkLogs(b, 5) },
+		func(b *BriefInput) { shrinkLogs(b, 0); clipMessages(b, 100) },
+		func(b *BriefInput) { dropMinor(b) },
+	}
+	cur := in
+	truncated := false
+	var text string
+	for i, lv := range levels {
+		lv(&cur)
+		truncated = i > 0
+		text = renderBrief(cur, truncated)
+		if len(text) <= MaxBriefBytes {
+			break
+		}
+	}
+	if len(text) > MaxBriefBytes {
+		text, truncated = hardCut(text, MaxBriefBytes), true
+	}
+	return Brief{Text: text, Digest: digest.OfBytes([]byte(text)), Bytes: len(text), Truncated: truncated}
+}
+
+func normalizeInput(in BriefInput) BriefInput {
+	in.Criteria = append([]string{}, in.Criteria...)
+	in.WriteScope = sorted(in.WriteScope)
+	in.Extensions = sorted(in.Extensions)
+	in.ScopeViolations = sorted(in.ScopeViolations)
+	in.ConflictPaths = sorted(in.ConflictPaths)
+	in.NewFailures = append([]TestFailure{}, in.NewFailures...)
+	sort.Slice(in.NewFailures, func(i, j int) bool { return in.NewFailures[i].ID < in.NewFailures[j].ID })
+	in.FailedChecks = append([]CheckFailure{}, in.FailedChecks...)
+	sort.Slice(in.FailedChecks, func(i, j int) bool { return in.FailedChecks[i].ID < in.FailedChecks[j].ID })
+	in.Findings = append([]FindingRef{}, in.Findings...)
+	sort.SliceStable(in.Findings, func(i, j int) bool {
+		a, b := in.Findings[i], in.Findings[j]
+		if sevOrder(a.Severity) != sevOrder(b.Severity) {
+			return sevOrder(a.Severity) > sevOrder(b.Severity)
+		}
+		return a.ID < b.ID
+	})
+	return in
+}
+
+func sevOrder(s string) int {
+	switch s {
+	case "blocker":
+		return 3
+	case "major":
+		return 2
+	case "minor":
+		return 1
+	}
+	return 0
+}
+
+func shrinkLogs(b *BriefInput, lines int) {
+	for i := range b.FailedChecks {
+		ls := strings.Split(b.FailedChecks[i].LogTail, "\n")
+		if len(ls) > lines {
+			ls = ls[len(ls)-lines:]
+		}
+		b.FailedChecks[i].LogTail = strings.Join(ls, "\n")
+		if lines == 0 {
+			b.FailedChecks[i].LogTail = ""
+		}
+	}
+}
+
+func clipMessages(b *BriefInput, n int) {
+	for i := range b.NewFailures {
+		b.NewFailures[i].Message = clipString(b.NewFailures[i].Message, n)
+	}
+	for i := range b.Findings {
+		b.Findings[i].Claim = clipString(b.Findings[i].Claim, n)
+	}
+}
+
+func dropMinor(b *BriefInput) {
+	var keep []FindingRef
+	for _, f := range b.Findings {
+		if sevOrder(f.Severity) >= 2 {
+			keep = append(keep, f)
+		}
+	}
+	b.Findings = keep
+}
+
+func clipString(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+func hardCut(s string, n int) string {
+	marker := "\n(일부 생략)\n"
+	if len(s) <= n {
+		return s
+	}
+	cut := n - len(marker)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + marker
+}
+
+func renderBrief(in BriefInput, truncated bool) string {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format, a...) }
+	if in.Action == fact.ActRequestReport {
+		w("# 완료 보고 요청 (AO managed run)\n\n")
+		w("- Run: %s · Task: %s · Attempt: %s\n\n", in.RunID, in.TaskID, in.AttemptID)
+		w("완료 보고 없이 작업이 끝났다. 코드는 더 바꾸지 말고 보고만 남겨라.\n\n")
+		w("## 보고 형식\n%s\n", ReportFormat(in.RulesDigest))
+		return b.String()
+	}
+	title := "수정 지시"
+	switch in.Action {
+	case fact.ActRotate:
+		title = "세션 교체 후 이어서 작업"
+	case fact.ActHandoff:
+		title = "인계받은 작업 이어서 진행"
+	}
+	w("# %s (AO managed run)\n\n", title)
+	w("- Run: %s · Task: %s · Attempt: %s · 라운드: %d\n", in.RunID, in.TaskID, in.AttemptID, in.Round)
+	w("- 분류: %s — %s\n\n", in.Class, in.Reason)
+	w("## 목표\n%s\n\n", in.Goal)
+	w("%s", WriteClarifications(in.Clarifications))
+	if len(in.Criteria) > 0 {
+		w("## 완료 조건\n")
+		for _, c := range in.Criteria {
+			w("- %s\n", c)
+		}
+		w("\n")
+	}
+	w("## 변경 허용 범위\n")
+	for _, s := range append(append([]string{}, in.WriteScope...), in.Extensions...) {
+		w("- `%s`\n", s)
+	}
+	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n\n")
+	if len(in.NewFailures) > 0 {
+		w("## 새로 실패한 시험 (기준선 대비)\n")
+		for _, f := range in.NewFailures {
+			if f.Message != "" {
+				w("- `%s` — %s\n", f.ID, f.Message)
+			} else {
+				w("- `%s`\n", f.ID)
+			}
+		}
+		w("\n")
+	}
+	if len(in.FailedChecks) > 0 {
+		w("## 실패한 검사\n")
+		for _, c := range in.FailedChecks {
+			w("### %s (%s)\n", c.ID, c.Status)
+			if c.LogTail != "" {
+				w("~~~text\n%s\n~~~\n", c.LogTail)
+			}
+		}
+		w("\n")
+	}
+	if len(in.Findings) > 0 {
+		w("## 리뷰 지적 (검증된 것)\n")
+		for _, f := range in.Findings {
+			loc := f.Path
+			if f.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+			}
+			w("- [%s] %s %s — %s\n", f.Severity, f.ID, loc, f.Claim)
+		}
+		w("근거를 들어 지적이 틀렸다고 판단하면 파일을 바꾸지 말고 status를 blocked로 하고, contract_concerns에 지적마다 {\"artifact\":\"지적 ID\",\"problem\":\"이의 내용\",\"evidence\":\"근거\"}를 적어라. 다른 리뷰 세션이 그 지적만 한 번 다시 판단한다.\n")
+		w("\n")
+	}
+	if len(in.ScopeViolations) > 0 {
+		w("## 범위 위반 (되돌릴 것)\n")
+		for _, p := range in.ScopeViolations {
+			w("- `%s`\n", p)
+		}
+		w("\n")
+	}
+	if len(in.ConflictPaths) > 0 {
+		w("## 통합 충돌 경로\n")
+		for _, p := range in.ConflictPaths {
+			w("- `%s`\n", p)
+		}
+		w("\n")
+	}
+	if len(in.Remaining) > 0 {
+		keys := make([]string, 0, len(in.Remaining))
+		for k := range in.Remaining {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s %d", k, in.Remaining[k]))
+		}
+		w("## 남은 예산\n%s\n\n", strings.Join(parts, " · "))
+	}
+	if truncated {
+		w("(일부 생략)\n\n")
+	}
+	w("## 보고 형식\n%s\n", ReportFormat(in.RulesDigest))
+	return b.String()
+}

@@ -1,0 +1,1182 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 724b817cc..486c5b50e 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3777,6 +3777,57 @@ paths:
+       summary: Send a command (approval, decision, cancel) to a managed run
+       tags:
+       - managed-runs
++  /api/v1/managed-runs/{runId}/plan:
++    get:
++      operationId: getManagedRunPlanDocument
++      parameters:
++      - description: Managed run identifier.
++        in: path
++        name: runId
++        required: true
++        schema:
++          description: Managed run identifier.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunPlanDocumentResponse'
++          description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Get the plan document a managed run was last proposed with
++      tags:
++      - managed-runs
+   /api/v1/mobile/browser-control:
+     post:
+       operationId: setMobileBrowserRemoteAccess
+@@ -18326,6 +18377,20 @@ components:
+       - question
+       - answer
+       type: object
++    ManagedRunPlanDocumentResponse:
++      properties:
++        plan:
++          description: Plan document, managed run plan schema v2.
++        planDigest:
++          description: The digest a plan approval names.
++          type: string
++        runId:
++          type: string
++      required:
++      - runId
++      - planDigest
++      - plan
++      type: object
+     ManagedRunPlanPackage:
+       properties:
+         clarifications:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 3c6f857f9..437675a9f 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -309,6 +309,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunChangesQuery":                    "ManagedRunChangesQuery",
+ 	"ControllersManagedRunChangesResponse":                 "ManagedRunChangesResponse",
+ 	"ControllersManagedRunRemoteResponse":                  "ManagedRunRemoteResponse",
++	"ControllersManagedRunPlanDocumentResponse":            "ManagedRunPlanDocumentResponse",
+ 	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+ 	"ControllersManagedRunHostWait":                        "ManagedRunHostWait",
+@@ -825,6 +826,7 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs", id: "createManagedRun", tag: "managed-runs", summary: "Create a managed run from a plan", reqBody: controllers.CreateManagedRunRequest{}, resps: append([]respUnit{{http.StatusCreated, controllers.CreateManagedRunResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/changes", id: "getManagedRunChanges", tag: "managed-runs", summary: "Tell a reconnecting client whether a managed run moved since a fact sequence, and its current state if so", pathParams: []any{controllers.ManagedRunIDParam{}, controllers.ManagedRunChangesQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunChangesResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/plan", id: "getManagedRunPlanDocument", tag: "managed-runs", summary: "Get the plan document a managed run was last proposed with", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanDocumentResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-remote", id: "getManagedRunRemote", tag: "managed-runs", summary: "Get whether remote callers reach managed runs, and what they may do", resps: []respUnit{{http.StatusOK, controllers.ManagedRunRemoteResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-host", id: "getManagedRunHost", tag: "managed-runs", summary: "Get the host-wide capacity of managed runs: limits, use, memory and waiting work", resps: []respUnit{{http.StatusOK, controllers.ManagedRunHostResponse{}}, {http.StatusForbidden, envelope.APIError{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index ba8d046ad..07bc180d3 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3965,6 +3965,13 @@ type ManagedRunChangesResponse struct {
+ 	Detail  *ManagedRunResponse `json:"detail,omitempty"`
+ }
+ 
++// ManagedRunPlanDocumentResponse is the plan a run was last proposed with.
++type ManagedRunPlanDocumentResponse struct {
++	RunID      string `json:"runId"`
++	PlanDigest string `json:"planDigest" description:"The digest a plan approval names."`
++	Plan       any    `json:"plan" description:"Plan document, managed run plan schema v2."`
++}
++
+ // ManagedRunRemoteResponse is the state of remote access to managed runs.
+ type ManagedRunRemoteResponse struct {
+ 	State        string   `json:"state" enum:"disabled,ready"`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index face04afc..b3e7d028f 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -27,6 +27,7 @@ type ManagedRunService interface {
+ 	Command(ctx context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error)
+ 	HostStatus(ctx context.Context) (managedrunsvc.HostStatus, error)
+ 	Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error)
++	Plan(ctx context.Context, runID string) (managedrunsvc.PlanDocument, error)
+ 	RemoteStatus(ctx context.Context) managedrunsvc.RemoteStatus
+ 	StartPlan(ctx context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error)
+ 	GetPlan(ctx context.Context, id string) (managedrunsvc.PlanJob, error)
+@@ -43,6 +44,7 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ 	r.Post("/managed-runs", c.create)
+ 	r.Get("/managed-runs/{runId}", c.get)
+ 	r.Get("/managed-runs/{runId}/changes", c.changes)
++	r.Get("/managed-runs/{runId}/plan", c.plan)
+ 	r.Post("/managed-runs/{runId}/commands", c.command)
+ 	r.Get("/managed-run-host", c.host)
+ 	r.Get("/managed-run-remote", c.remote)
+@@ -157,6 +159,21 @@ func (c *ManagedRunsController) changes(w http.ResponseWriter, r *http.Request)
+ 	envelope.WriteJSON(w, http.StatusOK, out)
+ }
+ 
++// plan returns the plan document the run was last proposed with: what a
++// plan approval approves.
++func (c *ManagedRunsController) plan(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs/{runId}/plan")
++		return
++	}
++	doc, err := c.Svc.Plan(callerContext(r), chi.URLParam(r, "runId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	envelope.WriteJSON(w, http.StatusOK, ManagedRunPlanDocumentResponse{RunID: doc.RunID, PlanDigest: doc.Digest, Plan: doc.Plan})
++}
++
+ // remote reports whether remote callers reach managed runs and what they
+ // may do (B11). It answers remote callers even while access is off.
+ func (c *ManagedRunsController) remote(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/managed_runs_remote_test.go b/backend/internal/httpd/controllers/managed_runs_remote_test.go
+index ffd934df4..053c7a45e 100644
+--- a/backend/internal/httpd/controllers/managed_runs_remote_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_remote_test.go
+@@ -160,6 +160,13 @@ func TestManagedRunRemoteContractThroughHTTP(t *testing.T) {
+ 	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/"+oth+"/commands", cancel, true); w.Code != http.StatusNotFound {
+ 		t.Fatalf("remote command on another project's run: %d %s", w.Code, w.Body)
+ 	}
++	// The plan the owner approves is readable for the granted run only.
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/"+mer+"/plan", "", true); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"goal":"add a file"`) {
++		t.Fatalf("remote plan document: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/"+oth+"/plan", "", true); w.Code != http.StatusNotFound {
++		t.Fatalf("remote plan document of another project's run: %d %s", w.Code, w.Body)
++	}
+ 	// Local and remote read the same derived state of the granted run.
+ 	local, remote := serve(h, http.MethodGet, "/api/v1/managed-runs/"+mer, "", false), serve(h, http.MethodGet, "/api/v1/managed-runs/"+mer, "", true)
+ 	if local.Code != http.StatusOK || local.Body.String() != remote.Body.String() {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index d4c098ede..d8b12c37b 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -85,6 +85,13 @@ func (f *fakeManagedRuns) Changes(ctx context.Context, runID string, since int64
+ 	return managedrunsvc.Changes{RunID: runID, Since: since, LastSeq: 7, Changed: true, Reset: since > 7, Detail: &d}, nil
+ }
+ 
++func (f *fakeManagedRuns) Plan(_ context.Context, runID string) (managedrunsvc.PlanDocument, error) {
++	if runID != "run-1" {
++		return managedrunsvc.PlanDocument{}, apierr.NotFound("MANAGED_RUN_NOT_FOUND", "no")
++	}
++	return managedrunsvc.PlanDocument{RunID: runID, Digest: "sha256:plan", Plan: json.RawMessage(`{"schema_version":2,"tasks":[{"id":"T01"}]}`)}, nil
++}
++
+ func (f *fakeManagedRuns) RemoteStatus(context.Context) managedrunsvc.RemoteStatus {
+ 	return managedrunsvc.RemoteStatus{State: "disabled", Reason: "not enabled", Projects: []string{}, Capabilities: []string{}, Approve: "unsupported", HostRef: managedrunsvc.HostRefLocal}
+ }
+@@ -300,6 +307,14 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ 		t.Fatalf("unknown run: %d", w.Code)
+ 	}
+ 
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/plan", "", false)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"planDigest":"sha256:plan"`) || !strings.Contains(w.Body.String(), `"tasks":[{"id":"T01"}]`) {
++		t.Fatalf("plan document: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-9/plan", "", false); w.Code != http.StatusNotFound {
++		t.Fatalf("plan of an unknown run: %d", w.Code)
++	}
++
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-run-remote", "", true)
+ 	var st ManagedRunRemoteResponse
+ 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &st) != nil || st.State != "disabled" || st.Approve != "unsupported" || st.Projects == nil {
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 2395aa790..280d0ad5e 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -177,6 +177,34 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal}, nil
+ }
+ 
++// PlanDocument is the plan a run was last proposed with: what the owner
++// approves (or approved). Digest is the plan digest an approval names.
++type PlanDocument struct {
++	RunID  string          `json:"runId"`
++	Digest string          `json:"planDigest"`
++	Plan   json.RawMessage `json:"plan"`
++}
++
++// Plan returns the run's current plan document, as it is in the ledger.
++func (s *Service) Plan(ctx context.Context, runID string) (PlanDocument, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return PlanDocument{}, err
++	}
++	pr, err := s.projection(ctx, runID)
++	if err != nil {
++		return PlanDocument{}, err
++	}
++	if !acc.sees(pr.Run.ProjectID) {
++		return PlanDocument{}, errRunNotFound(runID)
++	}
++	raw, err := s.proposedPlan(ctx, runID)
++	if err != nil {
++		return PlanDocument{}, err
++	}
++	return PlanDocument{RunID: runID, Digest: string(pr.Run.PlanDigest), Plan: raw}, nil
++}
++
+ // HostStatus returns the host gate's limits, use, memory and waiting
+ // requests (B17).
+ func (s *Service) HostStatus(ctx context.Context) (HostStatus, error) {
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 32350b1fb..7738141d8 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -143,6 +143,16 @@ func TestRemoteCallerSeesOnlyGrantedProjects(t *testing.T) {
+ 	if _, err := f.svc.Get(remote, mer); err != nil {
+ 		t.Fatal(err)
+ 	}
++	// The plan document follows the same scope, and names the digest an
++	// approval has to name.
++	doc, err := f.svc.Plan(remote, mer)
++	pr := f.waitPhase(t, mer, fact.PhaseAwaitingPlanApproval)
++	if err != nil || doc.Digest != string(pr.Run.PlanDigest) || !strings.Contains(string(doc.Plan), `"add the 2+2 case"`) {
++		t.Fatalf("plan document: %+v %v", doc, err)
++	}
++	if _, err := f.svc.Plan(remote, oth); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++		t.Fatalf("plan document of another project's run: %v", err)
++	}
+ 	for name, err := range map[string]error{
+ 		"get":     second(f.svc.Get(remote, oth)),
+ 		"changes": second(f.svc.Changes(remote, oth, 0)),
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 0af415a30..de6a7b13f 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1477,6 +1477,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-runs/{runId}/plan": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Get the plan document a managed run was last proposed with */
++        get: operations["getManagedRunPlanDocument"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/mobile/browser-control": {
+         parameters: {
+             query?: never;
+@@ -6329,6 +6346,13 @@ export interface components {
+             answer: string;
+             question: string;
+         };
++        ManagedRunPlanDocumentResponse: {
++            /** @description Plan document, managed run plan schema v2. */
++            plan: unknown;
++            /** @description The digest a plan approval names. */
++            planDigest: string;
++            runId: string;
++        };
+         ManagedRunPlanPackage: {
+             clarifications?: components["schemas"]["ManagedRunPlanClarification"][];
+             notes?: string;
+@@ -13164,6 +13188,74 @@ export interface operations {
+             };
+         };
+     };
++    getManagedRunPlanDocument: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Managed run identifier. */
++                runId: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunPlanDocumentResponse"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     setMobileBrowserRemoteAccess: {
+         parameters: {
+             query?: never;
+diff --git a/frontend/src/renderer/components/ManagedRunPlanRequests.tsx b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
+new file mode 100644
+index 000000000..b09ac2c95
+--- /dev/null
++++ b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
+@@ -0,0 +1,166 @@
++import { useEffect, useState, type FormEvent } from "react";
++import { useTranslation } from "react-i18next";
++import { X } from "lucide-react";
++import { Badge } from "./ui/badge";
++import { Button } from "./ui/button";
++import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
++import { Input } from "./ui/input";
++import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
++import {
++	planRequestFromForm,
++	useAnswerManagedRunPlan,
++	useManagedRunPlans,
++	useStartManagedRunPlan,
++	type ManagedRunPlanJob,
++} from "../hooks/useManagedRuns";
++import {
++	centeredOnboardingDialogClass,
++	onboardingFieldErrorClass,
++	onboardingFieldHintClass,
++	onboardingFooterActionsEndClass,
++	onboardingFormLabelClass,
++} from "../lib/onboarding-ui";
++import { cn } from "../lib/utils";
++
++const textareaClass = "w-full resize-y rounded-md border border-transparent bg-input/50 px-3 py-2 text-[13px] leading-5 outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 aria-invalid:border-destructive";
++
++type ProjectOption = { id: string; name: string };
++
++/**
++ * Asks the planning agent for a plan. Nothing runs from here: the agent's
++ * plan becomes a run that waits for the owner's approval.
++ */
++export function ManagedRunPlanRequestDialog({ open, projects, onOpenChange }: { open: boolean; projects: ProjectOption[]; onOpenChange: (open: boolean) => void }) {
++	const { t } = useTranslation();
++	const start = useStartManagedRunPlan();
++	const [projectId, setProjectId] = useState("");
++	const [title, setTitle] = useState("");
++	const [requirements, setRequirements] = useState("");
++	const [notes, setNotes] = useState("");
++	const [invalid, setInvalid] = useState(false);
++	const onlyProject = projects.length === 1 ? projects[0].id : "";
++
++	useEffect(() => {
++		if (!open) return;
++		setProjectId(onlyProject);
++		setTitle("");
++		setRequirements("");
++		setNotes("");
++		setInvalid(false);
++		start.reset();
++		// Reset only when the dialog opens.
++		// eslint-disable-next-line react-hooks/exhaustive-deps
++	}, [open]);
++
++	function submit(event: FormEvent) {
++		event.preventDefault();
++		const body = planRequestFromForm(projectId, title, requirements, notes);
++		if (!body) {
++			setInvalid(true);
++			return;
++		}
++		setInvalid(false);
++		start.mutate(body, { onSuccess: () => onOpenChange(false) });
++	}
++
++	return (
++		<Dialog open={open} onOpenChange={(next) => { if (start.isPending && !next) return; onOpenChange(next); }}>
++			<DialogContent showCloseButton={false} className={centeredOnboardingDialogClass}>
++				<DialogClose asChild>
++					<button type="button" disabled={start.isPending} className="settings-dialog-close-button settings-close-button" aria-label={t("managedRuns.requests.form.close")}>
++						<X className="size-4" aria-hidden="true" />
++					</button>
++				</DialogClose>
++				<DialogTitle className="settings-dialog-title px-4 pr-12 pt-3">{t("managedRuns.requests.form.title")}</DialogTitle>
++				<DialogDescription className="px-4 pr-12 pt-1 text-[13px] leading-5 text-muted-foreground">{t("managedRuns.requests.form.description")}</DialogDescription>
++				<form className="flex min-h-0 flex-1 flex-col" noValidate onSubmit={submit}>
++					<div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-1 pt-4">
++						<div className="flex flex-col gap-2">
++							<span className={onboardingFormLabelClass}>{t("managedRuns.requests.form.project")}</span>
++							<Select value={projectId} onValueChange={setProjectId}>
++								<SelectTrigger size="sm" className="w-full text-control" aria-label={t("managedRuns.requests.form.project")} aria-invalid={(invalid && projectId === "") || undefined}>
++									<SelectValue placeholder={t("managedRuns.requests.form.projectPlaceholder")} />
++								</SelectTrigger>
++								<SelectContent position="popper" side="bottom" align="start" sideOffset={4} className="max-h-64">
++									{projects.map((project) => <SelectItem key={project.id} value={project.id}>{project.name}</SelectItem>)}
++								</SelectContent>
++							</Select>
++						</div>
++						<div className="flex flex-col gap-2">
++							<label htmlFor="managed-run-request-title" className={onboardingFormLabelClass}>{t("managedRuns.requests.form.name")}</label>
++							<Input id="managed-run-request-title" maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)} />
++						</div>
++						<div className="flex flex-col gap-2">
++							<label htmlFor="managed-run-request-requirements" className={onboardingFormLabelClass}>{t("managedRuns.requests.form.requirements")}</label>
++							<textarea id="managed-run-request-requirements" required value={requirements} aria-invalid={(invalid && requirements.trim() === "") || undefined} aria-describedby="managed-run-request-requirements-hint" onChange={(event) => setRequirements(event.target.value)} className={cn(textareaClass, "min-h-28")} />
++							<p id="managed-run-request-requirements-hint" className={onboardingFieldHintClass}>{t("managedRuns.requests.form.requirementsHint")}</p>
++						</div>
++						<div className="flex flex-col gap-2">
++							<label htmlFor="managed-run-request-notes" className={onboardingFormLabelClass}>{t("managedRuns.requests.form.notes")}</label>
++							<textarea id="managed-run-request-notes" value={notes} onChange={(event) => setNotes(event.target.value)} className={cn(textareaClass, "min-h-16")} />
++						</div>
++						{invalid ? <p role="alert" className={onboardingFieldErrorClass}>{t("managedRuns.requests.form.invalid")}</p> : null}
++						{start.error ? <p role="alert" className={onboardingFieldErrorClass}>{start.error.message}</p> : null}
++					</div>
++					<div className={cn(onboardingFooterActionsEndClass, "px-4 pb-4")}>
++						<Button type="button" variant="outline" disabled={start.isPending} onClick={() => onOpenChange(false)}>{t("managedRuns.requests.form.cancel")}</Button>
++						<Button type="submit" variant="primary" disabled={start.isPending}>{t("managedRuns.requests.form.submit")}</Button>
++					</div>
++				</form>
++			</DialogContent>
++		</Dialog>
++	);
++}
++
++/**
++ * Plan requests that are not runs yet: the agent is planning, it asked
++ * something, or the request failed. A request whose plan became a run shows
++ * in the run list instead.
++ */
++export function ManagedRunPlanRequests({ projectName }: { projectName: (projectId: string) => string }) {
++	const { t } = useTranslation();
++	const plans = useManagedRunPlans();
++	const open = (plans.data ?? []).filter((job) => job.state !== "created");
++	if (plans.error) return <p role="alert" className="mb-3 text-sm text-destructive">{plans.error.message}</p>;
++	if (open.length === 0) return null;
++	return (
++		<section className="mb-4" aria-label={t("managedRuns.requests.title")}>
++			<h2 className="mb-2 text-xs font-medium">{t("managedRuns.requests.title")}</h2>
++			<div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-background">
++				{open.map((job) => <PlanRequestRow key={job.id} job={job} projectName={projectName(job.projectId)} />)}
++			</div>
++		</section>
++	);
++}
++
++function PlanRequestRow({ job, projectName }: { job: ManagedRunPlanJob; projectName: string }) {
++	const { t } = useTranslation();
++	const answer = useAnswerManagedRunPlan();
++	const [answers, setAnswers] = useState<string[]>([]);
++	const questions = job.state === "needs_input" ? job.questions : [];
++	const complete = questions.length > 0 && questions.every((_, index) => (answers[index] ?? "").trim() !== "");
++	const state = t(`managedRuns.requests.state.${job.state}`, { defaultValue: job.state });
++	return (
++		<article className="px-4 py-3 text-xs">
++			<div className="flex flex-wrap items-center gap-x-3 gap-y-1">
++				<h3 className="min-w-0 truncate text-[13px] font-medium text-foreground">{job.request.title || job.id}</h3>
++				<span className="text-[11px] text-muted-foreground">{projectName}</span>
++				<Badge variant={job.state === "needs_input" ? "warning" : job.state === "failed" ? "error" : "neutral"}>{state}</Badge>
++				{job.attempts > 0 ? <span className="tabular-nums text-[11px] text-muted-foreground">{t("managedRuns.requests.attempts", { n: job.attempts })}</span> : null}
++			</div>
++			{job.error ? <p role="alert" className="mt-2 text-destructive">{job.error}</p> : null}
++			{questions.length > 0 ? (
++				<form className="mt-3 flex max-w-2xl flex-col gap-3" onSubmit={(event) => { event.preventDefault(); if (complete) answer.mutate({ planId: job.id, answers: questions.map((_, index) => answers[index].trim()) }, { onSuccess: () => setAnswers([]) }); }}>
++					{questions.map((question, index) => (
++						<div key={question} className="flex flex-col gap-1.5">
++							<label htmlFor={`managed-run-plan-${job.id}-answer-${index}`} className="text-foreground">{question}</label>
++							<Input id={`managed-run-plan-${job.id}-answer-${index}`} value={answers[index] ?? ""} onChange={(event) => setAnswers((current) => { const next = [...current]; next[index] = event.target.value; return next; })} />
++						</div>
++					))}
++					{answer.error ? <p role="alert" className="text-destructive">{answer.error.message}</p> : null}
++					<div><Button type="submit" size="sm" disabled={!complete || answer.isPending}>{t("managedRuns.requests.answer.send")}</Button></div>
++				</form>
++			) : null}
++		</article>
++	);
++}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 7782657ee..29c60c663 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
+ 	details: {} as Record<string, unknown>,
+ 	host: null as Record<string, unknown> | null,
+ 	listError: null as string | null,
++	plans: [] as Array<Record<string, unknown>>,
++	planDocs: {} as Record<string, unknown>,
+ }));
+ 
+ vi.mock("../lib/api-client", () => ({
+@@ -59,6 +61,8 @@ describe("ManagedRunsView", () => {
+ 		mocks.details = {};
+ 		mocks.host = host;
+ 		mocks.listError = null;
++		mocks.plans = [];
++		mocks.planDocs = {};
+ 		mocks.post.mockReset();
+ 		mocks.post.mockResolvedValue({ data: { seq: 9, fact: "PlanApproved" }, error: undefined });
+ 		mocks.get.mockReset();
+@@ -66,6 +70,8 @@ describe("ManagedRunsView", () => {
+ 			if (path === "/api/v1/managed-runs") return mocks.listError ? { data: undefined, error: mocks.listError } : { data: { runs: mocks.runs }, error: undefined };
+ 			if (path === "/api/v1/managed-run-host") return { data: mocks.host, error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}") return { data: mocks.details[init?.params?.path?.runId ?? ""], error: undefined };
++			if (path === "/api/v1/managed-runs/{runId}/plan") return { data: mocks.planDocs[init?.params?.path?.runId ?? ""] ?? { runId: "", planDigest: "sha256:plan", plan: { tasks: [] } }, error: undefined };
++			if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans }, error: undefined };
+ 			return { data: undefined, error: `unexpected ${path}` };
+ 		});
+ 	});
+@@ -251,4 +257,74 @@ describe("ManagedRunsView", () => {
+ 		expect(await screen.findByRole("alert")).toHaveTextContent("the task moved on");
+ 		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "answer_clarification", payload: { task_id: "T02", expected_seq: 33, answer: "float division" } });
+ 	});
++
++	it("shows the plan a run would be approved with", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:plan", plan: { tasks: [
++			{ id: "T01", goal: "Create calc/mul.py", write_scope: ["calc/mul.py", "tests/test_mul.py"], completion_criteria: [{ id: "T01-C1", text: "pytest passes" }] },
++			{ id: "T02", goal: "Use mul in the CLI", write_scope: ["cli.py"], depends_on: [{ task: "T01", kind: "code" }] },
++		] } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(plan).findByText("Create calc/mul.py")).toBeInTheDocument();
++		expect(within(plan).getByText("May change: calc/mul.py, tests/test_mul.py")).toBeInTheDocument();
++		expect(within(plan).getByText("After: T01")).toBeInTheDocument();
++		expect(within(plan).getByRole("list", { name: "Done when, for T01" })).toHaveTextContent("pytest passes");
++		expect(mocks.get).toHaveBeenCalledWith("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId: "run-a" } } });
++	});
++
++	it("asks the planning agent for a plan from one requirement per line", async () => {
++		const user = userEvent.setup();
++		mocks.post.mockResolvedValue({ data: { id: "plan-1", state: "planning" }, error: undefined });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Request a plan" }));
++		const dialog = await screen.findByRole("dialog");
++		// Nothing is sent without a requirement.
++		await user.click(within(dialog).getByRole("button", { name: "Request plan" }));
++		expect(await within(dialog).findByRole("alert")).toHaveTextContent("Choose a project and write at least one requirement.");
++		expect(mocks.post).not.toHaveBeenCalled();
++
++		await user.type(within(dialog).getByLabelText("Title"), "Multiply and divide");
++		await user.type(within(dialog).getByLabelText("Requirements"), "mul(a, b) returns a * b{Enter}{Enter}  div(a, b) raises on zero  ");
++		await user.click(within(dialog).getByRole("button", { name: "Request plan" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		const [path, init] = mocks.post.mock.calls[0];
++		expect(path).toBe("/api/v1/managed-run-plans");
++		// The only project is preselected.
++		expect(init.body.projectId).toBe("demo");
++		expect(init.body.request.packageId).toMatch(/^rp-[0-9a-f]{12}$/);
++		expect(init.body.request.title).toBe("Multiply and divide");
++		expect(init.body.request.requirements).toEqual([{ id: "REQ-01", text: "mul(a, b) returns a * b" }, { id: "REQ-02", text: "div(a, b) raises on zero" }]);
++		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
++	});
++
++	it("lists open plan requests and sends the answers to the agent's questions in order", async () => {
++		const user = userEvent.setup();
++		const job = (id: string, state: string, extra: Record<string, unknown> = {}) => ({ id, projectId: "demo", state, request: { packageId: "rp", title: `Request ${id}`, requirements: [] }, questions: [], approvable: false, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z", ...extra });
++		mocks.plans = [
++			job("p1", "needs_input", { questions: ["Integer or float division?", "Which file?"] }),
++			job("p2", "failed", { error: "the planning agent ended without a plan or questions", attempts: 3 }),
++			job("p3", "created", { runId: "run-p3" }),
++		];
++		mocks.post.mockResolvedValue({ data: { id: "p1", state: "planning" }, error: undefined });
++		renderView();
++		const requests = await screen.findByRole("region", { name: "Plan requests" });
++		expect(within(requests).getByText("Needs your answer")).toBeInTheDocument();
++		expect(within(requests).getByText("the planning agent ended without a plan or questions")).toBeInTheDocument();
++		expect(within(requests).getByText("Agent runs: 3")).toBeInTheDocument();
++		// A request whose plan became a run is in the run list, not here.
++		expect(within(requests).queryByText("Request p3")).not.toBeInTheDocument();
++
++		const send = within(requests).getByRole("button", { name: "Send answers" });
++		expect(send).toBeDisabled();
++		await user.type(within(requests).getByLabelText("Integer or float division?"), " float ");
++		expect(send).toBeDisabled();
++		await user.type(within(requests).getByLabelText("Which file?"), "calc/div.py");
++		await user.click(send);
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0]).toEqual(["/api/v1/managed-run-plans/{planId}/answers", { params: { path: { planId: "p1" } }, body: { answers: ["float", "calc/div.py"] } }]);
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index da9429708..12e35fc7d 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -1,11 +1,12 @@
+ import { useState } from "react";
+ import { ScrollArea } from "radix-ui";
+ import { useTranslation } from "react-i18next";
+-import { ChevronRight, ListChecks } from "lucide-react";
++import { ChevronRight, ListChecks, Plus } from "lucide-react";
+ import { Badge } from "./ui/badge";
+ import { Button } from "./ui/button";
+ import { ConfirmDialog } from "./ConfirmDialog";
+-import { topbarProjectLabelClass } from "./TopbarButton";
++import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
++import { TopbarButton, topbarProjectLabelClass } from "./TopbarButton";
+ import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
+ import { Input } from "./ui/input";
+ import {
+@@ -15,6 +16,7 @@ import {
+ 	useManagedRun,
+ 	useManagedRunCommand,
+ 	useManagedRunHost,
++	useManagedRunPlan,
+ 	useManagedRuns,
+ 	type ManagedRunAction,
+ 	type ManagedRunHost,
+@@ -55,7 +57,9 @@ export function ManagedRunsView() {
+ 	const workspaces = useWorkspaceQuery().data ?? [];
+ 	const showPageTitle = hidesShellTopbar();
+ 	const [expanded, setExpanded] = useState<string | null>(null);
++	const [requestOpen, setRequestOpen] = useState(false);
+ 	const items = runs.data ?? [];
++	const projectName = (projectId: string) => workspaces.find((workspace) => workspace.id === projectId)?.name ?? projectId;
+ 
+ 	return (
+ 		<div className="flex min-h-0 flex-1 flex-col bg-background">
+@@ -64,12 +68,16 @@ export function ManagedRunsView() {
+ 					<h1 className={showPageTitle ? cn(topbarProjectLabelClass, "inline-flex items-center gap-1.5") : "sr-only"}>{showPageTitle ? <ListChecks className="size-icon-md" aria-hidden="true" /> : null}{t("managedRuns.title")}</h1>
+ 					{!showPageTitle ? <p className="truncate text-xs text-muted-foreground">{t("managedRuns.description")}</p> : null}
+ 				</div>
+-				{host.data ? <HostStatus host={host.data} /> : null}
++				<div className="workspace-topbar-actions flex shrink-0 items-center gap-3">
++					{host.data ? <HostStatus host={host.data} /> : null}
++					<TopbarButton variant="primary" className="topbar-control--labeled" onClick={() => setRequestOpen(true)}><Plus className="size-icon-md" aria-hidden="true" />{t("managedRuns.requests.new")}</TopbarButton>
++				</div>
+ 			</header>
+ 			<ScrollArea.Root asChild type="hover" scrollHideDelay={500}>
+ 				<main className="relative min-h-0 flex-1 overflow-hidden">
+ 					<ScrollArea.Viewport className="h-full w-full overscroll-contain focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60" tabIndex={0}>
+ 						<div className="p-4">
++							<ManagedRunPlanRequests projectName={projectName} />
+ 							{runs.isLoading ? <p role="status" className="px-3 py-8 text-center text-sm text-muted-foreground">{t("managedRuns.loading")}</p> : null}
+ 							{runs.error ? <p role="alert" className="text-sm text-destructive">{runs.error.message}</p> : null}
+ 							{!runs.isLoading && !runs.error && items.length === 0 ? (
+@@ -90,7 +98,7 @@ export function ManagedRunsView() {
+ 										<ManagedRunRow
+ 											key={item.id}
+ 											item={item}
+-											projectName={workspaces.find((workspace) => workspace.id === item.projectId)?.name ?? item.projectId}
++											projectName={projectName(item.projectId)}
+ 											expanded={expanded === item.id}
+ 											onExpand={() => setExpanded(expanded === item.id ? null : item.id)}
+ 										/>
+@@ -104,6 +112,7 @@ export function ManagedRunsView() {
+ 					</ScrollArea.Scrollbar>
+ 				</main>
+ 			</ScrollArea.Root>
++			<ManagedRunPlanRequestDialog open={requestOpen} projects={workspaces.map((workspace) => ({ id: workspace.id, name: workspace.name }))} onOpenChange={setRequestOpen} />
+ 		</div>
+ 	);
+ }
+@@ -247,6 +256,8 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 				</section>
+ 			) : null}
+ 
++			<PlanSection runId={runId} />
++
+ 			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} /> : null}
+ 
+ 			<ConfirmDialog
+@@ -312,6 +323,38 @@ function TaskRow({ task, busy, onDecide }: { task: ManagedRunTask; busy: boolean
+ 	);
+ }
+ 
++// The plan the run was proposed with: what "Approve plan" approves. Each
++// task shows its goal, the paths it may change, what it waits for and when
++// it counts as done.
++function PlanSection({ runId }: { runId: string }) {
++	const { t } = useTranslation();
++	const plan = useManagedRunPlan(runId);
++	const tasks = plan.data?.plan.tasks ?? [];
++	return (
++		<section aria-label={t("managedRuns.plan.title")}>
++			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.plan.title")}</h3>
++			{plan.isLoading ? <p role="status" className="text-muted-foreground">{t("managedRuns.plan.loading")}</p> : null}
++			{plan.error ? <p role="alert" className="text-destructive">{plan.error.message}</p> : null}
++			{tasks.length > 0 ? (
++				<div className="divide-y divide-border">
++					{tasks.map((task) => (
++						<div key={task.id} className="py-2">
++							<p><span className="font-mono font-medium">{task.id}</span>{" "}{task.goal}</p>
++							{task.write_scope?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.scope", { paths: task.write_scope.join(", ") })}</p> : null}
++							{task.depends_on?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.dependsOn", { tasks: task.depends_on.map((dependency) => dependency.task).join(", ") })}</p> : null}
++							{task.completion_criteria?.length ? (
++								<ul className="mt-1 list-none space-y-0.5 p-0 text-muted-foreground" aria-label={t("managedRuns.plan.criteria", { task: task.id })}>
++									{task.completion_criteria.map((criterion) => <li key={criterion.id}>{criterion.text}</li>)}
++								</ul>
++							) : null}
++						</div>
++					))}
++				</div>
++			) : null}
++		</section>
++	);
++}
++
+ function RiskSummary({ risk }: { risk: Record<string, string[] | undefined> | undefined }) {
+ 	const { t } = useTranslation();
+ 	const flagged = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index c3e7b7992..028b5b52e 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -159,3 +159,88 @@ export function useManagedRunCommand() {
+ 		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
+ 	});
+ }
++
++export type ManagedRunPlanJob = components["schemas"]["ManagedRunPlanResponse"];
++export type ManagedRunPlanInput = components["schemas"]["StartManagedRunPlanRequest"];
++
++// The parts of a plan document (managed run plan schema v2) this screen shows.
++export type ManagedRunPlanTask = {
++	id: string;
++	goal?: string;
++	write_scope?: string[];
++	depends_on?: Array<{ task: string; kind?: string }>;
++	completion_criteria?: Array<{ id: string; text: string }>;
++};
++export type ManagedRunPlanDocument = { tasks?: ManagedRunPlanTask[] };
++
++export const managedRunPlansQueryKey = ["managed-runs", "plans"] as const;
++
++/** The plan a run was last proposed with: what a plan approval approves. */
++export function useManagedRunPlan(runId: string | null) {
++	return useQuery({
++		queryKey: ["managed-runs", "run", runId, "plan"],
++		queryFn: async () => {
++			if (!runId) return null;
++			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId } } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ? { planDigest: data.planDigest, plan: (data.plan ?? {}) as ManagedRunPlanDocument } : null;
++		},
++		enabled: Boolean(runId),
++	});
++}
++
++/** Plan requests to the planning agent; they live in the daemon until they become runs. */
++export function useManagedRunPlans() {
++	return useQuery({
++		queryKey: managedRunPlansQueryKey,
++		queryFn: async () => {
++			const { data, error } = await apiClient.GET("/api/v1/managed-run-plans", { params: { query: {} } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data?.plans ?? [];
++		},
++		refetchInterval: 5_000,
++	});
++}
++
++export function useStartManagedRunPlan() {
++	const client = useQueryClient();
++	return useMutation({
++		mutationFn: async (body: ManagedRunPlanInput) => {
++			const { data, error } = await apiClient.POST("/api/v1/managed-run-plans", { body });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ?? null;
++		},
++		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
++	});
++}
++
++export function useAnswerManagedRunPlan() {
++	const client = useQueryClient();
++	return useMutation({
++		mutationFn: async ({ planId, answers }: { planId: string; answers: string[] }) => {
++			const { data, error } = await apiClient.POST("/api/v1/managed-run-plans/{planId}/answers", { params: { path: { planId } }, body: { answers } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ?? null;
++		},
++		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
++	});
++}
++
++/**
++ * A request package from the form: one requirement per non-empty line, with
++ * the IDs REQ-01, REQ-02, ... the plan's tasks refer to.
++ */
++export function planRequestFromForm(projectId: string, title: string, requirementLines: string, notes: string): ManagedRunPlanInput | null {
++	const texts = requirementLines.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
++	if (projectId === "" || texts.length === 0) return null;
++	const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
++	return {
++		projectId,
++		request: {
++			packageId: `rp-${suffix}`,
++			title: title.trim() || undefined,
++			notes: notes.trim() || undefined,
++			requirements: texts.map((text, index) => ({ id: `REQ-${String(index + 1).padStart(2, "0")}`, text })),
++		},
++	};
++}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index badfc35b1..738f8300d 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3646,5 +3646,30 @@
+ 	"managedRuns.task.answer.placeholder": "Antwort eingeben…",
+ 	"managedRuns.task.answer.send": "Antwort senden",
+ 	"managedRuns.confirm.abandon.title": "{{task}} aufgeben?",
+-	"managedRuns.confirm.abandon.description": "Die Aufgabe verlässt diesen Lauf ohne ihre Änderung. Ihr Arbeitsverzeichnis bleibt, bis der Lauf aufgeräumt wird."
++	"managedRuns.confirm.abandon.description": "Die Aufgabe verlässt diesen Lauf ohne ihre Änderung. Ihr Arbeitsverzeichnis bleibt, bis der Lauf aufgeräumt wird.",
++	"managedRuns.plan.title": "Plan",
++	"managedRuns.plan.loading": "Plan wird geladen…",
++	"managedRuns.plan.scope": "Darf ändern: {{paths}}",
++	"managedRuns.plan.dependsOn": "Nach: {{tasks}}",
++	"managedRuns.plan.criteria": "Fertig, wenn – für {{task}}",
++	"managedRuns.requests.title": "Plananfragen",
++	"managedRuns.requests.new": "Plan anfordern",
++	"managedRuns.requests.state.planning": "Wird geplant",
++	"managedRuns.requests.state.needs_input": "Wartet auf deine Antwort",
++	"managedRuns.requests.state.failed": "Fehlgeschlagen",
++	"managedRuns.requests.state.created": "Plan bereit",
++	"managedRuns.requests.attempts": "Agentenläufe: {{n}}",
++	"managedRuns.requests.answer.send": "Antworten senden",
++	"managedRuns.requests.form.title": "Plan anfordern",
++	"managedRuns.requests.form.description": "Der Planungsagent liest das Projekt und schlägt Aufgaben vor. Nichts läuft, bevor du den Plan freigibst.",
++	"managedRuns.requests.form.close": "Schließen",
++	"managedRuns.requests.form.project": "Projekt",
++	"managedRuns.requests.form.projectPlaceholder": "Projekt auswählen",
++	"managedRuns.requests.form.name": "Titel",
++	"managedRuns.requests.form.requirements": "Anforderungen",
++	"managedRuns.requests.form.requirementsHint": "Eine Anforderung pro Zeile.",
++	"managedRuns.requests.form.notes": "Hinweise für den Planungsagenten",
++	"managedRuns.requests.form.invalid": "Wähle ein Projekt und schreibe mindestens eine Anforderung.",
++	"managedRuns.requests.form.cancel": "Abbrechen",
++	"managedRuns.requests.form.submit": "Plan anfordern"
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 128c361e4..54692668a 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3627,5 +3627,30 @@
+ 	"managedRuns.task.answer.placeholder": "Type the answer…",
+ 	"managedRuns.task.answer.send": "Send answer",
+ 	"managedRuns.confirm.abandon.title": "Give up {{task}}?",
+-	"managedRuns.confirm.abandon.description": "The task leaves this run without its change. Its work tree stays until the run is cleaned up."
++	"managedRuns.confirm.abandon.description": "The task leaves this run without its change. Its work tree stays until the run is cleaned up.",
++	"managedRuns.plan.title": "Plan",
++	"managedRuns.plan.loading": "Loading plan…",
++	"managedRuns.plan.scope": "May change: {{paths}}",
++	"managedRuns.plan.dependsOn": "After: {{tasks}}",
++	"managedRuns.plan.criteria": "Done when, for {{task}}",
++	"managedRuns.requests.title": "Plan requests",
++	"managedRuns.requests.new": "Request a plan",
++	"managedRuns.requests.state.planning": "Planning",
++	"managedRuns.requests.state.needs_input": "Needs your answer",
++	"managedRuns.requests.state.failed": "Failed",
++	"managedRuns.requests.state.created": "Plan ready",
++	"managedRuns.requests.attempts": "Agent runs: {{n}}",
++	"managedRuns.requests.answer.send": "Send answers",
++	"managedRuns.requests.form.title": "Request a plan",
++	"managedRuns.requests.form.description": "The planning agent reads the project and proposes tasks. Nothing runs until you approve the plan.",
++	"managedRuns.requests.form.close": "Close",
++	"managedRuns.requests.form.project": "Project",
++	"managedRuns.requests.form.projectPlaceholder": "Select a project",
++	"managedRuns.requests.form.name": "Title",
++	"managedRuns.requests.form.requirements": "Requirements",
++	"managedRuns.requests.form.requirementsHint": "One requirement per line.",
++	"managedRuns.requests.form.notes": "Notes for the planning agent",
++	"managedRuns.requests.form.invalid": "Choose a project and write at least one requirement.",
++	"managedRuns.requests.form.cancel": "Cancel",
++	"managedRuns.requests.form.submit": "Request plan"
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 1cfa70351..ba3e8e502 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3715,5 +3715,30 @@
+ 	"managedRuns.task.answer.placeholder": "Escribe la respuesta…",
+ 	"managedRuns.task.answer.send": "Enviar respuesta",
+ 	"managedRuns.confirm.abandon.title": "¿Abandonar {{task}}?",
+-	"managedRuns.confirm.abandon.description": "La tarea sale de esta ejecución sin su cambio. Su árbol de trabajo permanece hasta que se limpie la ejecución."
++	"managedRuns.confirm.abandon.description": "La tarea sale de esta ejecución sin su cambio. Su árbol de trabajo permanece hasta que se limpie la ejecución.",
++	"managedRuns.plan.title": "Plan",
++	"managedRuns.plan.loading": "Cargando plan…",
++	"managedRuns.plan.scope": "Puede cambiar: {{paths}}",
++	"managedRuns.plan.dependsOn": "Después de: {{tasks}}",
++	"managedRuns.plan.criteria": "Completada cuando, para {{task}}",
++	"managedRuns.requests.title": "Solicitudes de plan",
++	"managedRuns.requests.new": "Solicitar un plan",
++	"managedRuns.requests.state.planning": "Planificando",
++	"managedRuns.requests.state.needs_input": "Necesita tu respuesta",
++	"managedRuns.requests.state.failed": "Falló",
++	"managedRuns.requests.state.created": "Plan listo",
++	"managedRuns.requests.attempts": "Ejecuciones del agente: {{n}}",
++	"managedRuns.requests.answer.send": "Enviar respuestas",
++	"managedRuns.requests.form.title": "Solicitar un plan",
++	"managedRuns.requests.form.description": "El agente de planificación lee el proyecto y propone tareas. Nada se ejecuta hasta que apruebes el plan.",
++	"managedRuns.requests.form.close": "Cerrar",
++	"managedRuns.requests.form.project": "Proyecto",
++	"managedRuns.requests.form.projectPlaceholder": "Selecciona un proyecto",
++	"managedRuns.requests.form.name": "Título",
++	"managedRuns.requests.form.requirements": "Requisitos",
++	"managedRuns.requests.form.requirementsHint": "Un requisito por línea.",
++	"managedRuns.requests.form.notes": "Notas para el agente de planificación",
++	"managedRuns.requests.form.invalid": "Elige un proyecto y escribe al menos un requisito.",
++	"managedRuns.requests.form.cancel": "Cancelar",
++	"managedRuns.requests.form.submit": "Solicitar plan"
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 8c7601e6b..7060ea9f6 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3715,5 +3715,30 @@
+ 	"managedRuns.task.answer.placeholder": "Saisissez la réponse…",
+ 	"managedRuns.task.answer.send": "Envoyer la réponse",
+ 	"managedRuns.confirm.abandon.title": "Abandonner {{task}} ?",
+-	"managedRuns.confirm.abandon.description": "La tâche quitte cette exécution sans sa modification. Son arbre de travail reste jusqu'au nettoyage de l'exécution."
++	"managedRuns.confirm.abandon.description": "La tâche quitte cette exécution sans sa modification. Son arbre de travail reste jusqu'au nettoyage de l'exécution.",
++	"managedRuns.plan.title": "Plan",
++	"managedRuns.plan.loading": "Chargement du plan…",
++	"managedRuns.plan.scope": "Peut modifier : {{paths}}",
++	"managedRuns.plan.dependsOn": "Après : {{tasks}}",
++	"managedRuns.plan.criteria": "Terminée quand, pour {{task}}",
++	"managedRuns.requests.title": "Demandes de plan",
++	"managedRuns.requests.new": "Demander un plan",
++	"managedRuns.requests.state.planning": "Planification",
++	"managedRuns.requests.state.needs_input": "Attend votre réponse",
++	"managedRuns.requests.state.failed": "Échec",
++	"managedRuns.requests.state.created": "Plan prêt",
++	"managedRuns.requests.attempts": "Passages de l'agent : {{n}}",
++	"managedRuns.requests.answer.send": "Envoyer les réponses",
++	"managedRuns.requests.form.title": "Demander un plan",
++	"managedRuns.requests.form.description": "L'agent de planification lit le projet et propose des tâches. Rien ne s'exécute tant que vous n'avez pas approuvé le plan.",
++	"managedRuns.requests.form.close": "Fermer",
++	"managedRuns.requests.form.project": "Projet",
++	"managedRuns.requests.form.projectPlaceholder": "Sélectionnez un projet",
++	"managedRuns.requests.form.name": "Titre",
++	"managedRuns.requests.form.requirements": "Exigences",
++	"managedRuns.requests.form.requirementsHint": "Une exigence par ligne.",
++	"managedRuns.requests.form.notes": "Notes pour l'agent de planification",
++	"managedRuns.requests.form.invalid": "Choisissez un projet et écrivez au moins une exigence.",
++	"managedRuns.requests.form.cancel": "Annuler",
++	"managedRuns.requests.form.submit": "Demander le plan"
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index e7de7cb3b..e391233cc 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3646,5 +3646,30 @@
+ 	"managedRuns.task.answer.placeholder": "回答を入力…",
+ 	"managedRuns.task.answer.send": "回答を送信",
+ 	"managedRuns.confirm.abandon.title": "{{task}} を断念しますか?",
+-	"managedRuns.confirm.abandon.description": "タスクは変更を含めずにこの実行から外れます。作業ツリーは実行を整理するまで残ります。"
++	"managedRuns.confirm.abandon.description": "タスクは変更を含めずにこの実行から外れます。作業ツリーは実行を整理するまで残ります。",
++	"managedRuns.plan.title": "計画",
++	"managedRuns.plan.loading": "計画を読み込んでいます…",
++	"managedRuns.plan.scope": "変更できるパス: {{paths}}",
++	"managedRuns.plan.dependsOn": "先行タスク: {{tasks}}",
++	"managedRuns.plan.criteria": "{{task}} の完了条件",
++	"managedRuns.requests.title": "計画リクエスト",
++	"managedRuns.requests.new": "計画を依頼",
++	"managedRuns.requests.state.planning": "計画中",
++	"managedRuns.requests.state.needs_input": "回答が必要",
++	"managedRuns.requests.state.failed": "失敗",
++	"managedRuns.requests.state.created": "計画ができました",
++	"managedRuns.requests.attempts": "エージェント実行: {{n}}",
++	"managedRuns.requests.answer.send": "回答を送信",
++	"managedRuns.requests.form.title": "計画を依頼",
++	"managedRuns.requests.form.description": "計画エージェントがプロジェクトを読み、タスクを提案します。計画を承認するまで何も実行されません。",
++	"managedRuns.requests.form.close": "閉じる",
++	"managedRuns.requests.form.project": "プロジェクト",
++	"managedRuns.requests.form.projectPlaceholder": "プロジェクトを選択",
++	"managedRuns.requests.form.name": "タイトル",
++	"managedRuns.requests.form.requirements": "要求",
++	"managedRuns.requests.form.requirementsHint": "1 行に 1 つの要求を書きます。",
++	"managedRuns.requests.form.notes": "計画エージェントへのメモ",
++	"managedRuns.requests.form.invalid": "プロジェクトを選び、要求を 1 つ以上書いてください。",
++	"managedRuns.requests.form.cancel": "キャンセル",
++	"managedRuns.requests.form.submit": "計画を依頼"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 43c8f476f..9a9b7b2cb 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3646,5 +3646,30 @@
+ 	"managedRuns.task.answer.placeholder": "답을 입력…",
+ 	"managedRuns.task.answer.send": "답 보내기",
+ 	"managedRuns.confirm.abandon.title": "{{task}}을(를) 포기할까요?",
+-	"managedRuns.confirm.abandon.description": "태스크는 변경 없이 이 실행에서 빠집니다. 작업 트리는 실행을 정리할 때까지 남습니다."
++	"managedRuns.confirm.abandon.description": "태스크는 변경 없이 이 실행에서 빠집니다. 작업 트리는 실행을 정리할 때까지 남습니다.",
++	"managedRuns.plan.title": "계획",
++	"managedRuns.plan.loading": "계획을 불러오는 중…",
++	"managedRuns.plan.scope": "바꿀 수 있는 경로: {{paths}}",
++	"managedRuns.plan.dependsOn": "선행 태스크: {{tasks}}",
++	"managedRuns.plan.criteria": "{{task}}의 완료 조건",
++	"managedRuns.requests.title": "계획 요청",
++	"managedRuns.requests.new": "계획 요청",
++	"managedRuns.requests.state.planning": "계획 중",
++	"managedRuns.requests.state.needs_input": "답 필요",
++	"managedRuns.requests.state.failed": "실패",
++	"managedRuns.requests.state.created": "계획 준비됨",
++	"managedRuns.requests.attempts": "에이전트 실행: {{n}}",
++	"managedRuns.requests.answer.send": "답 보내기",
++	"managedRuns.requests.form.title": "계획 요청",
++	"managedRuns.requests.form.description": "계획 에이전트가 프로젝트를 읽고 태스크를 제안합니다. 계획을 승인하기 전에는 아무것도 실행되지 않습니다.",
++	"managedRuns.requests.form.close": "닫기",
++	"managedRuns.requests.form.project": "프로젝트",
++	"managedRuns.requests.form.projectPlaceholder": "프로젝트 선택",
++	"managedRuns.requests.form.name": "제목",
++	"managedRuns.requests.form.requirements": "요구사항",
++	"managedRuns.requests.form.requirementsHint": "한 줄에 요구사항 하나씩.",
++	"managedRuns.requests.form.notes": "계획 에이전트에게 전할 메모",
++	"managedRuns.requests.form.invalid": "프로젝트를 고르고 요구사항을 하나 이상 적으세요.",
++	"managedRuns.requests.form.cancel": "취소",
++	"managedRuns.requests.form.submit": "계획 요청"
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index ef44d08fb..0b74a9d9c 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3715,5 +3715,30 @@
+ 	"managedRuns.task.answer.placeholder": "Digite a resposta…",
+ 	"managedRuns.task.answer.send": "Enviar resposta",
+ 	"managedRuns.confirm.abandon.title": "Desistir de {{task}}?",
+-	"managedRuns.confirm.abandon.description": "A tarefa sai desta execução sem a sua alteração. A árvore de trabalho fica até a execução ser limpa."
++	"managedRuns.confirm.abandon.description": "A tarefa sai desta execução sem a sua alteração. A árvore de trabalho fica até a execução ser limpa.",
++	"managedRuns.plan.title": "Plano",
++	"managedRuns.plan.loading": "Carregando plano…",
++	"managedRuns.plan.scope": "Pode alterar: {{paths}}",
++	"managedRuns.plan.dependsOn": "Depois de: {{tasks}}",
++	"managedRuns.plan.criteria": "Concluída quando, para {{task}}",
++	"managedRuns.requests.title": "Solicitações de plano",
++	"managedRuns.requests.new": "Solicitar um plano",
++	"managedRuns.requests.state.planning": "Planejando",
++	"managedRuns.requests.state.needs_input": "Precisa da sua resposta",
++	"managedRuns.requests.state.failed": "Falhou",
++	"managedRuns.requests.state.created": "Plano pronto",
++	"managedRuns.requests.attempts": "Execuções do agente: {{n}}",
++	"managedRuns.requests.answer.send": "Enviar respostas",
++	"managedRuns.requests.form.title": "Solicitar um plano",
++	"managedRuns.requests.form.description": "O agente de planejamento lê o projeto e propõe tarefas. Nada é executado até você aprovar o plano.",
++	"managedRuns.requests.form.close": "Fechar",
++	"managedRuns.requests.form.project": "Projeto",
++	"managedRuns.requests.form.projectPlaceholder": "Selecione um projeto",
++	"managedRuns.requests.form.name": "Título",
++	"managedRuns.requests.form.requirements": "Requisitos",
++	"managedRuns.requests.form.requirementsHint": "Um requisito por linha.",
++	"managedRuns.requests.form.notes": "Notas para o agente de planejamento",
++	"managedRuns.requests.form.invalid": "Escolha um projeto e escreva pelo menos um requisito.",
++	"managedRuns.requests.form.cancel": "Cancelar",
++	"managedRuns.requests.form.submit": "Solicitar plano"
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 5af5663f1..75aeb8c91 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3628,5 +3628,30 @@
+ 	"managedRuns.task.answer.placeholder": "输入回答…",
+ 	"managedRuns.task.answer.send": "发送回答",
+ 	"managedRuns.confirm.abandon.title": "放弃 {{task}}?",
+-	"managedRuns.confirm.abandon.description": "该任务将不带更改地退出此运行。其工作树会保留到运行被清理为止。"
++	"managedRuns.confirm.abandon.description": "该任务将不带更改地退出此运行。其工作树会保留到运行被清理为止。",
++	"managedRuns.plan.title": "计划",
++	"managedRuns.plan.loading": "正在加载计划…",
++	"managedRuns.plan.scope": "可修改: {{paths}}",
++	"managedRuns.plan.dependsOn": "前置任务: {{tasks}}",
++	"managedRuns.plan.criteria": "{{task}} 的完成条件",
++	"managedRuns.requests.title": "计划请求",
++	"managedRuns.requests.new": "请求计划",
++	"managedRuns.requests.state.planning": "计划中",
++	"managedRuns.requests.state.needs_input": "需要你回答",
++	"managedRuns.requests.state.failed": "失败",
++	"managedRuns.requests.state.created": "计划已就绪",
++	"managedRuns.requests.attempts": "代理运行: {{n}}",
++	"managedRuns.requests.answer.send": "发送回答",
++	"managedRuns.requests.form.title": "请求计划",
++	"managedRuns.requests.form.description": "计划代理会阅读项目并提出任务。在你批准计划之前不会运行任何内容。",
++	"managedRuns.requests.form.close": "关闭",
++	"managedRuns.requests.form.project": "项目",
++	"managedRuns.requests.form.projectPlaceholder": "选择项目",
++	"managedRuns.requests.form.name": "标题",
++	"managedRuns.requests.form.requirements": "需求",
++	"managedRuns.requests.form.requirementsHint": "每行一条需求。",
++	"managedRuns.requests.form.notes": "给计划代理的备注",
++	"managedRuns.requests.form.invalid": "请选择项目并至少填写一条需求。",
++	"managedRuns.requests.form.cancel": "取消",
++	"managedRuns.requests.form.submit": "请求计划"
+ }
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index cb0414fbf..c12e6e385 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -110,6 +110,7 @@ const ROUTE_TEMPLATES = [
+ 	"/api/v1/managed-runs/{runId}",
+ 	"/api/v1/managed-runs/{runId}/commands",
+ 	"/api/v1/managed-runs/{runId}/changes",
++	"/api/v1/managed-runs/{runId}/plan",
+ 	"/api/v1/managed-run-remote",
+ 	"/api/v1/managed-run-host",
+ 	"/api/v1/managed-run-plans",

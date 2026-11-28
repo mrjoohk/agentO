@@ -1,0 +1,1631 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 730ea4072..eaa4000bc 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3261,6 +3261,201 @@ paths:
+         waiting work'
+       tags:
+       - managed-runs
++  /api/v1/managed-run-plans:
++    get:
++      operationId: listManagedRunPlans
++      parameters:
++      - description: Only plan requests of this project.
++        in: query
++        name: projectId
++        schema:
++          description: Only plan requests of this project.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ListManagedRunPlansResponse'
++          description: OK
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: List plan requests to the planning agent
++      tags:
++      - managed-runs
++    post:
++      operationId: startManagedRunPlan
++      requestBody:
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/StartManagedRunPlanRequest'
++        required: true
++      responses:
++        "202":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunPlanResponse'
++          description: Accepted
++        "400":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Bad Request
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Ask the planning agent for a plan from a request package
++      tags:
++      - managed-runs
++  /api/v1/managed-run-plans/{planId}:
++    get:
++      operationId: getManagedRunPlan
++      parameters:
++      - description: Plan request identifier.
++        in: path
++        name: planId
++        required: true
++        schema:
++          description: Plan request identifier.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunPlanResponse'
++          description: OK
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: 'Get a plan request''s state: planning, questions, the created run
++        or the failure'
++      tags:
++      - managed-runs
++  /api/v1/managed-run-plans/{planId}/answers:
++    post:
++      operationId: answerManagedRunPlan
++      parameters:
++      - description: Plan request identifier.
++        in: path
++        name: planId
++        required: true
++        schema:
++          description: Plan request identifier.
++          type: string
++      requestBody:
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/AnswerManagedRunPlanRequest'
++        required: true
++      responses:
++        "202":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunPlanResponse'
++          description: Accepted
++        "400":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Bad Request
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Answer the planning agent's questions
++      tags:
++      - managed-runs
+   /api/v1/managed-runs:
+     get:
+       operationId: listManagedRuns
+@@ -13753,6 +13948,15 @@ components:
+       - liveSessions
+       - level
+       type: object
++    AnswerManagedRunPlanRequest:
++      properties:
++        answers:
++          items:
++            type: string
++          type: array
++      required:
++      - answers
++      type: object
+     AppMemoryResponse:
+       properties:
+         cpuMeasured:
+@@ -17533,6 +17737,15 @@ components:
+       - parent
+       - entries
+       type: object
++    ListManagedRunPlansResponse:
++      properties:
++        plans:
++          items:
++            $ref: '#/components/schemas/ManagedRunPlanResponse'
++          type: array
++      required:
++      - plans
++      type: object
+     ListManagedRunsResponse:
+       properties:
+         runs:
+@@ -17959,6 +18172,112 @@ components:
+       - reason
+       - since
+       type: object
++    ManagedRunPlanClarification:
++      properties:
++        answer:
++          type: string
++        question:
++          type: string
++      required:
++      - question
++      - answer
++      type: object
++    ManagedRunPlanPackage:
++      properties:
++        clarifications:
++          items:
++            $ref: '#/components/schemas/ManagedRunPlanClarification'
++          type: array
++        notes:
++          type: string
++        packageId:
++          type: string
++        requirements:
++          items:
++            $ref: '#/components/schemas/ManagedRunPlanRequirement'
++          type: array
++        revision:
++          description: Request revision; 1 when omitted.
++          type: integer
++        title:
++          type: string
++      required:
++      - packageId
++      - requirements
++      type: object
++    ManagedRunPlanRequirement:
++      properties:
++        acceptance:
++          items:
++            type: string
++          type: array
++        id:
++          type: string
++        risk:
++          enum:
++          - low
++          - medium
++          - high
++          type: string
++        text:
++          type: string
++      required:
++      - id
++      - text
++      type: object
++    ManagedRunPlanResponse:
++      properties:
++        approvable:
++          description: Whether the plan that went to the run passed the plan check.
++          type: boolean
++        attempts:
++          description: Runs of the planning agent for the current request revision.
++          type: integer
++        briefDigest:
++          type: string
++        error:
++          description: Why the request failed, or what the plan check still refuses.
++          type: string
++        id:
++          type: string
++        lint:
++          description: Plan check report of that plan.
++        projectId:
++          type: string
++        questions:
++          description: The planning agent's questions while state is needs_input.
++          items:
++            type: string
++          type: array
++        request:
++          $ref: '#/components/schemas/ManagedRunPlanPackage'
++        runId:
++          description: The run the plan went to.
++          type: string
++        startedAt:
++          format: date-time
++          type: string
++        state:
++          enum:
++          - planning
++          - needs_input
++          - created
++          - failed
++          type: string
++        updatedAt:
++          format: date-time
++          type: string
++      required:
++      - id
++      - projectId
++      - state
++      - request
++      - questions
++      - approvable
++      - attempts
++      - startedAt
++      - updatedAt
++      type: object
+     ManagedRunRequirements:
+       properties:
+         ids:
+@@ -21140,6 +21459,26 @@ components:
+       - targetAccountId
+       - idempotencyKey
+       type: object
++    StartManagedRunPlanRequest:
++      properties:
++        feedback:
++          description: What the owner wants changed in the plan shown to them.
++          type: string
++        projectId:
++          type: string
++        request:
++          $ref: '#/components/schemas/ManagedRunPlanPackage'
++        requestId:
++          description: Optional stable ID; repeating it returns the same plan request.
++          type: string
++        runId:
++          description: Revise the plan of this unapproved run instead of creating
++            a run.
++          type: string
++      required:
++      - projectId
++      - request
++      type: object
+     StartPreviewServerRequest:
+       properties:
+         configuration:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index d8561031a..0a642ccd5 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -312,6 +312,15 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunHostMemory":                      "ManagedRunHostMemory",
+ 	"ControllersManagedRunHostWaiting":                     "ManagedRunHostWaiting",
+ 	"ControllersManagedRunHostResponse":                    "ManagedRunHostResponse",
++	"ControllersManagedRunPlanIDParam":                     "ManagedRunPlanIDParam",
++	"ControllersListManagedRunPlansQuery":                  "ListManagedRunPlansQuery",
++	"ControllersManagedRunPlanRequirement":                 "ManagedRunPlanRequirement",
++	"ControllersManagedRunPlanClarification":               "ManagedRunPlanClarification",
++	"ControllersManagedRunPlanPackage":                     "ManagedRunPlanPackage",
++	"ControllersStartManagedRunPlanRequest":                "StartManagedRunPlanRequest",
++	"ControllersAnswerManagedRunPlanRequest":               "AnswerManagedRunPlanRequest",
++	"ControllersManagedRunPlanResponse":                    "ManagedRunPlanResponse",
++	"ControllersListManagedRunPlansResponse":               "ListManagedRunPlansResponse",
+ 	"ControllersListAutomationsQuery":                      "ListAutomationsQuery",
+ 	"ControllersListAutomationRunsQuery":                   "ListAutomationRunsQuery",
+ 	"ControllersCreateAutomationRequest":                   "CreateAutomationRequest",
+@@ -793,11 +802,12 @@ func automationOperations() []operation {
+ 	}
+ }
+ 
+-// managedRunOperations declares the managed run routes (B16, B17). Must stay 1:1
++// managedRunOperations declares the managed run routes (B16, B17, B18). Must stay 1:1
+ // with ManagedRunsController.Register. Create and commands answer 403 to a
+ // LAN caller (remote approval is not supported).
+ func managedRunOperations() []operation {
+ 	id := []any{controllers.ManagedRunIDParam{}}
++	planID := []any{controllers.ManagedRunPlanIDParam{}}
+ 	readErrors := []respUnit{
+ 		{http.StatusNotFound, envelope.APIError{}},
+ 		{http.StatusConflict, envelope.APIError{}},
+@@ -811,6 +821,10 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-host", id: "getManagedRunHost", tag: "managed-runs", summary: "Get the host-wide capacity of managed runs: limits, use, memory and waiting work", resps: []respUnit{{http.StatusOK, controllers.ManagedRunHostResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
++		{method: http.MethodGet, path: "/api/v1/managed-run-plans", id: "listManagedRunPlans", tag: "managed-runs", summary: "List plan requests to the planning agent", pathParams: []any{controllers.ListManagedRunPlansQuery{}}, resps: []respUnit{{http.StatusOK, controllers.ListManagedRunPlansResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
++		{method: http.MethodPost, path: "/api/v1/managed-run-plans", id: "startManagedRunPlan", tag: "managed-runs", summary: "Ask the planning agent for a plan from a request package", reqBody: controllers.StartManagedRunPlanRequest{}, resps: append([]respUnit{{http.StatusAccepted, controllers.ManagedRunPlanResponse{}}}, writeErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-run-plans/{planId}", id: "getManagedRunPlan", tag: "managed-runs", summary: "Get a plan request's state: planning, questions, the created run or the failure", pathParams: planID, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanResponse{}}}, readErrors...)},
++		{method: http.MethodPost, path: "/api/v1/managed-run-plans/{planId}/answers", id: "answerManagedRunPlan", tag: "managed-runs", summary: "Answer the planning agent's questions", pathParams: planID, reqBody: controllers.AnswerManagedRunPlanRequest{}, resps: append([]respUnit{{http.StatusAccepted, controllers.ManagedRunPlanResponse{}}}, writeErrors...)},
+ 	}
+ }
+ 
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 61e8a7020..47d127370 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3996,6 +3996,80 @@ type ManagedRunHostResponse struct {
+ 	Waiting          []ManagedRunHostWaiting `json:"waiting"`
+ }
+ 
++// ManagedRunPlanIDParam identifies a plan request.
++type ManagedRunPlanIDParam struct {
++	PlanID string `path:"planId" description:"Plan request identifier."`
++}
++
++// ListManagedRunPlansQuery filters plan requests by project.
++type ListManagedRunPlansQuery struct {
++	ProjectID string `query:"projectId,omitempty" description:"Only plan requests of this project."`
++}
++
++// ManagedRunPlanRequirement is one requirement of a request package.
++type ManagedRunPlanRequirement struct {
++	ID         string   `json:"id" required:"true"`
++	Text       string   `json:"text" required:"true"`
++	Acceptance []string `json:"acceptance,omitempty"`
++	Risk       string   `json:"risk,omitempty" enum:"low,medium,high"`
++}
++
++// ManagedRunPlanClarification is a question of the planning agent and the
++// owner's answer; it is part of the request.
++type ManagedRunPlanClarification struct {
++	Question string `json:"question"`
++	Answer   string `json:"answer"`
++}
++
++// ManagedRunPlanPackage is a request package: what the owner asks for.
++type ManagedRunPlanPackage struct {
++	PackageID      string                        `json:"packageId" required:"true"`
++	Revision       int                           `json:"revision,omitempty" description:"Request revision; 1 when omitted."`
++	Title          string                        `json:"title,omitempty"`
++	Requirements   []ManagedRunPlanRequirement   `json:"requirements" required:"true"`
++	Notes          string                        `json:"notes,omitempty"`
++	Clarifications []ManagedRunPlanClarification `json:"clarifications,omitempty"`
++}
++
++// StartManagedRunPlanRequest asks the planning agent for a plan (B18). With
++// runId it revises the plan of that run, which must wait for plan approval.
++type StartManagedRunPlanRequest struct {
++	ProjectID string                `json:"projectId" required:"true"`
++	RequestID string                `json:"requestId,omitempty" description:"Optional stable ID; repeating it returns the same plan request."`
++	Request   ManagedRunPlanPackage `json:"request" required:"true"`
++	RunID     string                `json:"runId,omitempty" description:"Revise the plan of this unapproved run instead of creating a run."`
++	Feedback  string                `json:"feedback,omitempty" description:"What the owner wants changed in the plan shown to them."`
++}
++
++// AnswerManagedRunPlanRequest answers the planning agent's questions, in
++// order.
++type AnswerManagedRunPlanRequest struct {
++	Answers []string `json:"answers" required:"true"`
++}
++
++// ManagedRunPlanResponse is the state of a plan request. It is kept in the
++// daemon's memory until the plan becomes a run.
++type ManagedRunPlanResponse struct {
++	ID          string                `json:"id"`
++	ProjectID   string                `json:"projectId"`
++	State       string                `json:"state" enum:"planning,needs_input,created,failed"`
++	Request     ManagedRunPlanPackage `json:"request"`
++	Questions   []string              `json:"questions" description:"The planning agent's questions while state is needs_input."`
++	RunID       string                `json:"runId,omitempty" description:"The run the plan went to."`
++	Approvable  bool                  `json:"approvable" description:"Whether the plan that went to the run passed the plan check."`
++	Lint        any                   `json:"lint,omitempty" description:"Plan check report of that plan."`
++	Attempts    int                   `json:"attempts" description:"Runs of the planning agent for the current request revision."`
++	BriefDigest string                `json:"briefDigest,omitempty"`
++	Error       string                `json:"error,omitempty" description:"Why the request failed, or what the plan check still refuses."`
++	StartedAt   time.Time             `json:"startedAt"`
++	UpdatedAt   time.Time             `json:"updatedAt"`
++}
++
++// ListManagedRunPlansResponse is the body of GET /api/v1/managed-run-plans.
++type ListManagedRunPlansResponse struct {
++	Plans []ManagedRunPlanResponse `json:"plans"`
++}
++
+ // ManagedRunCommandRequest is the command envelope: a stable client command
+ // ID (a repeat returns the first result), the type, and the command's
+ // payload with its preconditions.
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 6fecebb10..a94b1ecb2 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/planner"
+ )
+ 
+ // maxManagedRunBody bounds create and command bodies (a plan with its tasks).
+@@ -24,6 +25,10 @@ type ManagedRunService interface {
+ 	Get(ctx context.Context, runID string) (managedrunsvc.RunDetail, error)
+ 	Command(ctx context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error)
+ 	HostStatus(ctx context.Context) managedrunsvc.HostStatus
++	StartPlan(ctx context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error)
++	GetPlan(ctx context.Context, id string) (managedrunsvc.PlanJob, error)
++	ListPlans(ctx context.Context, projectID string) []managedrunsvc.PlanJob
++	AnswerPlan(ctx context.Context, id string, answers []string) (managedrunsvc.PlanJob, error)
+ }
+ 
+ // ManagedRunsController serves /api/v1/managed-runs.
+@@ -36,6 +41,10 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ 	r.Get("/managed-runs/{runId}", c.get)
+ 	r.Post("/managed-runs/{runId}/commands", c.command)
+ 	r.Get("/managed-run-host", c.host)
++	r.Get("/managed-run-plans", c.listPlans)
++	r.Post("/managed-run-plans", c.startPlan)
++	r.Get("/managed-run-plans/{planId}", c.getPlan)
++	r.Post("/managed-run-plans/{planId}/answers", c.answerPlan)
+ }
+ 
+ // refuseLAN keeps managed run changes on the owning desktop: remote approval
+@@ -166,3 +175,113 @@ func (c *ManagedRunsController) command(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	envelope.WriteJSON(w, http.StatusOK, ManagedRunCommandResponse{Seq: res.Seq, Fact: res.Fact, Lint: res.Lint})
+ }
++
++func planPackage(r planner.Request) ManagedRunPlanPackage {
++	out := ManagedRunPlanPackage{PackageID: r.PackageID, Revision: r.Revision, Title: r.Title, Notes: r.Notes,
++		Requirements: make([]ManagedRunPlanRequirement, 0, len(r.Requirements))}
++	for _, q := range r.Requirements {
++		out.Requirements = append(out.Requirements, ManagedRunPlanRequirement(q))
++	}
++	for _, c := range r.Clarifications {
++		out.Clarifications = append(out.Clarifications, ManagedRunPlanClarification(c))
++	}
++	return out
++}
++
++func planRequest(p ManagedRunPlanPackage) planner.Request {
++	out := planner.Request{PackageID: p.PackageID, Revision: p.Revision, Title: p.Title, Notes: p.Notes}
++	for _, q := range p.Requirements {
++		out.Requirements = append(out.Requirements, planner.Requirement(q))
++	}
++	for _, c := range p.Clarifications {
++		out.Clarifications = append(out.Clarifications, planner.Clarification(c))
++	}
++	return out
++}
++
++func planResponse(j managedrunsvc.PlanJob) ManagedRunPlanResponse {
++	out := ManagedRunPlanResponse{ID: j.ID, ProjectID: j.ProjectID, State: j.State, Request: planPackage(j.Request), Questions: j.Questions,
++		RunID: j.RunID, Approvable: j.Approvable, Attempts: j.Attempts, BriefDigest: j.BriefDigest, Error: j.Error,
++		StartedAt: j.StartedAt, UpdatedAt: j.UpdatedAt}
++	if out.Questions == nil {
++		out.Questions = []string{}
++	}
++	if len(j.Lint) > 0 {
++		out.Lint = j.Lint
++	}
++	return out
++}
++
++// listPlans lists plan requests (B18). A read: LAN callers may see them.
++func (c *ManagedRunsController) listPlans(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-plans")
++		return
++	}
++	jobs := c.Svc.ListPlans(r.Context(), r.URL.Query().Get("projectId"))
++	out := make([]ManagedRunPlanResponse, 0, len(jobs))
++	for _, j := range jobs {
++		out = append(out, planResponse(j))
++	}
++	envelope.WriteJSON(w, http.StatusOK, ListManagedRunPlansResponse{Plans: out})
++}
++
++// startPlan asks the planning agent for a plan; the answer is the job, the
++// agent runs in the background.
++func (c *ManagedRunsController) startPlan(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-run-plans")
++		return
++	}
++	if refuseLAN(w, r) {
++		return
++	}
++	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
++	var req StartManagedRunPlanRequest
++	if err := decodeJSONStrict(r, &req); err != nil {
++		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
++		return
++	}
++	job, err := c.Svc.StartPlan(r.Context(), managedrunsvc.PlanInput{ProjectID: req.ProjectID, RequestID: req.RequestID,
++		Request: planRequest(req.Request), RunID: req.RunID, Feedback: req.Feedback})
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	envelope.WriteJSON(w, http.StatusAccepted, planResponse(job))
++}
++
++func (c *ManagedRunsController) getPlan(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-plans/{planId}")
++		return
++	}
++	job, err := c.Svc.GetPlan(r.Context(), chi.URLParam(r, "planId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	envelope.WriteJSON(w, http.StatusOK, planResponse(job))
++}
++
++func (c *ManagedRunsController) answerPlan(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-run-plans/{planId}/answers")
++		return
++	}
++	if refuseLAN(w, r) {
++		return
++	}
++	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
++	var req AnswerManagedRunPlanRequest
++	if err := decodeJSONStrict(r, &req); err != nil {
++		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
++		return
++	}
++	job, err := c.Svc.AnswerPlan(r.Context(), chi.URLParam(r, "planId"), req.Answers)
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	envelope.WriteJSON(w, http.StatusAccepted, planResponse(job))
++}
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 2559bd788..66d15cce0 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -19,6 +19,8 @@ import (
+ 
+ type fakeManagedRuns struct {
+ 	created  managedrunsvc.CreateInput
++	planIn   managedrunsvc.PlanInput
++	answers  []string
+ 	command  managedrunsvc.Command
+ 	runID    string
+ 	err      error
+@@ -62,6 +64,79 @@ func (f *fakeManagedRuns) HostStatus(context.Context) managedrunsvc.HostStatus {
+ 		Waiting: []managedrunsvc.HostWaiting{{RunID: "run-1", TaskID: "T02", Kind: "worker_start", Reason: "host_workers"}}}
+ }
+ 
++func (f *fakeManagedRuns) StartPlan(_ context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error) {
++	f.planIn = in
++	if f.err != nil {
++		return managedrunsvc.PlanJob{}, f.err
++	}
++	return managedrunsvc.PlanJob{ID: "ask-1", ProjectID: in.ProjectID, State: managedrunsvc.PlanPlanning, Request: in.Request}, nil
++}
++
++func (f *fakeManagedRuns) GetPlan(_ context.Context, id string) (managedrunsvc.PlanJob, error) {
++	if id != "ask-1" {
++		return managedrunsvc.PlanJob{}, apierr.NotFound("MANAGED_RUN_PLAN_NOT_FOUND", "no such plan request")
++	}
++	return managedrunsvc.PlanJob{ID: id, ProjectID: "mer", State: managedrunsvc.PlanCreated, RunID: "run-ask-1", Approvable: true,
++		Lint: json.RawMessage(`{"errors":[]}`), Attempts: 2}, nil
++}
++
++func (f *fakeManagedRuns) ListPlans(_ context.Context, projectID string) []managedrunsvc.PlanJob {
++	return []managedrunsvc.PlanJob{{ID: "ask-1", ProjectID: projectID, State: managedrunsvc.PlanNeedsInput, Questions: []string{"which?"}}}
++}
++
++func (f *fakeManagedRuns) AnswerPlan(_ context.Context, id string, answers []string) (managedrunsvc.PlanJob, error) {
++	f.answers = answers
++	return managedrunsvc.PlanJob{ID: id, ProjectID: "mer", State: managedrunsvc.PlanPlanning}, nil
++}
++
++// TestManagedRunPlanRoutes: plan requests are started and answered on the
++// owning desktop only; their state can be read over the LAN (B18, CL-76).
++func TestManagedRunPlanRoutes(t *testing.T) {
++	f := &fakeManagedRuns{}
++	h := managedRunRouter(f)
++	body := `{"projectId":"mer","requestId":"ask-1","request":{"packageId":"rp","title":"sub","requirements":[{"id":"REQ-01","text":"sub works","acceptance":["tests pass"],"risk":"low"}],"notes":"n"},"runId":"run-9","feedback":"smaller"}`
++	if w := serve(h, http.MethodPost, "/api/v1/managed-run-plans", body, true); w.Code != http.StatusForbidden {
++		t.Fatalf("start over LAN: %d", w.Code)
++	}
++	w := serve(h, http.MethodPost, "/api/v1/managed-run-plans", body, false)
++	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"state":"planning"`) || !strings.Contains(w.Body.String(), `"packageId":"rp"`) ||
++		!strings.Contains(w.Body.String(), `"questions":[]`) {
++		t.Fatalf("start: %d %s", w.Code, w.Body)
++	}
++	in := f.planIn
++	if in.ProjectID != "mer" || in.RequestID != "ask-1" || in.RunID != "run-9" || in.Feedback != "smaller" || in.Request.PackageID != "rp" ||
++		in.Request.Title != "sub" || in.Request.Notes != "n" || len(in.Request.Requirements) != 1 || in.Request.Requirements[0].ID != "REQ-01" ||
++		in.Request.Requirements[0].Acceptance[0] != "tests pass" || in.Request.Requirements[0].Risk != "low" {
++		t.Fatalf("plan input %+v", in)
++	}
++	if w := serve(h, http.MethodPost, "/api/v1/managed-run-plans", `{"projectId":"mer","request":{"packageId":"rp","requirements":[]},"bogus":1}`, false); w.Code != http.StatusBadRequest {
++		t.Fatalf("unknown field: %d", w.Code)
++	}
++	w = serve(h, http.MethodGet, "/api/v1/managed-run-plans/ask-1", "", true)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"runId":"run-ask-1"`) || !strings.Contains(w.Body.String(), `"approvable":true`) ||
++		!strings.Contains(w.Body.String(), `"lint":{"errors":[]}`) {
++		t.Fatalf("get over LAN: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-run-plans/none", "", false); w.Code != http.StatusNotFound {
++		t.Fatalf("missing: %d", w.Code)
++	}
++	w = serve(h, http.MethodGet, "/api/v1/managed-run-plans?projectId=mer", "", true)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"questions":["which?"]`) {
++		t.Fatalf("list: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodPost, "/api/v1/managed-run-plans/ask-1/answers", `{"answers":["a"]}`, true); w.Code != http.StatusForbidden {
++		t.Fatalf("answer over LAN: %d", w.Code)
++	}
++	w = serve(h, http.MethodPost, "/api/v1/managed-run-plans/ask-1/answers", `{"answers":["the first"]}`, false)
++	if w.Code != http.StatusAccepted || len(f.answers) != 1 || f.answers[0] != "the first" {
++		t.Fatalf("answer: %d %s", w.Code, w.Body)
++	}
++	f.err = apierr.Conflict("MANAGED_RUN_NO_PLANNER", "no planner", nil)
++	if w := serve(h, http.MethodPost, "/api/v1/managed-run-plans", body, false); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "MANAGED_RUN_NO_PLANNER") {
++		t.Fatalf("no planner: %d %s", w.Code, w.Body)
++	}
++}
++
+ func managedRunRouter(svc ManagedRunService) http.Handler {
+ 	r := chi.NewRouter()
+ 	r.Route("/api/v1", func(r chi.Router) { (&ManagedRunsController{Svc: svc}).Register(r) })
+@@ -141,6 +216,8 @@ func TestManagedRunsNotImplementedWithoutService(t *testing.T) {
+ 		{http.MethodGet, "/api/v1/managed-runs"}, {http.MethodPost, "/api/v1/managed-runs"},
+ 		{http.MethodGet, "/api/v1/managed-runs/run-1"}, {http.MethodPost, "/api/v1/managed-runs/run-1/commands"},
+ 		{http.MethodGet, "/api/v1/managed-run-host"},
++		{http.MethodGet, "/api/v1/managed-run-plans"}, {http.MethodPost, "/api/v1/managed-run-plans"},
++		{http.MethodGet, "/api/v1/managed-run-plans/ask-1"}, {http.MethodPost, "/api/v1/managed-run-plans/ask-1/answers"},
+ 	} {
+ 		if w := serve(h, c.method, c.path, "{}", false); w.Code != http.StatusNotImplemented {
+ 			t.Fatalf("%s %s: %d", c.method, c.path, w.Code)
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 0d3b5a6c5..9b3ac89ac 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -14,6 +14,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+ )
+ 
+@@ -161,6 +162,32 @@ type ProjectConfig struct {
+ 	WorkerPermissionMode string `json:"worker_permission_mode,omitempty"`
+ 	// Memory is the project's memory estimates for the host gate (B17).
+ 	Memory ProjectMemory `json:"memory,omitempty"`
++	// Planner is the planning agent that turns a request into a plan
++	// proposal (B18); without it plans are written by hand.
++	Planner *PlannerConfig `json:"planner,omitempty"`
++	// PlanDefaults are the plan values the owner fixes for agent-made plans
++	// (CL-72).
++	PlanDefaults PlanDefaults `json:"plan_defaults,omitempty"`
++}
++
++// PlannerConfig is the planning agent: a headless CLI like a reviewer
++// (CL-71) and how often it is asked again after a refused proposal.
++type PlannerConfig struct {
++	ReviewerConfig
++	MaxAttempts int `json:"max_attempts,omitempty"`
++}
++
++// PlanDefaults fill the owner's side of an agent-made plan. Empty values
++// fall back: target refs/heads/main, the first worker binding by name, the
++// only validation profile, the engine's limits.
++type PlanDefaults struct {
++	TargetRef            string      `json:"target_ref,omitempty"`
++	WorkerBinding        string      `json:"worker_binding,omitempty"`
++	ValidationProfileID  string      `json:"validation_profile_id,omitempty"`
++	IntegrationProfileID string      `json:"integration_profile_id,omitempty"`
++	FinalProfileID       string      `json:"final_profile_id,omitempty"`
++	OwnerPolicyVersion   string      `json:"owner_policy_version,omitempty"`
++	Limits               plan.Limits `json:"limits,omitempty"`
+ }
+ 
+ // ReviewerConfig is one reviewer binding: a known CLI (kind "claude" or
+@@ -247,5 +274,28 @@ func (p ProjectConfig) check() error {
+ 	if p.Memory.ReviewerMB < 0 {
+ 		return errors.New("memory.reviewer_mb must not be negative")
+ 	}
++	if pl := p.Planner; pl != nil {
++		switch {
++		case len(pl.Argv) > 0:
++		case pl.Kind == "claude", pl.Kind == "codex":
++		default:
++			return errors.New("planner needs kind claude or codex, or an argv")
++		}
++		if pl.MaxAttempts < 0 || pl.TimeoutSec < 0 {
++			return errors.New("planner.max_attempts and planner.timeout_sec must not be negative")
++		}
++	}
++	d := p.PlanDefaults
++	if d.WorkerBinding != "" {
++		if _, ok := p.WorkerBindings[d.WorkerBinding]; !ok {
++			return fmt.Errorf("plan_defaults.worker_binding: %q is not a worker binding", d.WorkerBinding)
++		}
++	}
++	for name, id := range map[string]string{"validation_profile_id": d.ValidationProfileID,
++		"integration_profile_id": d.IntegrationProfileID, "final_profile_id": d.FinalProfileID} {
++		if _, ok := p.ValidationProfiles[id]; id != "" && !ok {
++			return fmt.Errorf("plan_defaults.%s: %q is not a validation profile", name, id)
++		}
++	}
+ 	return nil
+ }
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+new file mode 100644
+index 000000000..86a775076
+--- /dev/null
++++ b/backend/internal/service/managedrun/planning.go
+@@ -0,0 +1,334 @@
++package managedrun
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"sort"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/planner"
++)
++
++// Plan job states (B18).
++const (
++	PlanPlanning   = "planning"
++	PlanNeedsInput = "needs_input"
++	PlanCreated    = "created"
++	PlanFailed     = "failed"
++)
++
++// PlanInput asks the planning agent for a plan. With RunID it revises the
++// plan of that unapproved run from the owner's feedback (CL-75).
++type PlanInput struct {
++	ProjectID string `json:"projectId"`
++	// RequestID names the job; repeating it returns the same job.
++	RequestID string          `json:"requestId,omitempty"`
++	Request   planner.Request `json:"request"`
++	RunID     string          `json:"runId,omitempty"`
++	Feedback  string          `json:"feedback,omitempty"`
++}
++
++// PlanJob is the state of one plan request. It lives in the daemon's
++// memory: the ledger starts when the plan becomes a run (CL-70).
++type PlanJob struct {
++	ID        string          `json:"id"`
++	ProjectID string          `json:"projectId"`
++	State     string          `json:"state"`
++	Request   planner.Request `json:"request"`
++	// Questions are the agent's questions while State is needs_input.
++	Questions []string `json:"questions"`
++	// RunID is the run the plan went to (created, or the revised run).
++	RunID string `json:"runId,omitempty"`
++	// Approvable and Lint are the plan check of the plan that went to the
++	// run.
++	Approvable  bool            `json:"approvable"`
++	Lint        json.RawMessage `json:"lint,omitempty"`
++	Attempts    int             `json:"attempts"`
++	BriefDigest string          `json:"briefDigest,omitempty"`
++	// Error says why the job failed, or what the plan check still refuses
++	// in a created plan.
++	Error     string    `json:"error,omitempty"`
++	StartedAt time.Time `json:"startedAt"`
++	UpdatedAt time.Time `json:"updatedAt"`
++}
++
++type planJob struct {
++	PlanJob
++	feedback string
++	revise   bool
++}
++
++func errPlanNotFound(id string) error {
++	return apierr.NotFound("MANAGED_RUN_PLAN_NOT_FOUND", fmt.Sprintf("plan request %s not found", id))
++}
++
++// StartPlan starts a plan request and returns its job at once; the agent
++// runs in the background (GetPlan shows the result).
++func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error) {
++	if in.ProjectID == "" {
++		return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId is required", nil)
++	}
++	pc, err := s.controller(ctx, in.ProjectID)
++	if err != nil {
++		return PlanJob{}, err
++	}
++	cfg := s.d.Config.Projects[in.ProjectID]
++	if s.d.Planners(cfg) == nil {
++		return PlanJob{}, apierr.Conflict("MANAGED_RUN_NO_PLANNER",
++			fmt.Sprintf("project %s has no planner in its managed run settings", in.ProjectID), nil)
++	}
++	req, err := in.Request.Normalize()
++	if err != nil {
++		return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", err.Error(), nil)
++	}
++	id := in.RequestID
++	if id == "" {
++		b := make([]byte, 6)
++		_, _ = rand.Read(b)
++		id = "plan-" + hex.EncodeToString(b)
++	}
++	if !plan.ValidID(id) {
++		return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", fmt.Sprintf("requestId %q is not a valid id", id), nil)
++	}
++	job := &planJob{PlanJob: PlanJob{ID: id, ProjectID: in.ProjectID, State: PlanPlanning, Request: req, Questions: []string{},
++		StartedAt: s.d.Now().UTC(), UpdatedAt: s.d.Now().UTC()}, feedback: in.Feedback}
++	if in.RunID != "" {
++		// A revision: the run must be this project's, unapproved, and at
++		// the request's revision.
++		_, rv, err := s.controllerOfRun(ctx, in.RunID)
++		if err != nil {
++			return PlanJob{}, err
++		}
++		pr, err := pc.c.Projection(ctx, in.RunID)
++		if err != nil {
++			return PlanJob{}, engineError(err)
++		}
++		switch {
++		case rv.ProjectID != in.ProjectID:
++			return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", fmt.Sprintf("run %s belongs to project %s", in.RunID, rv.ProjectID), nil)
++		case pr.Run.Phase != fact.PhaseAwaitingPlanApproval:
++			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
++				fmt.Sprintf("run %s is %s: only a plan waiting for approval can be revised", in.RunID, pr.Run.Phase), nil)
++		case pr.Run.RequestRevision != req.Revision:
++			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
++				fmt.Sprintf("run %s is at request revision %d, the request says %d", in.RunID, pr.Run.RequestRevision, req.Revision), nil)
++		}
++		job.RunID, job.revise = in.RunID, true
++	}
++	s.mu.Lock()
++	if old, ok := s.plans[id]; ok {
++		out := old.PlanJob
++		s.mu.Unlock()
++		if out.ProjectID != in.ProjectID {
++			return PlanJob{}, apierr.Conflict("MANAGED_RUN_COMMAND_CONFLICT", fmt.Sprintf("plan request %s belongs to project %s", id, out.ProjectID), nil)
++		}
++		return out, nil
++	}
++	s.plans[id] = job
++	out := job.PlanJob
++	s.mu.Unlock()
++	s.runPlan(id)
++	return out, nil
++}
++
++// GetPlan returns a plan request's state.
++func (s *Service) GetPlan(_ context.Context, id string) (PlanJob, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	job, ok := s.plans[id]
++	if !ok {
++		return PlanJob{}, errPlanNotFound(id)
++	}
++	return job.PlanJob, nil
++}
++
++// ListPlans returns the plan requests of a project (all when empty),
++// newest first.
++func (s *Service) ListPlans(_ context.Context, projectID string) []PlanJob {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	out := []PlanJob{}
++	for _, j := range s.plans {
++		if projectID == "" || j.ProjectID == projectID {
++			out = append(out, j.PlanJob)
++		}
++	}
++	sort.Slice(out, func(i, j int) bool {
++		if !out[i].StartedAt.Equal(out[j].StartedAt) {
++			return out[i].StartedAt.After(out[j].StartedAt)
++		}
++		return out[i].ID < out[j].ID
++	})
++	return out
++}
++
++// AnswerPlan answers the agent's questions, in order. The answers become
++// part of the request at the next revision and the agent runs again
++// (CL-74).
++func (s *Service) AnswerPlan(_ context.Context, id string, answers []string) (PlanJob, error) {
++	s.mu.Lock()
++	job, ok := s.plans[id]
++	if !ok {
++		s.mu.Unlock()
++		return PlanJob{}, errPlanNotFound(id)
++	}
++	if job.State != PlanNeedsInput {
++		st := job.State
++		s.mu.Unlock()
++		return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION", fmt.Sprintf("plan request %s is %s, not waiting for answers", id, st), nil)
++	}
++	if len(answers) != len(job.Questions) {
++		n := len(job.Questions)
++		s.mu.Unlock()
++		return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", fmt.Sprintf("%d answers for %d questions", len(answers), n), nil)
++	}
++	for i, q := range job.Questions {
++		job.Request.Clarifications = append(job.Request.Clarifications, planner.Clarification{Question: q, Answer: answers[i]})
++	}
++	job.Request.Revision++
++	job.State, job.Questions, job.UpdatedAt = PlanPlanning, []string{}, s.d.Now().UTC()
++	out := job.PlanJob
++	s.mu.Unlock()
++	s.runPlan(id)
++	return out, nil
++}
++
++// runPlan runs the job's draft in the background, for the service's
++// lifetime when it was started.
++func (s *Service) runPlan(id string) {
++	s.mu.Lock()
++	ctx := s.ctx
++	s.mu.Unlock()
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	s.wg.Add(1)
++	go func() {
++		defer s.wg.Done()
++		s.draft(ctx, id)
++	}()
++}
++
++func (s *Service) draft(ctx context.Context, id string) {
++	s.mu.Lock()
++	job := s.plans[id]
++	in := *job
++	s.mu.Unlock()
++	finish := func(change func(j *planJob)) {
++		s.mu.Lock()
++		change(job)
++		job.UpdatedAt = s.d.Now().UTC()
++		s.mu.Unlock()
++	}
++	fail := func(err error) {
++		s.d.Logger.Warn("managedrun: plan request", "plan", id, "error", err)
++		finish(func(j *planJob) { j.State, j.Error = PlanFailed, err.Error() })
++	}
++	pc, err := s.controller(ctx, in.ProjectID)
++	if err != nil {
++		fail(err)
++		return
++	}
++	cfg := s.d.Config.Projects[in.ProjectID]
++	di := engine.DraftInput{ID: fmt.Sprintf("%s.r%d", id, in.Request.Revision), Request: in.Request, Defaults: planDefaults(in.ProjectID, cfg),
++		Feedback: in.feedback}
++	if cfg.Planner != nil {
++		di.MaxAttempts = cfg.Planner.MaxAttempts
++	}
++	if in.revise {
++		prior, err := s.proposedPlan(ctx, in.RunID)
++		if err != nil {
++			fail(err)
++			return
++		}
++		di.PriorPlan = prior
++		// The revision keeps the run's target, whatever the defaults say now.
++		if p, err := plan.Parse(prior); err == nil {
++			di.Defaults.TargetRef = p.Base.TargetRef
++		}
++	}
++	out, err := pc.c.DraftPlan(ctx, di)
++	if err != nil {
++		fail(err)
++		return
++	}
++	switch {
++	case len(out.Questions) > 0:
++		finish(func(j *planJob) {
++			j.State, j.Questions, j.Attempts, j.BriefDigest = PlanNeedsInput, out.Questions, out.Attempts, out.BriefDigest
++		})
++		return
++	case out.Plan == nil:
++		fail(errors.New(out.Failure))
++		return
++	}
++	lint, err := json.Marshal(out.Report)
++	if err != nil {
++		fail(err)
++		return
++	}
++	runID := in.RunID
++	if in.revise {
++		payload, err := json.Marshal(engine.ProposePlanCmd{Plan: out.Plan, Requirements: out.Request.Coverage()})
++		if err == nil {
++			_, err = s.Command(ctx, runID, Command{CommandID: "plan:" + di.ID, Type: CmdProposePlan, Payload: payload})
++		}
++		if err != nil {
++			fail(err)
++			return
++		}
++	} else {
++		res, err := s.Create(ctx, CreateInput{ProjectID: in.ProjectID, RunID: "run-" + id, Plan: out.Plan, Requirements: out.Request.Coverage()})
++		if err != nil {
++			fail(err)
++			return
++		}
++		runID = res.RunID
++	}
++	finish(func(j *planJob) {
++		j.State, j.RunID, j.Lint, j.Approvable = PlanCreated, runID, lint, out.Report.Approvable()
++		j.Attempts, j.BriefDigest, j.Error = out.Attempts, out.BriefDigest, out.Failure
++	})
++}
++
++// proposedPlan is the plan a run currently proposes (its last PlanProposed).
++func (s *Service) proposedPlan(ctx context.Context, runID string) ([]byte, error) {
++	fs, err := s.d.Facts.List(ctx, runID, 0)
++	if err != nil {
++		return nil, err
++	}
++	for i := len(fs) - 1; i >= 0; i-- {
++		if fs[i].Type == fact.PlanProposed {
++			pl, err := fact.Decode[fact.PlanProposedPayload](fs[i])
++			if err != nil {
++				return nil, err
++			}
++			return pl.Plan, nil
++		}
++	}
++	return nil, errRunNotFound(runID)
++}
++
++// planDefaults are the owner's values of an agent-made plan (CL-72). The
++// engine resolves the target's commit and lists the validation profiles.
++func planDefaults(projectID string, cfg ProjectConfig) planner.Defaults {
++	d := cfg.PlanDefaults
++	out := planner.Defaults{ProjectID: projectID, TargetRef: d.TargetRef, OwnerPolicyVersion: d.OwnerPolicyVersion,
++		WorkerBinding: d.WorkerBinding, ReviewerBinding: cfg.ReviewerBinding, ValidationProfile: d.ValidationProfileID,
++		IntegrationProfile: d.IntegrationProfileID, FinalProfile: d.FinalProfileID, Limits: d.Limits}
++	if out.TargetRef == "" {
++		out.TargetRef = "refs/heads/main"
++	}
++	for b := range cfg.WorkerBindings {
++		out.WorkerBindings = append(out.WorkerBindings, b)
++	}
++	return out
++}
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+new file mode 100644
+index 000000000..e4f74ae08
+--- /dev/null
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -0,0 +1,308 @@
++package managedrun
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/planner"
++)
++
++// scriptPlanner is the planning agent of the fixture: it answers with the
++// scripted texts in order (the last repeats) and keeps the briefs.
++type scriptPlanner struct {
++	mu      sync.Mutex
++	off     bool
++	answers []string
++	err     error
++	briefs  []string
++}
++
++func (p *scriptPlanner) Plan(_ context.Context, req engine.PlanRequest) (string, error) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.briefs = append(p.briefs, req.Brief)
++	if p.err != nil {
++		return "", p.err
++	}
++	if len(p.answers) == 0 {
++		return "nothing", nil
++	}
++	i := len(p.briefs) - 1
++	if i >= len(p.answers) {
++		i = len(p.answers) - 1
++	}
++	return p.answers[i], nil
++}
++
++func (p *scriptPlanner) set(answers ...string) {
++	p.mu.Lock()
++	p.answers, p.err = answers, nil
++	p.mu.Unlock()
++}
++
++func (p *scriptPlanner) brief(i int) string {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if i < 0 {
++		i += len(p.briefs)
++	}
++	return p.briefs[i]
++}
++
++const (
++	planT01 = `{"plan": {"tasks": [{"id": "T01", "requirement_ids": ["REQ-01"], "goal": "add the 2+2 case", "write_scope": ["src/t01.txt"],
++ "completion_criteria": [{"id": "T01-C1", "text": "checks pass", "verify": {"kind": "auto", "check": "unit"}}]}]}}`
++	planNoReq = `{"plan": {"tasks": [{"id": "T01", "goal": "add the 2+2 case", "write_scope": ["src/t01.txt"],
++ "completion_criteria": [{"id": "T01-C1", "text": "checks pass", "verify": {"kind": "auto", "check": "unit"}}]}]}}`
++)
++
++func planRequest() planner.Request {
++	return planner.Request{PackageID: "rp", Title: "two plus two",
++		Requirements: []planner.Requirement{{ID: "REQ-01", Text: "the 2+2 case is checked"}}}
++}
++
++func (f fixture) waitPlan(t *testing.T, id string, states ...string) PlanJob {
++	t.Helper()
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		job, err := f.svc.GetPlan(context.Background(), id)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, s := range states {
++			if job.State == s {
++				return job
++			}
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("plan request %s is %s (%s), want %v", id, job.State, job.Error, states)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
++
++// TestServicePlansARequest: a request becomes a run waiting for plan
++// approval, made by the planning agent with the owner's values; the run then
++// goes on like a hand-written one (AT88). A repeated request ID returns the
++// same job.
++func TestServicePlansARequest(t *testing.T) {
++	f := newFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := f.svc.Start(ctx)
++	f.planner.set(planT01)
++	job, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-1", Request: planRequest()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if job.ID != "ask-1" || job.State != PlanPlanning || job.Request.Revision != 1 {
++		t.Fatalf("job %+v", job)
++	}
++	job = f.waitPlan(t, "ask-1", PlanCreated, PlanFailed)
++	if job.State != PlanCreated || !job.Approvable || job.RunID != "run-ask-1" || job.Attempts != 1 || job.Error != "" || len(job.Lint) == 0 {
++		t.Fatalf("job %+v", job)
++	}
++	again, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-1", Request: planRequest()})
++	if err != nil || again.RunID != job.RunID || len(f.planner.briefs) != 1 {
++		t.Fatalf("repeat: %+v %v, %d agent runs", again, err, len(f.planner.briefs))
++	}
++	if list := f.svc.ListPlans(ctx, "mer"); len(list) != 1 || list[0].ID != "ask-1" {
++		t.Fatalf("list %+v", list)
++	}
++	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	if pr.Run.OwnerPolicyVersion != "local-1" || pr.Run.RequestRevision != 1 {
++		t.Fatalf("run %+v", pr.Run)
++	}
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "ap1", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, job.RunID, fact.PhaseAwaitingApplyApproval)
++	cancel()
++	<-done
++}
++
++// TestServicePlanRepairsAsksAndRevises: a refused proposal is repaired
++// (AT89), questions wait for answers that raise the revision (AT92), and
++// feedback on a shown plan becomes a new proposal of the same run (AT93).
++func TestServicePlanRepairsAsksAndRevises(t *testing.T) {
++	f := newFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := f.svc.Start(ctx)
++	f.planner.set(`{"questions": ["which case?"]}`, planNoReq, planT01)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-2", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	job := f.waitPlan(t, "ask-2", PlanNeedsInput, PlanFailed, PlanCreated)
++	if job.State != PlanNeedsInput || len(job.Questions) != 1 || job.RunID != "" {
++		t.Fatalf("job %+v", job)
++	}
++	if _, err := f.svc.AnswerPlan(ctx, "ask-2", []string{"a", "b"}); apiCode(err) != "MANAGED_RUN_INVALID" {
++		t.Fatalf("wrong answer count: %v", err)
++	}
++	if _, err := f.svc.AnswerPlan(ctx, "ask-2", []string{"2+2"}); err != nil {
++		t.Fatal(err)
++	}
++	job = f.waitPlan(t, "ask-2", PlanCreated, PlanFailed)
++	if job.State != PlanCreated || !job.Approvable || job.Request.Revision != 2 || job.Attempts != 2 || len(job.Questions) != 0 {
++		t.Fatalf("job %+v", job)
++	}
++	if b := f.planner.brief(-1); !strings.Contains(b, "A: 2+2") || !strings.Contains(b, plan.CodeReqUncovered) || !strings.Contains(b, "(revision 2)") {
++		t.Fatalf("last brief:\n%s", b)
++	}
++	if _, err := f.svc.AnswerPlan(ctx, "ask-2", []string{"x"}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("answer to a finished job: %v", err)
++	}
++	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	first := pr.Run.PlanDigest
++
++	// Feedback: a second proposal on the same run.
++	scoped := strings.Replace(planT01, "src/t01.txt", "src/two.txt", 1)
++	f.planner.set(scoped)
++	req := job.Request
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-2b", Request: req, RunID: job.RunID, Feedback: "use src/two.txt"}); err != nil {
++		t.Fatal(err)
++	}
++	rev := f.waitPlan(t, "ask-2b", PlanCreated, PlanFailed)
++	if rev.State != PlanCreated || rev.RunID != job.RunID || !rev.Approvable {
++		t.Fatalf("revision %+v", rev)
++	}
++	if b := f.planner.brief(-1); !strings.Contains(b, "use src/two.txt") || !strings.Contains(b, "src/t01.txt") {
++		t.Fatalf("revision brief:\n%s", b)
++	}
++	pr, err := f.svc.projection(ctx, job.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if pr.Run.PlanDigest == first || pr.Run.Phase != fact.PhaseAwaitingPlanApproval {
++		t.Fatalf("plan digest %s (was %s), phase %s", pr.Run.PlanDigest, first, pr.Run.Phase)
++	}
++	// A revision at another request revision is refused.
++	req.Revision = 1
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-2c", Request: req, RunID: job.RunID}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("stale revision: %v", err)
++	}
++	cancel()
++	<-done
++}
++
++// TestServicePlanFailures: without a planner, with a failing agent, with a
++// bad request, and with a plan the check never accepts (AT90, AT95).
++func TestServicePlanFailures(t *testing.T) {
++	f := newFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := f.svc.Start(ctx)
++
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "nope", Request: planRequest()}); apiCode(err) != "MANAGED_RUN_NOT_CONFIGURED" {
++		t.Fatalf("unknown project: %v", err)
++	}
++	bad := planRequest()
++	bad.Requirements = nil
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", Request: bad}); apiCode(err) != "MANAGED_RUN_INVALID" {
++		t.Fatalf("bad request: %v", err)
++	}
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "a/b", Request: planRequest()}); apiCode(err) != "MANAGED_RUN_INVALID" {
++		t.Fatalf("bad id: %v", err)
++	}
++	if _, err := f.svc.GetPlan(ctx, "none"); apiCode(err) != "MANAGED_RUN_PLAN_NOT_FOUND" {
++		t.Fatalf("unknown job: %v", err)
++	}
++
++	f.planner.err = errors.New("auth required")
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-3", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	job := f.waitPlan(t, "ask-3", PlanFailed, PlanCreated)
++	if job.State != PlanFailed || !strings.Contains(job.Error, "auth required") || job.RunID != "" {
++		t.Fatalf("job %+v", job)
++	}
++
++	// Never a plan: the job fails and no run exists.
++	f.planner.set("I give up.")
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-4", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	job = f.waitPlan(t, "ask-4", PlanFailed, PlanCreated)
++	if job.State != PlanFailed || job.RunID != "" {
++		t.Fatalf("job %+v", job)
++	}
++	runs, err := f.svc.List(ctx, "mer")
++	if err != nil || len(runs) != 0 {
++		t.Fatalf("runs after failures: %+v %v", runs, err)
++	}
++
++	// A plan with errors after the last attempt: shown as a run that
++	// cannot be approved.
++	f.planner.set(planNoReq)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-5", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	job = f.waitPlan(t, "ask-5", PlanFailed, PlanCreated)
++	if job.State != PlanCreated || job.Approvable || job.Error == "" || job.Attempts != engine.DefaultDraftAttempts {
++		t.Fatalf("job %+v", job)
++	}
++	pr, err := f.svc.projection(ctx, job.RunID)
++	if err != nil || pr.Run.Phase == fact.PhaseAwaitingPlanApproval {
++		t.Fatalf("refused plan: phase %s, %v", pr.Run.Phase, err)
++	}
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "ap5", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("approving a refused plan: %v", err)
++	}
++
++	f.planner.off = true
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", Request: planRequest()}); apiCode(err) != "MANAGED_RUN_NO_PLANNER" {
++		t.Fatalf("no planner: %v", err)
++	}
++	cancel()
++	<-done
++}
++
++// TestPlanSettings: the planner and plan defaults of the owner's settings
++// are checked, and the CLI planner is made from them.
++func TestPlanSettings(t *testing.T) {
++	base := func() ProjectConfig {
++		return ProjectConfig{WorkerBindings: map[string]string{"worker-b": "codex", "worker-a": "codex"}, ReviewerBinding: "review-cli",
++			Reviewers: map[string]ReviewerConfig{"review-cli": {Kind: "claude"}}}
++	}
++	ok := base()
++	ok.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "claude", TimeoutSec: 600}, MaxAttempts: 2}
++	ok.PlanDefaults = PlanDefaults{WorkerBinding: "worker-b", OwnerPolicyVersion: "op-7", TargetRef: "refs/heads/dev"}
++	if err := ok.check(); err != nil {
++		t.Fatal(err)
++	}
++	if CLIPlanner(ok) == nil || CLIPlanner(base()) != nil {
++		t.Fatal("CLI planner does not follow the planner setting")
++	}
++	d := planDefaults("mer", ok)
++	if d.ProjectID != "mer" || d.TargetRef != "refs/heads/dev" || d.WorkerBinding != "worker-b" || len(d.WorkerBindings) != 2 ||
++		d.ReviewerBinding != "review-cli" || d.OwnerPolicyVersion != "op-7" {
++		t.Fatalf("defaults %+v", d)
++	}
++	if d := planDefaults("mer", base()); d.TargetRef != "refs/heads/main" {
++		t.Fatalf("default target %q", d.TargetRef)
++	}
++	for name, change := range map[string]func(*ProjectConfig){
++		"planner kind": func(c *ProjectConfig) { c.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "gpt"}} },
++		"attempts": func(c *ProjectConfig) {
++			c.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "codex"}, MaxAttempts: -1}
++		},
++		"foreign binding": func(c *ProjectConfig) { c.PlanDefaults.WorkerBinding = "other" },
++		"unknown profile": func(c *ProjectConfig) { c.PlanDefaults.FinalProfileID = "nope" },
++	} {
++		c := base()
++		change(&c)
++		if err := c.check(); err == nil {
++			t.Errorf("%s: accepted", name)
++		}
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index ad6aa126a..c81777e2b 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -70,6 +70,9 @@ type Deps struct {
+ 	// Probe measures the host's memory for the host gate (B17; default the
+ 	// running system).
+ 	Probe hostcap.Probe
++	// Planners builds a project's planning agent (B18; default the headless
++	// CLI of the project's planner setting). Tests replace it.
++	Planners func(cfg ProjectConfig) engine.Planner
+ }
+ 
+ // Service runs managed runs in the daemon.
+@@ -79,6 +82,7 @@ type Service struct {
+ 	mu          sync.Mutex
+ 	controllers map[string]*projectController
+ 	loops       map[string]chan struct{} // run -> wake-up
++	plans       map[string]*planJob      // plan job -> state (B18, in memory)
+ 	notified    map[string]notice        // run|task -> the decision notified
+ 	gate        *hostGate
+ 	ctx         context.Context
+@@ -115,8 +119,11 @@ func New(d Deps) (*Service, error) {
+ 	if d.Probe == nil {
+ 		d.Probe = hostcap.System{Now: d.Now}
+ 	}
++	if d.Planners == nil {
++		d.Planners = CLIPlanner
++	}
+ 	s := &Service{d: d, controllers: map[string]*projectController{}, loops: map[string]chan struct{}{},
+-		notified: map[string]notice{}}
++		notified: map[string]notice{}, plans: map[string]*planJob{}}
+ 	s.gate = newHostGate(d.Config, d.Probe, d.Now, d.Interval, d.Logger, s.wake)
+ 	return s, nil
+ }
+@@ -137,22 +144,40 @@ func AOAgents(sessions managedrunsession.Sessions, conversations managedrunsessi
+ 		}
+ 		cmds := map[string]clireview.Command{}
+ 		for b, r := range cfg.Reviewers {
+-			var c clireview.Command
+-			switch {
+-			case len(r.Argv) > 0:
+-				c = clireview.Command{Argv: append([]string{}, r.Argv...)}
+-			case r.Kind == "claude":
+-				c = clireview.Claude(r.Bin)
+-			case r.Kind == "codex":
+-				c = clireview.Codex(r.Bin)
+-			}
+-			c.Timeout = time.Duration(r.TimeoutSec) * time.Second
++			c := reviewCommand(r)
+ 			cmds[b] = c
+ 		}
+ 		return a, a, clireview.Reviewer{Commands: cmds}, nil
+ 	}
+ }
+ 
++// reviewCommand is the headless command of a reviewer or planner setting.
++func reviewCommand(r ReviewerConfig) clireview.Command {
++	var c clireview.Command
++	switch {
++	case len(r.Argv) > 0:
++		c = clireview.Command{Argv: append([]string{}, r.Argv...)}
++	case r.Kind == "claude":
++		c = clireview.Claude(r.Bin)
++	case r.Kind == "codex":
++		c = clireview.Codex(r.Bin)
++	}
++	c.Timeout = time.Duration(r.TimeoutSec) * time.Second
++	return c
++}
++
++// PlannerBinding is the binding name of a project's planning agent.
++const PlannerBinding = "planner"
++
++// CLIPlanner is the daemon's planning agent: the headless CLI of the
++// project's planner setting, nil when the project has none.
++func CLIPlanner(cfg ProjectConfig) engine.Planner {
++	if cfg.Planner == nil {
++		return nil
++	}
++	return clireview.Planner{Commands: map[string]clireview.Command{PlannerBinding: reviewCommand(cfg.Planner.ReviewerConfig)}}
++}
++
+ // controller returns the project's engine controller, made on first use.
+ func (s *Service) controller(ctx context.Context, projectID string) (*projectController, error) {
+ 	s.mu.Lock()
+@@ -180,6 +205,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
++		Planner: s.d.Planners(cfg), PlannerBinding: PlannerBinding,
+ 	})
+ 	if err != nil {
+ 		return nil, err
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 767d5d33d..5b55223d1 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -119,12 +119,13 @@ func (n *notifier) Resolve(_ context.Context, r ports.NotificationResolution) er
+ }
+ 
+ type fixture struct {
+-	svc   *Service
+-	probe *hostcap.Fixed
+-	g     gitx.Runner
+-	repo  string
+-	base  string
+-	note  *notifier
++	planner *scriptPlanner
++	svc     *Service
++	probe   *hostcap.Fixed
++	g       gitx.Runner
++	repo    string
++	base    string
++	note    *notifier
+ }
+ 
+ type stores struct {
+@@ -162,10 +163,17 @@ func newFixtureWith(t *testing.T, st stores) fixture {
+ 			{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
+ 	}}}
+ 	probe := &hostcap.Fixed{S: roomy}
++	pl := &scriptPlanner{}
+ 	svc, err := New(Deps{DataDir: data, Config: cfg, Facts: st.facts, Effects: st.effects,
+ 		Receipts: st.receipts, Projects: projects{path: repo}, Git: g, Notify: note, Interval: 20 * time.Millisecond,
+ 		// A roomy fixed host, so the test does not depend on this machine's memory (B17).
+ 		Probe: probe,
++		Planners: func(ProjectConfig) engine.Planner {
++			if pl.off {
++				return nil
++			}
++			return pl
++		},
+ 		Agents: func(projectID, repoPath string, _ ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
+ 			w := &worker{pending: map[string]engine.WorkerRequest{}}
+ 			return engine.GitWorkspaces{Git: g, Repo: repoPath, Root: filepath.Join(data, "wt")}, w, approve{}, nil
+@@ -173,7 +181,7 @@ func newFixtureWith(t *testing.T, st stores) fixture {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	return fixture{svc: svc, probe: probe, g: g, repo: repo, base: base, note: note}
++	return fixture{svc: svc, probe: probe, g: g, repo: repo, base: base, note: note, planner: pl}
+ }
+ 
+ var roomy = hostcap.Snapshot{AvailableMB: 32000, TotalMB: 64000, CommitLimitMB: 96000, CommitFreeMB: 64000}

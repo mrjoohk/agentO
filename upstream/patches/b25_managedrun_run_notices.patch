@@ -1,0 +1,273 @@
+diff --git a/backend/internal/service/managedrun/host_projects_test.go b/backend/internal/service/managedrun/host_projects_test.go
+new file mode 100644
+index 000000000..1468c6130
+--- /dev/null
++++ b/backend/internal/service/managedrun/host_projects_test.go
+@@ -0,0 +1,108 @@
++package managedrun
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++// gatedWorker holds its turn open until released, so its task keeps the
++// host's worker slot.
++type gatedWorker struct {
++	*worker
++	release chan struct{}
++}
++
++func (g gatedWorker) Wait(ctx context.Context, attempt string) (engine.WorkerOutcome, error) {
++	select {
++	case <-g.release:
++	case <-ctx.Done():
++		return engine.WorkerOutcome{}, ctx.Err()
++	}
++	return g.worker.Wait(ctx, attempt)
++}
++
++// AT79 in the service: the host's worker limit counts the runs of all
++// projects. With one slot, the run of a second project waits (host_workers,
++// shown on the run and in the host status, without a hold) while the first
++// project's worker turn is open, and goes on by itself when that task is
++// done.
++func TestHostWorkerLimitAcrossProjects(t *testing.T) {
++	f, _ := remoteFixture(t)
++	f.svc.gate.lim.maxWorkers = 1
++	release := make(chan struct{})
++	agents := f.svc.d.Agents
++	f.svc.d.Agents = func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++		ws, w, r, err := agents(projectID, repo, cfg)
++		if projectID == "mer" && err == nil {
++			w = gatedWorker{worker: w.(*worker), release: release}
++		}
++		return ws, w, r, err
++	}
++	f.start(t)
++	ctx := context.Background()
++	mer, oth := f.createRun(t, "mer"), f.createRun(t, "oth")
++
++	approve := func(run, id string) {
++		t.Helper()
++		pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++		if _, err := f.svc.Command(ctx, run, approvePlanCmd(id, pr, t)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	approve(mer, "a-mer")
++	// mer's worker turn is open and holds the only slot.
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		st, err := f.svc.HostStatus(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if st.WorkersInUse == 1 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("mer never took the worker slot: %+v", st)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	approve(oth, "a-oth")
++	var waits []engine.HostWait
++	for {
++		d, err := f.svc.Get(ctx, oth)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if waits = d.HostWaits; len(waits) > 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("oth never waited for the host: %s", d.Projection)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if w := waits[0]; w.Reason != ReasonHostWorkers || w.Scope != engine.WaitScopeHost || w.TaskID != "T01" {
++		t.Fatalf("wait %+v", waits)
++	}
++	st, err := f.svc.HostStatus(ctx)
++	if err != nil || st.MaxWorkers != 1 || st.WorkersInUse != 1 || len(st.Waiting) != 1 || st.Waiting[0].RunID != oth {
++		t.Fatalf("host status %+v %v", st, err)
++	}
++	// Waiting for the host is not a hold: nothing for the owner to decide.
++	if d, _ := f.svc.Get(ctx, oth); len(d.PendingDecisions) != 0 {
++		t.Fatalf("a host wait became a decision: %+v", d.PendingDecisions)
++	}
++	if list, _ := f.svc.List(ctx, "oth"); len(list) != 1 || list[0].HostWaits != 1 {
++		t.Fatalf("list %+v", list)
++	}
++
++	close(release)
++	f.waitPhase(t, mer, fact.PhaseAwaitingApplyApproval)
++	f.waitPhase(t, oth, fact.PhaseAwaitingApplyApproval)
++	if st, _ := f.svc.HostStatus(ctx); st.WorkersInUse != 0 || len(st.Waiting) != 0 {
++		t.Fatalf("host status after both runs: %+v", st)
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index e10458d93..fd47c8b8c 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -375,10 +375,31 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 	if !ok {
+ 		return
+ 	}
+-	want := map[string]fact.TaskView{}
++	// What waits for the owner now: each held task, and the run itself when
++	// it waits for the apply approval or is held (B16). AO's notifications
++	// belong to a session, so a run decision is shown on the session of the
++	// run's first started task; a run that has no session yet (it waits for
++	// its plan approval) has no notification and shows in the run list only.
++	type wanted struct{ attempt, source string }
++	want := map[string]wanted{}
+ 	for _, tv := range pr.Tasks {
+ 		if tv.State == fact.StateHeld && tv.Attempt != "" {
+-			want[pr.Run.ID+"|"+tv.ID] = tv
++			want[pr.Run.ID+"|"+tv.ID] = wanted{attempt: tv.Attempt, source: fmt.Sprintf("managedrun:%s:%s:%d", pr.Run.ID, tv.ID, tv.LastSeq)}
++		}
++	}
++	runSource := ""
++	switch pr.Run.Phase {
++	case fact.PhaseAwaitingApplyApproval:
++		runSource = fmt.Sprintf("managedrun:%s:run:apply:%d", pr.Run.ID, pr.Run.FinalPackageSeq)
++	case fact.PhaseHeld, fact.PhaseRecovering:
++		runSource = fmt.Sprintf("managedrun:%s:run:%s:%d", pr.Run.ID, pr.Run.Phase, pr.Run.LastSeq)
++	}
++	if runSource != "" {
++		for _, tv := range pr.Tasks {
++			if tv.Attempt != "" {
++				want[pr.Run.ID+"|"+runNoticeKey] = wanted{attempt: tv.Attempt, source: runSource}
++				break
++			}
+ 		}
+ 	}
+ 	s.mu.Lock()
+@@ -389,31 +410,45 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 			delete(s.notified, k)
+ 		}
+ 	}
++	// A session can carry a task decision and the run decision at once; its
++	// notification is closed only when neither is open.
++	open := map[domain.SessionID]bool{}
++	for k, n := range s.notified {
++		if _, still := want[k]; still {
++			open[n.session] = true
++		}
++	}
+ 	s.mu.Unlock()
+ 	for _, n := range gone {
++		if open[n.session] {
++			continue
++		}
+ 		if err := s.d.Notify.Resolve(ctx, ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: n.session, ResolvedAt: s.d.Now()}); err != nil {
+ 			s.d.Logger.Warn("managedrun: resolve notification", "session", n.session, "error", err)
+ 		}
+ 	}
+-	for k, tv := range want {
+-		key := fmt.Sprintf("managedrun:%s:%s:%d", pr.Run.ID, tv.ID, tv.LastSeq)
++	for k, w := range want {
+ 		s.mu.Lock()
+ 		prev, had := s.notified[k]
+ 		s.mu.Unlock()
+-		if had && prev.key == key {
++		if had && prev.key == w.source {
+ 			continue
+ 		}
+-		id, found, err := finder.SessionID(ctx, tv.Attempt)
++		id, found, err := finder.SessionID(ctx, w.attempt)
+ 		if err != nil || !found {
+ 			continue
+ 		}
+ 		if err := s.d.Notify.Notify(ctx, ports.NotificationIntent{Type: domain.NotificationNeedsInput, SessionID: id,
+-			ProjectID: domain.ProjectID(pr.Run.ProjectID), CreatedAt: s.d.Now(), SourceKey: key}); err != nil {
+-			s.d.Logger.Warn("managedrun: notify", "run", pr.Run.ID, "task", tv.ID, "error", err)
++			ProjectID: domain.ProjectID(pr.Run.ProjectID), CreatedAt: s.d.Now(), SourceKey: w.source}); err != nil {
++			s.d.Logger.Warn("managedrun: notify", "run", pr.Run.ID, "decision", k, "error", err)
+ 			continue
+ 		}
+ 		s.mu.Lock()
+-		s.notified[k] = notice{key: key, session: id}
++		s.notified[k] = notice{key: w.source, session: id}
+ 		s.mu.Unlock()
+ 	}
+ }
++
++// runNoticeKey is the notified-map key of a run's own decision. Task IDs are
++// plan IDs and never hold "@".
++const runNoticeKey = "@run"
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 831aa4523..ebb21fdd5 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -514,3 +514,63 @@ func TestServiceWaitsForHostMemory(t *testing.T) {
+ 		t.Fatalf("host status after the run %+v", st)
+ 	}
+ }
++
++// The run's own decisions are notified too (B16): the apply approval and a
++// run hold show on the session of the run's first started task, once per
++// decision, and close when the decision is made. A run that waits for its
++// plan approval has no session yet and no notification. A session that
++// carries a task hold and the run's decision stays notified until both are
++// gone.
++func TestServiceNotifiesRunDecisions(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	f.svc.syncNotices(ctx, fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseAwaitingPlanApproval},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StatePending}}})
++	if len(f.note.intents) != 0 {
++		t.Fatalf("a run without a session was notified: %+v", f.note.intents)
++	}
++	apply := fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseAwaitingApplyApproval, FinalPackageSeq: 20, LastSeq: 20},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateIntegrated, Attempt: "att-1", LastSeq: 15}, {ID: "T02", State: fact.StateIntegrated, Attempt: "att-2", LastSeq: 18}}}
++	f.svc.syncNotices(ctx, apply)
++	apply.Run.LastSeq = 21 // an unrelated fact: the same decision is not notified again
++	f.svc.syncNotices(ctx, apply)
++	if len(f.note.intents) != 1 || f.note.intents[0].SessionID != "mer-att-1" || f.note.intents[0].SourceKey != "managedrun:run-1:run:apply:20" ||
++		f.note.intents[0].Type != domain.NotificationNeedsInput {
++		t.Fatalf("apply approval: %+v", f.note.intents)
++	}
++	applied := apply
++	applied.Run.Phase = fact.PhaseApplied
++	f.svc.syncNotices(ctx, applied)
++	if len(f.note.resolved) != 1 || f.note.resolved[0].SessionID != "mer-att-1" {
++		t.Fatalf("after the approval: %+v", f.note.resolved)
++	}
++
++	// A held run whose first task is held as well: one session, two decisions.
++	held := fact.Projection{Run: fact.RunView{ID: "run-2", ProjectID: "mer", Phase: fact.PhaseHeld, LastSeq: 30, HoldReason: "integration blocked"},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateHeld, Attempt: "att-5", LastSeq: 29}}}
++	f.svc.syncNotices(ctx, held)
++	if len(f.note.intents) != 3 {
++		t.Fatalf("held run and task: %+v", f.note.intents)
++	}
++	sources := map[string]bool{}
++	for _, in := range f.note.intents[1:] {
++		if in.SessionID != "mer-att-5" {
++			t.Fatalf("session %s", in.SessionID)
++		}
++		sources[in.SourceKey] = true
++	}
++	if !sources["managedrun:run-2:run:held:30"] || !sources["managedrun:run-2:T01:29"] {
++		t.Fatalf("sources %v", sources)
++	}
++	// The run hold is resolved, the task is still held: the session stays notified.
++	held.Run.Phase, held.Run.LastSeq = fact.PhaseWaiting, 31
++	f.svc.syncNotices(ctx, held)
++	if len(f.note.resolved) != 1 {
++		t.Fatalf("closed while the task is still held: %+v", f.note.resolved)
++	}
++	held.Tasks[0].State = fact.StateImplementing
++	f.svc.syncNotices(ctx, held)
++	if len(f.note.resolved) != 2 || f.note.resolved[1].SessionID != "mer-att-5" {
++		t.Fatalf("after both decisions: %+v", f.note.resolved)
++	}
++}

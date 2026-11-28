@@ -1,0 +1,187 @@
+diff --git a/backend/internal/service/managedrun/evidence_test.go b/backend/internal/service/managedrun/evidence_test.go
+index f0f3dddb0..87eda04fe 100644
+--- a/backend/internal/service/managedrun/evidence_test.go
++++ b/backend/internal/service/managedrun/evidence_test.go
+@@ -1,9 +1,11 @@
+ package managedrun
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"fmt"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/review"
+@@ -77,3 +79,36 @@ func TestEvidenceOfAReview(t *testing.T) {
+ 		t.Fatalf("an unusable review %+v", r)
+ 	}
+ }
++
++// AT37 through the service: while the plan waits for the owner, the
++// baseline of the base commit is already in the run's evidence, and the
++// plan approval is still the owner's.
++func TestBaselineIsInTheEvidenceBeforeThePlanApproval(t *testing.T) {
++	f := newFixture(t)
++	f.start(t)
++	ctx := context.Background()
++	run := f.createRun(t, "mer")
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++		ev, err := f.svc.Evidence(ctx, run)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(ev.Validations) == 1 {
++			v := ev.Validations[0]
++			if v.Kind != validate.KindBaseline || v.Commit != f.base || v.TaskID != "" || v.Outcome != "pass" || len(v.Checks) != 1 || pr.Run.PlanApproved {
++				t.Fatalf("baseline before the approval: %+v (approved %v)", v, pr.Run.PlanApproved)
++			}
++			break
++		}
++		if len(ev.Validations) > 1 || time.Now().After(deadline) {
++			t.Fatalf("validations before the approval: %+v", ev.Validations)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	d, err := f.svc.Get(ctx, run)
++	if err != nil || len(d.PendingDecisions) != 1 || d.PendingDecisions[0].Kind != "plan_approval" {
++		t.Fatalf("decisions %+v %v", d.PendingDecisions, err)
++	}
++}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 8c29600d5..4c07ea8d1 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -557,4 +557,21 @@ describe("ManagedRunsView", () => {
+ 		await screen.findByRole("region", { name: "Tasks" });
+ 		expect(screen.queryByRole("region", { name: "Guidance" })).not.toBeInTheDocument();
+ 	});
++
++	it("shows what already fails at the base while the plan waits for approval", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		mocks.evidence["run-a"] = { runId: "run-a", lastSeq: 4, reviews: [],
++			validations: [{ id: "val-base", kind: "baseline", commit: "aaa", outcome: "fail", durationMs: 900, testCount: 3, newFailures: [], warnings: [], seq: 4, at: "2026-11-19T00:00:00Z",
++				checks: [{ id: "unit", required: true, status: "FAIL", exitCode: 1, durationMs: 900, tests: 3, failed: ["tests/test_legacy.py::test_old"], failedCount: 1, flaky: false, notes: [] }] }] };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "Evidence" });
++		expect(section).toHaveTextContent("Baseline");
++		expect(section).toHaveTextContent("tests/test_legacy.py::test_old");
++		expect(section).toHaveTextContent("What fails here already is not counted against a task.");
++		// The decision is still the owner's.
++		expect(screen.getByRole("button", { name: "Approve plan" })).toBeEnabled();
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 217ff48b1..f970bc420 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -547,6 +547,7 @@ function ValidationRow({ validation }: { validation: ManagedRunEvidenceValidatio
+ 				<span className="font-mono text-[11px] text-muted-foreground">{validation.id}</span>
+ 			</div>
+ 			{validation.reason ? <p className="text-muted-foreground">{validation.reason}</p> : null}
++			{validation.kind === "baseline" && notPassed.length > 0 ? <p className="text-muted-foreground">{t("managedRuns.evidence.baselineFailures")}</p> : null}
+ 			{validation.newFailures.length > 0 ? <p><span className="text-muted-foreground">{t("managedRuns.evidence.newFailures")}: </span><span className="font-mono">{validation.newFailures.join(", ")}</span></p> : null}
+ 			{validation.warnings.length > 0 ? <p className="text-muted-foreground">{validation.warnings.join(" · ")}</p> : null}
+ 			{notPassed.length > 0 ? (
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 4f56c77a8..fa2e80c3b 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3716,5 +3716,6 @@
+ 	"managedRuns.guidance.cut": "an der Größengrenze gekürzt",
+ 	"managedRuns.guidance.leftOut": "ausgelassen: über der Größengrenze",
+ 	"managedRuns.guidance.drift": "Seitdem geändert: {{docs}}. Dieser Lauf behält seinen festgeschriebenen Text; ein neuer Lauf nutzt die Dokumente in ihrem jetzigen Stand.",
+-	"managedRuns.guidance.driftUnknown": "Die Dokumente lassen sich gerade nicht vergleichen: {{reason}}. Dieser Lauf behält seinen festgeschriebenen Text."
++	"managedRuns.guidance.driftUnknown": "Die Dokumente lassen sich gerade nicht vergleichen: {{reason}}. Dieser Lauf behält seinen festgeschriebenen Text.",
++	"managedRuns.evidence.baselineFailures": "Das ist der Stand vor dem Lauf. Was hier bereits fehlschlägt, wird keiner Aufgabe angelastet."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 795106cd8..46eb53bc1 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3697,5 +3697,6 @@
+ 	"managedRuns.guidance.cut": "cut at the size limit",
+ 	"managedRuns.guidance.leftOut": "left out: over the size limit",
+ 	"managedRuns.guidance.drift": "Changed since then: {{docs}}. This run keeps its pinned text; a new run uses the documents as they are now.",
+-	"managedRuns.guidance.driftUnknown": "The documents cannot be compared right now: {{reason}}. This run keeps its pinned text."
++	"managedRuns.guidance.driftUnknown": "The documents cannot be compared right now: {{reason}}. This run keeps its pinned text.",
++	"managedRuns.evidence.baselineFailures": "This is the state before the run. What fails here already is not counted against a task."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 16d81747f..dd6362908 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3785,5 +3785,6 @@
+ 	"managedRuns.guidance.cut": "cortado por el límite de tamaño",
+ 	"managedRuns.guidance.leftOut": "omitido: supera el límite de tamaño",
+ 	"managedRuns.guidance.drift": "Cambiaron desde entonces: {{docs}}. Esta ejecución conserva su texto fijado; una nueva usa los documentos tal como están ahora.",
+-	"managedRuns.guidance.driftUnknown": "No se pueden comparar los documentos ahora: {{reason}}. Esta ejecución conserva su texto fijado."
++	"managedRuns.guidance.driftUnknown": "No se pueden comparar los documentos ahora: {{reason}}. Esta ejecución conserva su texto fijado.",
++	"managedRuns.evidence.baselineFailures": "Este es el estado previo a la ejecución. Lo que ya falla aquí no se atribuye a ninguna tarea."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 7b59d897e..c5036b70a 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3785,5 +3785,6 @@
+ 	"managedRuns.guidance.cut": "tronqué à la limite de taille",
+ 	"managedRuns.guidance.leftOut": "omis : au-delà de la limite de taille",
+ 	"managedRuns.guidance.drift": "Modifiés depuis : {{docs}}. Cette exécution garde son texte figé ; une nouvelle utilise les documents dans leur état actuel.",
+-	"managedRuns.guidance.driftUnknown": "Les documents ne peuvent pas être comparés pour l'instant : {{reason}}. Cette exécution garde son texte figé."
++	"managedRuns.guidance.driftUnknown": "Les documents ne peuvent pas être comparés pour l'instant : {{reason}}. Cette exécution garde son texte figé.",
++	"managedRuns.evidence.baselineFailures": "C'est l'état avant l'exécution. Ce qui échoue déjà ici n'est imputé à aucune tâche."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index c65f5e7f3..014a635e7 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3716,5 +3716,6 @@
+ 	"managedRuns.guidance.cut": "サイズ上限で切り詰め",
+ 	"managedRuns.guidance.leftOut": "サイズ上限のため除外",
+ 	"managedRuns.guidance.drift": "その後に変更: {{docs}}。この Run は固定した本文のまま進みます。新しい Run は現在の文書を使います。",
+-	"managedRuns.guidance.driftUnknown": "いまは文書を比較できません: {{reason}}。この Run は固定した本文のまま進みます。"
++	"managedRuns.guidance.driftUnknown": "いまは文書を比較できません: {{reason}}。この Run は固定した本文のまま進みます。",
++	"managedRuns.evidence.baselineFailures": "これは Run 開始前の状態です。ここで既に失敗しているものはタスクの失敗に数えません。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 1f87c1b67..38e5e5b2d 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3716,5 +3716,6 @@
+ 	"managedRuns.guidance.cut": "길이 상한에서 잘림",
+ 	"managedRuns.guidance.leftOut": "길이 상한을 넘어 빠짐",
+ 	"managedRuns.guidance.drift": "그 뒤에 바뀜: {{docs}}. 이 Run은 고정한 본문으로 계속합니다. 새 Run은 지금의 문서를 씁니다.",
+-	"managedRuns.guidance.driftUnknown": "지금은 문서를 비교할 수 없습니다: {{reason}}. 이 Run은 고정한 본문으로 계속합니다."
++	"managedRuns.guidance.driftUnknown": "지금은 문서를 비교할 수 없습니다: {{reason}}. 이 Run은 고정한 본문으로 계속합니다.",
++	"managedRuns.evidence.baselineFailures": "Run을 시작하기 전의 상태입니다. 여기서 이미 실패하는 것은 태스크의 실패로 세지 않습니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 33a698e0e..78eb5bc63 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3785,5 +3785,6 @@
+ 	"managedRuns.guidance.cut": "cortado no limite de tamanho",
+ 	"managedRuns.guidance.leftOut": "omitido: acima do limite de tamanho",
+ 	"managedRuns.guidance.drift": "Alterados desde então: {{docs}}. Esta execução mantém o texto fixado; uma nova usa os documentos como estão agora.",
+-	"managedRuns.guidance.driftUnknown": "Não é possível comparar os documentos agora: {{reason}}. Esta execução mantém o texto fixado."
++	"managedRuns.guidance.driftUnknown": "Não é possível comparar os documentos agora: {{reason}}. Esta execução mantém o texto fixado.",
++	"managedRuns.evidence.baselineFailures": "Este é o estado antes da execução. O que já falha aqui não é atribuído a nenhuma tarefa."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 46dcdd9b1..784cf9662 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3698,5 +3698,6 @@
+ 	"managedRuns.guidance.cut": "已按大小上限截断",
+ 	"managedRuns.guidance.leftOut": "超出大小上限,未包含",
+ 	"managedRuns.guidance.drift": "此后有变更:{{docs}}。本次 Run 继续使用已固定的内容;新的 Run 会使用当前文档。",
+-	"managedRuns.guidance.driftUnknown": "目前无法比较文档:{{reason}}。本次 Run 继续使用已固定的内容。"
++	"managedRuns.guidance.driftUnknown": "目前无法比较文档:{{reason}}。本次 Run 继续使用已固定的内容。",
++	"managedRuns.evidence.baselineFailures": "这是 Run 开始前的状态。此处已有的失败不计入任务。"
+ }

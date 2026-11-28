@@ -1,0 +1,119 @@
+diff --git a/backend/internal/service/managedrun/host_projects_test.go b/backend/internal/service/managedrun/host_projects_test.go
+index 1468c6130..45138445d 100644
+--- a/backend/internal/service/managedrun/host_projects_test.go
++++ b/backend/internal/service/managedrun/host_projects_test.go
+@@ -106,3 +106,114 @@ func TestHostWorkerLimitAcrossProjects(t *testing.T) {
+ 		t.Fatalf("host status after both runs: %+v", st)
+ 	}
+ }
++
++// AT84 in the service: a daemon restart forgets nothing about the host. The
++// new service's gate knows the worker turn that was open before any run
++// steps again (the agent session outlives the daemon), so a run of another
++// project still waits for the slot.
++func TestHostGateCountsOpenTurnsRightAfterARestart(t *testing.T) {
++	f, _ := remoteFixture(t)
++	one := 1
++	f.svc.d.Config.Host.MaxWorkers = &one
++	f.svc.gate.lim.maxWorkers = 1
++	release := make(chan struct{})
++	// The sessions survive the restart: one worker per project for both lives.
++	workers := map[string]engine.Worker{}
++	agents := f.svc.d.Agents
++	f.svc.d.Agents = func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++		ws, w, r, err := agents(projectID, repo, cfg)
++		if err != nil {
++			return ws, w, r, err
++		}
++		if kept, ok := workers[projectID]; ok {
++			return ws, kept, r, nil
++		}
++		if projectID == "mer" {
++			w = gatedWorker{worker: w.(*worker), release: release}
++		}
++		workers[projectID] = w
++		return ws, w, r, nil
++	}
++	ctx := context.Background()
++	ctxA, stopA := context.WithCancel(ctx)
++	doneA := f.svc.Start(ctxA)
++	stopped := false
++	t.Cleanup(func() {
++		if !stopped {
++			stopA()
++			<-doneA
++		}
++	})
++	mer := f.createRun(t, "mer")
++	pr := f.waitPhase(t, mer, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, mer, approvePlanCmd("a-mer", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	// mer's worker turn is open: the session works and the daemon waits.
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		pr = f.waitPhase(t, mer, fact.PhaseRunning)
++		st, err := f.svc.HostStatus(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if tv := pr.Task("T01"); st.WorkersInUse == 1 && tv != nil && tv.State == fact.StateImplementing && tv.TurnOpen {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("mer's turn never opened: %+v %+v", st, pr.Task("T01"))
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++
++	// The daemon stops with mer's turn open, and starts again.
++	stopA()
++	<-doneA
++	stopped = true
++	again, err := New(f.svc.d)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if st, _ := again.HostStatus(ctx); st.MaxWorkers != 1 || st.WorkersInUse != 0 {
++		t.Fatalf("a new gate before the start: %+v", st)
++	}
++	ctxB, stopB := context.WithCancel(ctx)
++	doneB := again.Start(ctxB)
++	t.Cleanup(func() { stopB(); <-doneB })
++	// Start has read the open runs: the slot is taken before any loop ran.
++	if st, _ := again.HostStatus(ctx); st.WorkersInUse != 1 {
++		t.Fatalf("right after the restart: %+v", st)
++	}
++	fb := f
++	fb.svc = again
++	oth := fb.createRun(t, "oth")
++	pr = fb.waitPhase(t, oth, fact.PhaseAwaitingPlanApproval)
++	if _, err := again.Command(ctx, oth, approvePlanCmd("a-oth", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	for {
++		d, err := again.Get(ctx, oth)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(d.HostWaits) > 0 {
++			if w := d.HostWaits[0]; w.Reason != ReasonHostWorkers || w.TaskID != "T01" {
++				t.Fatalf("wait %+v", d.HostWaits)
++			}
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("oth did not wait for the slot mer holds: %s", d.Projection)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if st, _ := again.HostStatus(ctx); st.WorkersInUse != 1 {
++		t.Fatalf("while oth waits: %+v", st)
++	}
++	close(release)
++	fb.waitPhase(t, mer, fact.PhaseAwaitingApplyApproval)
++	fb.waitPhase(t, oth, fact.PhaseAwaitingApplyApproval)
++	if st, _ := again.HostStatus(ctx); st.WorkersInUse != 0 || len(st.Waiting) != 0 {
++		t.Fatalf("after both runs: %+v", st)
++	}
++}

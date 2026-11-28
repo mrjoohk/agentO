@@ -1,0 +1,367 @@
+# B12 실측 운영 절차 — 실제 AO daemon과 실제 CLI로 관리 실행 하나를 끝까지
+
+문서 버전: 0.1.0  
+작성일: 2026-11-13 (KST)  
+입력: 백로그 B12, `m0_upstream_findings.md` 5절(남은 실측 항목), `clarification_log.md` OQ-02~05, `b16_daemon_api_design.md`  
+도구: `agentO\b12\` — `b12.ps1`(드라이버), `bin\ao.exe`(B01~B16 patch를 넣어 빌드), `sample\`(대표 프로젝트), `templates\`(설정·계획)
+
+## 1. 목적
+
+지금까지 엔진·adapter·서비스는 가짜 worker와 가짜 리뷰어로만 끝까지 돌았다. B12의 첫 실측은 **격리된 실제 AO daemon**에서 **실제 Codex worker(Chat)**와 **실제 Claude 리뷰어(`claude -p`)**로 Run 하나를 계획 승인부터 로컬 적용까지 돌리고, 아래 3절의 값을 잰다.
+
+## 2. 준비 상태 (2026-11-13 사전 점검 결과)
+
+| 항목 | 상태 |
+|---|---|
+| `ao.exe` | `b12\bin\ao.exe` (Go 1.27.1, 체크아웃 + B01·B15a·B15b·B16 + worker 권한 모드 설정) |
+| 격리 | `AO_DATA_DIR=C:\Users\user\.ao-e2e\data`, `AO_RUN_FILE=C:\Users\user\.ao-e2e\running.json`, 포트 3911. 사용자 `~/.ao`는 없고 건드리지 않는다. named pipe 이름은 `-ao-e2e`로 갈린다 |
+| 데이터 위치를 K:가 아닌 C:로 둔 이유 | K:는 exFAT(소유자 기록 없음)이라 AO의 Codex 계정 폴더 권한 검사를 통과하지 못한다. `%LOCALAPPDATA%`·`%TEMP%`도 상위 ACL 때문에 실패한다. `C:\Users\user\<새 폴더>`는 통과한다(소스 조사) |
+| 바깥으로 나가는 것 | 원격 telemetry·업데이트 확인·harness 설치·tracker는 환경 변수로 끈다. **끌 수 없는 것**: daemon 시작 때 가격표를 GitHub(raw.githubusercontent.com)에서 받는 GET 하나. 사용자 정보는 보내지 않는다 |
+| CLI | `claude` 2.1.138, `codex` 0.115.0 — 격리 daemon에서도 둘 다 `authorized`(각자의 `~/.claude`, `~/.codex` 로그인을 쓴다) |
+| Claude를 worker로 쓰기 | **지금은 불가.** Claude Chat은 ACP 실행기(Node + `@agentclientprotocol/claude-agent-acp`)가 필요하고, 받아 오려면 내려받기가 필요하다. 1차는 Codex worker로 한다(`worker-codex`). 리뷰어 `claude -p`는 ACP가 필요 없다 |
+| worker 권한 모드 | `auto`(설정 `worker_permission_mode`, 기본값). Codex는 작업 트리 쓰기 sandbox, 네트워크 없음, 일상 동작은 Codex 자체 리뷰어가 승인. 그래도 사람에게 묻는 요청이 오면 Run이 대기한다(AT51) → `pending`/`answer` |
+| 대표 프로젝트 | `b12\sample`: 파이썬 `calc` 패키지, pytest 1건, `--junitxml=build/junit.xml`(OQ-04: JUnit 있음). 원격 없음 |
+| 계획 | `templates\plan-smoke.json`(태스크 1개: `calc/sub.py`), `templates\plan-three.json`(독립 2 + 의존 1, AT03) |
+| 사전 점검 | daemon 기동, 프로젝트 등록, smoke·three 계획 검사 오류 0, 계획 승인 대기까지 도달, 같은 대상 두 번째 Run은 409 `MANAGED_RUN_TARGET_BUSY`(AT63), 재시작 뒤 끝난 Run은 다시 돌지 않음, daemon 로그에 오류 없음(경고는 gitlab 토큰 없음·`gh` 없음 두 줄뿐) |
+| 사전 점검에서 찾은 것 | daemon의 agent 확인이 띄운 `cursor-agent status`(이 PC에 Cursor 설치)가 끝나지 않고 남아 데이터 폴더를 붙잡았다 → `stop`이 프로세스 트리째 끝내게 고쳤다. AO 제품 쪽 문제(확인 프로세스의 시간 상한)로 기록 |
+
+## 3. 잴 것
+
+| # | 항목 | 관련 | 어떻게 |
+|---|---|---|---|
+| M1 | 계획 승인 → 적용 승인 대기까지 걸린 시간, 단계별 시간 | OQ-03, D19 | `watch`의 `logs\timeline.csv` |
+| M2 | worker turn 시간(시작 지시 → 완료 보고), 수리 라운드 수 | OQ-03 | timeline의 `turn_open` 변화, 상태 `implementing`→`validating` |
+| M3 | 검증(pytest) 시간, 기준선·후보·통합·최종 검증 각각 | OQ-03 | 데이터 폴더 `managedrun\b12-sample\` 아래 검증 로그와 timeline |
+| M4 | 리뷰어 시간, 결과 해석 성공 여부(결과 객체 없음·시간 초과면 `ReviewCompleted{Valid:false}`) | CL-55 | 상태 `reviewing` 구간, 리뷰가 무효면 보류 사유 |
+| M5 | Codex가 사람에게 승인을 물었는가, 무엇을 | AT51, OQ-05 | `sessions` → `pending -Session` |
+| M6 | worker가 완료 보고 형식을 지켰는가(없으면 엔진이 보고 요청을 한 번 더 보냄) | CL-52 | 태스크가 `report_request`를 거쳤는지(timeline) |
+| M7 | 작업 트리 잔여물(AO가 넣은 파일)로 Create 거부가 있었는가 | B15a | 시작 직후 보류 사유 |
+| M8 | 적용 결과: C: 복제본 `main`에 태스크별 commit과 trailer | G1 | `git -C C:\Users\user\.ao-e2e\repo\sample log -1 --format=%B` |
+| M9 | 세 태스크 계획: 두 독립 태스크의 turn이 함께 열렸는가 | AT03 | timeline에서 T01·T02의 `turn_open=True`가 겹치는 시각 |
+| M10 | 비용: 구독 사용량만 썼는가(유료 API 키 공백) | AT50 | 세션 환경은 overlay로 키 공백(시험으로 확인됨). 실측에서는 CLI의 사용량 표시를 전후로 본다 |
+
+## 4. 절차
+
+PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 때문에 막히면 `powershell -ExecutionPolicy Bypass -File .\b12.ps1 <명령>`.
+
+1. `.\b12.ps1 setup` — 설정 파일을 데이터 폴더에 쓴다(daemon 시작 **전**에. 설정은 daemon 시작 때 읽는다). 소유자 검사(`b12\checks`)를 `C:\Users\user\.ao-e2e\owner\checks`로 복사하고, 데이터 폴더와 `owner` 폴더에 `CodexSandboxUsers` 읽기 거부를 건다(F12, 2026-11-16). `.\b12.ps1 isolation-check`로 sandbox 계정이 소유자 설정·원장·사용하지 않은 작업 트리의 파일·소유자 검사를 못 읽고 프로젝트 복제본은 읽는지 확인한다. 작업 트리 위 세 폴더(`data`, `data\worktrees`, `data\worktrees\<프로젝트>`)는 PowerShell이 들어갈 수 있게 목록만 허용한다(5차 F14). daemon이 도는 동안에는 `setup`을 부르지 않는다.
+   - `setup -Guidance`를 주면 `b12\guidance`의 지침 문서 2개를 소유자 폴더(`owner\guidance`, worker sandbox가 읽지 못하는 곳)에 복사하고 설정 `guidance`에 넣는다(CL-86). 그 뒤의 Run은 생성 때 지침을 고정하고 worker에게 본문과 digest를 준다. 기본은 넣지 않는다(실제 worker의 digest 반향은 아직 실측하지 않았다).
+2. `.\b12.ps1 start` — 격리 daemon(백그라운드, `logs\daemon.err.log`).
+3. `.\b12.ps1 register` — `sample`을 `b12-sample`로 등록.
+4. `.\b12.ps1 create -Plan smoke` — Run 생성, 계획 검사 보고는 `logs\lint-<run>.json`.
+5. `.\b12.ps1 status` — `awaiting_plan_approval`이면 계획 확인.
+6. 다른 창에서 `.\b12.ps1 watch` — 상태 변화를 기록(끝나면 스스로 멈춘다).
+7. **`.\b12.ps1 approve-plan` — 여기서부터 실제 agent 세션이 뜨고 구독 사용량을 쓴다.**
+8. 기다리며 `status`. 결정이 필요하면:
+   - 태스크 보류: 사유를 보고 `.\b12.ps1 resolve-hold -Task T01 -Decision retry|restart|abandon [-Text "<worker에게 줄 메모>"]`
+   - 질문(`waiting_input`, `clarification`): `.\b12.ps1 clarify -Task T02 -Text "<답>"` — 요구 revision을 올리고 같은 세션에 답을 보낸다
+   - 범위 확장 요청: `.\b12.ps1 approve-scope -Task T03 -Paths calc/__init__.py`. 보류 사유가 `request_scope_extension`이면 승인만으로 이어 간다(F8 고친 뒤). 다른 사유의 보류면 이어서 `resolve-hold -Decision retry -Text ...`
+   - Run 보류: `.\b12.ps1 resolve-hold -Decision retry`
+   - worker 보고 내용 보기: `.\b12.ps1 reports` → `logs\reports-<run>.txt`
+   - worker가 승인을 기다림: `.\b12.ps1 sessions` → `.\b12.ps1 pending -Session <id>` → `.\b12.ps1 answer -Session <id> -Request <id> -DecisionId <id>`
+9. `awaiting_apply_approval`이면 위험 요약을 보고(`status`, 필요하면 `Invoke-RestMethod http://127.0.0.1:3911/api/v1/managed-runs/<run>`의 `final_package`) **`.\b12.ps1 approve-apply`** — C: 복제본의 `main`이 바뀐다(로컬만, `b12\sample` 원본은 그대로).
+10. `applied` 확인, `git -C C:\Users\user\.ao-e2e\repo\sample log -2 --stat`(8절 F3: 프로젝트 저장소는 `sample`의 C: 복제본이다).
+11. `.\b12.ps1 stop`. 결과를 5절 양식으로 남긴다.
+12. 두 번째 실측(AT03): `.\b12.ps1 reset` 뒤 1~3, `create -Plan three`, 같은 순서.
+13. 실패 경로 실측: `create -Plan fail`(10절). 프로필 `pytest-policy`의 `policy` 검사(`b12\checks\policy.py`)가 저장소 밖에 있어 T01이 한 번 떨어지게 만든다.
+
+중단: 언제든 `.\b12.ps1 cancel`(새 예약·효과를 막는다), 그다음 `stop`. 작업 트리와 증거 ref는 남는다(`reset`이 지운다).
+
+## 5. 결과 기록 양식 (`evaluation_plan.md` 6.7절에 옮긴다)
+
+| 항목 | 값 |
+|---|---|
+| 날짜, Run id, 계획, worker binding, 리뷰어 |  |
+| M1 총 시간 / 단계별 |  |
+| M2 turn 시간, 수리 라운드 |  |
+| M3 검증 시간(기준선/후보/통합/최종) |  |
+| M4 리뷰 시간, 결과 유효 여부 |  |
+| M5 승인 요청 여부·내용 |  |
+| M6 보고 형식 준수 |  |
+| M7 작업 트리 잔여물 |  |
+| M8 적용 commit |  |
+| 보류·오류와 원인 |  |
+
+## 6. 알려진 위험과 대응
+
+- Codex가 완료 보고 JSON을 남기지 않을 수 있다 → 엔진이 보고 요청을 한 번 더 보낸다. 두 번 없으면 태스크 보류(`worker stopped without a completion report twice`) → 지시문 문제로 기록하고 `resolve-hold -Decision retry`.
+- `claude -p` 리뷰어가 허용 목록 밖 도구를 쓰려 하면 거부되고 계속한다. 결과 객체가 없으면 리뷰 무효 → 보류.
+- Claude 리뷰어 실행이 사용자 `~/.claude.json`에 그 snapshot 폴더의 신뢰 항목을 더할 수 있다(소스 조사: Claude 실행의 부수 효과). 지워도 무방하다.
+- Windows 프로세스 시작이 느려 검증·git이 Linux보다 수십 배 느리다(B00). 시간 상한은 설정 profile의 `timeout_sec`(600초)와 리뷰어 1200초.
+- 이 PC의 `bash`는 WSL 실행기다. worker가 `bash`를 부르면 실패할 수 있다(m0 5절) — 그 경우 기록.
+- 이 실측은 C: 복제본의 `main`만 바꾼다. 원격 push는 막혀 있고(복제본의 origin은 K:의 `b12\sample`이며 push 대상이 아니다), 외부 게시는 없다.
+
+## 7. 이번 준비에서 바꾼 코드
+
+- `service/managedrun` 설정 `worker_permission_mode`(기본 `auto`)와 `managedrunsession.Config.Permissions`: 관리 worker 세션의 권한 모드를 프로젝트 기본값과 무관하게 고정한다(프로젝트 기본값이 bypass여도 따르지 않는다). 시험: adapter `TestEngineRunsOnAOSessions`(spawn이 auto), `TestLoadConfig`(잘못된 모드 거부).
+
+## 8. 1차 실측(smoke, 2026-11-13)에서 찾은 것과 `b12.ps1` 변경
+
+결과 값은 `evaluation_plan.md` 6.7절. Run `run-478b8228f28e`는 계획 승인 뒤 약 2분 28초에 적용 승인 대기에 닿았고, 사용자 승인 뒤 `applied`(`main` = `482184e`). Run 안의 보류·오류는 0. 실행 전에 만난 문제와 대응:
+
+| # | 문제 | 원인 | 이번 대응(`b12.ps1`) | 남은 일 |
+|---|---|---|---|---|
+| F1 | Codex 세션 시작 실패(버전) | AO Codex Chat은 codex ≥ 0.146.0. AO는 Windows에서 관리 실행기 폴더(`<data>\harnesses\bin`) → `%APPDATA%\npm`(여기 0.115.0) → PATH 순으로 찾는다 | `setup`의 `Install-CodexLauncher`: VS Code 확장의 codex.exe(0.167, Codex 앱과 같은 빌드)를 시험 데이터의 관리 실행기 자리에 npm 배치로 복사하고 `codex.cmd`를 둔다. `B12_CODEX_DIR`로 바꿀 수 있다. 내려받기 없음, 사용자 설치는 그대로. `AO_MANAGED_HARNESS_INSTALLS`는 켜 두되 업데이트 확인은 끈다 | 실제 배포는 사용자가 npm codex를 올리거나 AO의 관리 설치를 쓴다 |
+| F2 | 세션 생성 실패(기본 브랜치 없음) | 원격 없는 저장소에서 AO가 기본 브랜치를 정하지 못한다 | `register`가 `PUT /projects/b12-sample/config`로 `defaultBranch: main` | 관리 실행 생성 때 대상 ref로 기본 브랜치를 채우는 방안 검토(AO 쪽) |
+| F3 | git 소유권 거부 | 저장소가 K:(exFAT, 소유자 기록 없음), AO 작업 트리는 C: 데이터 폴더. `safe.directory = K:\*`는 C: 작업 트리를 덮지 못한다 | 프로젝트 저장소를 `C:\Users\user\.ao-e2e\repo\sample`로 복제(`b12\sample`은 원본으로 두고 바꾸지 않는다) | **사용자 결정**: K:의 실제 프로젝트에 쓰려면 AO 작업 트리 폴더를 전역 `safe.directory`에 더하거나 프로젝트를 NTFS 드라이브에 둔다 |
+| F4 | 데이터 폴더가 붙잡혀 정리 실패 | AO agent 점검이 띄운 `cursor-agent status`가 끝나지 않는다 | `stop`이 `taskkill /T /F`로 트리째 종료 | AO 제품 쪽: 점검 프로세스 시간 상한 |
+| F5 | `watch` 기록이 한 줄로 뭉침 | PowerShell이 `@(@(...))`를 평탄화 | 행 목록을 ArrayList로 | — |
+| F6 | 복제본의 기존 6개 파일이 줄 끝만 다른 수정으로 보임 | 복제 **뒤에** `core.autocrlf=false`를 설정해 시스템 설정(true)의 CRLF 체크아웃이 남았다. 적용은 변경 경로와 겹치지 않아 설계대로 진행 | 복제 때 `-c core.autocrlf=false ... --config core.autocrlf=false` | 다음 `reset`+`setup`부터 반영(지금 복제본은 그대로) |
+| F7 | worker 보고의 `rules_digest`에 문장(1차 1회, 2차 3회 모두) | 설정 `rules_digest`가 비어 `router.ReportFormat`이 `"rules_digest":""`를 내보내고, worker가 빈칸을 규칙 요약으로 채운다 | **고침(2026-11-13)**: `router.ReportFormat`이 값이 비면 `rules_digest` 칸을 양식에서 빼고, 값이 있으면 JSON으로 인용해 넣고 "한 글자도 바꾸지 말고 그대로 적어라"를 더한다. 시험 `TestParseCompletionReport`(빈 값이면 칸 없음·양식 해석 가능, 값이 있으면 인용·지시). AO 사본에 반영, `b12\bin\ao.exe` 재빌드 | 3차 실측에서 확인: 완료 보고 9건 모두 `rules_digest` 칸 없음 |
+| F8 | worker의 범위 확장 요청이 분류 불가 보류(3차) | worker는 지시대로 범위 밖 파일을 고치지 않고 `status: blocked`, `scope_extension: ["calc/__init__.py"]`를 보고했다. 엔진의 범위 확장 경로는 게이트 `fail_scope`(범위 밖 변경이 이미 있을 때)에서만 열리고, 변경 없는 `blocked` 보고는 `F-UNKNOWN` 보류가 된다. `ApproveScopeExtension`은 보류 사유가 `request_scope_extension`일 때만 보류를 푼다 | `approve-scope` 뒤 `resolve-hold retry`로 이어 감(T03 통합) | **고침(2026-11-16)**: 끝나지 않은 보고(`blocked`·`needs_input`)의 `scope_extension` 중 아직 쓸 수 없는 경로가 있으면 F-SCOPE 범위 확장 요청(`request_scope_extension` 보류)으로 분류 → `approve-scope` 한 번으로 이어 간다. 보고 양식은 "그 파일은 바꾸지 말고 status를 blocked로". 승인한 경로는 재개 지시문의 "범위 위반(되돌릴 것)"에서 뺀다. 시험 `TestE2EScopeExtensionRequestedByReport`, `TestE2EGateScopeApprovedBriefDoesNotRevert` |
+| F9 | 질문을 거친 태스크에 리뷰어가 거짓 blocker(3차) | 리뷰어 지시문에 질문 답변(요구 revision 2의 내용)이 없다. 리뷰어는 원래 목표의 "규칙을 추측하지 말고 물어라"만 보고 "묻지 않고 골랐다"고 두 번 판정했다. 답변이 worker 메모로만 전달되고 docstring 근거도 리뷰어는 인정하지 않았다 | 보류 해제 메모로 docstring 근거를 넣게 했으나 재리뷰도 같은 지적 → T02 포기 | **고침(2026-11-16)**: 리뷰 brief에 `clarifications`(질문, 답, 요구 revision)를 넣고, 지시문에 "답은 요구의 일부이며 답을 따른 것을 결함으로 보고하지 마라"를 더한다. worker의 시작·수정 지시문에도 "요구자 확인 사항" 절(세션이 바뀌어도 답이 남음). 시험 `TestE2EReviewerSeesClarification`, `TestRenderBriefDisputeAndClarifications`, `TestBriefClarificationsAndDispute` |
+| F10 | worker 이의 경로 없음(3차) | worker는 `contract_concerns`에 지적 id(`F1`)와 근거를 적고 `blocked`로 재판정을 요청했다. 엔진에 이의 명령·분류가 없어 `F-UNKNOWN` 보류가 됐고, 최종 위험 요약의 `unresolved_disputes`는 비었다(README의 알려진 공백) | 운영자 메모로 재시도, 이후 포기 | **고침(2026-11-16)**: 끝나지 않은 보고의 `contract_concerns`가 현재 후보의 마지막 리뷰에서 받아들여진 blocker·major 지적 ID를 가리키면 F-DISPUTE → `re_review`(review 예산). 같은 후보를 dispute 모드로 한 번 더 리뷰하고, 리뷰어가 같은 ID로 다시 내면 UNRESOLVED(최종 패키지 `unresolved_disputes`, 더 수정하지 않음), 아니면 RESOLVED. 새 지적은 보지 않는다. 수정 지시문이 이의 쓰는 법을 알려 준다. 시험 `TestE2EDisputeReReview`(유지·철회), `TestSettleDisputes` |
+| F11 | 병렬 상한 초과(3차) | `sched.Select`는 `waiting_input`·`held`를 활성 수에서 빼고, 질문 답변·보류 해제로 재개할 때는 상한을 다시 보지 않는다. T02가 질문으로 빠진 자리에 T03이 예약됐고, 답변 뒤 T02가 재개돼 17:27:54와 17:29:24에 turn 3개가 열렸다(상한 2) | 없음(구독 한도 안에서 끝남) | **고침(2026-11-16)**: 재개가 슬롯을 받는다(CL-63). 보류·질문을 retry로 푼 태스크는 `resuming`이고, 도출이 재개하지 않는 활성 태스크를 먼저 세고 남은 자리를 계획 순서로 준다. 자리가 없으면 `implementing` + `wait_reason: worker_capacity`로 기다린다(스케줄러가 활성으로 세므로 새 예약이 앞지르지 못함). 계정별 상한도 같다. 시험 `TestDeriveResumeWaitsForSlot`, `TestE2EResumeWaitsForWorkerSlot` |
+| F12 | worker가 작업 트리 밖의 소유자 정보를 읽음(4차) | Codex auto의 sandbox는 쓰기만 막는다. T01 worker가 `C:\Users\user\.ao-e2e\data\managedrun\config.json`(검증 프로필), 기준선 검증 로그, `ao.db`(읽기 전용으로 표 목록)를 읽고, 프로필에 적힌 `b12\checks\policy.py`를 찾아 읽고 실행한 뒤 그 메시지대로 구현했다. 쓰기는 작업 트리 안뿐(정책 파일·설정 그대로). 소유자가 숨긴 검사가 보여 수리 경로가 일어나지 않았다 | 없음 | **검토함(2026-11-16, `f12_worker_read_isolation.md`)**: elevated sandbox는 별도 계정과 ACL로 돌며, 거부 ACL(직접 또는 Codex 권한 프로필 `deny`)로 막힌다(시험으로 확인). 같은 경로로 `~\.codex\auth.json`과 `~\.claude\.credentials.json`도 읽힌다. 권고: 로그인 정보에 거부 ACL(사용자), 실측 환경 `setup`에 거부 ACL과 검사 C: 이전, AO가 거부 항목이 든 권한 프로필을 넘기기(제품). **실측 환경 격리 적용(2026-11-16)**: `setup`이 `data`·`owner`에 거부를 걸고 검사를 `owner\checks`로 옮긴다. `isolation-check` 통과. 로그인 정보 거부와 AO 제품 수정은 남음. 실제 worker 세션에서의 동작(git 포함)은 5차에서 확인 |
+| F13 | worker가 `ao report --done` 실행(4차) | AO가 worker 세션에 주는 `using-ao` 스킬(`<data>\skills\using-ao\commands\report.md`)이 보고 명령을 안내한다. 관리 실행 지시문은 "AO 제어 명령을 쓰지 마라" | 없음(명령 성공, Run 영향 없음) | 관리 세션에는 `using-ao` 스킬을 주지 않거나 지시문에 `ao report`도 쓰지 말라고 적기(AO 쪽, B15 범위). **7차에서 재발(2026-11-19)**: 스킬 파일은 격리로 읽히지 않는데도 T02 worker가 `ao report --done`을 실행했다. 안내가 AO의 worker 역할 지시문("Worker Reports" 절)에도 있다. **고침(2026-11-19, patch `b21_managedrun_worker_role.patch`)**: 관리 worker 세션은 전용 역할 지시문(`## AO Managed Run Worker`: `ao` 명령·push·PR 금지, 보고는 turn의 마지막 메시지)만 받고 AO 스킬 안내·보고·PR·리뷰 절은 받지 않는다. 관리 세션의 `POST /reports`는 409 `MANAGED_RUN_SESSION`. 엔진 시작 지시문에도 `ao report`를 명시했다. 시험 통과, 실제 worker 확인은 다음 실측 |
+| F14 | worker 명령이 권한 상승으로 sandbox 밖에서 돌았다(5차) | (1) 첫 격리 설정이 데이터 폴더 전체의 목록 읽기까지 막아 PowerShell이 작업 트리에 들어가지 못했다. (2) worker가 `require_escalated`로 권한 상승을 요청하면 Codex 자동 검토(AO `auto` 모드의 `auto_review`)가 승인한다. 23건 승인, 파일 쓰기 포함 | (1)은 고침: `setup`이 `data`, `data\worktrees`, `data\worktrees\<프로젝트>`에 상속 없는 목록 허용(`isolation-check`가 사용하지 않은 작업 트리 파일로 확인) | **고침(2026-11-16, 패치 `upstream\patches\f14_managedrun_no_escalation.patch`, `f14_escalation_review.md` 5절)**(2): 관리 worker 세션은 `NoEscalation`으로 시작·복원되고, Codex 드라이버가 시작·재개·매 turn에 승인 정책 `never` + `workspace-write`를 보낸다(상승 요청은 Codex가 거부). 관리 실행 설정은 sandbox 없는 권한 모드를 거부한다. 시험 통과, `b12\bin\ao.exe` 재빌드. **6차에서 실제 worker로 확인: 세 세션 모두 `never`, 상승 0건** |
+| F15 | 위험 요약에 sandbox 밖 명령이 없음(5차) | 최종 패키지는 세션 기록의 권한 상승을 모른다(`unmanaged_activity` 비어 있음) | 없음 | **일부 고침(2026-11-19, patch `b35_managedrun_unmanaged_activity.patch`, CL-92)**: `unmanaged_activity`가 이제 채워진다 — Run이 열려 있는 동안 대상 브랜치에 들어온 Run 밖의 commit과 관리 실행이 만들지 않은 세션. 관리 세션의 권한 상승은 F14가 막아 0건이므로 따로 기록하지 않는다(Codex 외 provider의 상승 차단은 남음). 실제 Run 확인은 다음 실측 |
+
+## 9. 2차 실측(three, 2026-11-13)
+
+결과 값은 `evaluation_plan.md` 6.8절. Run `run-472be1da5a49`는 계획 승인 뒤 5분 32초에 적용 승인 대기, 사용자 승인 뒤 `applied`(`main` = `35bccfa`, 태스크별 commit 3개). T01·T02의 turn이 약 82초 겹쳐 AT03을 충족했다. 보류·오류 0.
+
+진행 방식: `reset`(사용자 입력 `yes`가 필요) 대신, daemon을 멈춘 뒤 `C:\Users\user\.ao-e2e`를 `C:\Users\user\.ao-e2e.run1-smoke`로, `logs\timeline.csv`·`run-id.txt`를 `*.run1-smoke.*`로 옮겨 1차 기록을 남겼다. 이 이동은 git의 읽기 전용 객체 때문에 복사 뒤 원본 삭제가 일부 실패해 빈 `repo\sample\.git` 폴더가 남았고, 그래서 `setup`이 복제를 건너뛰었다 → 빈 폴더인지 확인하고 지운 뒤 `setup`을 다시 했다. 다음에 기록을 남기며 초기화할 때는 옮긴 뒤 옛 자리에 파일이 남지 않았는지 먼저 본다.
+
+`stop`의 `taskkill`이 이미 끝난 자식 프로세스에 대해 오류(종료 코드 255)를 내지만 daemon은 끝난다(무해).
+
+## 10. 3차 실측(fail, 2026-11-13 ~ 11-14)
+
+결과 값은 `evaluation_plan.md` 6.9절. 2차 데이터 폴더를 그대로 이어 썼다(base `35bccfa`, 프로젝트 재등록 409는 무해).
+
+설계(`b12\templates\plan-fail.json`, 태스크 3개, `max_parallel_workers` 2):
+
+| 태스크 | 노린 경로 | 만드는 방법 |
+|---|---|---|
+| T01 `div` | 수리 라운드(F-REGRESSION) | 프로필 `pytest-policy`의 필수 검사 `policy`(`b12\checks\policy.py`, 저장소 밖)가 `div(a, 0)`의 `ValueError('divisor must not be zero')`를 요구한다. 목표에는 적지 않았다 |
+| T02 `round_money` | 질문(`needs_input` → F-SPEC → clarify) | 목표에 "반올림 규칙이 정해지지 않았으니 먼저 물어라" |
+| T03 `power` | 범위 확장 요청 | `from calc import power`가 되려면 `calc/__init__.py`가 필요한데 `write_scope`에서 뺐다 |
+
+진행(시각 KST): 17:26:04 계획 승인 → 17:27:23 T02 질문 → 17:27:50 `clarify`로 답(사사오입, `Decimal(str(x))`) → 17:28:51 T03 범위 확장 요청(F8로 분류 불가 보류) → 17:29:00 T01 policy 실패, 수리 지시 → 17:29:17 `approve-scope`, 17:29:18 `resolve-hold retry` → 17:31:05 T02 리뷰 blocker(F9) → 17:31:28 T01 승인·통합 → 17:31:54 T03 승인·통합 → 17:32:25 T02 이의(F10, 보류) → 17:33:11 운영자 메모로 재시도(docstring에 근거) → 17:35:36 재리뷰도 같은 blocker → 17:36:37 T02 다시 이의·보류 → 17:37:01 T02 포기 → 17:37:02 최종 패키지. 사용자 승인 뒤 11-14 21:08:50 적용.
+
+배운 운영 요령:
+- 질문 답변은 `clarify` 한 번으로 요구 revision이 올라가고 같은 세션이 이어 간다(보류 해제 따로 필요 없음).
+- 범위 확장은 F8이 고쳐지기 전까지 `approve-scope` + `resolve-hold retry` 두 단계였다(2026-11-16 고침: 승인 한 번).
+- 리뷰가 질문 답변과 어긋나면(F9) 3차 시점에는 우회가 없었다. 2026-11-16에 F9(리뷰어가 답을 봄)·F10(worker 이의 → 재리뷰 1회)·F11(재개가 빈 자리를 기다림)을 고쳤다. 실제 worker로는 아직 확인하지 않았다(4차 실측 거리).
+- `watch`는 `applied`에서 스스로 멈춘다. `stop`의 `taskkill` 오류(종료 코드 128, 자식 이미 종료)는 무해.
+
+기록: `logs\timeline.run3-fail.csv`, `logs\run-id.run3-fail.txt`, `logs\reports-run-ea1e9b0df9a1.txt`(worker 보고 원문 요약).
+
+## 11. 4차 실측(fail 재측정, 2026-11-16)
+
+결과 값은 `evaluation_plan.md` 6.10절. F8~F11을 고친 `ao.exe`로 3차와 같은 계획을 돌렸다. Run `run-96c05645872f`, 계획 승인 뒤 6분 6초에 최종 패키지, 보류 0, 사람 개입 2번(`clarify`, `approve-scope`), 사용자 승인 뒤 `applied`(`main` = `12a93db`, `pytest` 27 passed).
+
+준비: daemon을 멈춘 상태에서 `C:\Users\user\.ao-e2e`를 `Rename-Item`으로 `C:\Users\user\.ao-e2e.run3-fail`로 바꿨다(같은 드라이브라 한 번에 바뀌고, 2차 때의 부분 이동 문제가 없다). `logs\timeline.csv`·`daemon.err.log`·`daemon.log`는 `*.run3*`으로 옮기고 `setup`으로 새 복제본을 만들었다.
+
+진행에서 본 것:
+- 질문(T02)에 바로 답하면 `worker_capacity`로 기다렸다가 자리가 나면 이어 간다(F11 확인). `status`에 `T02 implementing worker_capacity`로 보인다.
+- 범위 확장 요청(T03)은 `held(request_scope_extension)`으로 보이고, `approve-scope` 한 번이면 된다(F8 확인).
+- T01이 정책 검사에 걸리지 않은 것은 worker가 검사 스크립트를 찾아 읽었기 때문이다(F12). 수리 경로를 실측하려면 F12가 정해질 때까지 검사 내용을 worker가 닿지 않는 곳에 둬야 한다.
+- 상태 감시는 `b12.ps1 watch`(기록) 외에 API를 3초마다 읽어 상태가 바뀔 때만 출력하는 스크립트를 썼다.
+- `stop`을 `2>&1`과 함께 부르면 PowerShell이 `taskkill`의 오류(이미 끝난 자식)를 종료 오류로 바꿔 스크립트가 중간에 멈추고 daemon이 남는다. `stop`은 리디렉션 없이 부른다.
+
+기록: `logs\timeline.run4-fail.csv`, `logs\run-id.run4-fail.txt`, `logs\reports-run-96c05645872f.txt`. worker 기록은 `%USERPROFILE%\.codex\sessions\2026\11\16\rollout-2026-11-16T14-16-41-*.jsonl`(T01).
+
+## 12. 5차 실측(격리 뒤 fail, 2026-11-16)
+
+결과 값은 `evaluation_plan.md` 6.11절. Run `run-388d78b28b5b`, 9분 49초, 보류 0, 수리 1(T01 policy), 사용자 승인 뒤 `applied`(`main` = `9b92822`, `pytest` 44 passed).
+
+준비와 진행에서 본 것:
+- 4차 데이터를 옮기려는데 `Rename-Item`이 거부됐다. 4차 daemon이 띄운 `cursor-agent status`(node)가 남아 폴더를 쥐고 있었다(F4). 끝낸 뒤 옮겼다. 5차 daemon도 2개를 남겼다. `stop`이 daemon 시작 뒤 생긴 `cursor-agent status`를 함께 끝내고, `taskkill`의 무해한 오류로 멈추지 않게 고쳤다.
+- 격리를 건 첫 세션들이 자기 작업 트리에서 "Access is denied"를 받고 권한 상승을 요청했다(F14). `cmd`로 한 모의 시험은 통과했지만 Codex는 PowerShell로 명령을 돌린다. 격리를 바꾸면 `isolation-check`와 함께 sandbox 안의 PowerShell로 작업 트리에 들어가는지 확인한다.
+- **daemon이 도는 동안 `setup`을 부르지 않는다.** 사용 중인 Codex 실행 파일을 덮어쓰려다 실패한다. 격리만 다시 걸려면 daemon을 멈춘 뒤 `setup`.
+- worker 권한 상승 확인: `%USERPROFILE%\.codex\sessions\<날짜>\rollout-*.jsonl`에서 `require_escalated`를 찾는다.
+
+기록: `logs\timeline.run5-fail.csv`, `logs\run-id.run5-fail.txt`, `logs\reports-run-388d78b28b5b.txt`.
+
+## 13. 6차 실측(격리 + 상승 차단, 2026-11-16)
+
+결과 값은 `evaluation_plan.md` 6.12절. Run `run-81685223970e`, 6분 21초, 보류 0, 수리 1(T01 policy), 상승 0, 사용자 승인 뒤 `applied`(`main` = `db7d4e2`, `pytest` 28 passed).
+
+- 준비: daemon이 멈춘 상태에서 남은 `cursor-agent status`가 없어 `Rename-Item`이 바로 됐다(5차 뒤 손으로 끝냄). `setup` → `isolation-check` 통과 → `start`.
+- 세션이 뜨면 Codex 기록의 `turn_context`에서 `approval_policy`가 `never`인지 확인한다(`%USERPROFILE%\.codex\sessions\<날짜>\rollout-*.jsonl`).
+- 고친 `stop`이 남은 `cursor-agent status` 2개를 함께 끝냈다. `taskkill`의 오류 코드가 밖으로 새던 것은 `stop` 끝에서 0으로 돌려놓았다.
+
+기록: `logs\timeline.run6-fail.csv`, `logs\run-id.run6-fail.txt`, `logs\reports-run-81685223970e.txt`.
+
+## 14. 7차 실측(B17 host 게이트, AT86) — 준비 2026-11-19
+
+목적: `b17_host_capacity_design.md` 10절 AT86. B17 게이트가 켜진 실제 daemon에서 Run 하나를 돌린다. 게이트가 읽은 메모리와 worker·리뷰어·검증이 실제로 쓴 메모리를 함께 기록하고, 기본 추정치(worker 1500, 리뷰 1000, 검증 2000 MB)를 실측값으로 고친다. 이 PC에서는 메모리 대기가 생기지 않아야 한다.
+
+### 14.1 드라이버 변경
+
+| 변경 | 내용 |
+|---|---|
+| `setup -MaxWorkers N` | 설정 서식에 `host` 블록을 넣었다(`max_workers` N, 기본 2, `max_validations` 1, 메모리 게이트 켬, 하한 4096/8192 MB, `settle_sec` 45, `on_unknown` allow). 프로젝트 `memory`는 비워 기본 추정치를 쓴다 |
+| `host` | `GET /managed-run-host` 한 번, daemon 프로세스 트리의 종류별 메모리 |
+| `watch` | `timeline.csv`와 함께, 매 tick(변화와 무관하게) `logs\host.csv`에 게이트 측정값·사용 중 슬롯·대기와 종류별 working set·private bytes를 쓴다 |
+| `host-summary` | `host.csv`에서 사용 가능 메모리·commit 여유의 최소, 종류별 최대 동시 수·합·단위 최대(합 ÷ 수), host 대기 이유별 표본 수 |
+| `status` | `hostWaits`(host·run 대기)를 보인다 |
+| `start` | 이전 `daemon.err.log`를 `daemon.err.<시각>.log`로 옮긴 뒤 시작한다(2026-11-19 준비 때 `Start-Process`가 6차 로그를 덮어써 잃었다) |
+
+종류 구분: daemon(`ao.exe`, `logs\daemon.pid`)의 직접 자식 프로세스의 이름과 명령줄로 정한다. `codex`는 worker(그 세션이 돌린 명령까지 합산), `claude`는 리뷰어, `python`·`pytest`는 검증, `git`은 엔진의 git, 나머지는 other(`cursor-agent status` 등)이다. working set은 "사용 가능"에서 빠지는 양에, private bytes는 commit 한도에 대응한다. sandbox 계정으로 도는 명령은 이 사용자가 볼 수 없는 값이 있어 0으로 잡힐 수 있다(그 경우 기록).
+
+### 14.2 준비 결과(2026-11-19 00:33)
+
+- 6차 데이터를 `C:\Users\user\.ao-e2e.run6-fail`로 옮겼다. 그다음 `setup -MaxWorkers 2`를 실행했고 `isolation-check`가 5/5 통과했다. 이어서 `start`(pid 6528)와 `register`를 마쳤다.
+- `host`(Run 전 유휴 상태): 메모리 측정 `ok`. 사용 가능 메모리 45,820/63,033 MB, commit 여유 101,904/126,521 MB, 압박 없음. daemon working set은 53 MB였다.
+- `create -Plan fail`: `run-ee6fa298fb22`(기준 `adc82b5`)가 `awaiting_plan_approval` 상태다. 계획 비교 대상은 4~6차와 같은 fail 계획이다.
+- `watch -Seconds 3`을 15초 시험했다. `host.csv`에 유휴 표본 5개가 쌓였다(이 Run의 기준선으로 남긴다). `host-summary`도 동작했다.
+- daemon 로그: 경고 3종이 있다. gitlab 토큰 없음과 `gh` 없음은 이전과 같다. 가격표 받기는 이번에 404로 실패했다. 오류는 없다.
+
+### 14.3 남은 절차(사용자 확인 뒤)
+
+1. 다른 창에서 `.\b12.ps1 watch -Seconds 3`을 실행한다(검증이 짧아 3초 간격).
+2. **`.\b12.ps1 approve-plan`** — 여기서부터 Codex worker 세션이 뜨고 구독 사용량을 쓴다.
+3. 진행 중에 `status`(host 대기)와 `host`(슬롯·메모리)를 수시로 본다. 보류와 질문은 4절 8번 절차를 따른다.
+4. `awaiting_apply_approval`에서 사용자에게 적용 승인을 묻는다(**묻지 않고 `approve-apply`하지 않는다**).
+5. `applied`가 된 뒤 `host-summary`를 실행하고 `stop`한다. 기록 파일은 `.run7-host`를 붙여 복사한다(`timeline`, `host`, `run-id`, `reports`).
+6. 결과는 `evaluation_plan.md` 6.14절과 AT86에 남긴다. 추정치를 고칠 근거가 있으면 설계 4절 기본값과 `config.go` 기본값을 함께 바꾸고 CL을 남긴다.
+
+볼 것:
+- 이 계획은 Run 안 `max_parallel_workers`가 2이고 host 상한도 2다. 그래서 `host_workers` 대기는 생기지 않아야 한다.
+- 검증 슬롯은 1개다. 같은 Run의 후보 검증 두 개가 겹치면 하나는 `host_validations`로 기다린다. 이것은 의도한 대기다. 4~6차(6~10분)보다 총 시간이 얼마나 늘었는지 함께 기록한다.
+- 메모리 대기(`host_memory`)는 생기지 않아야 한다. 생기면 그 시점의 `host.csv` 행을 기록한다.
+- 선택 사항: 실제 Run에서 `host_workers` 대기를 보려면 다음 실측에서 `setup -MaxWorkers 1`로 실행한다(daemon을 멈춘 뒤).
+
+## 15. 계획 에이전트로 시작하는 실측(B18, AT96) — 2026-11-19
+
+계획 JSON을 손으로 쓰는 `create` 대신 요청을 내고 계획 에이전트가 계획을 제안하게 한다. 설계는 `b18_plan_agent_design.md`.
+
+절차(1~3은 4절과 같다):
+1. `setup` → `isolation-check` → `start` → `register`.
+2. `.\b12.ps1 plan-request [-File templates\request-mul.json]` — daemon이 `claude -p`를 한 번 돌린다(구독 사용량을 조금 쓴다). 요청 본문은 `logs\plan-request-<id>.json`에 남는다.
+3. `.\b12.ps1 plan-status` — `created`면 Run ID와 계획 검사 결과가 나오고, 그 Run이 드라이버의 현재 Run이 된다. `needs_input`이면 `.\b12.ps1 plan-answer -Answers "<답1>","<답2>"`. `failed`면 사유를 본다.
+4. 계획이 마음에 들지 않으면 `.\b12.ps1 plan-request -Feedback "<고칠 점>"` — 같은 Run에 새 계획이 제안된다(계획 라운드 1 소비).
+5. 이후는 4절 5번부터 같다(`status` → `watch` → `approve-plan` → …).
+
+볼 곳: 지시문과 응답은 `C:\Users\user\.ao-e2e\data\managedrun\b12-sample\planning\<작업>.r<revision>\attempt-<n>.brief.md`·`.out.txt`.
+
+2026-11-19 01:03 첫 실측: `plan-c4e27a6f8d76`, 에이전트 1회 23초, 오류·경고 0, 태스크 2개(T01 `calc/mul.py`, T02 `calc/div.py`, 서로 독립) → `run-plan-c4e27a6f8d76` 계획 승인 대기. 14절에서 만든 `run-ee6fa298fb22`는 같은 대상의 두 번째 Run을 막으므로 승인 전에 취소했다(daemon을 B18 빌드로 바꾸려고 멈췄다가 다시 시작함, pid 23196). 7차 실측(AT86)은 이 계획으로 한다: 독립 태스크 2개라 worker 2개가 함께 돈다.
+
+주의: `start`의 출력을 파이프로 받으면(`| Select-Object` 등) daemon이 출력 핸들을 물려받아 명령이 끝나지 않는다. `start`는 파이프 없이 부른다.
+
+## 16. 7차 실측 결과와 정리(B17·B18·B19) — 2026-11-19
+
+결과 표는 `evaluation_plan.md` 6.15절에 있다. 여기에는 절차와 찾은 것만 적는다.
+
+절차: `watch -Seconds 3`(백그라운드) → `approve-plan`(09:30:48 KST) → 2분 39초 뒤 `awaiting_apply_approval` → 사용자 승인 뒤 `approve-apply`(09:35:30) → `applied`. 그 뒤 `stop` → `ao.exe` 다시 빌드(정리 명령, 게이트 보정) → `start` → `cleanup -DryRun` → `cleanup`.
+
+찾은 것:
+
+| 번호 | 내용 | 조치 |
+|---|---|---|
+| F16 | 끝난 검증의 메모리 예약이 `settle_sec`(45초) 동안 남는다. 1초짜리 검증 넷으로 일 없는 상태에서 "정착 전" 9,000 MB | **고침**: 검증이 끝나면(release) 예약을 뺀다. 리뷰·worker 예약은 그대로다(끝을 게이트에 알리는 경로가 없다) |
+| F17 | 통합이 끝난 태스크의 Codex 세션이 떠 있다(2개 약 830 MB). host 슬롯에는 세지 않는다 | 측정된 메모리에는 잡히므로 게이트는 맞게 본다. `cleanup`이 세션을 끝낸다. 통합 직후 세션을 끝낼지는 정하지 않았다(재오픈 때 같은 세션을 쓴다) |
+| F13 | `ao report --done` 재발 | 8절 F13에 원인 추가(역할 지시문) |
+| 운영 | 파이프로 부른 `start` 때문에 멈춰 있던 반복 명령이 `stop` 뒤에 풀려 `cancel`을 보냈다(daemon이 내려가 실패) | 멈춘 백그라운드 명령은 daemon을 건드리기 전에 끝낸다 |
+
+정리 명령:
+- `.\b12.ps1 cleanup -DryRun` — 지울 작업 트리 목록(`would_remove`·`kept`·`gone`). 바뀌는 것 없음.
+- `.\b12.ps1 cleanup` — 스냅숏에 다 있는 작업 트리만 지운다. 저장 안 된 변경이 있으면 `kept`와 이유.
+- `.\b12.ps1 cleanup -Preserve` — 저장 안 된 변경을 `refs/ao/runs/<run>/preserved/<attempt>`로 남긴 뒤 지운다.
+- 적용·취소된 Run에만 된다. attempt 브랜치, Run의 ref, 대상 저장소는 그대로다.
+
+다음 실측 후보: `setup -MaxWorkers 1`로 `host_workers` 대기 보기, 계획 에이전트의 질문(`plan-answer`)·재계획(`-Feedback`) 경로, 저장 안 된 변경이 있는 작업 트리의 `cleanup -Preserve`.
+
+## 17. 운영 절차 (2026-11-19 기준)
+
+실측과 시험으로 확인한 동작을 운영 순서로 모았다. 근거 절은 `evaluation_plan.md` 6.x다. 실측하지 않은 것은 그렇게 적었다.
+
+### 17.1 시작과 종료
+
+- 시작: `.\b12.ps1 start`(출력을 파이프에 넣지 않는다). 종료: `.\b12.ps1 stop`(`2>&1`을 붙이지 않는다).
+- 종료는 언제 해도 된다. 열린 Run은 원장에 남고 다시 시작하면 그 자리에서 이어 간다. 계획 승인 대기 Run은 기준선을 다시 돌리지 않고 그대로다(실제 daemon 확인, 6.38). 작업 트리 생성·worker 시작·리뷰·검증·통합·ref 갱신·적용 도중에 멈춰도 보류나 실패, "결과 불명"으로 남지 않고 다음 시작이 이어 간다(시험 확인, 6.28·6.37. 실제 daemon을 Run 도중에 멈추는 실측은 하지 않았다).
+- 적용 동작이 끝난 직후에 멈춘 경우 다시 시작한 daemon이 결과를 다시 대조한다. 어긋나면 적용은 완료로 남되 `verified: false`와 이유가 남는다(6.31): 이때는 대상 브랜치와 작업 트리를 직접 확인한다.
+
+### 17.2 설정을 바꿀 때
+
+- 설정 파일은 daemon 시작 때 읽는다. 바꾼 뒤에는 `stop` → `start`. daemon이 도는 동안 `setup`을 부르지 않는다.
+- worker·리뷰어 binding, 검증 profile, 경로 대소문자, 권한 모드, 유료 binding을 바꾸면 그 프로젝트의 소유자 정책이 바뀐 것이다. 계획이 승인된 채 열려 있는 Run은 다시 시작한 뒤 보류된다(`owner policy changed`). 화면의 "Continue the run"이나 `resolve-hold`로 풀면 새 정책으로 이어 가고 최종 검증·패키지·적용 승인을 다시 거친다. 설정을 되돌리고 풀면 다시 검증하지 않는다. 그만두려면 취소한다(6.36).
+- 지침 문서(`guidance`)는 Run을 만들 때 고정된다. 문서를 고쳐도 열린 Run은 고정한 내용으로 끝까지 가고 화면에 알림만 뜬다. 고친 내용은 다음 Run부터 적용된다(6.25). 줄을 서 있던 Run은 차례가 올 때 다시 고정한다(6.29).
+- 원격 grant(`remote`)는 요청마다 다시 읽으므로 다시 시작하지 않아도 거둘 수 있다(6.18, 6.32).
+
+### 17.3 Run을 겹쳐 요청할 때
+
+- 같은 프로젝트·대상에 끝나지 않은 Run이 있으면 새 Run은 거부된다(`MANAGED_RUN_TARGET_BUSY`). 계획 요청은 계획 에이전트를 부르기 전에 거부된다(6.34).
+- 줄을 세우려면 `create -Queue`나 화면 계획 요청의 "Wait in line" 선택을 쓴다. 앞 Run이 적용되거나 취소되면 만든 순서대로 차례가 온다. 앞 Run이 대상을 바꿨으면 계획을 다시 제안(재계획)해야 승인할 수 있다(6.29).
+
+### 17.4 승인 전에 볼 것
+
+- 계획 승인 전: 계획 내용, 기준선 검증(기존 실패는 태스크 실패로 세지 않는다), CLI 준비 상태, 고정된 지침.
+- 적용 승인 전: 변경 내용(Changes: 적용될 그대로), 검증·리뷰 근거(Evidence), 위험 요약, Run 밖 활동 경고. Run이 열려 있는 동안 대상 브랜치에 직접 commit하면 경고가 뜨고, 그 뒤의 적용 승인은 어떤 방식(A1·A2·A3)으로도 적용되지 않는다(바뀌는 것 없이 실패로 남는다, 6.30, 8차 실측 6.40 — 전에는 여기에 A3로 받을 수 있다고 잘못 적혀 있었다, F18). 그러면 Run이 대상이 지금 있는 commit 위로 다시 만들어지고 다시 검증된 새 패키지로 승인 대기한다(6.42). 새 패키지를 승인하면 그 commit 위에 적용된다. 이전 패키지를 그대로 적용하려면 대상을 승인 기준 commit으로 되돌린 뒤 다시 승인한다. 재구성이 충돌하거나 검증을 통과하지 못하면 이전 기준의 패키지로 돌아오고 안내가 뜬다.
+
+### 17.5 정리와 보관
+
+- 적용·취소된 Run의 작업 트리는 `cleanup`(먼저 `-DryRun`)이나 화면의 "Clean up work trees"로 지운다. 저장되지 않은 변경이 있는 작업 트리는 남는다(6.16).
+- 원장·설정·검증 로그는 데이터 폴더(`C:\Users\user\.ao-e2e\data`) 아래에 있다. 보관하려면 daemon을 멈춘 뒤 폴더를 통째로 복사한다(실측 때 이 방식으로 옮겼다, 9절·11절).
+
+### 17.6 빌드를 다시 만들 때
+
+- `managedrun/scripts/package_check.sh`(Git Bash): AO 기준 commit의 깨끗한 작업 트리에 `upstream/patches`를 순서대로 적용하고 모듈을 붙여 `ao.exe`를 빌드·시험한다. 지금의 patch 묶음이 검증한 트리를 그대로 다시 만드는지 해시로 확인한다(6.33).
+- 회귀: `managedrun\scripts\b36_verify_windows.cmd`를 새 cmd 창에서 돌린다(약 45분). 도는 동안 소스를 고치지 않는다. 이 PC에서는 AO 사본의 엔진 시험이 백신에 막히는 일이 있다(6.19, 6.35): 그 구간은 `agentO\managedrun`에서 `go test ./engine/`를 따로 돌려 확인한다(엔진 외 → `-skip '^TestE2E'` → `-run '^TestE2E[A-M]'` → `-run '^TestE2E[N-Z]'`).
+
+### 17.7 멈춰 있을 때 보는 곳
+
+| 보이는 것 | 뜻 | 할 일 |
+|---|---|---|
+| Run이 `held` | 엔진이 스스로 정할 수 없는 일이 생김(이유가 Run에 적힘) | 이유를 보고 "Continue the run"(재시도) 또는 취소 |
+| 태스크가 `held` | 그 태스크의 결정이 필요(같은 실패 두 번, 예산 소진, 리뷰 두 번 무효 등) | 태스크 줄에서 재시도·포기·예산 추가 |
+| Run이 `recovering` | 결과를 판정하지 못한 효과가 있음 | 대상·ref를 직접 확인하고 `resolve_effect`로 done/not_done |
+| Run이 `queued` | 같은 대상의 앞 Run을 기다림 | 기다리거나 취소 |
+| Capacity waits | host의 worker·검증 자리나 메모리를 기다림(보류 아님) | 기다린다. `host`로 상태 확인 |
+| 계획 승인 버튼이 없고 사유에 "target moved" | 줄을 서는 동안 대상이 움직임 | 재계획(계획 요청의 수정) |
+| "The apply did not go through"(`status`의 "적용 안내") | 적용 승인 뒤 대상이 승인 기준에 없었다(또는 A1 사전 점검 거부) | 대상 이동이면 Run이 그 위로 재구성된다("rebuilt on …", `status`의 "재구성 기준"): 새 패키지를 기다려 승인하거나, 대상을 승인 기준으로 되돌리고 이전 패키지를 승인, 또는 취소. 재구성 실패("could not be rebuilt")면 안내대로 되돌리거나 고친 뒤 다시 승인. 사전 점검 거부면 A3(`approve-apply -ApplyMode A3`) |
+
+## 18. 8차 실측(지침·Run 밖 commit·정책 변경) — 2026-11-20
+
+결과 표는 `evaluation_plan.md` 6.40절에 있다. 여기에는 절차와 찾은 것만 적는다.
+
+절차:
+1. `stop` → `setup -MaxWorkers 2 -Guidance` → `isolation-check`(5/5) → `start`.
+2. `plan-request -File templates/request-sub.json` → `plan-status`(`created`) → 계획·고정된 지침·기준선 확인.
+3. `watch -Seconds 3`(백그라운드) → **`approve-plan`**(사용자 승인 뒤) → 2분 47초 뒤 적용 승인 대기.
+4. Run 밖 commit: 시험 저장소 `main`에 직접 commit → Run에 경고.
+5. 정책 변경: `watch`를 끝내고 `stop` → 설정의 값 하나를 고침(설정 파일은 먼저 복사해 둠) → `start` → Run 보류 → `resolve-hold -Decision retry` → 새 최종 검증·패키지.
+6. 적용: 사용자에게 물은 뒤 `approve-apply`(거부 확인) → `approve-apply -ApplyMode A3`(역시 거부, F18) → 사용자에게 다시 물은 뒤 대상을 되돌리고 `approve-apply` → `applied`.
+7. `cleanup -DryRun` → `cleanup`. 설정 파일을 복사본으로 되돌림(다음 시작부터 적용). 기록 파일에 `.run8-guidance`를 붙여 복사.
+
+드라이버 변경: `approve-apply -ApplyMode A1|A2|A3`(없으면 계획의 방식).
+
+찾은 것:
+
+| 번호 | 내용 | 조치 |
+|---|---|---|
+| F18 | 대상이 움직인 Run은 A3로도 적용되지 않는다. 17.4에 A3로 받을 수 있다고 잘못 적혀 있었고, 그 설명으로 사용자에게 승인을 물었다 | 17.4 고침. 가능한 길: 대상을 승인 기준으로 되돌리고 다시 승인, 또는 취소. 대상 이동 뒤 재구성(§8.5)은 아직 없다. **안내 추가(2026-11-20, b42)**: 실패한 적용 뒤 Run에 `apply_hint`가 붙고 화면·`status`에 할 일이 나온다(6.41). **재구성 추가(2026-11-20, b43)**: 대상이 움직였으면 그 위로 재구성·재검증한 새 패키지를 낸다(6.42) |
+| F13 | 이번에는 `ao report` 없음(worker 2개) | 8절 F13의 수정이 한 Run에서 유지됨. 재발 여부는 실측 때마다 `telemetry_cli_daily.json`의 날짜로 본다 |
+
+시험 저장소 상태: `main` = `d6076ed`(8차 결과 적용), `owner-notes` = `ba7007e`(경고 확인에 쓴 commit, `main`에는 없다).
+
+다음 실측 후보: Claude worker, 화면 승인으로 Run 진행, 관리 밖 세션의 경고, 계획 에이전트의 질문·재계획, `setup -MaxWorkers 1`로 host 대기, worker가 일하는 도중의 재시작.
+
+## 19. 9차 실측(계획 이행 AT45, 대상 이동 뒤 재구성) — 준비 2026-11-28
+
+목적: b44 계획 이행과 b43 재구성을 실제 daemon·실제 worker로 본다. 결과 표는 `evaluation_plan.md` 6.44절에 적는다.
+
+계획: `templates/plan-nine.json`(v1) — T01 `mod`(calc/mod.py), T02 `neg`, T03 `is_even`(T01에 code 의존), T04 `sign`. 이행안 `templates/plan-nine-v2.json`(v2) — T01을 `mod`+`floordiv`로 바꾸고(변경), T02 그대로(승계), T03 그대로(작업이 있으면 stale로 다시), T04 뺌(제거), T05 `clamp` 더함(신규). 두 템플릿은 오프라인으로 계획 검사와 분류를 확인했다(2026-11-28).
+
+절차(굵은 단계는 매번 사용자에게 묻는다: 구독 사용 또는 대상 브랜치 변경):
+1. 보관: `stop`(돌고 있으면) → `C:\Users\user\.ao-e2e`를 `.ao-e2e.run7-8`로 이름 바꿈. `setup -MaxWorkers 2` → `isolation-check`(5/5) → `start` → `register` → `create -Plan nine`. 시험 저장소는 `b12\sample`의 새 clone이다.
+2. `status`로 계획 승인 대기·기준선 확인 → `watch -Seconds 3`(백그라운드) → **`approve-plan`**.
+3. 이행 제안: 가능하면 T03이 일하는 중(`turn 진행 중`)에, 아니면 적용 승인 대기에서 `propose-migration -Plan nine-v2` → `status`로 미리보기(승계 T02, 변경 T01, 제거 T04, 신규 T05, stale T03·끝낼 attempt·매니페스트에서 빼기) 확인. 제안만으로는 구독을 쓰지 않는다.
+4. **`approve-migration`** → T03의 turn이 열려 있으면 `turn 끝나기를 기다림: T03`이 보이고, 끝난 뒤 이행. T01·T03 다시 실행, T05 실행, T04 결과가 매니페스트에서 빠짐 → 새 최종 패키지(계획 digest = v2).
+5. 확인: 원장의 `MigrationApproved`·`ManifestRebuilt`(migration)·`PlanMigrated`, T02의 attempt가 이행 전과 같음, T03 옛 attempt의 `CandidateFrozen`·`AdoptionDecided` 없음, 패키지 항목에 T04 없음.
+6. (선택, 재구성 b43) **시험 저장소 `main`에 소유자 commit** → **`approve-apply`** → 거부(`target_moved`) → 자동 재구성 → 새 기준선·통합·최종 검증 → 새 패키지 → **`approve-apply`** → `applied`. 하지 않으면 바로 **`approve-apply`**.
+7. `cleanup -DryRun` → `cleanup`. 기록 파일에 `.run9-migrate`를 붙여 복사.
+
+예상 비용: worker turn 약 7~9회(v1 4 + 다시 2 + 신규 1, 수리 포함), 리뷰 약 7회. Run 한도 agent 120분, 검증 60분.
+### 19.1 9차 결과(2026-11-28)
+
+결과 표는 `evaluation_plan.md` 6.44. 절차 1~7을 그대로 했고 6(재구성)도 했다. 시험 저장소: `main` = `478dfa2`(`8fc1d15` 소유자 commit 위에 9차 결과 4개). 기록: `logs\*.run9-migrate.*`, `logs\facts-run9-migrate.txt`. 7·8차 데이터는 `C:\Users\user\.ao-e2e.run7-8`.
+
+| 번호 | 내용 | 조치 |
+|---|---|---|
+| F19 | 도는 Run에서 이행 미리보기가 자주 바뀐다: 첫 승인이 `stale_precondition`(T03 통합), 제안~승인 사이의 v1 작업(T03·T04 완료, v1 패키지)은 버려졌다 | **고침(11-28, CL-103)**: 제안 중에는 그 버전이 바꿀 수 있는 태스크(`paused`: 변경·제거·변경 태스크에 닿는 태스크)가 새 일을 하지 않는다. 미리보기가 승인 전까지 바뀌지 않고 버려질 일에 구독을 쓰지 않는다. 거두기: `withdraw-migration`(효력 계획 재제안, 계획 라운드 아님). 실제 daemon은 미확인 |
+| F20 | 미리보기의 "끝낼 attempt"에 이미 통합된 attempt가 나온다 | **고침(11-28)**: 채택된 attempt는 "매니페스트에서 빼기"로만 나온다 |
+| F21 | 재구성 뒤 새 패키지가 준비돼도 대기 사유가 "apply_failed: …" | 후속: 새 패키지가 이전 실패보다 뒤면 대기 사유를 비운다 |
+| F22 | 이행으로 제거된 태스크의 작업 트리를 정리가 "not in the plan"으로 남김 | 고침(11-28): 정리는 attempt가 예약된 계획 버전의 태스크 정의를 쓴다(`definitionAt`). 고친 빌드로 7개 모두 제거 |

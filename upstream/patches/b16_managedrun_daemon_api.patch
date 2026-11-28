@@ -1,0 +1,2381 @@
+diff --git a/backend/internal/adapters/managedrunsession/processgit.go b/backend/internal/adapters/managedrunsession/processgit.go
+new file mode 100644
+index 000000000..ba8b47254
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/processgit.go
+@@ -0,0 +1,68 @@
++package managedrunsession
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"os"
++	"os/exec"
++	"slices"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/process"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// ProcessGit is the managed run's git runner inside the daemon (SEAM-09,
++// CL-61). It follows gitx.ExecRunner's rules exactly — the safe arguments
++// first (no hooks or fsmonitor, the general push block, long paths on
++// Windows), the daemon's repository variables dropped, no prompts, provider
++// keys and publishing tokens blank — and starts git through AO's process
++// package, which keeps Windows from opening a console window.
++type ProcessGit struct {
++	// Git is the program; empty means "git".
++	Git string
++	// BaseEnv replaces os.Environ() when non-nil.
++	BaseEnv []string
++}
++
++var _ gitx.Runner = ProcessGit{}
++
++// Run implements gitx.Runner.
++func (g ProcessGit) Run(ctx context.Context, c gitx.Cmd) (gitx.Result, error) {
++	prog := g.Git
++	if prog == "" {
++		prog = "git"
++	}
++	cmd := process.CommandContext(ctx, prog, append(append([]string{}, gitx.SafeArgs...), c.Args...)...)
++	cmd.Dir = c.Dir
++	base := g.BaseEnv
++	if base == nil {
++		base = os.Environ()
++	}
++	env := append(append(append([]string{}, gitx.WithoutRepoVars(base)...), gitx.DefaultEnv...), c.Env...)
++	for _, k := range gitx.SecretVars {
++		env = append(env, k+"=")
++	}
++	cmd.Env = env
++	if c.Stdin != nil {
++		cmd.Stdin = bytes.NewReader(c.Stdin)
++	}
++	var out, errb bytes.Buffer
++	cmd.Stdout, cmd.Stderr = &out, &errb
++	err := cmd.Run()
++	res := gitx.Result{Stdout: out.Bytes(), Stderr: errb.Bytes()}
++	var ee *exec.ExitError
++	switch {
++	case err == nil:
++	case errors.As(err, &ee):
++		res.Code = ee.ExitCode()
++	default:
++		return res, fmt.Errorf("git %s: %w", strings.Join(c.Args, " "), err)
++	}
++	if res.Code != 0 && !slices.Contains(c.OK, res.Code) {
++		return res, &gitx.ExitError{Args: c.Args, Code: res.Code, Stderr: errb.String()}
++	}
++	return res, nil
++}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 6face9a24..e266eaa48 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -83,6 +83,7 @@ var (
+ 	_ engine.Workspace     = (*Adapter)(nil)
+ 	_ engine.Worker        = (*Adapter)(nil)
+ 	_ engine.RequestWorker = (*Adapter)(nil)
++	_ engine.TurnPoller    = (*Adapter)(nil)
+ )
+ 
+ // New returns an Adapter.
+@@ -282,28 +283,9 @@ func (a *Adapter) WaitRequest(ctx context.Context, attemptID, requestID string)
+ 	tick := time.NewTicker(a.cfg.PollInterval)
+ 	defer tick.Stop()
+ 	for {
+-		rec, ok, err := a.cfg.Sessions.SessionByClientRequest(ctx, key)
+-		if err != nil {
+-			return engine.WorkerOutcome{}, err
+-		}
+-		if !ok {
+-			return engine.WorkerOutcome{}, fmt.Errorf("managedrunsession: attempt %s has no session", attemptID)
+-		}
+-		turnID, found, err := a.cfg.Conversations.TurnForClientMessage(ctx, rec.ID, requestID)
+-		if err != nil {
+-			return engine.WorkerOutcome{}, err
+-		}
+-		if found {
+-			turn, err := a.cfg.Conversations.Turn(ctx, turnID)
+-			if err != nil {
+-				return engine.WorkerOutcome{}, err
+-			}
+-			if turn.State.Terminal() {
+-				return a.outcome(ctx, rec.ID, turn)
+-			}
+-		}
+-		if rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
+-			return engine.WorkerOutcome{}, fmt.Errorf("managedrunsession: session %s of attempt %s ended before the turn of %s did", rec.ID, attemptID, requestID)
++		out, done, err := a.pollKey(ctx, key, attemptID, requestID)
++		if err != nil || done {
++			return out, err
+ 		}
+ 		select {
+ 		case <-ctx.Done():
+@@ -313,6 +295,48 @@ func (a *Adapter) WaitRequest(ctx context.Context, attemptID, requestID string)
+ 	}
+ }
+ 
++// PollRequest implements engine.TurnPoller: one look at the turn the
++// instruction started. done is false while it runs (or before it started);
++// a session that ended first is an error.
++func (a *Adapter) PollRequest(ctx context.Context, attemptID, requestID string) (engine.WorkerOutcome, bool, error) {
++	key, err := a.currentKey(ctx, attemptID)
++	if err != nil {
++		if ctx.Err() != nil {
++			return engine.WorkerOutcome{}, false, ctx.Err()
++		}
++		return engine.WorkerOutcome{}, false, err
++	}
++	return a.pollKey(ctx, key, attemptID, requestID)
++}
++
++func (a *Adapter) pollKey(ctx context.Context, key, attemptID, requestID string) (engine.WorkerOutcome, bool, error) {
++	rec, ok, err := a.cfg.Sessions.SessionByClientRequest(ctx, key)
++	if err != nil {
++		return engine.WorkerOutcome{}, false, err
++	}
++	if !ok {
++		return engine.WorkerOutcome{}, false, fmt.Errorf("managedrunsession: attempt %s has no session", attemptID)
++	}
++	turnID, found, err := a.cfg.Conversations.TurnForClientMessage(ctx, rec.ID, requestID)
++	if err != nil {
++		return engine.WorkerOutcome{}, false, err
++	}
++	if found {
++		turn, err := a.cfg.Conversations.Turn(ctx, turnID)
++		if err != nil {
++			return engine.WorkerOutcome{}, false, err
++		}
++		if turn.State.Terminal() {
++			out, err := a.outcome(ctx, rec.ID, turn)
++			return out, err == nil, err
++		}
++	}
++	if rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
++		return engine.WorkerOutcome{}, false, fmt.Errorf("managedrunsession: session %s of attempt %s ended before the turn of %s did", rec.ID, attemptID, requestID)
++	}
++	return engine.WorkerOutcome{}, false, nil
++}
++
+ func (a *Adapter) outcome(ctx context.Context, id domain.SessionID, turn domain.ConversationTurn) (engine.WorkerOutcome, error) {
+ 	msgs, err := a.cfg.Conversations.TurnMessages(ctx, id, turn.ID)
+ 	if err != nil {
+@@ -364,3 +388,13 @@ func (a *Adapter) State(ctx context.Context, attemptID string) (engine.SessionSt
+ 	}
+ 	return engine.SessionIdle, nil
+ }
++
++// SessionID is the AO session the attempt currently runs in (after any
++// rotation); ok is false when it has none.
++func (a *Adapter) SessionID(ctx context.Context, attemptID string) (domain.SessionID, bool, error) {
++	rec, ok, err := a.session(ctx, attemptID)
++	if err != nil || !ok {
++		return "", false, err
++	}
++	return rec.ID, true, nil
++}
+diff --git a/backend/internal/daemon/daemon.go b/backend/internal/daemon/daemon.go
+index e97549c2b..4c31c1d8c 100644
+--- a/backend/internal/daemon/daemon.go
++++ b/backend/internal/daemon/daemon.go
+@@ -657,6 +657,10 @@ func Run(buildVersion string) error {
+ 		stop()
+ 		<-reportDeliveryDone
+ 	}()
++	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, log)
++	if err != nil {
++		return err
++	}
+ 	lcStack.trackerDone = startTrackerIntake(ctx, cfg, store, sessionSvc, tracker, log)
+ 
+ 	hostCommands := systemexec.New(cfg.DataDir)
+@@ -990,6 +994,7 @@ func Run(buildVersion string) error {
+ 		Installer:          systemInstall,
+ 		Sessions:           sessionSvc,
+ 		Automations:        automationSvc,
++		ManagedRuns:        managedRuns,
+ 		DesktopWorkspaces:  sessionSvc,
+ 		PRs:                prActions,
+ 		Reviews:            reviewSvc,
+@@ -1115,6 +1120,7 @@ func Run(buildVersion string) error {
+ 
+ 	var startupReconcileDone <-chan struct{}
+ 	var usageLimitResumeDone <-chan struct{}
++	var managedRunsDone <-chan struct{}
+ 	runErr := srv.RunWithReady(ctx, func() {
+ 		// Agent-readiness warming is advisory and idempotent, and request paths
+ 		// lazily Ensure on demand. Kick it here, after the listener is live, so its
+@@ -1148,6 +1154,19 @@ func Run(buildVersion string) error {
+ 				log.Error("background agent-process reconciliation on boot failed", "err", reconcileErr)
+ 			}
+ 		}()
++		// Managed runs step only after AO's own reconcile (SEAM-11): their
++		// sessions and work trees are settled first.
++		runsDone := make(chan struct{})
++		managedRunsDone = runsDone
++		go func() {
++			defer close(runsDone)
++			select {
++			case <-done:
++			case <-ctx.Done():
++				return
++			}
++			<-managedRuns.Start(ctx)
++		}()
+ 		go func() {
+ 			// The session operation gate skips reconciliation in progress, so
+ 			// a slow provider reconnect must not stall hibernation of others.
+@@ -1225,6 +1244,9 @@ func Run(buildVersion string) error {
+ 	if startupReconcileDone != nil {
+ 		<-startupReconcileDone
+ 	}
++	if managedRunsDone != nil {
++		<-managedRunsDone
++	}
+ 	backgroundStopCtx, backgroundStopCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+ 	if err := sessMgr.WaitBackgroundWorkers(backgroundStopCtx); err != nil {
+ 		log.Error("session background worker shutdown", "err", err)
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+new file mode 100644
+index 000000000..59afa20ff
+--- /dev/null
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -0,0 +1,46 @@
++package daemon
++
++import (
++	"errors"
++	"log/slog"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/config"
++	"github.com/aoagents/agent-orchestrator/backend/internal/process"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// newManagedRunService wires managed runs (B16): the engine's stores are the
++// SQLite ledger (B01), its git and its check and reviewer processes go
++// through AO's process package (SEAM-09: no console windows on Windows), its
++// workers are AO sessions (B15). Unreadable settings disable managed runs
++// (logged) instead of stopping the daemon.
++func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, log *slog.Logger) (*managedrunsvc.Service, error) {
++	mgr, ok := sessions.(managedrunsession.SessionManager)
++	if !ok {
++		return nil, errors.New("managed runs: session manager lacks spawn, semantic send or kill")
++	}
++	validate.SetCommandFactory(process.CommandContext)
++	settings, err := managedrunsvc.LoadConfig(cfg.DataDir)
++	if err != nil {
++		log.Error("managed runs disabled: settings unreadable", "err", err)
++		settings = managedrunsvc.Config{}
++	}
++	git := managedrunsession.ProcessGit{}
++	aoSessions := managedrunsession.AOSessions{Manager: mgr, Store: store}
++	return managedrunsvc.New(managedrunsvc.Deps{
++		DataDir:  cfg.DataDir,
++		Config:   settings,
++		Facts:    store.ManagedRunFacts(time.Now),
++		Effects:  store.ManagedRunEffects(time.Now),
++		Receipts: store.ManagedRunReceipts(time.Now),
++		Projects: store,
++		Git:      git,
++		Agents:   managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git),
++		Notify:   notifications,
++		Logger:   log,
++	})
++}
+diff --git a/backend/internal/httpd/api.go b/backend/internal/httpd/api.go
+index f9e422235..75802be9f 100644
+--- a/backend/internal/httpd/api.go
++++ b/backend/internal/httpd/api.go
+@@ -32,6 +32,7 @@ type APIDeps struct {
+ 	Sessions           controllers.SessionService
+ 	ArtifactVersions   controllers.ArtifactVersionService
+ 	Automations        controllers.AutomationService
++	ManagedRuns        controllers.ManagedRunService
+ 	DesktopWorkspaces  controllers.DesktopWorkspaceService
+ 	Activity           controllers.ActivityRecorder
+ 	NativeSessions     ports.AgentNativeSessionResolver
+@@ -132,6 +133,7 @@ type API struct {
+ 	projects      *controllers.ProjectsController
+ 	sessions      *controllers.SessionsController
+ 	automations   *controllers.AutomationsController
++	managedRuns   *controllers.ManagedRunsController
+ 	desktop       *controllers.DesktopWorkspaceController
+ 	usage         *controllers.UsageController
+ 	prs           *controllers.PRsController
+@@ -195,6 +197,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
+ 			AgentBrowserToken:        cfg.AgentBrowserToken,
+ 		},
+ 		automations:   &controllers.AutomationsController{Svc: deps.Automations},
++		managedRuns:   &controllers.ManagedRunsController{Svc: deps.ManagedRuns},
+ 		desktop:       &controllers.DesktopWorkspaceController{Svc: deps.DesktopWorkspaces},
+ 		usage:         &controllers.UsageController{Svc: deps.UsageSummary, Log: loggerOrDefault(log), Memory: deps.SessionMemory, Steps: deps.SessionSteps, Pressure: memoryPressure(deps.SessionMemory)},
+ 		prs:           &controllers.PRsController{Svc: deps.PRs},
+@@ -309,6 +312,7 @@ func (a *API) Register(root chi.Router) {
+ 			a.projects.Register(r)
+ 			a.sessions.Register(r)
+ 			a.automations.Register(r)
++			a.managedRuns.Register(r)
+ 			a.desktop.Register(r)
+ 			a.usage.Register(r)
+ 			a.prs.Register(r)
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index a2e6e8663..d178dc5d3 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3235,6 +3235,212 @@ paths:
+       summary: Fetch link-preview metadata (Open Graph) for an external URL
+       tags:
+       - link-preview
++  /api/v1/managed-runs:
++    get:
++      operationId: listManagedRuns
++      parameters:
++      - description: Only runs of this project.
++        in: query
++        name: projectId
++        schema:
++          description: Only runs of this project.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ListManagedRunsResponse'
++          description: OK
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: List managed runs with their derived state
++      tags:
++      - managed-runs
++    post:
++      operationId: createManagedRun
++      requestBody:
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/CreateManagedRunRequest'
++        required: true
++      responses:
++        "201":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/CreateManagedRunResponse'
++          description: Created
++        "400":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Bad Request
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Create a managed run from a plan
++      tags:
++      - managed-runs
++  /api/v1/managed-runs/{runId}:
++    get:
++      operationId: getManagedRun
++      parameters:
++      - description: Managed run identifier.
++        in: path
++        name: runId
++        required: true
++        schema:
++          description: Managed run identifier.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunResponse'
++          description: OK
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Get a managed run's derived state and pending decisions
++      tags:
++      - managed-runs
++  /api/v1/managed-runs/{runId}/commands:
++    post:
++      operationId: commandManagedRun
++      parameters:
++      - description: Managed run identifier.
++        in: path
++        name: runId
++        required: true
++        schema:
++          description: Managed run identifier.
++          type: string
++      requestBody:
++        content:
++          application/json:
++            schema:
++              $ref: '#/components/schemas/ManagedRunCommandRequest'
++        required: true
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunCommandResponse'
++          description: OK
++        "400":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Bad Request
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Send a command (approval, decision, cancel) to a managed run
++      tags:
++      - managed-runs
+   /api/v1/mobile/browser-control:
+     post:
+       operationId: setMobileBrowserRemoteAccess
+@@ -16209,6 +16415,32 @@ components:
+       required:
+       - side
+       type: object
++    CreateManagedRunRequest:
++      properties:
++        plan:
++          description: Plan document, managed run plan schema v2.
++        projectId:
++          type: string
++        requirements:
++          $ref: '#/components/schemas/ManagedRunRequirements'
++        runId:
++          description: Optional stable run ID; repeating it returns the same run.
++          type: string
++      required:
++      - projectId
++      - plan
++      - requirements
++      type: object
++    CreateManagedRunResponse:
++      properties:
++        lint:
++          description: Plan check report; a plan with errors cannot be approved.
++        runId:
++          type: string
++      required:
++      - runId
++      - lint
++      type: object
+     CreateReportRequest:
+       properties:
+         message:
+@@ -17275,6 +17507,15 @@ components:
+       - parent
+       - entries
+       type: object
++    ListManagedRunsResponse:
++      properties:
++        runs:
++          items:
++            $ref: '#/components/schemas/ManagedRunSummary'
++          type: array
++      required:
++      - runs
++      type: object
+     ListNotificationsResponse:
+       properties:
+         nextCursor:
+@@ -17502,6 +17743,124 @@ components:
+       - entries
+       - truncated
+       type: object
++    ManagedRunCommandRequest:
++      properties:
++        commandId:
++          type: string
++        payload: {}
++        type:
++          enum:
++          - propose_plan
++          - approve_plan
++          - grant_budget
++          - approve_scope_extension
++          - resolve_hold
++          - answer_clarification
++          - reopen_task
++          - cancel
++          - approve_apply
++          - resolve_effect
++          type: string
++      required:
++      - commandId
++      - type
++      type: object
++    ManagedRunCommandResponse:
++      properties:
++        fact:
++          type: string
++        lint: {}
++        seq:
++          format: int64
++          type: integer
++      required:
++      - seq
++      - fact
++      type: object
++    ManagedRunDecision:
++      properties:
++        allowedActions:
++          items:
++            type: string
++          type: array
++        kind:
++          type: string
++        reason:
++          type: string
++        scope:
++          enum:
++          - run
++          - task
++          type: string
++        taskId:
++          type: string
++      required:
++      - scope
++      - kind
++      - allowedActions
++      type: object
++    ManagedRunRequirements:
++      properties:
++        ids:
++          items:
++            type: string
++          type: array
++        packageId:
++          type: string
++        revision:
++          type: integer
++      required:
++      - packageId
++      - revision
++      - ids
++      type: object
++    ManagedRunResponse:
++      properties:
++        pendingDecisions:
++          items:
++            $ref: '#/components/schemas/ManagedRunDecision'
++          type: array
++        projection:
++          description: Derived run and task state.
++      required:
++      - projection
++      - pendingDecisions
++      type: object
++    ManagedRunSummary:
++      properties:
++        allowedActions:
++          items:
++            type: string
++          type: array
++        blockedReasons:
++          items:
++            type: string
++          type: array
++        id:
++          type: string
++        lastSeq:
++          format: int64
++          type: integer
++        pendingDecisions:
++          type: integer
++        phase:
++          type: string
++        projectId:
++          type: string
++        targetRef:
++          type: string
++        waitReason:
++          type: string
++      required:
++      - id
++      - projectId
++      - targetRef
++      - phase
++      - allowedActions
++      - blockedReasons
++      - pendingDecisions
++      - lastSeq
++      type: object
+     MarkAllNotificationsReadRequest:
+       properties:
+         ids:
+@@ -22012,6 +22371,9 @@ tags:
+   name: sessions
+ - description: Recurring daemon-owned session schedules and durable run history
+   name: automations
++- description: 'Managed runs: approved plans executed by worker sessions with validation,
++    review and a final approval'
++  name: managed-runs
+ - description: Pull-request actions (SCM lane)
+   name: prs
+ - description: Code-review runs and findings
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 811072700..d83d28c97 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -70,6 +70,8 @@ func Build() ([]byte, error) {
+ 			"Agent session lifecycle and messaging"),
+ 		*(&openapi31.Tag{Name: "automations"}).WithDescription(
+ 			"Recurring daemon-owned session schedules and durable run history"),
++		*(&openapi31.Tag{Name: "managed-runs"}).WithDescription(
++			"Managed runs: approved plans executed by worker sessions with validation, review and a final approval"),
+ 		*(&openapi31.Tag{Name: "prs"}).WithDescription(
+ 			"Pull-request actions (SCM lane)"),
+ 		*(&openapi31.Tag{Name: "reviews"}).WithDescription(
+@@ -295,6 +297,17 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersSteerOrSendConversationResponse":           "SteerOrSendConversationResponse",
+ 	"ControllersPromoteQueuedTurnResponse":                 "PromoteQueuedTurnResponse",
+ 	"ControllersAutomationIDParam":                         "AutomationIDParam",
++	"ControllersManagedRunIDParam":                         "ManagedRunIDParam",
++	"ControllersListManagedRunsQuery":                      "ListManagedRunsQuery",
++	"ControllersManagedRunSummary":                         "ManagedRunSummary",
++	"ControllersListManagedRunsResponse":                   "ListManagedRunsResponse",
++	"ControllersManagedRunRequirements":                    "ManagedRunRequirements",
++	"ControllersCreateManagedRunRequest":                   "CreateManagedRunRequest",
++	"ControllersCreateManagedRunResponse":                  "CreateManagedRunResponse",
++	"ControllersManagedRunDecision":                        "ManagedRunDecision",
++	"ControllersManagedRunResponse":                        "ManagedRunResponse",
++	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
++	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+ 	"ControllersListAutomationsQuery":                      "ListAutomationsQuery",
+ 	"ControllersListAutomationRunsQuery":                   "ListAutomationRunsQuery",
+ 	"ControllersCreateAutomationRequest":                   "CreateAutomationRequest",
+@@ -734,6 +747,7 @@ func operations() []operation {
+ 	ops = append(ops, projectOperations()...)
+ 	ops = append(ops, sessionOperations()...)
+ 	ops = append(ops, automationOperations()...)
++	ops = append(ops, managedRunOperations()...)
+ 	ops = append(ops, prOperations()...)
+ 	ops = append(ops, reviewOperations()...)
+ 	ops = append(ops, notificationOperations()...)
+@@ -775,6 +789,26 @@ func automationOperations() []operation {
+ 	}
+ }
+ 
++// managedRunOperations declares the managed run routes (B16). Must stay 1:1
++// with ManagedRunsController.Register. Create and commands answer 403 to a
++// LAN caller (remote approval is not supported).
++func managedRunOperations() []operation {
++	id := []any{controllers.ManagedRunIDParam{}}
++	readErrors := []respUnit{
++		{http.StatusNotFound, envelope.APIError{}},
++		{http.StatusConflict, envelope.APIError{}},
++		{http.StatusInternalServerError, envelope.APIError{}},
++		{http.StatusNotImplemented, envelope.APIError{}},
++	}
++	writeErrors := append([]respUnit{{http.StatusBadRequest, envelope.APIError{}}, {http.StatusForbidden, envelope.APIError{}}}, readErrors...)
++	return []operation{
++		{method: http.MethodGet, path: "/api/v1/managed-runs", id: "listManagedRuns", tag: "managed-runs", summary: "List managed runs with their derived state", pathParams: []any{controllers.ListManagedRunsQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ListManagedRunsResponse{}}}, readErrors...)},
++		{method: http.MethodPost, path: "/api/v1/managed-runs", id: "createManagedRun", tag: "managed-runs", summary: "Create a managed run from a plan", reqBody: controllers.CreateManagedRunRequest{}, resps: append([]respUnit{{http.StatusCreated, controllers.CreateManagedRunResponse{}}}, writeErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
++		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
++	}
++}
++
+ // linkPreviewOperations declares the server-side link unfurl. Must stay 1:1
+ // with the routes LinkPreviewController.Register mounts (enforced by the
+ // parity test).
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 21d669577..321180856 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3876,3 +3876,86 @@ type SwitchSessionAgentAccountRequest struct {
+ 	// account's limit. Otherwise the move waits for the turn to finish.
+ 	StopTurn bool `json:"stopTurn,omitempty"`
+ }
++
++// ManagedRunIDParam identifies a managed run.
++type ManagedRunIDParam struct {
++	RunID string `path:"runId" description:"Managed run identifier."`
++}
++
++// ListManagedRunsQuery filters managed runs by project.
++type ListManagedRunsQuery struct {
++	ProjectID string `query:"projectId,omitempty" description:"Only runs of this project."`
++}
++
++// ManagedRunSummary is one managed run in a list: its derived phase, why it
++// waits, and what may be done now.
++type ManagedRunSummary struct {
++	ID               string   `json:"id"`
++	ProjectID        string   `json:"projectId"`
++	TargetRef        string   `json:"targetRef"`
++	Phase            string   `json:"phase"`
++	WaitReason       string   `json:"waitReason,omitempty"`
++	AllowedActions   []string `json:"allowedActions"`
++	BlockedReasons   []string `json:"blockedReasons"`
++	PendingDecisions int      `json:"pendingDecisions"`
++	LastSeq          int64    `json:"lastSeq"`
++}
++
++// ListManagedRunsResponse is the body of GET /api/v1/managed-runs.
++type ListManagedRunsResponse struct {
++	Runs []ManagedRunSummary `json:"runs"`
++}
++
++// ManagedRunRequirements names the requirement package a plan answers.
++type ManagedRunRequirements struct {
++	PackageID string   `json:"packageId"`
++	Revision  int      `json:"revision"`
++	IDs       []string `json:"ids"`
++}
++
++// CreateManagedRunRequest creates a managed run from a plan (schema v2).
++type CreateManagedRunRequest struct {
++	ProjectID    string                 `json:"projectId" required:"true"`
++	RunID        string                 `json:"runId,omitempty" description:"Optional stable run ID; repeating it returns the same run."`
++	Plan         any                    `json:"plan" required:"true" description:"Plan document, managed run plan schema v2."`
++	Requirements ManagedRunRequirements `json:"requirements"`
++}
++
++// CreateManagedRunResponse is the new run and its plan check report.
++type CreateManagedRunResponse struct {
++	RunID string `json:"runId"`
++	Lint  any    `json:"lint" description:"Plan check report; a plan with errors cannot be approved."`
++}
++
++// ManagedRunDecision is a decision the owner has to make.
++type ManagedRunDecision struct {
++	Scope          string   `json:"scope" enum:"run,task"`
++	TaskID         string   `json:"taskId,omitempty"`
++	Kind           string   `json:"kind"`
++	Reason         string   `json:"reason,omitempty"`
++	AllowedActions []string `json:"allowedActions"`
++}
++
++// ManagedRunResponse is a managed run's derived state (state, wait_reason,
++// allowed_actions and blocked_reasons of the run and each task) and its
++// open decisions.
++type ManagedRunResponse struct {
++	Projection       any                  `json:"projection" description:"Derived run and task state."`
++	PendingDecisions []ManagedRunDecision `json:"pendingDecisions"`
++}
++
++// ManagedRunCommandRequest is the command envelope: a stable client command
++// ID (a repeat returns the first result), the type, and the command's
++// payload with its preconditions.
++type ManagedRunCommandRequest struct {
++	CommandID string `json:"commandId" required:"true"`
++	Type      string `json:"type" required:"true" enum:"propose_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect"`
++	Payload   any    `json:"payload,omitempty"`
++}
++
++// ManagedRunCommandResponse is the fact the command recorded.
++type ManagedRunCommandResponse struct {
++	Seq  int64  `json:"seq"`
++	Fact string `json:"fact"`
++	Lint any    `json:"lint,omitempty"`
++}
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+new file mode 100644
+index 000000000..f8be4fbb6
+--- /dev/null
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -0,0 +1,141 @@
++package controllers
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++
++	"github.com/go-chi/chi/v5"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++)
++
++// maxManagedRunBody bounds create and command bodies (a plan with its tasks).
++const maxManagedRunBody = 4 << 20
++
++// ManagedRunService is the managed run operations exposed over HTTP (B16).
++type ManagedRunService interface {
++	List(ctx context.Context, projectID string) ([]managedrunsvc.RunSummary, error)
++	Create(ctx context.Context, in managedrunsvc.CreateInput) (managedrunsvc.CreateResult, error)
++	Get(ctx context.Context, runID string) (managedrunsvc.RunDetail, error)
++	Command(ctx context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error)
++}
++
++// ManagedRunsController serves /api/v1/managed-runs.
++type ManagedRunsController struct{ Svc ManagedRunService }
++
++// Register mounts the managed run routes on r.
++func (c *ManagedRunsController) Register(r chi.Router) {
++	r.Get("/managed-runs", c.list)
++	r.Post("/managed-runs", c.create)
++	r.Get("/managed-runs/{runId}", c.get)
++	r.Post("/managed-runs/{runId}/commands", c.command)
++}
++
++// refuseLAN keeps managed run changes on the owning desktop: remote approval
++// is not supported (D26, CL-59). Reads stay available.
++func refuseLAN(w http.ResponseWriter, r *http.Request) bool {
++	if !requestscope.IsLAN(r.Context()) {
++		return false
++	}
++	envelope.WriteAPIError(w, r, http.StatusForbidden, "forbidden", "MANAGED_RUN_LOOPBACK_REQUIRED",
++		"Managed runs are created and decided on the owning desktop", nil)
++	return true
++}
++
++func (c *ManagedRunsController) list(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs")
++		return
++	}
++	runs, err := c.Svc.List(r.Context(), r.URL.Query().Get("projectId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	out := make([]ManagedRunSummary, 0, len(runs))
++	for _, s := range runs {
++		out = append(out, ManagedRunSummary(s))
++	}
++	envelope.WriteJSON(w, http.StatusOK, ListManagedRunsResponse{Runs: out})
++}
++
++func (c *ManagedRunsController) create(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-runs")
++		return
++	}
++	if refuseLAN(w, r) {
++		return
++	}
++	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
++	var req CreateManagedRunRequest
++	if err := decodeJSONStrict(r, &req); err != nil {
++		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
++		return
++	}
++	planJSON, err := json.Marshal(req.Plan)
++	if err != nil || req.Plan == nil {
++		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "MANAGED_RUN_INVALID", "plan is required", nil)
++		return
++	}
++	res, err := c.Svc.Create(r.Context(), managedrunsvc.CreateInput{ProjectID: req.ProjectID, RunID: req.RunID, Plan: planJSON,
++		Requirements: plan.Requirements{PackageID: req.Requirements.PackageID, Revision: req.Requirements.Revision, IDs: req.Requirements.IDs}})
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	envelope.WriteJSON(w, http.StatusCreated, CreateManagedRunResponse{RunID: res.RunID, Lint: res.Lint})
++}
++
++func (c *ManagedRunsController) get(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs/{runId}")
++		return
++	}
++	d, err := c.Svc.Get(r.Context(), chi.URLParam(r, "runId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	decisions := make([]ManagedRunDecision, 0, len(d.PendingDecisions))
++	for _, x := range d.PendingDecisions {
++		decisions = append(decisions, ManagedRunDecision(x))
++	}
++	envelope.WriteJSON(w, http.StatusOK, ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions})
++}
++
++func (c *ManagedRunsController) command(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-runs/{runId}/commands")
++		return
++	}
++	if refuseLAN(w, r) {
++		return
++	}
++	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
++	var req ManagedRunCommandRequest
++	if err := decodeJSONStrict(r, &req); err != nil {
++		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
++		return
++	}
++	var payload json.RawMessage
++	if req.Payload != nil {
++		raw, err := json.Marshal(req.Payload)
++		if err != nil {
++			envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "MANAGED_RUN_INVALID", "payload is not JSON", nil)
++			return
++		}
++		payload = raw
++	}
++	res, err := c.Svc.Command(r.Context(), chi.URLParam(r, "runId"), managedrunsvc.Command{CommandID: req.CommandID, Type: req.Type, Payload: payload})
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	envelope.WriteJSON(w, http.StatusOK, ManagedRunCommandResponse{Seq: res.Seq, Fact: res.Fact, Lint: res.Lint})
++}
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+new file mode 100644
+index 000000000..489bb47c9
+--- /dev/null
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -0,0 +1,131 @@
++package controllers
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/go-chi/chi/v5"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++)
++
++type fakeManagedRuns struct {
++	created  managedrunsvc.CreateInput
++	command  managedrunsvc.Command
++	runID    string
++	err      error
++	projects []string
++}
++
++func (f *fakeManagedRuns) List(_ context.Context, projectID string) ([]managedrunsvc.RunSummary, error) {
++	f.projects = append(f.projects, projectID)
++	return []managedrunsvc.RunSummary{{ID: "run-1", ProjectID: "mer", Phase: "awaiting_plan_approval",
++		AllowedActions: []string{"approve_plan"}, BlockedReasons: []string{}, PendingDecisions: 1}}, nil
++}
++
++func (f *fakeManagedRuns) Create(_ context.Context, in managedrunsvc.CreateInput) (managedrunsvc.CreateResult, error) {
++	f.created = in
++	if f.err != nil {
++		return managedrunsvc.CreateResult{}, f.err
++	}
++	return managedrunsvc.CreateResult{RunID: "run-1", Lint: json.RawMessage(`{"errors":[]}`)}, nil
++}
++
++func (f *fakeManagedRuns) Get(_ context.Context, runID string) (managedrunsvc.RunDetail, error) {
++	if runID != "run-1" {
++		return managedrunsvc.RunDetail{}, apierr.NotFound("MANAGED_RUN_NOT_FOUND", "no")
++	}
++	return managedrunsvc.RunDetail{Projection: json.RawMessage(`{"run":{"id":"run-1","phase":"held"}}`),
++		PendingDecisions: []managedrunsvc.Decision{{Scope: "run", Kind: "hold", AllowedActions: []string{"resolve_hold"}}}}, nil
++}
++
++func (f *fakeManagedRuns) Command(_ context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error) {
++	f.runID, f.command = runID, cmd
++	if f.err != nil {
++		return managedrunsvc.CommandResult{}, f.err
++	}
++	return managedrunsvc.CommandResult{Seq: 9, Fact: "PlanApproved"}, nil
++}
++
++func managedRunRouter(svc ManagedRunService) http.Handler {
++	r := chi.NewRouter()
++	r.Route("/api/v1", func(r chi.Router) { (&ManagedRunsController{Svc: svc}).Register(r) })
++	return r
++}
++
++func serve(h http.Handler, method, path, body string, lan bool) *httptest.ResponseRecorder {
++	req := httptest.NewRequest(method, path, strings.NewReader(body))
++	if lan {
++		req = req.WithContext(requestscope.WithLAN(req.Context()))
++	}
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, req)
++	return w
++}
++
++func TestManagedRunsRoutes(t *testing.T) {
++	f := &fakeManagedRuns{}
++	h := managedRunRouter(f)
++
++	w := serve(h, http.MethodGet, "/api/v1/managed-runs?projectId=mer", "", true)
++	var list ListManagedRunsResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Runs) != 1 || list.Runs[0].PendingDecisions != 1 || f.projects[0] != "mer" {
++		t.Fatalf("list over LAN: %d %s", w.Code, w.Body)
++	}
++
++	body := `{"projectId":"mer","plan":{"schema_version":2},"requirements":{"packageId":"rp","revision":1,"ids":["REQ-01"]}}`
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs", body, true); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_LOOPBACK_REQUIRED") {
++		t.Fatalf("create over LAN: %d %s", w.Code, w.Body)
++	}
++	w = serve(h, http.MethodPost, "/api/v1/managed-runs", body, false)
++	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"runId":"run-1"`) || !strings.Contains(w.Body.String(), `"lint":{"errors":[]}`) {
++		t.Fatalf("create: %d %s", w.Code, w.Body)
++	}
++	if f.created.ProjectID != "mer" || string(f.created.Plan) != `{"schema_version":2}` || f.created.Requirements.PackageID != "rp" || f.created.Requirements.IDs[0] != "REQ-01" {
++		t.Fatalf("create input %+v", f.created)
++	}
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs", `{"projectId":"mer","plan":{},"bogus":1}`, false); w.Code != http.StatusBadRequest {
++		t.Fatalf("unknown field: %d", w.Code)
++	}
++
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1", "", false)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"projection":{"run":{"id":"run-1","phase":"held"}}`) ||
++		!strings.Contains(w.Body.String(), `"allowedActions":["resolve_hold"]`) {
++		t.Fatalf("get: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-x", "", false); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "MANAGED_RUN_NOT_FOUND") {
++		t.Fatalf("missing: %d %s", w.Code, w.Body)
++	}
++
++	cmd := `{"commandId":"c1","type":"approve_plan","payload":{"plan_digest":"sha256:x","request_revision":1}}`
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/run-1/commands", cmd, true); w.Code != http.StatusForbidden {
++		t.Fatalf("command over LAN: %d", w.Code)
++	}
++	w = serve(h, http.MethodPost, "/api/v1/managed-runs/run-1/commands", cmd, false)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"seq":9`) || f.runID != "run-1" || f.command.CommandID != "c1" ||
++		f.command.Type != "approve_plan" || !strings.Contains(string(f.command.Payload), `"plan_digest":"sha256:x"`) {
++		t.Fatalf("command: %d %s, got %+v", w.Code, w.Body, f.command)
++	}
++	f.err = apierr.Conflict("MANAGED_RUN_PRECONDITION", "stale", nil)
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/run-1/commands", cmd, false); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "MANAGED_RUN_PRECONDITION") {
++		t.Fatalf("precondition: %d %s", w.Code, w.Body)
++	}
++}
++
++func TestManagedRunsNotImplementedWithoutService(t *testing.T) {
++	h := managedRunRouter(nil)
++	for _, c := range []struct{ method, path string }{
++		{http.MethodGet, "/api/v1/managed-runs"}, {http.MethodPost, "/api/v1/managed-runs"},
++		{http.MethodGet, "/api/v1/managed-runs/run-1"}, {http.MethodPost, "/api/v1/managed-runs/run-1/commands"},
++	} {
++		if w := serve(h, c.method, c.path, "{}", false); w.Code != http.StatusNotImplemented {
++			t.Fatalf("%s %s: %d", c.method, c.path, w.Code)
++		}
++	}
++}
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+new file mode 100644
+index 000000000..585827239
+--- /dev/null
++++ b/backend/internal/service/managedrun/api.go
+@@ -0,0 +1,333 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++)
++
++// RunSummary is one run in a list.
++type RunSummary struct {
++	ID               string   `json:"id"`
++	ProjectID        string   `json:"projectId"`
++	TargetRef        string   `json:"targetRef"`
++	Phase            string   `json:"phase"`
++	WaitReason       string   `json:"waitReason,omitempty"`
++	AllowedActions   []string `json:"allowedActions"`
++	BlockedReasons   []string `json:"blockedReasons"`
++	PendingDecisions int      `json:"pendingDecisions"`
++	LastSeq          int64    `json:"lastSeq"`
++}
++
++// Decision is something the owner has to decide, with the actions that
++// decide it (list_pending_decisions, draft 15.5).
++type Decision struct {
++	// Scope is "run" or "task".
++	Scope          string   `json:"scope"`
++	TaskID         string   `json:"taskId,omitempty"`
++	Kind           string   `json:"kind"`
++	Reason         string   `json:"reason,omitempty"`
++	AllowedActions []string `json:"allowedActions"`
++}
++
++// RunDetail is a run's derived state (projection) and its open decisions.
++type RunDetail struct {
++	Projection       json.RawMessage `json:"projection"`
++	PendingDecisions []Decision      `json:"pendingDecisions"`
++}
++
++// CreateInput creates a run.
++type CreateInput struct {
++	ProjectID    string            `json:"projectId"`
++	RunID        string            `json:"runId,omitempty"`
++	Plan         json.RawMessage   `json:"plan"`
++	Requirements plan.Requirements `json:"requirements"`
++}
++
++// CreateResult is the new run and the plan check report. A run whose plan
++// has errors exists but cannot be approved; propose_plan replaces it.
++type CreateResult struct {
++	RunID string          `json:"runId"`
++	Lint  json.RawMessage `json:"lint"`
++}
++
++// Command is the command envelope (draft 15.4): the client's stable ID,
++// the command type, and the engine command's JSON (its preconditions:
++// digests, expected sequence numbers).
++type Command struct {
++	CommandID string          `json:"commandId"`
++	Type      string          `json:"type"`
++	Payload   json.RawMessage `json:"payload"`
++}
++
++// CommandResult is the fact a command recorded (or the one recorded the
++// first time for a repeated command ID) and, for propose_plan, the report.
++type CommandResult struct {
++	Seq  int64           `json:"seq"`
++	Fact string          `json:"fact"`
++	Lint json.RawMessage `json:"lint,omitempty"`
++}
++
++// Command types.
++const (
++	CmdProposePlan           = "propose_plan"
++	CmdApprovePlan           = "approve_plan"
++	CmdGrantBudget           = "grant_budget"
++	CmdApproveScopeExtension = "approve_scope_extension"
++	CmdResolveHold           = "resolve_hold"
++	CmdAnswerClarification   = "answer_clarification"
++	CmdReopenTask            = "reopen_task"
++	CmdCancel                = "cancel"
++	CmdApproveApply          = "approve_apply"
++	CmdResolveEffect         = "resolve_effect"
++)
++
++// List returns the runs of a project (all projects when empty), newest
++// first.
++func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, error) {
++	runs, err := s.runs(ctx)
++	if err != nil {
++		return nil, err
++	}
++	out := []RunSummary{}
++	for _, rv := range runs {
++		if projectID != "" && rv.ProjectID != projectID {
++			continue
++		}
++		pr, err := s.projection(ctx, rv.ID)
++		if err != nil {
++			return nil, err
++		}
++		out = append(out, RunSummary{ID: rv.ID, ProjectID: rv.ProjectID, TargetRef: rv.TargetRef, Phase: pr.Run.Phase,
++			WaitReason: pr.Run.WaitReason, AllowedActions: nonNil(pr.Run.AllowedActions), BlockedReasons: nonNil(pr.Run.BlockedReasons),
++			PendingDecisions: len(PendingDecisions(pr)), LastSeq: pr.Run.LastSeq})
++	}
++	return out, nil
++}
++
++// projection is the run's derived state. The engine derives it from the
++// facts and the approved plan without taking the controller's lock, so a
++// read never waits for a running step.
++func (s *Service) projection(ctx context.Context, runID string) (fact.Projection, error) {
++	pc, _, err := s.controllerOfRun(ctx, runID)
++	if err != nil {
++		return fact.Projection{}, err
++	}
++	pr, err := pc.c.Projection(ctx, runID)
++	if err != nil {
++		return fact.Projection{}, engineError(err)
++	}
++	return pr, nil
++}
++
++// Get returns a run's derived state and its open decisions.
++func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
++	pr, err := s.projection(ctx, runID)
++	if err != nil {
++		return RunDetail{}, err
++	}
++	raw, err := json.Marshal(pr)
++	if err != nil {
++		return RunDetail{}, err
++	}
++	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr)}, nil
++}
++
++// Create creates a run in a configured project and starts stepping it.
++func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, error) {
++	if in.ProjectID == "" || len(in.Plan) == 0 {
++		return CreateResult{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId and plan are required", nil)
++	}
++	pc, err := s.controller(ctx, in.ProjectID)
++	if err != nil {
++		return CreateResult{}, err
++	}
++	run, rep, err := pc.c.CreateRun(ctx, Principal, engine.CreateRunInput{RunID: in.RunID, ProjectID: in.ProjectID,
++		Plan: in.Plan, Requirements: in.Requirements})
++	if err != nil {
++		return CreateResult{}, engineError(err)
++	}
++	lint, err := json.Marshal(rep)
++	if err != nil {
++		return CreateResult{}, err
++	}
++	s.wake(run)
++	return CreateResult{RunID: run, Lint: lint}, nil
++}
++
++// Command runs one command on a run and steps the run.
++func (s *Service) Command(ctx context.Context, runID string, cmd Command) (CommandResult, error) {
++	if cmd.CommandID == "" || cmd.Type == "" {
++		return CommandResult{}, apierr.Invalid("MANAGED_RUN_INVALID", "commandId and type are required", nil)
++	}
++	pc, _, err := s.controllerOfRun(ctx, runID)
++	if err != nil {
++		return CommandResult{}, err
++	}
++	res, err := s.dispatch(ctx, pc.c, runID, cmd)
++	if err != nil {
++		return CommandResult{}, engineError(err)
++	}
++	s.wake(runID)
++	return res, nil
++}
++
++// decode reads the payload into an engine command and fixes its ID and run
++// (they come from the envelope and the path, not the payload).
++func decode[T any](cmd Command, set func(*T)) (T, error) {
++	var v T
++	if len(cmd.Payload) > 0 {
++		if err := json.Unmarshal(cmd.Payload, &v); err != nil {
++			return v, apierr.Invalid("MANAGED_RUN_INVALID", "payload: "+err.Error(), nil)
++		}
++	}
++	set(&v)
++	return v, nil
++}
++
++func (s *Service) dispatch(ctx context.Context, c *engine.Controller, runID string, cmd Command) (CommandResult, error) {
++	var f fact.Fact
++	var err error
++	var lint json.RawMessage
++	switch cmd.Type {
++	case CmdProposePlan:
++		var v engine.ProposePlanCmd
++		if v, err = decode(cmd, func(x *engine.ProposePlanCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err != nil {
++			return CommandResult{}, err
++		}
++		var rep plan.Report
++		f, rep, err = c.ProposePlan(ctx, Principal, v)
++		if err == nil {
++			lint, err = json.Marshal(rep)
++		}
++	case CmdApprovePlan:
++		var v engine.ApprovePlanCmd
++		if v, err = decode(cmd, func(x *engine.ApprovePlanCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.ApprovePlan(ctx, Principal, v)
++		}
++	case CmdGrantBudget:
++		var v engine.GrantBudgetCmd
++		if v, err = decode(cmd, func(x *engine.GrantBudgetCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.GrantBudget(ctx, Principal, v)
++		}
++	case CmdApproveScopeExtension:
++		var v engine.ApproveScopeExtensionCmd
++		if v, err = decode(cmd, func(x *engine.ApproveScopeExtensionCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.ApproveScopeExtension(ctx, Principal, v)
++		}
++	case CmdResolveHold:
++		var v engine.ResolveHoldCmd
++		if v, err = decode(cmd, func(x *engine.ResolveHoldCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.ResolveHold(ctx, Principal, v)
++		}
++	case CmdAnswerClarification:
++		var v engine.AnswerClarificationCmd
++		if v, err = decode(cmd, func(x *engine.AnswerClarificationCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.AnswerClarification(ctx, Principal, v)
++		}
++	case CmdReopenTask:
++		var v engine.ReopenTaskCmd
++		if v, err = decode(cmd, func(x *engine.ReopenTaskCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.ReopenTask(ctx, Principal, v)
++		}
++	case CmdCancel:
++		var v engine.CancelCmd
++		if v, err = decode(cmd, func(x *engine.CancelCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.Cancel(ctx, Principal, v)
++		}
++	case CmdApproveApply:
++		var v engine.ApproveApplyCmd
++		if v, err = decode(cmd, func(x *engine.ApproveApplyCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.ApproveApply(ctx, Principal, v)
++		}
++	case CmdResolveEffect:
++		var v engine.ResolveEffectCmd
++		if v, err = decode(cmd, func(x *engine.ResolveEffectCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.ResolveEffect(ctx, Principal, v)
++		}
++	default:
++		return CommandResult{}, apierr.Invalid("MANAGED_RUN_UNKNOWN_COMMAND", fmt.Sprintf("unknown command type %q", cmd.Type), nil)
++	}
++	if err != nil {
++		return CommandResult{}, err
++	}
++	return CommandResult{Seq: f.Seq, Fact: string(f.Type), Lint: lint}, nil
++}
++
++// PendingDecisions lists what the owner has to decide in a run: the run's
++// approvals and holds, then the tasks waiting on a decision.
++func PendingDecisions(pr fact.Projection) []Decision {
++	out := []Decision{}
++	r := pr.Run
++	switch r.Phase {
++	case fact.PhaseAwaitingPlanApproval:
++		out = append(out, Decision{Scope: "run", Kind: "plan_approval", Reason: r.WaitReason, AllowedActions: nonNil(r.AllowedActions)})
++	case fact.PhaseAwaitingApplyApproval:
++		out = append(out, Decision{Scope: "run", Kind: "apply_approval", Reason: r.WaitReason, AllowedActions: nonNil(r.AllowedActions)})
++	case fact.PhaseHeld:
++		out = append(out, Decision{Scope: "run", Kind: "hold", Reason: r.HoldReason, AllowedActions: nonNil(r.AllowedActions)})
++	case fact.PhaseRecovering:
++		out = append(out, Decision{Scope: "run", Kind: "unknown_effect", Reason: r.WaitReason, AllowedActions: nonNil(r.AllowedActions)})
++	}
++	for _, tv := range pr.Tasks {
++		switch tv.State {
++		case fact.StateHeld:
++			out = append(out, Decision{Scope: "task", TaskID: tv.ID, Kind: "hold", Reason: tv.HoldReason, AllowedActions: nonNil(tv.AllowedActions)})
++		case fact.StateWaitingInput:
++			out = append(out, Decision{Scope: "task", TaskID: tv.ID, Kind: "clarification", Reason: tv.WaitReason, AllowedActions: nonNil(tv.AllowedActions)})
++		}
++	}
++	return out
++}
++
++func nonNil(xs []string) []string {
++	if xs == nil {
++		return []string{}
++	}
++	return xs
++}
++
++// Errors of the service, as AO API errors.
++
++func errNotConfigured(projectID string) error {
++	return apierr.Conflict("MANAGED_RUN_NOT_CONFIGURED",
++		fmt.Sprintf("project %s has no managed run settings (%s in the AO data folder)", projectID, ConfigFile), nil)
++}
++
++func errProjectUnavailable(projectID string) error {
++	return apierr.Conflict("MANAGED_RUN_PROJECT_UNAVAILABLE", fmt.Sprintf("project %s is unknown, archived or has no folder", projectID), nil)
++}
++
++func errRunNotFound(runID string) error {
++	return apierr.NotFound("MANAGED_RUN_NOT_FOUND", fmt.Sprintf("managed run %s not found", runID))
++}
++
++// engineError maps the engine's errors onto API errors; anything else stays
++// an internal error.
++func engineError(err error) error {
++	var busy *engine.TargetBusyError
++	var parse *plan.ParseError
++	var api *apierr.Error
++	switch {
++	case errors.As(err, &api):
++		return err
++	case errors.As(err, &busy):
++		return apierr.Conflict("MANAGED_RUN_TARGET_BUSY", err.Error(), map[string]any{"activeRun": busy.ActiveRun})
++	case errors.Is(err, engine.ErrReceiptConflict):
++		return apierr.Conflict("MANAGED_RUN_COMMAND_CONFLICT", err.Error(), nil)
++	case errors.Is(err, engine.ErrUnknownRun):
++		return apierr.NotFound("MANAGED_RUN_NOT_FOUND", err.Error())
++	case errors.Is(err, engine.ErrStalePrecondition), errors.Is(err, engine.ErrInvalidState), errors.Is(err, engine.ErrPlanNotApprovable),
++		errors.Is(err, engine.ErrBudget), errors.Is(err, engine.ErrBadBase):
++		return apierr.Conflict("MANAGED_RUN_PRECONDITION", err.Error(), nil)
++	case errors.Is(err, engine.ErrInvalidCommand), errors.As(err, &parse), errors.Is(err, plan.ErrSchema):
++		return apierr.Invalid("MANAGED_RUN_INVALID", err.Error(), nil)
++	}
++	return err
++}
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+new file mode 100644
+index 000000000..94b17c4c9
+--- /dev/null
++++ b/backend/internal/service/managedrun/config.go
+@@ -0,0 +1,103 @@
++// Package managedrun runs the managed run engine inside the daemon (B16):
++// one engine controller per configured project, a step loop per unfinished
++// run started after AO's startup reconcile (SEAM-11), the run commands of
++// the REST API (SEAM-07), and needs-input notifications for decisions on
++// tasks that have an AO session (SEAM-10).
++package managedrun
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// ConfigFile is the owner's managed run settings, below the data directory
++// (outside every repository, so a worker cannot change them; CL-58).
++const ConfigFile = "managedrun/config.json"
++
++// Config is the owner's managed run settings.
++type Config struct {
++	Projects map[string]ProjectConfig `json:"projects"`
++}
++
++// ProjectConfig enables managed runs for one AO project.
++type ProjectConfig struct {
++	// WorkerBindings maps the plan's worker bindings to AO harnesses
++	// (e.g. "worker-cli": "codex").
++	WorkerBindings map[string]string `json:"worker_bindings"`
++	// ReviewerBinding is the binding the engine reviews with; Reviewers
++	// says how each reviewer binding runs.
++	ReviewerBinding string                    `json:"reviewer_binding"`
++	Reviewers       map[string]ReviewerConfig `json:"reviewers"`
++	// ValidationProfiles are the checks plans refer to, by ID.
++	ValidationProfiles map[string]validate.Profile `json:"validation_profiles"`
++	// RulesDigest is the guidance digest workers must echo (empty: not
++	// checked).
++	RulesDigest string `json:"rules_digest,omitempty"`
++	// IgnoreCase compares paths case-insensitively (Windows, macOS).
++	IgnoreCase bool `json:"ignore_case,omitempty"`
++}
++
++// ReviewerConfig is one reviewer binding: a known CLI (kind "claude" or
++// "codex", with an optional program path) or an explicit argv.
++type ReviewerConfig struct {
++	Kind       string   `json:"kind,omitempty"`
++	Bin        string   `json:"bin,omitempty"`
++	Argv       []string `json:"argv,omitempty"`
++	TimeoutSec int      `json:"timeout_sec,omitempty"`
++}
++
++// LoadConfig reads the settings of dataDir. A missing file is an empty
++// configuration (no project uses managed runs).
++func LoadConfig(dataDir string) (Config, error) {
++	path := filepath.Join(dataDir, filepath.FromSlash(ConfigFile))
++	raw, err := os.ReadFile(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return Config{Projects: map[string]ProjectConfig{}}, nil
++	}
++	if err != nil {
++		return Config{}, fmt.Errorf("managed run settings: %w", err)
++	}
++	var c Config
++	if err := json.Unmarshal(raw, &c); err != nil {
++		return Config{}, fmt.Errorf("managed run settings %s: %w", path, err)
++	}
++	if c.Projects == nil {
++		c.Projects = map[string]ProjectConfig{}
++	}
++	for id, p := range c.Projects {
++		if err := p.check(); err != nil {
++			return Config{}, fmt.Errorf("managed run settings %s, project %s: %w", path, id, err)
++		}
++	}
++	return c, nil
++}
++
++func (p ProjectConfig) check() error {
++	if len(p.WorkerBindings) == 0 {
++		return errors.New("worker_bindings is empty")
++	}
++	if p.ReviewerBinding == "" {
++		return errors.New("reviewer_binding is empty")
++	}
++	r, ok := p.Reviewers[p.ReviewerBinding]
++	if !ok {
++		return fmt.Errorf("reviewer %q is not in reviewers", p.ReviewerBinding)
++	}
++	switch {
++	case len(r.Argv) > 0:
++	case r.Kind == "claude", r.Kind == "codex":
++	default:
++		return fmt.Errorf("reviewer %q needs kind claude or codex, or an argv", p.ReviewerBinding)
++	}
++	for id, prof := range p.ValidationProfiles {
++		if prof.ID != id {
++			return fmt.Errorf("validation profile %q has id %q", id, prof.ID)
++		}
++	}
++	return nil
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+new file mode 100644
+index 000000000..645ef4d81
+--- /dev/null
++++ b/backend/internal/service/managedrun/service.go
+@@ -0,0 +1,364 @@
++package managedrun
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"log/slog"
++	"path/filepath"
++	"sort"
++	"sync"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/managedrun/clireview"
++	"github.com/aoagents/agent-orchestrator/managedrun/effect"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// Principal is the authenticated principal of commands that reach the
++// service: AO has no user accounts, and commands are taken from the
++// loopback listener only (CL-59).
++const Principal = "local-owner"
++
++// Projects reads AO projects.
++type Projects interface {
++	GetProject(ctx context.Context, id string) (domain.ProjectRecord, bool, error)
++}
++
++// Notifier is AO's notification producer.
++type Notifier interface {
++	Notify(ctx context.Context, intent ports.NotificationIntent) error
++	Resolve(ctx context.Context, res ports.NotificationResolution) error
++}
++
++// Agents builds the work tree, worker and reviewer ports of a project. The
++// default (AOAgents) uses AO sessions and the headless CLI reviewer; tests
++// replace it.
++type Agents func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error)
++
++// SessionFinder is implemented by workers that know the AO session of an
++// attempt (managedrunsession.Adapter); notifications need it.
++type SessionFinder interface {
++	SessionID(ctx context.Context, attemptID string) (domain.SessionID, bool, error)
++}
++
++// Deps wires a Service.
++type Deps struct {
++	// DataDir is AO's data directory; engine data goes below managedrun/.
++	DataDir  string
++	Config   Config
++	Facts    fact.Store
++	Effects  effect.Store
++	Receipts engine.ReceiptStore
++	Projects Projects
++	Git      gitx.Runner
++	Agents   Agents
++	// Notify is optional.
++	Notify Notifier
++	Logger *slog.Logger
++	// Interval is how often an unfinished run is stepped without a wake-up
++	// (default 3s): turns are polled, quota resets and holds are noticed.
++	Interval time.Duration
++	// Now is the clock (default time.Now).
++	Now func() time.Time
++}
++
++// Service runs managed runs in the daemon.
++type Service struct {
++	d Deps
++
++	mu          sync.Mutex
++	controllers map[string]*projectController
++	loops       map[string]chan struct{} // run -> wake-up
++	notified    map[string]notice        // run|task -> the decision notified
++	ctx         context.Context
++	wg          sync.WaitGroup
++}
++
++type projectController struct {
++	c      *engine.Controller
++	worker engine.Worker
++}
++
++type notice struct {
++	key     string
++	session domain.SessionID
++}
++
++// New returns a Service. Start begins stepping runs; commands work before.
++func New(d Deps) (*Service, error) {
++	if d.Facts == nil || d.Projects == nil || d.Git == nil || d.Agents == nil || d.DataDir == "" {
++		return nil, errors.New("managedrun: facts, projects, git, agents and data dir are required")
++	}
++	if d.Config.Projects == nil {
++		d.Config.Projects = map[string]ProjectConfig{}
++	}
++	if d.Logger == nil {
++		d.Logger = slog.Default()
++	}
++	if d.Interval <= 0 {
++		d.Interval = 3 * time.Second
++	}
++	if d.Now == nil {
++		d.Now = time.Now
++	}
++	return &Service{d: d, controllers: map[string]*projectController{}, loops: map[string]chan struct{}{},
++		notified: map[string]notice{}}, nil
++}
++
++// AOAgents is the daemon's Agents: AO sessions for work trees and workers
++// (B15), the headless CLI reviewer (CL-55).
++func AOAgents(sessions managedrunsession.Sessions, conversations managedrunsession.Conversations, git gitx.Runner) Agents {
++	return func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++		harnesses := map[string]domain.AgentHarness{}
++		for b, h := range cfg.WorkerBindings {
++			harnesses[b] = domain.AgentHarness(h)
++		}
++		a, err := managedrunsession.New(managedrunsession.Config{Sessions: sessions, Conversations: conversations, Git: git,
++			ProjectID: domain.ProjectID(projectID), Repo: repo, Harnesses: harnesses})
++		if err != nil {
++			return nil, nil, nil, err
++		}
++		cmds := map[string]clireview.Command{}
++		for b, r := range cfg.Reviewers {
++			var c clireview.Command
++			switch {
++			case len(r.Argv) > 0:
++				c = clireview.Command{Argv: append([]string{}, r.Argv...)}
++			case r.Kind == "claude":
++				c = clireview.Claude(r.Bin)
++			case r.Kind == "codex":
++				c = clireview.Codex(r.Bin)
++			}
++			c.Timeout = time.Duration(r.TimeoutSec) * time.Second
++			cmds[b] = c
++		}
++		return a, a, clireview.Reviewer{Commands: cmds}, nil
++	}
++}
++
++// controller returns the project's engine controller, made on first use.
++func (s *Service) controller(ctx context.Context, projectID string) (*projectController, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if pc, ok := s.controllers[projectID]; ok {
++		return pc, nil
++	}
++	cfg, ok := s.d.Config.Projects[projectID]
++	if !ok {
++		return nil, errNotConfigured(projectID)
++	}
++	rec, found, err := s.d.Projects.GetProject(ctx, projectID)
++	if err != nil {
++		return nil, err
++	}
++	if !found || !rec.ArchivedAt.IsZero() || rec.Path == "" {
++		return nil, errProjectUnavailable(projectID)
++	}
++	ws, worker, reviewer, err := s.d.Agents(projectID, rec.Path, cfg)
++	if err != nil {
++		return nil, err
++	}
++	c, err := engine.New(engine.Deps{
++		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path,
++		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
++		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
++		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now,
++	})
++	if err != nil {
++		return nil, err
++	}
++	pc := &projectController{c: c, worker: worker}
++	s.controllers[projectID] = pc
++	return pc, nil
++}
++
++// Start steps every unfinished run until ctx ends. The daemon calls it after
++// AO's own startup reconcile (SEAM-11); each run's effect reconciler runs at
++// the start of its first step. The channel closes when all loops ended.
++func (s *Service) Start(ctx context.Context) <-chan struct{} {
++	s.mu.Lock()
++	s.ctx = ctx
++	s.mu.Unlock()
++	done := make(chan struct{})
++	runs, err := s.runs(ctx)
++	if err != nil {
++		s.d.Logger.Warn("managedrun: list runs at start", "error", err)
++	}
++	for _, r := range runs {
++		// The run view here has no plan; Applied and Cancelled come from
++		// the facts alone.
++		if !r.Applied && !r.Cancelled {
++			s.wake(r.ID)
++		}
++	}
++	go func() {
++		<-ctx.Done()
++		s.wg.Wait()
++		close(done)
++	}()
++	return done
++}
++
++func finished(phase string) bool { return phase == fact.PhaseApplied || phase == fact.PhaseCancelled }
++
++// wake steps the run soon, starting its loop if none runs.
++func (s *Service) wake(runID string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.ctx == nil || s.ctx.Err() != nil {
++		return
++	}
++	if ch, ok := s.loops[runID]; ok {
++		select {
++		case ch <- struct{}{}:
++		default:
++		}
++		return
++	}
++	ch := make(chan struct{}, 1)
++	s.loops[runID] = ch
++	s.wg.Add(1)
++	go s.loop(s.ctx, runID, ch)
++}
++
++// loop steps one run until it is finished or ctx ends.
++func (s *Service) loop(ctx context.Context, runID string, wake chan struct{}) {
++	defer s.wg.Done()
++	defer func() {
++		s.mu.Lock()
++		delete(s.loops, runID)
++		s.mu.Unlock()
++	}()
++	tick := time.NewTicker(s.d.Interval)
++	defer tick.Stop()
++	for {
++		pr, err := s.stepRun(ctx, runID)
++		if err != nil && ctx.Err() == nil {
++			s.d.Logger.Warn("managedrun: step", "run", runID, "error", err)
++		}
++		if err == nil {
++			s.syncNotices(ctx, pr)
++			if finished(pr.Run.Phase) {
++				return
++			}
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-wake:
++		case <-tick.C:
++		}
++	}
++}
++
++func (s *Service) stepRun(ctx context.Context, runID string) (fact.Projection, error) {
++	pc, _, err := s.controllerOfRun(ctx, runID)
++	if err != nil {
++		return fact.Projection{}, err
++	}
++	return pc.c.RunUntilQuiescent(ctx, runID, 50)
++}
++
++// controllerOfRun finds the run's project and its controller.
++func (s *Service) controllerOfRun(ctx context.Context, runID string) (*projectController, fact.RunView, error) {
++	fs, err := s.d.Facts.List(ctx, runID, 0)
++	if err != nil {
++		return nil, fact.RunView{}, err
++	}
++	if len(fs) == 0 {
++		return nil, fact.RunView{}, errRunNotFound(runID)
++	}
++	rv := fact.Derive(fs, nil).Run
++	pc, err := s.controller(ctx, rv.ProjectID)
++	return pc, rv, err
++}
++
++// runs derives the run-level facts of every run (without plans: project,
++// target, applied, cancelled), newest first.
++func (s *Service) runs(ctx context.Context) ([]fact.RunView, error) {
++	fs, err := s.d.Facts.List(ctx, "", 0)
++	if err != nil {
++		return nil, err
++	}
++	byRun := map[string][]fact.Fact{}
++	var order []string
++	for _, f := range fs {
++		if _, ok := byRun[f.RunID]; !ok {
++			order = append(order, f.RunID)
++		}
++		byRun[f.RunID] = append(byRun[f.RunID], f)
++	}
++	out := make([]fact.RunView, 0, len(order))
++	for _, id := range order {
++		rv := fact.Derive(byRun[id], nil).Run
++		if rv.Created {
++			out = append(out, rv)
++		}
++	}
++	sort.SliceStable(out, func(i, j int) bool { return out[i].LastSeq > out[j].LastSeq })
++	return out, nil
++}
++
++// syncNotices sends a needs-input notification for each task decision whose
++// attempt has an AO session, once per decision, and resolves it when the
++// decision is gone (CL-60).
++func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
++	if s.d.Notify == nil {
++		return
++	}
++	pc, err := s.controller(ctx, pr.Run.ProjectID)
++	if err != nil {
++		return
++	}
++	finder, ok := pc.worker.(SessionFinder)
++	if !ok {
++		return
++	}
++	want := map[string]fact.TaskView{}
++	for _, tv := range pr.Tasks {
++		if tv.State == fact.StateHeld && tv.Attempt != "" {
++			want[pr.Run.ID+"|"+tv.ID] = tv
++		}
++	}
++	s.mu.Lock()
++	var gone []notice
++	for k, n := range s.notified {
++		if _, still := want[k]; !still && len(k) > len(pr.Run.ID) && k[:len(pr.Run.ID)+1] == pr.Run.ID+"|" {
++			gone = append(gone, n)
++			delete(s.notified, k)
++		}
++	}
++	s.mu.Unlock()
++	for _, n := range gone {
++		if err := s.d.Notify.Resolve(ctx, ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: n.session, ResolvedAt: s.d.Now()}); err != nil {
++			s.d.Logger.Warn("managedrun: resolve notification", "session", n.session, "error", err)
++		}
++	}
++	for k, tv := range want {
++		key := fmt.Sprintf("managedrun:%s:%s:%d", pr.Run.ID, tv.ID, tv.LastSeq)
++		s.mu.Lock()
++		prev, had := s.notified[k]
++		s.mu.Unlock()
++		if had && prev.key == key {
++			continue
++		}
++		id, found, err := finder.SessionID(ctx, tv.Attempt)
++		if err != nil || !found {
++			continue
++		}
++		if err := s.d.Notify.Notify(ctx, ports.NotificationIntent{Type: domain.NotificationNeedsInput, SessionID: id,
++			ProjectID: domain.ProjectID(pr.Run.ProjectID), CreatedAt: s.d.Now(), SourceKey: key}); err != nil {
++			s.d.Logger.Warn("managedrun: notify", "run", pr.Run.ID, "task", tv.ID, "error", err)
++			continue
++		}
++		s.mu.Lock()
++		s.notified[k] = notice{key: key, session: id}
++		s.mu.Unlock()
++	}
++}
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+new file mode 100644
+index 000000000..bad07d538
+--- /dev/null
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -0,0 +1,385 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
++	"github.com/aoagents/agent-orchestrator/managedrun/digest"
++	"github.com/aoagents/agent-orchestrator/managedrun/effect"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/review"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++const rules = "sha256:managedrun-service-test"
++
++func testGit(t *testing.T) gitx.Runner {
++	t.Helper()
++	home := t.TempDir()
++	empty := filepath.Join(home, "gitconfig")
++	if err := os.WriteFile(empty, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	env := append(gitx.WithoutRepoVars(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+empty,
++		"XDG_CONFIG_HOME="+filepath.Join(home, "xdg"), "HOME="+home, "USERPROFILE="+home,
++		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
++	return gitx.ExecRunner{BaseEnv: env}
++}
++
++func git(t *testing.T, g gitx.Runner, dir string, args ...string) string {
++	t.Helper()
++	out, err := gitx.Out(context.Background(), g, dir, args...)
++	if err != nil {
++		t.Fatalf("git %v: %v", args, err)
++	}
++	return out
++}
++
++type projects struct{ path string }
++
++func (p projects) GetProject(_ context.Context, id string) (domain.ProjectRecord, bool, error) {
++	if id != "mer" {
++		return domain.ProjectRecord{}, false, nil
++	}
++	return domain.ProjectRecord{ID: "mer", Path: p.path}, true, nil
++}
++
++// worker writes the task's file and reports done; it knows the AO session
++// of each attempt like the session adapter.
++type worker struct {
++	mu      sync.Mutex
++	pending map[string]engine.WorkerRequest
++}
++
++func (w *worker) Send(_ context.Context, req engine.WorkerRequest) error {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.pending[req.AttemptID] = req
++	return nil
++}
++
++func (w *worker) Wait(_ context.Context, attempt string) (engine.WorkerOutcome, error) {
++	w.mu.Lock()
++	req := w.pending[attempt]
++	delete(w.pending, attempt)
++	w.mu.Unlock()
++	if err := os.WriteFile(filepath.Join(req.Workspace, "src", "t01.txt"), []byte("2+2=4\n"), 0o644); err != nil {
++		return engine.WorkerOutcome{}, err
++	}
++	return engine.WorkerOutcome{Status: fact.ReportDone, Summary: "added", RulesDigest: rules, DurationMS: 1000}, nil
++}
++
++func (w *worker) State(context.Context, string) (engine.SessionState, error) {
++	return engine.SessionIdle, nil
++}
++
++func (w *worker) SessionID(_ context.Context, attempt string) (domain.SessionID, bool, error) {
++	return domain.SessionID("mer-" + attempt), true, nil
++}
++
++type approve struct{}
++
++func (approve) Review(context.Context, engine.ReviewRequest) (review.Result, error) {
++	return review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}}, nil
++}
++
++type notifier struct {
++	mu       sync.Mutex
++	intents  []ports.NotificationIntent
++	resolved []ports.NotificationResolution
++}
++
++func (n *notifier) Notify(_ context.Context, in ports.NotificationIntent) error {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	n.intents = append(n.intents, in)
++	return nil
++}
++
++func (n *notifier) Resolve(_ context.Context, r ports.NotificationResolution) error {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	n.resolved = append(n.resolved, r)
++	return nil
++}
++
++type fixture struct {
++	svc  *Service
++	g    gitx.Runner
++	repo string
++	base string
++	note *notifier
++}
++
++type stores struct {
++	facts    fact.Store
++	effects  effect.Store
++	receipts engine.ReceiptStore
++}
++
++func memStores() stores {
++	return stores{facts: fact.NewMemStore(nil), effects: effect.NewMemStore(nil), receipts: engine.NewMemReceipts()}
++}
++
++func newFixture(t *testing.T) fixture { return newFixtureWith(t, memStores()) }
++
++func newFixtureWith(t *testing.T, st stores) fixture {
++	t.Helper()
++	g := testGit(t)
++	repo := t.TempDir()
++	git(t, g, repo, "init", "-q", "-b", "main")
++	if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(repo, "src", "base.txt"), []byte("1+1=2\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	git(t, g, repo, "add", "-A")
++	git(t, g, repo, "commit", "-q", "-m", "base")
++	base := git(t, g, repo, "rev-parse", "HEAD")
++	data := t.TempDir()
++	note := &notifier{}
++	cfg := Config{Projects: map[string]ProjectConfig{"mer": {
++		WorkerBindings: map[string]string{"worker-cli": "codex"}, ReviewerBinding: "review-cli",
++		Reviewers: map[string]ReviewerConfig{"review-cli": {Kind: "claude"}}, RulesDigest: rules,
++		ValidationProfiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
++			{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
++	}}}
++	svc, err := New(Deps{DataDir: data, Config: cfg, Facts: st.facts, Effects: st.effects,
++		Receipts: st.receipts, Projects: projects{path: repo}, Git: g, Notify: note, Interval: 20 * time.Millisecond,
++		Agents: func(projectID, repoPath string, _ ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++			w := &worker{pending: map[string]engine.WorkerRequest{}}
++			return engine.GitWorkspaces{Git: g, Repo: repoPath, Root: filepath.Join(data, "wt")}, w, approve{}, nil
++		}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return fixture{svc: svc, g: g, repo: repo, base: base, note: note}
++}
++
++func (f fixture) plan(t *testing.T) json.RawMessage {
++	t.Helper()
++	p := plan.Plan{
++		SchemaVersion: plan.SchemaVersion, ProjectID: "mer", Request: plan.Request{PackageID: "rp", Revision: 1},
++		Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
++		Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: f.base},
++		Providers:   plan.Providers{AllowedBindings: []string{"worker-cli", "review-cli"}},
++		Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
++		Tasks: []plan.Task{{ID: "T01", Goal: "add the 2+2 case", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"src/t01.txt"},
++			ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{"worker-cli"}},
++			CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
++	}
++	raw, err := json.Marshal(p)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return raw
++}
++
++func (f fixture) waitPhase(t *testing.T, run, phase string) fact.Projection {
++	t.Helper()
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		d, err := f.svc.Get(context.Background(), run)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var pr fact.Projection
++		if err := json.Unmarshal(d.Projection, &pr); err != nil {
++			t.Fatal(err)
++		}
++		if pr.Run.Phase == phase {
++			return pr
++		}
++		if time.Now().After(deadline) {
++			tasks, _ := json.Marshal(pr.Tasks)
++			t.Fatalf("phase %s (%s), want %s; hold %q; tasks %s", pr.Run.Phase, pr.Run.WaitReason, phase, pr.Run.HoldReason, tasks)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
++
++func apiCode(err error) string {
++	var e *apierr.Error
++	if errors.As(err, &e) {
++		return e.Code
++	}
++	return ""
++}
++
++// The daemon's flow through the service only: create, the run loop takes
++// it to the plan approval, the approval command (with its precondition
++// digests), the loop takes it to the final approval, the apply command, and
++// the target branch has the change. Commands are idempotent by command ID.
++func TestServiceRunsFromCreateToApplied(t *testing.T) {
++	runToApplied(t, newFixture(t))
++}
++
++// The same on AO's SQLite ledger (B01), the daemon's stores.
++func TestServiceRunsOnSQLiteLedger(t *testing.T) {
++	db := sqlitetest.MustOpenAt(t, t.TempDir())
++	runToApplied(t, newFixtureWith(t, stores{facts: db.ManagedRunFacts(time.Now), effects: db.ManagedRunEffects(time.Now),
++		receipts: db.ManagedRunReceipts(time.Now)}))
++}
++
++func runToApplied(t *testing.T, f fixture) {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++
++	if _, err := f.svc.Create(ctx, CreateInput{ProjectID: "other", Plan: f.plan(t)}); apiCode(err) != "MANAGED_RUN_NOT_CONFIGURED" {
++		t.Fatalf("unconfigured project: %v", err)
++	}
++	created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: f.plan(t),
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pr := f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	d, _ := f.svc.Get(ctx, created.RunID)
++	if len(d.PendingDecisions) != 1 || d.PendingDecisions[0].Kind != "plan_approval" {
++		t.Fatalf("decisions %+v", d.PendingDecisions)
++	}
++	list, err := f.svc.List(ctx, "mer")
++	if err != nil || len(list) != 1 || list[0].ID != created.RunID || list[0].PendingDecisions != 1 {
++		t.Fatalf("list %+v %v", list, err)
++	}
++
++	approvePlan := Command{CommandID: "c-approve", Type: CmdApprovePlan, Payload: mustJSON(t, map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion})}
++	res, err := f.svc.Command(ctx, created.RunID, approvePlan)
++	if err != nil || res.Fact != string(fact.PlanApproved) {
++		t.Fatalf("approve plan: %+v %v", res, err)
++	}
++	again, err := f.svc.Command(ctx, created.RunID, approvePlan)
++	if err != nil || again.Seq != res.Seq {
++		t.Fatalf("repeated command: %+v %v (first %+v)", again, err, res)
++	}
++	other := approvePlan
++	other.Payload = mustJSON(t, map[string]any{"plan_digest": digest.Digest("sha256:" + strings.Repeat("0", 64)), "request_revision": 1, "owner_policy_version": "op-1"})
++	if _, err := f.svc.Command(ctx, created.RunID, other); apiCode(err) != "MANAGED_RUN_COMMAND_CONFLICT" {
++		t.Fatalf("same id, other payload: %v", err)
++	}
++	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "x", Type: "explode"}); apiCode(err) != "MANAGED_RUN_UNKNOWN_COMMAND" {
++		t.Fatalf("unknown command: %v", err)
++	}
++
++	pr = f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
++	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-apply", Type: CmdApproveApply, Payload: mustJSON(t, map[string]any{
++		"package_digest": pr.Run.FinalPackage.Digest, "expected_target_sha": pr.Run.FinalPackage.ExpectedTargetSHA})}); err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, created.RunID, fact.PhaseApplied)
++	if got := git(t, f.g, f.repo, "show", "refs/heads/main:src/t01.txt"); got != "2+2=4" {
++		t.Fatalf("applied file %q", got)
++	}
++	if _, err := f.svc.Get(ctx, "run-missing"); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++		t.Fatalf("missing run: %v", err)
++	}
++}
++
++// A run that was not finished when the daemon stopped is stepped again by
++// the next service's Start (after AO's startup reconcile).
++func TestServiceStartResumesUnfinishedRuns(t *testing.T) {
++	f := newFixture(t)
++	created, err := f.svc.Create(context.Background(), CreateInput{ProjectID: "mer", Plan: f.plan(t),
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Not started yet: nothing stepped the run (no baseline, plan only).
++	d, _ := f.svc.Get(context.Background(), created.RunID)
++	var pr fact.Projection
++	_ = json.Unmarshal(d.Projection, &pr)
++	if pr.Run.BaselineID != "" {
++		t.Fatalf("stepped before Start: %+v", pr.Run)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++	pr = f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	if pr.Run.PlanDigest == "" {
++		t.Fatalf("run %+v", pr.Run)
++	}
++}
++
++// Task holds of attempts that have an AO session become one needs-input
++// notification per decision, resolved when the hold is gone.
++func TestServiceNotifiesTaskDecisions(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	held := fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseWaiting},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateHeld, Attempt: "att-1", LastSeq: 7, HoldReason: "x"},
++			{ID: "T02", State: fact.StateImplementing, Attempt: "att-2", LastSeq: 8}}}
++	f.svc.syncNotices(ctx, held)
++	f.svc.syncNotices(ctx, held)
++	if len(f.note.intents) != 1 || f.note.intents[0].SessionID != "mer-att-1" || f.note.intents[0].Type != domain.NotificationNeedsInput ||
++		f.note.intents[0].SourceKey != "managedrun:run-1:T01:7" || f.note.intents[0].ProjectID != "mer" {
++		t.Fatalf("intents %+v", f.note.intents)
++	}
++	// A new decision on the same task (a later hold) is notified again.
++	held.Tasks[0].LastSeq = 9
++	f.svc.syncNotices(ctx, held)
++	if len(f.note.intents) != 2 || f.note.intents[1].SourceKey != "managedrun:run-1:T01:9" {
++		t.Fatalf("intents %+v", f.note.intents)
++	}
++	held.Tasks[0].State = fact.StateImplementing
++	f.svc.syncNotices(ctx, held)
++	if len(f.note.resolved) != 1 || f.note.resolved[0].SessionID != "mer-att-1" {
++		t.Fatalf("resolved %+v", f.note.resolved)
++	}
++}
++
++func TestLoadConfig(t *testing.T) {
++	dir := t.TempDir()
++	if c, err := LoadConfig(dir); err != nil || len(c.Projects) != 0 {
++		t.Fatalf("missing file: %+v %v", c, err)
++	}
++	if err := os.MkdirAll(filepath.Join(dir, "managedrun"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	write := func(s string) {
++		t.Helper()
++		if err := os.WriteFile(filepath.Join(dir, "managedrun", "config.json"), []byte(s), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write(`{"projects":{"mer":{"worker_bindings":{"worker-cli":"codex"},"reviewer_binding":"review-cli","reviewers":{"review-cli":{"kind":"codex"}},
++		"validation_profiles":{"native":{"id":"native","checks":[{"id":"unit","argv":["go","test","./..."],"required":true}]}}}}}`)
++	c, err := LoadConfig(dir)
++	if err != nil || c.Projects["mer"].ValidationProfiles["native"].Checks[0].Argv[0] != "go" {
++		t.Fatalf("config %+v %v", c, err)
++	}
++	write(`{"projects":{"mer":{"worker_bindings":{"worker-cli":"codex"},"reviewer_binding":"review-cli","reviewers":{}}}}`)
++	if _, err := LoadConfig(dir); err == nil {
++		t.Fatal("reviewer missing from reviewers accepted")
++	}
++	write(`{"projects":`)
++	if _, err := LoadConfig(dir); err == nil {
++		t.Fatal("broken JSON accepted")
++	}
++}
++
++func mustJSON(t *testing.T, v any) json.RawMessage {
++	t.Helper()
++	raw, err := json.Marshal(v)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return raw
++}

@@ -1,0 +1,114 @@
+package review
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// maxResultScan bounds how much of a reviewer's output is scanned for the
+// result object (its end is kept: the result comes last).
+const maxResultScan = 1 << 20
+
+// RenderBrief renders the reviewer's instruction from the brief. It is
+// deterministic: the same brief gives the same text. The brief itself is
+// embedded as JSON, so nothing in it is reworded; the text around it states
+// the rules and the output format ParseResult reads.
+func RenderBrief(b Brief) string {
+	var sb strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&sb, format, a...) }
+	brief, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		brief = []byte("{}")
+	}
+	w("# Independent review (AO managed run)\n\n")
+	w("You review commit %s against its base %s in this directory. ", b.Commit, b.Base)
+	w("The work tree is a read-only snapshot of that commit: do not change, create or delete any file, ")
+	w("do not commit, and do not run builds or tests (the managed run already validated it; see validation_summary).\n\n")
+	switch b.Mode {
+	case ModeDelta:
+		w("This is a delta review: an earlier review of this task left the findings in \"prior\". ")
+		w("Check whether each was addressed and review what changed since; do not repeat resolved findings.\n\n")
+	case ModeIntegration:
+		w("This is an integration review: the commit combines several tasks. Look for conflicts between them.\n\n")
+	case ModeDispute:
+		w("This is a dispute re-review. The worker rejected the findings in \"prior\" whose state is %s; ", StateDisputed)
+		w("worker_response holds its argument and evidence. Judge only those findings, against the commit and the worker's evidence. ")
+		w("If a finding still stands, repeat it in findings with the same id and severity %s or %s (with path, line and quote); ", SevBlocker, SevMajor)
+		w("if the worker's argument settles it, leave it out. Do not raise new findings.\n\n")
+	}
+	if len(b.Clarifications) > 0 {
+		w("The requester answered questions during this task (\"clarifications\" in the brief). The answers are part of the requirement: ")
+		w("where an answer settles something the goal leaves open or tells the worker to ask about, judge the change against the answer, ")
+		w("and do not report following an answer as a defect.\n\n")
+	}
+	w("Use `git diff %s %s`, `git show`, `git log` and reading files to inspect the change.\n\n", b.Base, b.Commit)
+	w("## Brief\n\n```json\n%s\n```\n\n", brief)
+	w("## Rules for findings\n\n")
+	w("- severity: %s (wrong or unsafe; must not be adopted), %s (a requirement or criterion not met), %s, %s.\n",
+		SevBlocker, SevMajor, SevMinor, SevNit)
+	w("- A %s or %s finding must cite path (relative, forward slashes), line, and quote: text copied exactly from that line of the file in this commit. ", SevBlocker, SevMajor)
+	w("Findings whose quote is not found near the line are discarded.\n")
+	w("- req_id names the requirement the finding is about, when there is one.\n")
+	w("- per_req gives each requirement in the brief one of met, partial, unmet, unknown.\n\n")
+	w("## Output\n\n")
+	w("End your answer with exactly one JSON object, not inside another object:\n\n")
+	w("```json\n{\"verdict\": \"%s|%s\", \"per_req\": {\"REQ-x\": \"met\"}, \"findings\": [{\"id\": \"F1\", \"severity\": \"major\", \"req_id\": \"REQ-x\", \"path\": \"src/a.go\", \"line\": 12, \"quote\": \"...\", \"claim\": \"...\", \"evidence\": \"...\"}]}\n```\n",
+		VerdictApprove, VerdictChanges)
+	w("\nUse \"findings\": [] when there are none.\n")
+	return sb.String()
+}
+
+// ParseResult reads the reviewer's result from its output: the last JSON
+// object at the top level of the text (not one nested in another object)
+// that has a verdict and a findings list. ok is false when there is none.
+func ParseResult(text string) (res Result, ok bool) {
+	if len(text) > maxResultScan {
+		text = text[len(text)-maxResultScan:]
+	}
+	var last *Result
+	for i := strings.IndexByte(text, '{'); i >= 0; {
+		dec := json.NewDecoder(strings.NewReader(text[i:]))
+		var raw json.RawMessage
+		if dec.Decode(&raw) == nil {
+			if r, ok := asResult(raw); ok {
+				last = &r
+			}
+			i += int(dec.InputOffset())
+		} else {
+			i++
+		}
+		next := strings.IndexByte(text[i:], '{')
+		if next < 0 {
+			break
+		}
+		i += next
+	}
+	if last == nil {
+		return Result{}, false
+	}
+	return *last, true
+}
+
+func asResult(raw json.RawMessage) (Result, bool) {
+	var probe struct {
+		Verdict  *string          `json:"verdict"`
+		Findings *json.RawMessage `json:"findings"`
+	}
+	if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &probe) != nil || probe.Verdict == nil || probe.Findings == nil {
+		return Result{}, false
+	}
+	switch *probe.Verdict {
+	case VerdictApprove, VerdictChanges:
+	default:
+		return Result{}, false
+	}
+	var r Result
+	if json.Unmarshal(raw, &r) != nil {
+		return Result{}, false
+	}
+	if r.Findings == nil {
+		r.Findings = []Finding{}
+	}
+	return r, true
+}

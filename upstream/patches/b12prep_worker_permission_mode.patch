@@ -1,0 +1,126 @@
+diff --git a/backend/internal/adapters/managedrunsession/rotate.go b/backend/internal/adapters/managedrunsession/rotate.go
+index 4f7625ea3..b1695113d 100644
+--- a/backend/internal/adapters/managedrunsession/rotate.go
++++ b/backend/internal/adapters/managedrunsession/rotate.go
+@@ -163,6 +163,7 @@ func (a *Adapter) Rotate(ctx context.Context, req engine.WorkerRequest) (engine.
+ 			Harness:           harness,
+ 			Branch:            branch,
+ 			RequestedMode:     domain.SessionModeChat,
++			AgentConfig:       domain.AgentConfig{Permissions: a.cfg.Permissions},
+ 			DisplayName:       fmt.Sprintf("managed %s/%s r%d", req.RunID, req.TaskID, seq),
+ 			KeepDisplayName:   true,
+ 			ClientRequestID:   key,
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index e266eaa48..70e29db0c 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -68,6 +68,10 @@ type Config struct {
+ 	Repo      string
+ 	// Harnesses maps the plan's worker bindings to AO harnesses.
+ 	Harnesses map[string]domain.AgentHarness
++	// Permissions is the permission mode of the worker sessions (empty:
++	// auto — the provider's own sandbox and reviewer, no prompt for routine
++	// actions; it does not inherit a project preference such as bypass).
++	Permissions domain.PermissionMode
+ 	// PollInterval is how often Wait reads the turn (default 2s).
+ 	PollInterval time.Duration
+ }
+@@ -94,6 +98,12 @@ func New(cfg Config) (*Adapter, error) {
+ 	if cfg.PollInterval <= 0 {
+ 		cfg.PollInterval = 2 * time.Second
+ 	}
++	if cfg.Permissions == "" {
++		cfg.Permissions = domain.PermissionModeAuto
++	}
++	if !cfg.Permissions.Valid() {
++		return nil, fmt.Errorf("managedrunsession: permission mode %q is not valid", cfg.Permissions)
++	}
+ 	return &Adapter{cfg: cfg}, nil
+ }
+ 
+@@ -153,6 +163,7 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 		Harness:           harness,
+ 		Branch:            spec.Branch,
+ 		RequestedMode:     domain.SessionModeChat,
++		AgentConfig:       domain.AgentConfig{Permissions: a.cfg.Permissions},
+ 		DisplayName:       fmt.Sprintf("managed %s/%s", spec.RunID, spec.TaskID),
+ 		KeepDisplayName:   true,
+ 		ClientRequestID:   key,
+diff --git a/backend/internal/adapters/managedrunsession/session_test.go b/backend/internal/adapters/managedrunsession/session_test.go
+index e62f2aef7..5f9a25458 100644
+--- a/backend/internal/adapters/managedrunsession/session_test.go
++++ b/backend/internal/adapters/managedrunsession/session_test.go
+@@ -347,7 +347,8 @@ func TestEngineRunsOnAOSessions(t *testing.T) {
+ 	sp := f.spawns[0]
+ 	attempt := pr.Task("T01").Attempt
+ 	if sp.ClientRequestID != ClientRequestKey(attempt) || sp.Prompt != "" || sp.RequestedMode != domain.SessionModeChat ||
+-		sp.Harness != domain.HarnessCodex || sp.Kind != domain.KindWorker || sp.Branch == "" || sp.ClientRequestHash == "" {
++		sp.Harness != domain.HarnessCodex || sp.Kind != domain.KindWorker || sp.Branch == "" || sp.ClientRequestHash == "" ||
++		sp.AgentConfig.Permissions != domain.PermissionModeAuto {
+ 		t.Fatalf("spawn config %+v (attempt %s)", sp, attempt)
+ 	}
+ 	if tip := gitRun(t, g, repo, "rev-parse", "refs/heads/"+sp.Branch); tip == "" {
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 94b17c4c9..21027f19e 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -12,6 +12,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+ )
+ 
+@@ -40,6 +41,11 @@ type ProjectConfig struct {
+ 	RulesDigest string `json:"rules_digest,omitempty"`
+ 	// IgnoreCase compares paths case-insensitively (Windows, macOS).
+ 	IgnoreCase bool `json:"ignore_case,omitempty"`
++	// WorkerPermissionMode is the AO permission mode of worker sessions:
++	// default, accept-edits, auto (empty) or bypass-permissions. Auto keeps
++	// Codex in its workspace sandbox with its own reviewer for routine
++	// actions; accept-edits asks a person for every command.
++	WorkerPermissionMode string `json:"worker_permission_mode,omitempty"`
+ }
+ 
+ // ReviewerConfig is one reviewer binding: a known CLI (kind "claude" or
+@@ -94,6 +100,9 @@ func (p ProjectConfig) check() error {
+ 	default:
+ 		return fmt.Errorf("reviewer %q needs kind claude or codex, or an argv", p.ReviewerBinding)
+ 	}
++	if p.WorkerPermissionMode != "" && !domain.PermissionMode(p.WorkerPermissionMode).Valid() {
++		return fmt.Errorf("worker_permission_mode %q is not one of default, accept-edits, auto, bypass-permissions", p.WorkerPermissionMode)
++	}
+ 	for id, prof := range p.ValidationProfiles {
+ 		if prof.ID != id {
+ 			return fmt.Errorf("validation profile %q has id %q", id, prof.ID)
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 645ef4d81..5a18f5d31 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -120,7 +120,8 @@ func AOAgents(sessions managedrunsession.Sessions, conversations managedrunsessi
+ 			harnesses[b] = domain.AgentHarness(h)
+ 		}
+ 		a, err := managedrunsession.New(managedrunsession.Config{Sessions: sessions, Conversations: conversations, Git: git,
+-			ProjectID: domain.ProjectID(projectID), Repo: repo, Harnesses: harnesses})
++			ProjectID: domain.ProjectID(projectID), Repo: repo, Harnesses: harnesses,
++			Permissions: domain.PermissionMode(cfg.WorkerPermissionMode)})
+ 		if err != nil {
+ 			return nil, nil, nil, err
+ 		}
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index bad07d538..0a7a5772d 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -369,6 +369,11 @@ func TestLoadConfig(t *testing.T) {
+ 	if _, err := LoadConfig(dir); err == nil {
+ 		t.Fatal("reviewer missing from reviewers accepted")
+ 	}
++	write(`{"projects":{"mer":{"worker_bindings":{"worker-cli":"codex"},"reviewer_binding":"review-cli","reviewers":{"review-cli":{"kind":"codex"}},
++		"worker_permission_mode":"yolo"}}}`)
++	if _, err := LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "worker_permission_mode") {
++		t.Fatalf("bad permission mode: %v", err)
++	}
+ 	write(`{"projects":`)
+ 	if _, err := LoadConfig(dir); err == nil {
+ 		t.Fatal("broken JSON accepted")

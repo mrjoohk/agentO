@@ -1,0 +1,501 @@
+diff --git a/backend/internal/adapters/managedrunsession/remove_test.go b/backend/internal/adapters/managedrunsession/remove_test.go
+new file mode 100644
+index 000000000..9a356a496
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/remove_test.go
+@@ -0,0 +1,94 @@
++package managedrunsession
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++)
++
++// Remove ends the attempt's session and drops its work tree with what is
++// left in it (B19; the engine has saved that in a snapshot or a preserved
++// ref before it calls). The attempt branch stays. A repeat does nothing, a
++// path that is not the session's work tree is refused, and a directory AO
++// kept when the session ended earlier is removed as well.
++func TestRemoveEndsTheSessionAndItsWorkTree(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	spec := engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", BaseSHA: base, Branch: "ao/mr/T01-a1", Binding: "worker-cli"}
++	info, err := a.Create(ctx, spec)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Work no commit holds, and build output an ignore rule covers.
++	write := func(dir, rel, content string) {
++		t.Helper()
++		full := filepath.Join(dir, filepath.FromSlash(rel))
++		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write(info.Path, "src/t01.txt", "2+2=4\n")
++	write(info.Path, "src/base.txt", "1+1=3\n")
++	write(info.Path, "build/out.bin", "x")
++
++	if err := a.Remove(ctx, engine.WorkspaceInfo{Path: info.Path}); err == nil {
++		t.Fatal("removed a work tree without its attempt")
++	}
++	if err := a.Remove(ctx, engine.WorkspaceInfo{Path: filepath.Join(f.root, "elsewhere"), AttemptID: "T01-a1"}); err == nil {
++		t.Fatal("removed a path that is not the session's work tree")
++	}
++	if !exists(info.Path) || len(f.kills) != 0 {
++		t.Fatalf("a refused removal changed something: kills %v", f.kills)
++	}
++
++	info.AttemptID = "T01-a1"
++	if err := a.Remove(ctx, info); err != nil {
++		t.Fatal(err)
++	}
++	id, _, _ := a.SessionID(ctx, "T01-a1")
++	if rec := f.sessions[id]; exists(info.Path) || len(f.kills) != 1 || !rec.IsTerminated {
++		t.Fatalf("after removal: exists %v kills %v terminated %v", exists(info.Path), f.kills, rec.IsTerminated)
++	}
++	// The branch stays where it was; the user's checkout is untouched.
++	if tip := gitRun(t, g, repo, "rev-parse", "refs/heads/ao/mr/T01-a1"); tip != base {
++		t.Fatalf("attempt branch at %s, base %s", tip, base)
++	}
++	if st := gitRun(t, g, repo, "status", "--porcelain"); st != "" {
++		t.Fatalf("the project checkout changed: %q", st)
++	}
++	// Again: nothing to do, the session is not ended twice.
++	if err := a.Remove(ctx, info); err != nil || len(f.kills) != 1 {
++		t.Fatalf("repeated removal: %v, kills %v", err, f.kills)
++	}
++
++	// A session that ended with changes: AO kept its directory.
++	spec2 := spec
++	spec2.AttemptID, spec2.Branch = "T01-a2", "ao/mr/T01-a2"
++	info2, err := a.Create(ctx, spec2)
++	if err != nil {
++		t.Fatal(err)
++	}
++	write(info2.Path, "src/t01.txt", "half\n")
++	id2, _, _ := a.SessionID(ctx, "T01-a2")
++	if err := f.Kill(ctx, id2); err != nil || !exists(info2.Path) {
++		t.Fatalf("kill of a dirty session: %v, exists %v", err, exists(info2.Path))
++	}
++	info2.AttemptID = "T01-a2"
++	if err := a.Remove(ctx, info2); err != nil || exists(info2.Path) {
++		t.Fatalf("removal after the session ended: %v, exists %v", err, exists(info2.Path))
++	}
++	// An attempt that never had a session and a path that is gone: nothing.
++	if err := a.Remove(ctx, engine.WorkspaceInfo{Path: filepath.Join(f.root, "never"), AttemptID: "T01-a9"}); err != nil {
++		t.Fatalf("removal of a missing work tree: %v", err)
++	}
++}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 70e29db0c..c18041fe2 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -19,6 +19,10 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+@@ -220,11 +224,67 @@ func (a *Adapter) ensureBranch(ctx context.Context, branch, base string) error {
+ 	return nil
+ }
+ 
+-// Remove implements engine.Workspace. The engine does not remove work trees
+-// yet (cancelled runs keep their evidence); ending a session from here comes
+-// with the cleanup effect.
+-func (a *Adapter) Remove(_ context.Context, info engine.WorkspaceInfo) error {
+-	return fmt.Errorf("managedrunsession: removing work tree %s is not supported yet; end its session in AO", info.Path)
++// Remove implements engine.Workspace (B19): it ends the attempt's session
++// and removes its work tree. The engine calls it only for the work tree of a
++// finished run whose content the run's snapshots or a preserved ref hold, so
++// what is still in the directory is dropped: the work tree is emptied to its
++// HEAD first, because AO keeps the work tree of a session it ends when it
++// holds changes. The attempt branch and the run's refs stay.
++//
++// It can be repeated: a session that already ended is left alone, and a
++// work tree that is gone is not an error. A path that is not the work tree
++// of the attempt's current session is refused while that session lives.
++func (a *Adapter) Remove(ctx context.Context, info engine.WorkspaceInfo) error {
++	if info.Path == "" || info.AttemptID == "" {
++		return errors.New("managedrunsession: removing a work tree needs its path and attempt")
++	}
++	rec, ok, err := a.session(ctx, info.AttemptID)
++	if err != nil {
++		return err
++	}
++	if ok && !rec.IsTerminated {
++		if dir := rec.Metadata.WorkspacePath; dir != "" && !samePath(dir, info.Path) {
++			return fmt.Errorf("managedrunsession: session %s of attempt %s works in %s, not in %s", rec.ID, info.AttemptID, dir, info.Path)
++		}
++		if exists(info.Path) {
++			if _, err := gitx.Out(ctx, a.cfg.Git, info.Path, "reset", "-q", "--hard", "HEAD"); err != nil {
++				return err
++			}
++			// -x: ignored files (build output) go too, or the directory stays.
++			if _, err := gitx.Out(ctx, a.cfg.Git, info.Path, "clean", "-q", "-f", "-d", "-x"); err != nil {
++				return err
++			}
++		}
++		if err := a.cfg.Sessions.Kill(ctx, rec.ID); err != nil {
++			return fmt.Errorf("managedrunsession: end session %s of attempt %s: %w", rec.ID, info.AttemptID, err)
++		}
++	}
++	if !exists(info.Path) {
++		return nil
++	}
++	// AO kept the directory (it could not confirm the work tree clean), or the
++	// session ended earlier and left it.
++	if err := gitx.WorktreeRemove(ctx, a.cfg.Git, a.cfg.Repo, info.Path); err != nil {
++		return fmt.Errorf("managedrunsession: remove work tree %s: %w", info.Path, err)
++	}
++	if exists(info.Path) {
++		return fmt.Errorf("managedrunsession: work tree %s is still there", info.Path)
++	}
++	return nil
++}
++
++func exists(path string) bool {
++	_, err := os.Stat(path)
++	return err == nil
++}
++
++// samePath compares two paths of this machine (Windows: without case).
++func samePath(x, y string) bool {
++	x, y = filepath.Clean(x), filepath.Clean(y)
++	if runtime.GOOS == "windows" {
++		return strings.EqualFold(x, y)
++	}
++	return x == y
+ }
+ 
+ // Send implements engine.Worker. Instructions go to the attempt's current
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index eaa4000bc..c33958abc 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -17999,6 +17999,7 @@ components:
+           - cancel
+           - approve_apply
+           - resolve_effect
++          - cleanup_run
+           type: string
+       required:
+       - commandId
+@@ -18006,6 +18007,9 @@ components:
+       type: object
+     ManagedRunCommandResponse:
+       properties:
++        cleanup:
++          description: 'cleanup_run: what was done with each attempt work tree (dry_run,
++            items). A dry run records no fact (seq 0).'
+         fact:
+           type: string
+         lint: {}
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 47d127370..75901563e 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4075,13 +4075,14 @@ type ListManagedRunPlansResponse struct {
+ // payload with its preconditions.
+ type ManagedRunCommandRequest struct {
+ 	CommandID string `json:"commandId" required:"true"`
+-	Type      string `json:"type" required:"true" enum:"propose_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect"`
++	Type      string `json:"type" required:"true" enum:"propose_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect,cleanup_run"`
+ 	Payload   any    `json:"payload,omitempty"`
+ }
+ 
+ // ManagedRunCommandResponse is the fact the command recorded.
+ type ManagedRunCommandResponse struct {
+-	Seq  int64  `json:"seq"`
+-	Fact string `json:"fact"`
+-	Lint any    `json:"lint,omitempty"`
++	Seq     int64  `json:"seq"`
++	Fact    string `json:"fact"`
++	Lint    any    `json:"lint,omitempty"`
++	Cleanup any    `json:"cleanup,omitempty" description:"cleanup_run: what was done with each attempt work tree (dry_run, items). A dry run records no fact (seq 0)."`
+ }
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index a94b1ecb2..817283c89 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -173,7 +173,11 @@ func (c *ManagedRunsController) command(w http.ResponseWriter, r *http.Request)
+ 		envelope.WriteError(w, r, err)
+ 		return
+ 	}
+-	envelope.WriteJSON(w, http.StatusOK, ManagedRunCommandResponse{Seq: res.Seq, Fact: res.Fact, Lint: res.Lint})
++	out := ManagedRunCommandResponse{Seq: res.Seq, Fact: res.Fact, Lint: res.Lint}
++	if res.Cleanup != nil {
++		out.Cleanup = res.Cleanup
++	}
++	envelope.WriteJSON(w, http.StatusOK, out)
+ }
+ 
+ func planPackage(r planner.Request) ManagedRunPlanPackage {
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 0690ce1f4..139349df6 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -73,10 +73,13 @@ type Command struct {
+ 
+ // CommandResult is the fact a command recorded (or the one recorded the
+ // first time for a repeated command ID) and, for propose_plan, the report.
++// cleanup_run returns what it did with each work tree; its dry run records
++// no fact (Seq 0, Fact empty).
+ type CommandResult struct {
+-	Seq  int64           `json:"seq"`
+-	Fact string          `json:"fact"`
+-	Lint json.RawMessage `json:"lint,omitempty"`
++	Seq     int64                 `json:"seq"`
++	Fact    string                `json:"fact"`
++	Lint    json.RawMessage       `json:"lint,omitempty"`
++	Cleanup *engine.CleanupReport `json:"cleanup,omitempty"`
+ }
+ 
+ // Command types.
+@@ -91,6 +94,8 @@ const (
+ 	CmdCancel                = "cancel"
+ 	CmdApproveApply          = "approve_apply"
+ 	CmdResolveEffect         = "resolve_effect"
++	// CmdCleanupRun removes the work trees of a finished run (B19).
++	CmdCleanupRun = "cleanup_run"
+ )
+ 
+ // List returns the runs of a project (all projects when empty), newest
+@@ -216,6 +221,7 @@ func (s *Service) dispatch(ctx context.Context, c *engine.Controller, runID stri
+ 	var f fact.Fact
+ 	var err error
+ 	var lint json.RawMessage
++	var cleanup *engine.CleanupReport
+ 	switch cmd.Type {
+ 	case CmdProposePlan:
+ 		var v engine.ProposePlanCmd
+@@ -272,13 +278,21 @@ func (s *Service) dispatch(ctx context.Context, c *engine.Controller, runID stri
+ 		if v, err = decode(cmd, func(x *engine.ResolveEffectCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+ 			f, err = c.ResolveEffect(ctx, Principal, v)
+ 		}
++	case CmdCleanupRun:
++		var v engine.CleanupCmd
++		if v, err = decode(cmd, func(x *engine.CleanupCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			var rep engine.CleanupReport
++			if f, rep, err = c.Cleanup(ctx, Principal, v); err == nil {
++				cleanup = &rep
++			}
++		}
+ 	default:
+ 		return CommandResult{}, apierr.Invalid("MANAGED_RUN_UNKNOWN_COMMAND", fmt.Sprintf("unknown command type %q", cmd.Type), nil)
+ 	}
+ 	if err != nil {
+ 		return CommandResult{}, err
+ 	}
+-	return CommandResult{Seq: f.Seq, Fact: string(f.Type), Lint: lint}, nil
++	return CommandResult{Seq: f.Seq, Fact: string(f.Type), Lint: lint, Cleanup: cleanup}, nil
+ }
+ 
+ // PendingDecisions lists what the owner has to decide in a run: the run's
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 9b3ac89ac..1d418f687 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -69,14 +69,18 @@ type ProjectMemory struct {
+ 	ValidationProfiles map[string]int `json:"validation_profiles,omitempty"`
+ }
+ 
+-// Host gate defaults (B17 design 4).
++// Host gate defaults (B17 design 4). The worker estimate follows the 7th B12
++// run (AT86, CL-77): a Codex worker session peaked at 478 MB working set,
++// 350 MB private; a claude -p review at 376 MB working set, 598 MB private.
++// The validation estimate is not from a measurement that carries over (a
++// 6-test pytest took 52 MB): set it per project profile.
+ const (
+ 	DefaultHostMaxWorkers     = 2
+ 	DefaultHostMaxValidations = 1
+ 	DefaultMinAvailableMB     = 4096
+ 	DefaultMinCommitFreeMB    = 8192
+ 	DefaultSettleSec          = 45
+-	DefaultWorkerMB           = 1500
++	DefaultWorkerMB           = 1000
+ 	DefaultReviewMB           = 1000
+ 	DefaultValidationMB       = 2000
+ 	OnUnknownAllow            = "allow"
+diff --git a/backend/internal/service/managedrun/hostgate.go b/backend/internal/service/managedrun/hostgate.go
+index df947f727..c104e702e 100644
+--- a/backend/internal/service/managedrun/hostgate.go
++++ b/backend/internal/service/managedrun/hostgate.go
+@@ -41,6 +41,7 @@ type hostGate struct {
+ 	counts      map[string]engine.RunCount
+ 	validations int
+ 	recent      []admission
++	admitted    int64
+ 	waiting     map[string]*waiter
+ 	last        hostcap.Snapshot
+ 	pressure    bool
+@@ -50,6 +51,9 @@ type hostGate struct {
+ type admission struct {
+ 	at time.Time
+ 	mb int64
++	// id names the admission of a validation, whose end is known: its
++	// memory is free again then, settled or not (AT86, 7th B12 run).
++	id int64
+ }
+ 
+ type waiter struct {
+@@ -211,8 +215,10 @@ func (g *hostGate) Admit(ctx context.Context, req engine.HostRequest) engine.Hos
+ 		return engine.HostDecision{Reason: reason, Detail: detail}
+ 	}
+ 	delete(g.waiting, key)
++	g.admitted++
++	id := g.admitted
+ 	if g.lim.memory {
+-		g.recent = append(g.recent, admission{at: now, mb: need})
++		g.recent = append(g.recent, admission{at: now, mb: need, id: id})
+ 	}
+ 	c := g.counts[req.RunID]
+ 	switch req.Kind {
+@@ -228,15 +234,24 @@ func (g *hostGate) Admit(ctx context.Context, req engine.HostRequest) engine.Hos
+ 	if req.Kind == engine.WorkValidation {
+ 		g.validations++
+ 		var once sync.Once
+-		d.Release = func() { once.Do(g.releaseValidation) }
++		d.Release = func() { once.Do(func() { g.releaseValidation(id) }) }
+ 	}
+ 	g.mu.Unlock()
+ 	return d
+ }
+ 
+-func (g *hostGate) releaseValidation() {
++// releaseValidation frees the validation slot and the memory kept for the
++// validation while the measurement did not show it yet: its processes have
++// ended, so nothing of it is still to appear.
++func (g *hostGate) releaseValidation(id int64) {
+ 	g.mu.Lock()
+ 	g.validations--
++	for i, a := range g.recent {
++		if a.id == id {
++			g.recent = append(g.recent[:i], g.recent[i+1:]...)
++			break
++		}
++	}
+ 	runs := g.waitingRuns()
+ 	g.mu.Unlock()
+ 	g.wakeAll(runs)
+diff --git a/backend/internal/service/managedrun/hostgate_test.go b/backend/internal/service/managedrun/hostgate_test.go
+index ae1224ca7..f2820eb09 100644
+--- a/backend/internal/service/managedrun/hostgate_test.go
++++ b/backend/internal/service/managedrun/hostgate_test.go
+@@ -116,10 +116,10 @@ func TestHostGateValidationSlot(t *testing.T) {
+ func TestHostGateMemory(t *testing.T) {
+ 	c := Config{Projects: map[string]ProjectConfig{"mer": {Memory: ProjectMemory{ValidationProfiles: map[string]int{"native": 6000}}}}}
+ 	w := newGateWorld(t, c)
+-	w.probe.S.AvailableMB = 5000 // 5000 - 1500 < 4096
++	w.probe.S.AvailableMB = 5000 // 5000 - 1000 < 4096
+ 	d := w.admit("A", "T01", engine.WorkStart, engine.RunCount{})
+ 	want(t, d, false, ReasonHostMemory)
+-	if !strings.Contains(d.Detail, "available 5000 MB") || !strings.Contains(d.Detail, "this work 1500 MB") {
++	if !strings.Contains(d.Detail, "available 5000 MB") || !strings.Contains(d.Detail, "this work 1000 MB") {
+ 		t.Fatalf("detail %q", d.Detail)
+ 	}
+ 	w.probe.S.AvailableMB = 9000
+@@ -145,12 +145,24 @@ func TestHostGateMemory(t *testing.T) {
+ // AT82: a start that the measurement does not show yet still counts.
+ func TestHostGateSettle(t *testing.T) {
+ 	w := newGateWorld(t, Config{})
+-	w.probe.S.AvailableMB = 7500 // one 1500 MB start fits above 4096, two do not
++	w.probe.S.AvailableMB = 7000 // two 1000 MB admissions fit above 4096, three do not
+ 	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), true, "")
+-	want(t, w.admit("B", "T01", engine.WorkReview, engine.RunCount{}), true, "") // 7500-1500-1000 = 5000
++	want(t, w.admit("B", "T01", engine.WorkReview, engine.RunCount{}), true, "") // 7000-1000-1000 = 5000
+ 	want(t, w.admit("C", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostMemory)
+ 	w.tick(46 * time.Second) // settled: the probe value is trusted again
+ 	want(t, w.admit("C", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++	// A validation that ended holds nothing, settled or not (7th B12 run:
++	// 9000 MB were kept for validations that had taken a second each).
++	w = newGateWorld(t, Config{})
++	w.probe.S.AvailableMB = 7000
++	v := w.admit("A", "", engine.WorkValidation, engine.RunCount{}) // 2000 MB
++	want(t, v, true, "")
++	want(t, w.admit("B", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostMemory) // 7000-2000-1000 < 4096
++	v.Release()
++	if st := w.g.status(context.Background()); st.UnsettledMB != 0 {
++		t.Fatalf("kept after the validation ended: %d MB", st.UnsettledMB)
++	}
++	want(t, w.admit("B", "T01", engine.WorkStart, engine.RunCount{}), true, "")
+ }
+ 
+ // AT83: an unreadable memory allows by default and waits when configured.
+@@ -194,7 +206,7 @@ func TestHostGateOrder(t *testing.T) {
+ 	w.probe.S.AvailableMB = 5000
+ 	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostMemory)
+ 	w.tick(time.Second)
+-	w.probe.S.AvailableMB = 6000 // fits A (1500) or B (1000) above 4096, not both
++	w.probe.S.AvailableMB = 6000 // fits A (1000) or B (1000) above 4096, not both
+ 	want(t, w.admit("B", "T01", engine.WorkReview, engine.RunCount{}), false, ReasonHostQueue)
+ 	// A stops asking (held, cancelled): after 2 x interval B goes.
+ 	w.tick(7 * time.Second)
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 5b55223d1..30ea1ff3c 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -295,14 +295,45 @@ func runToApplied(t *testing.T, f fixture) {
+ 	}
+ 
+ 	pr = f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
++	// A run that is not finished keeps its work trees.
++	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean-early", Type: CmdCleanupRun}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("cleanup before the run finished: %v", err)
++	}
+ 	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-apply", Type: CmdApproveApply, Payload: mustJSON(t, map[string]any{
+ 		"package_digest": pr.Run.FinalPackage.Digest, "expected_target_sha": pr.Run.FinalPackage.ExpectedTargetSHA})}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	f.waitPhase(t, created.RunID, fact.PhaseApplied)
++	pr = f.waitPhase(t, created.RunID, fact.PhaseApplied)
+ 	if got := git(t, f.g, f.repo, "show", "refs/heads/main:src/t01.txt"); got != "2+2=4" {
+ 		t.Fatalf("applied file %q", got)
+ 	}
++	// The finished run's work trees go by command (B19, AT20): a dry run
++	// lists them and records nothing, the command removes them, a repeat of
++	// its ID is the same fact.
++	ws := pr.Task("T01").Workspace
++	dry, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean-dry", Type: CmdCleanupRun, Payload: mustJSON(t, map[string]any{"dry_run": true})})
++	if err != nil || dry.Fact != "" || dry.Seq != 0 || dry.Cleanup == nil || !dry.Cleanup.DryRun || len(dry.Cleanup.Items) != 1 ||
++		dry.Cleanup.Items[0].Action != fact.CleanupWouldRemove || dry.Cleanup.Items[0].Path != ws {
++		t.Fatalf("cleanup dry run: %+v %v", dry, err)
++	}
++	if _, err := os.Stat(ws); err != nil {
++		t.Fatalf("the dry run removed the work tree: %v", err)
++	}
++	clean, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean", Type: CmdCleanupRun})
++	if err != nil || clean.Fact != string(fact.WorkspacesCleaned) || clean.Cleanup == nil || len(clean.Cleanup.Items) != 1 ||
++		clean.Cleanup.Items[0].Action != fact.CleanupRemoved {
++		t.Fatalf("cleanup: %+v %v", clean, err)
++	}
++	if _, err := os.Stat(ws); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("the work tree is still there: %v", err)
++	}
++	repeat, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean", Type: CmdCleanupRun})
++	if err != nil || repeat.Seq != clean.Seq || repeat.Cleanup == nil || repeat.Cleanup.Items[0].Action != fact.CleanupRemoved {
++		t.Fatalf("repeated cleanup: %+v %v", repeat, err)
++	}
++	if got := git(t, f.g, f.repo, "show", "refs/heads/main:src/t01.txt"); got != "2+2=4" {
++		t.Fatalf("cleanup touched the target: %q", got)
++	}
+ 	if _, err := f.svc.Get(ctx, "run-missing"); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
+ 		t.Fatalf("missing run: %v", err)
+ 	}

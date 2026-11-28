@@ -1,0 +1,72 @@
+diff --git a/frontend/src/renderer/components/Sidebar.test.tsx b/frontend/src/renderer/components/Sidebar.test.tsx
+index f692afd3b..8dbd68eef 100644
+--- a/frontend/src/renderer/components/Sidebar.test.tsx
++++ b/frontend/src/renderer/components/Sidebar.test.tsx
+@@ -1468,6 +1468,18 @@ describe("Sidebar", () => {
+ 		expect(screen.getByText("fix login")).toBeTruthy();
+ 	});
+ 
++	it("opens a project's managed runs from the project's own menu", async () => {
++		const user = userEvent.setup();
++		renderSidebar({ workspaces: [{ ...workspace, sessions: [session] }], expandedProjectIds: ["proj-1"] });
++		await user.click(screen.getByRole("button", { name: "Project actions for Project One" }));
++		await user.click(await screen.findByRole("menuitem", { name: "Managed runs" }));
++		expect(navigateMock).toHaveBeenCalledWith({ to: "/managed-runs", search: { project: "proj-1" } });
++		// The page of all runs is still one click away, without a project.
++		navigateMock.mockReset();
++		await user.click(screen.getByRole("button", { name: "Managed runs" }));
++		expect(navigateMock).toHaveBeenCalledWith({ to: "/managed-runs", search: {} });
++	});
++
+ 	it("keeps the owner's project actions on a project of their own", () => {
+ 		renderSidebar({ workspaces: [{ ...workspace, kind: "cloud", cloudOrgId: "org-mine", sessions: [session] }], expandedProjectIds: ["proj-1"] });
+ 		expect(screen.getByRole("button", { name: "Project actions for Project One" })).toBeTruthy();
+diff --git a/frontend/src/renderer/components/Sidebar.tsx b/frontend/src/renderer/components/Sidebar.tsx
+index 0cedb0e11..f24a06d0f 100644
+--- a/frontend/src/renderer/components/Sidebar.tsx
++++ b/frontend/src/renderer/components/Sidebar.tsx
+@@ -521,7 +521,8 @@ function useSelection() {
+ 	const goHome = useCallback(() => void navigate({ to: "/" }), [navigate]);
+ 	const goAutomations = useCallback(() => void navigate({ to: "/automations" }), [navigate]);
+ 	const goArtifacts = useCallback(() => void navigate({ to: "/artifacts" }), [navigate]);
+-	const goManagedRuns = useCallback(() => void navigate({ to: "/managed-runs" }), [navigate]);
++	// With a project: that project's runs (the entry in the project's own menu).
++	const goManagedRuns = useCallback((projectId?: string) => void navigate({ to: "/managed-runs", search: projectId ? { project: projectId } : {} }), [navigate]);
+ 	const goStandaloneBoard = useCallback(() => void navigate({ to: "/sessions" }), [navigate]);
+ 	const goGlobalSettings = useCallback(() => openGlobalSettings(), [openGlobalSettings]);
+ 	const goConnectMobile = useCallback(() => openGlobalSettings("mobile"), [openGlobalSettings]);
+@@ -1035,7 +1036,7 @@ export function Sidebar({
+ 							active={selection.isManagedRuns}
+ 							icon={<ListChecks aria-hidden="true" />}
+ 							label={t("managedRuns.title")}
+-							onClick={selection.goManagedRuns}
++							onClick={() => selection.goManagedRuns()}
+ 							tooltip={isCollapsed ? t("managedRuns.title") : undefined}
+ 						/>
+ 					</SidebarMenuItem>
+@@ -1891,6 +1892,12 @@ const ProjectItem = memo(function ProjectItem({
+ 													<Settings aria-hidden="true" />
+ 													{t("shell.projectSettings")}
+ 												</DropdownMenuItem>
++												{!workspace.hostId ? (
++													<DropdownMenuItem onSelect={() => selection.goManagedRuns(workspace.id)}>
++														<ListChecks aria-hidden="true" />
++														{t("managedRuns.title")}
++													</DropdownMenuItem>
++												) : null}
+ 												<DropdownMenuItem
+ 													className="text-destructive focus:text-destructive [&_svg]:text-destructive focus:[&_svg]:text-destructive"
+ 													disabled={isRemoving}
+@@ -2012,6 +2019,12 @@ const ProjectItem = memo(function ProjectItem({
+ 					<Settings aria-hidden="true" />
+ 					{t("shell.projectSettings")}
+ 				</ContextMenuItem>}
++				{!workspace.hostId ? (
++					<ContextMenuItem onSelect={() => selection.goManagedRuns(workspace.id)}>
++						<ListChecks aria-hidden="true" />
++						{t("managedRuns.title")}
++					</ContextMenuItem>
++				) : null}
+ 				{!isStandalone && <ContextMenuItem
+ 					className="text-destructive focus:text-destructive [&_svg]:text-destructive focus:[&_svg]:text-destructive"
+ 					disabled={isRemoving}

@@ -1,0 +1,194 @@
+diff --git a/backend/internal/adapters/managedrunsession/handoff_test.go b/backend/internal/adapters/managedrunsession/handoff_test.go
+new file mode 100644
+index 000000000..a035a96cf
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/handoff_test.go
+@@ -0,0 +1,105 @@
++package managedrunsession
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/effect"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// A task that hits its subscription limit is handed off to its other
++// allowed binding (draft 11.3; AT15, AT16): the engine ends the first
++// provider's session, a session of the other harness is spawned on the same
++// attempt branch, and the work the first worker left uncommitted is in the
++// new work tree. The attempt, its branch and its evidence stay the same.
++func TestEngineHandsOffToAnotherHarness(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	turns := 0
++	var inherited string
++	f.agent = func(rec domain.SessionRecord, _ string) (string, *domain.ConversationUsageLimit) {
++		turns++
++		file := filepath.Join(rec.Metadata.WorkspacePath, "src", "t01.txt")
++		if turns == 1 {
++			// Half the work, then the subscription limit, with no reset time.
++			_ = os.WriteFile(file, []byte("2+2=\n"), 0o644)
++			return "You've hit your usage limit.", &domain.ConversationUsageLimit{}
++		}
++		before, _ := os.ReadFile(file)
++		inherited = string(before)
++		_ = os.WriteFile(file, []byte("2+2=4\n"), 0o644)
++		return "```json\n" + `{"status":"done","summary":"t01","rules_digest":"` + testRules + `"}` + "\n```", nil
++	}
++	a, err := New(Config{Sessions: f, Conversations: f, Git: f.git, ProjectID: "mer", Repo: f.repo, PollInterval: time.Millisecond,
++		Harnesses: map[string]domain.AgentHarness{"worker-cli": domain.HarnessCodex, "worker-b": domain.HarnessClaudeCode}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	ids := 0
++	c, err := engine.New(engine.Deps{
++		Facts: fact.NewMemStore(nil), Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
++		Git: g, Repo: repo, DataDir: t.TempDir(), Workspaces: a, Worker: a, Reviewer: approve{},
++		Profiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
++			{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
++		RulesDigest: testRules, ReviewerBinding: "review-cli",
++		NewID: func(prefix string) string { ids++; return fmt.Sprintf("%s-%03d", prefix, ids) },
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := plan.Plan{
++		SchemaVersion: plan.SchemaVersion, ProjectID: "mer", Request: plan.Request{PackageID: "rp", Revision: 1},
++		Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
++		Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: base},
++		Providers:   plan.Providers{AllowedBindings: []string{"worker-cli", "worker-b", "review-cli"}},
++		Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
++		Tasks: []plan.Task{{ID: "T01", Goal: "add the 2+2 case", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"src/t01.txt"},
++			ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{"worker-cli", "worker-b"}},
++			CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
++	}
++	raw, _ := json.Marshal(p)
++	run, rep, err := c.CreateRun(ctx, "owner", engine.CreateRunInput{ProjectID: "mer", Plan: raw,
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil || !rep.Approvable() {
++		t.Fatalf("create: %v %+v", err, rep.Errors)
++	}
++	pr, _ := c.Projection(ctx, run)
++	if _, err := c.ApprovePlan(ctx, "owner", engine.ApprovePlanCmd{ID: "a1", RunID: run, PlanDigest: pr.Run.PlanDigest,
++		RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion}); err != nil {
++		t.Fatal(err)
++	}
++	pr, err = c.RunUntilQuiescent(ctx, run, 400)
++	if err != nil || pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
++		t.Fatalf("phase %s (%s) err %v tasks %+v", pr.Run.Phase, pr.Run.WaitReason, err, pr.Tasks)
++	}
++	tv := pr.Task("T01")
++	if tv.Binding != "worker-b" || tv.AttemptN != 1 || len(tv.Routes) != 1 || tv.Routes[0].Action != fact.ActHandoff {
++		t.Fatalf("task %+v", tv)
++	}
++	if len(f.spawns) != 2 || f.spawns[0].Harness != domain.HarnessCodex || f.spawns[1].Harness != domain.HarnessClaudeCode ||
++		f.spawns[1].Branch != f.spawns[0].Branch || len(f.kills) != 1 || f.kills[0] != "mer-1" {
++		t.Fatalf("spawns %+v kills %v", f.spawns, f.kills)
++	}
++	// The second worker continued the first one's uncommitted work.
++	if turns != 2 || inherited != "2+2=\n" {
++		t.Fatalf("turns %d, the new session saw %q", turns, inherited)
++	}
++	if got := gitRun(t, g, repo, "show", tv.Snapshot+":src/t01.txt"); got != "2+2=4" {
++		t.Fatalf("candidate file %q", got)
++	}
++	if pr.Run.Breakers["worker-cli"] != fact.BreakerLimited {
++		t.Fatalf("breakers %v", pr.Run.Breakers)
++	}
++}
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 6ac979e82..47d9c7318 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -175,6 +175,12 @@ type ProjectConfig struct {
+ 	// PlanDefaults are the plan values the owner fixes for agent-made plans
+ 	// (CL-72).
+ 	PlanDefaults PlanDefaults `json:"plan_defaults,omitempty"`
++	// PaidBindings are the worker bindings that bill an API. A task that hits
++	// its subscription limit is never handed off to one (D09).
++	PaidBindings []string `json:"paid_bindings,omitempty"`
++	// QuotaWaitMinutes is how long a task waits for an announced subscription
++	// reset before it moves to another of its allowed bindings (default 30).
++	QuotaWaitMinutes int `json:"quota_wait_minutes,omitempty"`
+ }
+ 
+ // PlannerConfig is the planning agent: a headless CLI like a reviewer
+@@ -260,6 +266,14 @@ func (p ProjectConfig) check() error {
+ 	default:
+ 		return fmt.Errorf("worker_permission_mode %q: managed workers run in the workspace sandbox and need accept-edits or auto", p.WorkerPermissionMode)
+ 	}
++	for _, b := range p.PaidBindings {
++		if _, ok := p.WorkerBindings[b]; !ok {
++			return fmt.Errorf("paid_bindings: %q is not a worker binding", b)
++		}
++	}
++	if p.QuotaWaitMinutes < 0 {
++		return fmt.Errorf("quota_wait_minutes %d is negative", p.QuotaWaitMinutes)
++	}
+ 	for id, prof := range p.ValidationProfiles {
+ 		if prof.ID != id {
+ 			return fmt.Errorf("validation profile %q has id %q", id, prof.ID)
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 7738141d8..622220d68 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -356,3 +356,24 @@ func TestRemoteSettings(t *testing.T) {
+ 		t.Fatal("settings with an approve capability were accepted")
+ 	}
+ }
++
++// The handoff settings of a project are checked when the settings load.
++func TestHandoffSettings(t *testing.T) {
++	base := ProjectConfig{WorkerBindings: map[string]string{"worker-cli": "codex", "worker-b": "claude-code"}, ReviewerBinding: "review-cli",
++		Reviewers: map[string]ReviewerConfig{"review-cli": {Kind: "claude"}}}
++	ok := base
++	ok.PaidBindings, ok.QuotaWaitMinutes = []string{"worker-b"}, 10
++	if err := ok.check(); err != nil {
++		t.Fatal(err)
++	}
++	bad := base
++	bad.PaidBindings = []string{"worker-x"}
++	if err := bad.check(); err == nil || !strings.Contains(err.Error(), "paid_bindings") {
++		t.Fatalf("unknown paid binding: %v", err)
++	}
++	bad = base
++	bad.QuotaWaitMinutes = -1
++	if err := bad.check(); err == nil {
++		t.Fatal("negative quota wait accepted")
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index fd47c8b8c..188d0eeac 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -204,12 +204,17 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	paid := map[string]bool{}
++	for _, b := range cfg.PaidBindings {
++		paid[b] = true
++	}
+ 	c, err := engine.New(engine.Deps{
+ 		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path,
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 		Planner: s.d.Planners(cfg), PlannerBinding: PlannerBinding,
++		PaidBindings: paid, QuotaWaitLimit: time.Duration(cfg.QuotaWaitMinutes) * time.Minute,
+ 	})
+ 	if err != nil {
+ 		return nil, err

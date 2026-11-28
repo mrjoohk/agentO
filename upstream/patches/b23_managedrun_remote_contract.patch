@@ -1,0 +1,2320 @@
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 59afa20ff..922d6a204 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -42,5 +42,11 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		Agents:   managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git),
+ 		Notify:   notifications,
+ 		Logger:   log,
++		// Read on every remote request: the owner takes the grant back by
++		// editing the settings file, without restarting the daemon.
++		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) {
++			current, err := managedrunsvc.LoadConfig(cfg.DataDir)
++			return current.Remote, err
++		},
+ 	})
+ }
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index c33958abc..724b817cc 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3245,6 +3245,12 @@ paths:
+               schema:
+                 $ref: '#/components/schemas/ManagedRunHostResponse'
+           description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
+         "500":
+           content:
+             application/json:
+@@ -3365,6 +3371,12 @@ paths:
+               schema:
+                 $ref: '#/components/schemas/ManagedRunPlanResponse'
+           description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
+         "404":
+           content:
+             application/json:
+@@ -3456,6 +3468,31 @@ paths:
+       summary: Answer the planning agent's questions
+       tags:
+       - managed-runs
++  /api/v1/managed-run-remote:
++    get:
++      operationId: getManagedRunRemote
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunRemoteResponse'
++          description: OK
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Get whether remote callers reach managed runs, and what they may do
++      tags:
++      - managed-runs
+   /api/v1/managed-runs:
+     get:
+       operationId: listManagedRuns
+@@ -3473,6 +3510,12 @@ paths:
+               schema:
+                 $ref: '#/components/schemas/ListManagedRunsResponse'
+           description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
+         "404":
+           content:
+             application/json:
+@@ -3572,6 +3615,12 @@ paths:
+               schema:
+                 $ref: '#/components/schemas/ManagedRunResponse'
+           description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
+         "404":
+           content:
+             application/json:
+@@ -3599,6 +3648,72 @@ paths:
+       summary: Get a managed run's derived state and pending decisions
+       tags:
+       - managed-runs
++  /api/v1/managed-runs/{runId}/changes:
++    get:
++      operationId: getManagedRunChanges
++      parameters:
++      - description: Managed run identifier.
++        in: path
++        name: runId
++        required: true
++        schema:
++          description: Managed run identifier.
++          type: string
++      - description: The last fact sequence of the run the client has seen.
++        in: query
++        name: since
++        required: true
++        schema:
++          description: The last fact sequence of the run the client has seen.
++          format: int64
++          type: integer
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunChangesResponse'
++          description: OK
++        "400":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Bad Request
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Tell a reconnecting client whether a managed run moved since a fact
++        sequence, and its current state if so
++      tags:
++      - managed-runs
+   /api/v1/managed-runs/{runId}/commands:
+     post:
+       operationId: commandManagedRun
+@@ -17982,6 +18097,31 @@ components:
+       - entries
+       - truncated
+       type: object
++    ManagedRunChangesResponse:
++      properties:
++        changed:
++          type: boolean
++        detail:
++          $ref: '#/components/schemas/ManagedRunResponse'
++        lastSeq:
++          format: int64
++          type: integer
++        reset:
++          description: 'The client''s cursor is ahead of the ledger: everything it
++            holds is stale.'
++          type: boolean
++        runId:
++          type: string
++        since:
++          format: int64
++          type: integer
++      required:
++      - runId
++      - since
++      - lastSeq
++      - changed
++      - reset
++      type: object
+     ManagedRunCommandRequest:
+       properties:
+         commandId:
+@@ -18282,6 +18422,37 @@ components:
+       - startedAt
+       - updatedAt
+       type: object
++    ManagedRunRemoteResponse:
++      properties:
++        approve:
++          description: Approvals are made on the owning desktop.
++          enum:
++          - unsupported
++          type: string
++        capabilities:
++          items:
++            type: string
++          type: array
++        hostRef:
++          type: string
++        projects:
++          items:
++            type: string
++          type: array
++        reason:
++          type: string
++        state:
++          enum:
++          - disabled
++          - ready
++          type: string
++      required:
++      - state
++      - projects
++      - capabilities
++      - approve
++      - hostRef
++      type: object
+     ManagedRunRequirements:
+       properties:
+         ids:
+@@ -18299,12 +18470,19 @@ components:
+       type: object
+     ManagedRunResponse:
+       properties:
++        hostRef:
++          type: string
+         hostWaits:
+           description: 'Capacity waits: observations beside the derived state, not
+             recorded facts.'
+           items:
+             $ref: '#/components/schemas/ManagedRunHostWait'
+           type: array
++        lastSeq:
++          description: The run's last fact sequence; pass it to the changes route
++            to learn whether the run moved.
++          format: int64
++          type: integer
+         pendingDecisions:
+           items:
+             $ref: '#/components/schemas/ManagedRunDecision'
+@@ -18315,6 +18493,8 @@ components:
+       - projection
+       - pendingDecisions
+       - hostWaits
++      - lastSeq
++      - hostRef
+       type: object
+     ManagedRunSummary:
+       properties:
+@@ -18326,6 +18506,9 @@ components:
+           items:
+             type: string
+           type: array
++        hostRef:
++          description: The host the run executes on; local is this daemon's.
++          type: string
+         hostWaits:
+           description: Tasks of the run waiting for host or run capacity.
+           type: integer
+@@ -18354,6 +18537,7 @@ components:
+       - pendingDecisions
+       - hostWaits
+       - lastSeq
++      - hostRef
+       type: object
+     MarkAllNotificationsReadRequest:
+       properties:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 0a642ccd5..3c6f857f9 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -306,6 +306,9 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersCreateManagedRunResponse":                  "CreateManagedRunResponse",
+ 	"ControllersManagedRunDecision":                        "ManagedRunDecision",
+ 	"ControllersManagedRunResponse":                        "ManagedRunResponse",
++	"ControllersManagedRunChangesQuery":                    "ManagedRunChangesQuery",
++	"ControllersManagedRunChangesResponse":                 "ManagedRunChangesResponse",
++	"ControllersManagedRunRemoteResponse":                  "ManagedRunRemoteResponse",
+ 	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+ 	"ControllersManagedRunHostWait":                        "ManagedRunHostWait",
+@@ -808,19 +811,23 @@ func automationOperations() []operation {
+ func managedRunOperations() []operation {
+ 	id := []any{controllers.ManagedRunIDParam{}}
+ 	planID := []any{controllers.ManagedRunPlanIDParam{}}
++	// 403: a remote caller without the owner's grant (B11).
+ 	readErrors := []respUnit{
++		{http.StatusForbidden, envelope.APIError{}},
+ 		{http.StatusNotFound, envelope.APIError{}},
+ 		{http.StatusConflict, envelope.APIError{}},
+ 		{http.StatusInternalServerError, envelope.APIError{}},
+ 		{http.StatusNotImplemented, envelope.APIError{}},
+ 	}
+-	writeErrors := append([]respUnit{{http.StatusBadRequest, envelope.APIError{}}, {http.StatusForbidden, envelope.APIError{}}}, readErrors...)
++	writeErrors := append([]respUnit{{http.StatusBadRequest, envelope.APIError{}}}, readErrors...)
+ 	return []operation{
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs", id: "listManagedRuns", tag: "managed-runs", summary: "List managed runs with their derived state", pathParams: []any{controllers.ListManagedRunsQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ListManagedRunsResponse{}}}, readErrors...)},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs", id: "createManagedRun", tag: "managed-runs", summary: "Create a managed run from a plan", reqBody: controllers.CreateManagedRunRequest{}, resps: append([]respUnit{{http.StatusCreated, controllers.CreateManagedRunResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/changes", id: "getManagedRunChanges", tag: "managed-runs", summary: "Tell a reconnecting client whether a managed run moved since a fact sequence, and its current state if so", pathParams: []any{controllers.ManagedRunIDParam{}, controllers.ManagedRunChangesQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunChangesResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-run-remote", id: "getManagedRunRemote", tag: "managed-runs", summary: "Get whether remote callers reach managed runs, and what they may do", resps: []respUnit{{http.StatusOK, controllers.ManagedRunRemoteResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
+-		{method: http.MethodGet, path: "/api/v1/managed-run-host", id: "getManagedRunHost", tag: "managed-runs", summary: "Get the host-wide capacity of managed runs: limits, use, memory and waiting work", resps: []respUnit{{http.StatusOK, controllers.ManagedRunHostResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
++		{method: http.MethodGet, path: "/api/v1/managed-run-host", id: "getManagedRunHost", tag: "managed-runs", summary: "Get the host-wide capacity of managed runs: limits, use, memory and waiting work", resps: []respUnit{{http.StatusOK, controllers.ManagedRunHostResponse{}}, {http.StatusForbidden, envelope.APIError{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-plans", id: "listManagedRunPlans", tag: "managed-runs", summary: "List plan requests to the planning agent", pathParams: []any{controllers.ListManagedRunPlansQuery{}}, resps: []respUnit{{http.StatusOK, controllers.ListManagedRunPlansResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodPost, path: "/api/v1/managed-run-plans", id: "startManagedRunPlan", tag: "managed-runs", summary: "Ask the planning agent for a plan from a request package", reqBody: controllers.StartManagedRunPlanRequest{}, resps: append([]respUnit{{http.StatusAccepted, controllers.ManagedRunPlanResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-plans/{planId}", id: "getManagedRunPlan", tag: "managed-runs", summary: "Get a plan request's state: planning, questions, the created run or the failure", pathParams: planID, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanResponse{}}}, readErrors...)},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 75901563e..ba8d046ad 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3900,6 +3900,7 @@ type ManagedRunSummary struct {
+ 	PendingDecisions int      `json:"pendingDecisions"`
+ 	HostWaits        int      `json:"hostWaits" description:"Tasks of the run waiting for host or run capacity."`
+ 	LastSeq          int64    `json:"lastSeq"`
++	HostRef          string   `json:"hostRef" description:"The host the run executes on; local is this daemon's."`
+ }
+ 
+ // ListManagedRunsResponse is the body of GET /api/v1/managed-runs.
+@@ -3944,6 +3945,34 @@ type ManagedRunResponse struct {
+ 	Projection       any                  `json:"projection" description:"Derived run and task state."`
+ 	PendingDecisions []ManagedRunDecision `json:"pendingDecisions"`
+ 	HostWaits        []ManagedRunHostWait `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
++	LastSeq          int64                `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
++	HostRef          string               `json:"hostRef"`
++}
++
++// ManagedRunChangesQuery is the reconnecting client's cursor.
++type ManagedRunChangesQuery struct {
++	Since int64 `query:"since" required:"true" description:"The last fact sequence of the run the client has seen."`
++}
++
++// ManagedRunChangesResponse tells a reconnecting client whether the run
++// moved, and then gives its whole current state. Events are never replayed.
++type ManagedRunChangesResponse struct {
++	RunID   string              `json:"runId"`
++	Since   int64               `json:"since"`
++	LastSeq int64               `json:"lastSeq"`
++	Changed bool                `json:"changed"`
++	Reset   bool                `json:"reset" description:"The client's cursor is ahead of the ledger: everything it holds is stale."`
++	Detail  *ManagedRunResponse `json:"detail,omitempty"`
++}
++
++// ManagedRunRemoteResponse is the state of remote access to managed runs.
++type ManagedRunRemoteResponse struct {
++	State        string   `json:"state" enum:"disabled,ready"`
++	Reason       string   `json:"reason,omitempty"`
++	Projects     []string `json:"projects"`
++	Capabilities []string `json:"capabilities"`
++	Approve      string   `json:"approve" enum:"unsupported" description:"Approvals are made on the owning desktop."`
++	HostRef      string   `json:"hostRef"`
+ }
+ 
+ // ManagedRunHostWait is a task (or the run, without taskId) that waits for
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 817283c89..face04afc 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"net/http"
++	"strconv"
+ 
+ 	"github.com/go-chi/chi/v5"
+ 
+@@ -24,10 +25,12 @@ type ManagedRunService interface {
+ 	Create(ctx context.Context, in managedrunsvc.CreateInput) (managedrunsvc.CreateResult, error)
+ 	Get(ctx context.Context, runID string) (managedrunsvc.RunDetail, error)
+ 	Command(ctx context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error)
+-	HostStatus(ctx context.Context) managedrunsvc.HostStatus
++	HostStatus(ctx context.Context) (managedrunsvc.HostStatus, error)
++	Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error)
++	RemoteStatus(ctx context.Context) managedrunsvc.RemoteStatus
+ 	StartPlan(ctx context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error)
+ 	GetPlan(ctx context.Context, id string) (managedrunsvc.PlanJob, error)
+-	ListPlans(ctx context.Context, projectID string) []managedrunsvc.PlanJob
++	ListPlans(ctx context.Context, projectID string) ([]managedrunsvc.PlanJob, error)
+ 	AnswerPlan(ctx context.Context, id string, answers []string) (managedrunsvc.PlanJob, error)
+ }
+ 
+@@ -39,23 +42,26 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ 	r.Get("/managed-runs", c.list)
+ 	r.Post("/managed-runs", c.create)
+ 	r.Get("/managed-runs/{runId}", c.get)
++	r.Get("/managed-runs/{runId}/changes", c.changes)
+ 	r.Post("/managed-runs/{runId}/commands", c.command)
+ 	r.Get("/managed-run-host", c.host)
++	r.Get("/managed-run-remote", c.remote)
+ 	r.Get("/managed-run-plans", c.listPlans)
+ 	r.Post("/managed-run-plans", c.startPlan)
+ 	r.Get("/managed-run-plans/{planId}", c.getPlan)
+ 	r.Post("/managed-run-plans/{planId}/answers", c.answerPlan)
+ }
+ 
+-// refuseLAN keeps managed run changes on the owning desktop: remote approval
+-// is not supported (D26, CL-59). Reads stay available.
+-func refuseLAN(w http.ResponseWriter, r *http.Request) bool {
+-	if !requestscope.IsLAN(r.Context()) {
+-		return false
+-	}
+-	envelope.WriteAPIError(w, r, http.StatusForbidden, "forbidden", "MANAGED_RUN_LOOPBACK_REQUIRED",
+-		"Managed runs are created and decided on the owning desktop", nil)
+-	return true
++// callerContext tells the service where a request came from. A request that
++// arrived on AO's authenticated listener (Connect Mobile, tunnels) is a
++// remote caller: the service decides what the owner's grant lets it see and
++// do (B11; off by default, never an approval). The mark comes from the
++// listener, not from anything in the request.
++func callerContext(r *http.Request) context.Context {
++	if requestscope.IsLAN(r.Context()) {
++		return managedrunsvc.WithRemoteCaller(r.Context())
++	}
++	return r.Context()
+ }
+ 
+ func (c *ManagedRunsController) list(w http.ResponseWriter, r *http.Request) {
+@@ -63,7 +69,7 @@ func (c *ManagedRunsController) list(w http.ResponseWriter, r *http.Request) {
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs")
+ 		return
+ 	}
+-	runs, err := c.Svc.List(r.Context(), r.URL.Query().Get("projectId"))
++	runs, err := c.Svc.List(callerContext(r), r.URL.Query().Get("projectId"))
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+@@ -80,9 +86,6 @@ func (c *ManagedRunsController) create(w http.ResponseWriter, r *http.Request) {
+ 		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-runs")
+ 		return
+ 	}
+-	if refuseLAN(w, r) {
+-		return
+-	}
+ 	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
+ 	var req CreateManagedRunRequest
+ 	if err := decodeJSONStrict(r, &req); err != nil {
+@@ -94,7 +97,7 @@ func (c *ManagedRunsController) create(w http.ResponseWriter, r *http.Request) {
+ 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "MANAGED_RUN_INVALID", "plan is required", nil)
+ 		return
+ 	}
+-	res, err := c.Svc.Create(r.Context(), managedrunsvc.CreateInput{ProjectID: req.ProjectID, RunID: req.RunID, Plan: planJSON,
++	res, err := c.Svc.Create(callerContext(r), managedrunsvc.CreateInput{ProjectID: req.ProjectID, RunID: req.RunID, Plan: planJSON,
+ 		Requirements: plan.Requirements{PackageID: req.Requirements.PackageID, Revision: req.Requirements.Revision, IDs: req.Requirements.IDs}})
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+@@ -108,11 +111,15 @@ func (c *ManagedRunsController) get(w http.ResponseWriter, r *http.Request) {
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs/{runId}")
+ 		return
+ 	}
+-	d, err := c.Svc.Get(r.Context(), chi.URLParam(r, "runId"))
++	d, err := c.Svc.Get(callerContext(r), chi.URLParam(r, "runId"))
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+ 	}
++	envelope.WriteJSON(w, http.StatusOK, runResponse(d))
++}
++
++func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 	decisions := make([]ManagedRunDecision, 0, len(d.PendingDecisions))
+ 	for _, x := range d.PendingDecisions {
+ 		decisions = append(decisions, ManagedRunDecision(x))
+@@ -122,16 +129,56 @@ func (c *ManagedRunsController) get(w http.ResponseWriter, r *http.Request) {
+ 		waits = append(waits, ManagedRunHostWait{TaskID: x.TaskID, Kind: string(x.Kind), Scope: x.Scope, Reason: x.Reason,
+ 			Detail: x.Detail, Since: x.Since, Seen: x.Seen})
+ 	}
+-	envelope.WriteJSON(w, http.StatusOK, ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits})
++	return ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, LastSeq: d.LastSeq, HostRef: d.HostRef}
+ }
+ 
+-// host reports the host gate (B17). A read: LAN callers may see it.
++// changes answers a reconnecting client: nothing when the run did not move
++// since the fact sequence it holds, else the run's current state (B11).
++func (c *ManagedRunsController) changes(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs/{runId}/changes")
++		return
++	}
++	since, err := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
++	if err != nil {
++		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "MANAGED_RUN_INVALID", "since is a fact sequence number", nil)
++		return
++	}
++	ch, err := c.Svc.Changes(callerContext(r), chi.URLParam(r, "runId"), since)
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	out := ManagedRunChangesResponse{RunID: ch.RunID, Since: ch.Since, LastSeq: ch.LastSeq, Changed: ch.Changed, Reset: ch.Reset}
++	if ch.Detail != nil {
++		detail := runResponse(*ch.Detail)
++		out.Detail = &detail
++	}
++	envelope.WriteJSON(w, http.StatusOK, out)
++}
++
++// remote reports whether remote callers reach managed runs and what they
++// may do (B11). It answers remote callers even while access is off.
++func (c *ManagedRunsController) remote(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-remote")
++		return
++	}
++	envelope.WriteJSON(w, http.StatusOK, ManagedRunRemoteResponse(c.Svc.RemoteStatus(callerContext(r))))
++}
++
++// host reports the host gate (B17). A remote caller sees the waiting
++// requests of its projects only.
+ func (c *ManagedRunsController) host(w http.ResponseWriter, r *http.Request) {
+ 	if c.Svc == nil {
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-host")
+ 		return
+ 	}
+-	st := c.Svc.HostStatus(r.Context())
++	st, err := c.Svc.HostStatus(callerContext(r))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
+ 	out := ManagedRunHostResponse{MaxWorkers: st.MaxWorkers, WorkersInUse: st.WorkersInUse, MaxValidations: st.MaxValidations,
+ 		ValidationsInUse: st.ValidationsInUse, MemoryGate: st.MemoryGate, MinAvailableMB: st.MinAvailableMB, MinCommitFreeMB: st.MinCommitFreeMB,
+ 		UnsettledMB: st.UnsettledMB, Pressure: st.Pressure, PressureAt: st.PressureAt, Waiting: make([]ManagedRunHostWaiting, 0, len(st.Waiting))}
+@@ -150,9 +197,6 @@ func (c *ManagedRunsController) command(w http.ResponseWriter, r *http.Request)
+ 		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-runs/{runId}/commands")
+ 		return
+ 	}
+-	if refuseLAN(w, r) {
+-		return
+-	}
+ 	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
+ 	var req ManagedRunCommandRequest
+ 	if err := decodeJSONStrict(r, &req); err != nil {
+@@ -168,7 +212,7 @@ func (c *ManagedRunsController) command(w http.ResponseWriter, r *http.Request)
+ 		}
+ 		payload = raw
+ 	}
+-	res, err := c.Svc.Command(r.Context(), chi.URLParam(r, "runId"), managedrunsvc.Command{CommandID: req.CommandID, Type: req.Type, Payload: payload})
++	res, err := c.Svc.Command(callerContext(r), chi.URLParam(r, "runId"), managedrunsvc.Command{CommandID: req.CommandID, Type: req.Type, Payload: payload})
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+@@ -222,7 +266,11 @@ func (c *ManagedRunsController) listPlans(w http.ResponseWriter, r *http.Request
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-plans")
+ 		return
+ 	}
+-	jobs := c.Svc.ListPlans(r.Context(), r.URL.Query().Get("projectId"))
++	jobs, err := c.Svc.ListPlans(callerContext(r), r.URL.Query().Get("projectId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
+ 	out := make([]ManagedRunPlanResponse, 0, len(jobs))
+ 	for _, j := range jobs {
+ 		out = append(out, planResponse(j))
+@@ -237,16 +285,13 @@ func (c *ManagedRunsController) startPlan(w http.ResponseWriter, r *http.Request
+ 		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-run-plans")
+ 		return
+ 	}
+-	if refuseLAN(w, r) {
+-		return
+-	}
+ 	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
+ 	var req StartManagedRunPlanRequest
+ 	if err := decodeJSONStrict(r, &req); err != nil {
+ 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+ 		return
+ 	}
+-	job, err := c.Svc.StartPlan(r.Context(), managedrunsvc.PlanInput{ProjectID: req.ProjectID, RequestID: req.RequestID,
++	job, err := c.Svc.StartPlan(callerContext(r), managedrunsvc.PlanInput{ProjectID: req.ProjectID, RequestID: req.RequestID,
+ 		Request: planRequest(req.Request), RunID: req.RunID, Feedback: req.Feedback})
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+@@ -260,7 +305,7 @@ func (c *ManagedRunsController) getPlan(w http.ResponseWriter, r *http.Request)
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-plans/{planId}")
+ 		return
+ 	}
+-	job, err := c.Svc.GetPlan(r.Context(), chi.URLParam(r, "planId"))
++	job, err := c.Svc.GetPlan(callerContext(r), chi.URLParam(r, "planId"))
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+@@ -273,16 +318,13 @@ func (c *ManagedRunsController) answerPlan(w http.ResponseWriter, r *http.Reques
+ 		apispec.NotImplemented(w, r, "POST", "/api/v1/managed-run-plans/{planId}/answers")
+ 		return
+ 	}
+-	if refuseLAN(w, r) {
+-		return
+-	}
+ 	r.Body = http.MaxBytesReader(w, r.Body, maxManagedRunBody)
+ 	var req AnswerManagedRunPlanRequest
+ 	if err := decodeJSONStrict(r, &req); err != nil {
+ 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+ 		return
+ 	}
+-	job, err := c.Svc.AnswerPlan(r.Context(), chi.URLParam(r, "planId"), req.Answers)
++	job, err := c.Svc.AnswerPlan(callerContext(r), chi.URLParam(r, "planId"), req.Answers)
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+diff --git a/backend/internal/httpd/controllers/managed_runs_remote_test.go b/backend/internal/httpd/controllers/managed_runs_remote_test.go
+new file mode 100644
+index 000000000..ffd934df4
+--- /dev/null
++++ b/backend/internal/httpd/controllers/managed_runs_remote_test.go
+@@ -0,0 +1,214 @@
++package controllers
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	"github.com/aoagents/agent-orchestrator/managedrun/effect"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/review"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++type remoteProjects struct{ path string }
++
++func (p remoteProjects) GetProject(_ context.Context, id string) (domain.ProjectRecord, bool, error) {
++	if id != "mer" && id != "oth" {
++		return domain.ProjectRecord{}, false, nil
++	}
++	return domain.ProjectRecord{ID: id, Path: p.path}, true, nil
++}
++
++type idleWorker struct{}
++
++func (idleWorker) Send(context.Context, engine.WorkerRequest) error { return nil }
++func (idleWorker) Wait(context.Context, string) (engine.WorkerOutcome, error) {
++	return engine.WorkerOutcome{}, nil
++}
++func (idleWorker) State(context.Context, string) (engine.SessionState, error) {
++	return engine.SessionIdle, nil
++}
++
++type noReview struct{}
++
++func (noReview) Review(context.Context, engine.ReviewRequest) (review.Result, error) {
++	return review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}}, nil
++}
++
++// TestManagedRunRemoteContractThroughHTTP is the loopback integration test
++// of the remote contract (B11; draft 14.2): requests marked by the
++// authenticated listener go through the same routes into the real managed
++// run service. Off by default; with the owner's grant a remote caller reads
++// the granted project only, cannot reach another project's run by its URL,
++// cannot approve, and reconnects with the fact sequence it holds (AT26,
++// AT27, AT29, AT70).
++func TestManagedRunRemoteContractThroughHTTP(t *testing.T) {
++	ctx := context.Background()
++	home := t.TempDir()
++	empty := filepath.Join(home, "gitconfig")
++	if err := os.WriteFile(empty, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	g := gitx.ExecRunner{BaseEnv: append(gitx.WithoutRepoVars(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+empty,
++		"XDG_CONFIG_HOME="+filepath.Join(home, "xdg"), "HOME="+home, "USERPROFILE="+home,
++		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")}
++	repo := t.TempDir()
++	run := func(args ...string) string {
++		t.Helper()
++		out, err := gitx.Out(ctx, g, repo, args...)
++		if err != nil {
++			t.Fatalf("git %v: %v", args, err)
++		}
++		return strings.TrimSpace(out)
++	}
++	run("init", "-q", "-b", "main")
++	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("1\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	run("add", "-A")
++	run("commit", "-q", "-m", "base")
++	base := run("rev-parse", "HEAD")
++
++	project := managedrunsvc.ProjectConfig{
++		WorkerBindings: map[string]string{"worker-cli": "codex"}, ReviewerBinding: "review-cli",
++		Reviewers: map[string]managedrunsvc.ReviewerConfig{"review-cli": {Kind: "claude"}}, RulesDigest: "sha256:remote-contract-test",
++		ValidationProfiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
++			{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
++	}
++	data := t.TempDir()
++	grant := managedrunsvc.RemoteConfig{}
++	svc, err := managedrunsvc.New(managedrunsvc.Deps{
++		DataDir: data, Config: managedrunsvc.Config{Projects: map[string]managedrunsvc.ProjectConfig{"mer": project, "oth": project}},
++		Facts: fact.NewMemStore(nil), Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
++		Projects: remoteProjects{path: repo}, Git: g,
++		Probe: &hostcap.Fixed{S: hostcap.Snapshot{AvailableMB: 32000, TotalMB: 64000, CommitLimitMB: 96000, CommitFreeMB: 64000}},
++		Agents: func(_, repoPath string, _ managedrunsvc.ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++			return engine.GitWorkspaces{Git: g, Repo: repoPath, Root: filepath.Join(data, "wt")}, idleWorker{}, noReview{}, nil
++		},
++		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) { return grant, nil },
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	h := managedRunRouter(svc)
++
++	create := func(projectID string) string {
++		t.Helper()
++		p := plan.Plan{
++			SchemaVersion: plan.SchemaVersion, ProjectID: projectID, Request: plan.Request{PackageID: "rp", Revision: 1},
++			Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
++			Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: base},
++			Providers:   plan.Providers{AllowedBindings: []string{"worker-cli", "review-cli"}},
++			Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
++			Tasks: []plan.Task{{ID: "T01", Goal: "add a file", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"t01.txt"},
++				ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{"worker-cli"}},
++				CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
++		}
++		body, err := json.Marshal(CreateManagedRunRequest{ProjectID: projectID, Plan: p,
++			Requirements: ManagedRunRequirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		w := serve(h, http.MethodPost, "/api/v1/managed-runs", string(body), false)
++		var res CreateManagedRunResponse
++		if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &res) != nil || res.RunID == "" {
++			t.Fatalf("create %s: %d %s", projectID, w.Code, w.Body)
++		}
++		return res.RunID
++	}
++	mer, oth := create("mer"), create("oth")
++
++	// Off by default: every route refuses the remote caller, the status says so.
++	for _, path := range []string{"/api/v1/managed-runs", "/api/v1/managed-runs/" + mer, "/api/v1/managed-runs/" + mer + "/changes?since=0",
++		"/api/v1/managed-run-host", "/api/v1/managed-run-plans"} {
++		if w := serve(h, http.MethodGet, path, "", true); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_REMOTE_DISABLED") {
++			t.Fatalf("remote GET %s while off: %d %s", path, w.Code, w.Body)
++		}
++	}
++	cancel := `{"commandId":"r-1","type":"cancel","payload":{}}`
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/"+mer+"/commands", cancel, true); w.Code != http.StatusForbidden {
++		t.Fatalf("remote command while off: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-run-remote", "", true); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"disabled"`) {
++		t.Fatalf("remote status while off: %d %s", w.Code, w.Body)
++	}
++
++	// The owner grants one project, read only.
++	grant = managedrunsvc.RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++	w := serve(h, http.MethodGet, "/api/v1/managed-runs", "", true)
++	var list ListManagedRunsResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Runs) != 1 || list.Runs[0].ID != mer || list.Runs[0].HostRef != "local" {
++		t.Fatalf("remote list: %d %s", w.Code, w.Body)
++	}
++	// The other project's run is not reachable by its URL, for reads or commands.
++	for _, path := range []string{"/api/v1/managed-runs/" + oth, "/api/v1/managed-runs/" + oth + "/changes?since=0"} {
++		if w := serve(h, http.MethodGet, path, "", true); w.Code != http.StatusNotFound {
++			t.Fatalf("remote GET %s: %d %s", path, w.Code, w.Body)
++		}
++	}
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/"+oth+"/commands", cancel, true); w.Code != http.StatusNotFound {
++		t.Fatalf("remote command on another project's run: %d %s", w.Code, w.Body)
++	}
++	// Local and remote read the same derived state of the granted run.
++	local, remote := serve(h, http.MethodGet, "/api/v1/managed-runs/"+mer, "", false), serve(h, http.MethodGet, "/api/v1/managed-runs/"+mer, "", true)
++	if local.Code != http.StatusOK || local.Body.String() != remote.Body.String() {
++		t.Fatalf("local and remote state differ:\n%s\n%s", local.Body, remote.Body)
++	}
++	var detail ManagedRunResponse
++	if err := json.Unmarshal(remote.Body.Bytes(), &detail); err != nil || detail.LastSeq == 0 {
++		t.Fatalf("detail: %v %s", err, remote.Body)
++	}
++	raw, _ := json.Marshal(detail.Projection)
++	var pr fact.Projection
++	if err := json.Unmarshal(raw, &pr); err != nil || pr.Run.Phase != fact.PhaseAwaitingPlanApproval {
++		t.Fatalf("projection: %v %s", err, raw)
++	}
++
++	// Read only: no cancel. With operate: still no approval, from any payload.
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/"+mer+"/commands", cancel, true); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_REMOTE_FORBIDDEN") {
++		t.Fatalf("remote cancel with a view-only grant: %d %s", w.Code, w.Body)
++	}
++	grant.Capabilities = []string{managedrunsvc.CapOperate}
++	approve, _ := json.Marshal(ManagedRunCommandRequest{CommandID: "a-1", Type: "approve_plan", Payload: map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion}})
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/"+mer+"/commands", string(approve), true); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_REMOTE_UNSUPPORTED") {
++		t.Fatalf("remote approval: %d %s", w.Code, w.Body)
++	}
++
++	// Reconnect: nothing moved; then the local owner approves with the same
++	// command, and the remote client catches up with one read.
++	changesPath := "/api/v1/managed-runs/" + mer + "/changes?since=" + jsonNumber(detail.LastSeq)
++	if w := serve(h, http.MethodGet, changesPath, "", true); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"changed":false`) {
++		t.Fatalf("changes while nothing moved: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/"+mer+"/commands", string(approve), false); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "PlanApproved") {
++		t.Fatalf("local approval: %d %s", w.Code, w.Body)
++	}
++	w = serve(h, http.MethodGet, changesPath, "", true)
++	var ch ManagedRunChangesResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ch) != nil || !ch.Changed || ch.Reset || ch.Detail == nil || ch.LastSeq <= detail.LastSeq {
++		t.Fatalf("changes after the approval: %d %s", w.Code, w.Body)
++	}
++
++	// The grant is taken back: the next request is refused.
++	grant = managedrunsvc.RemoteConfig{}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/"+mer, "", true); w.Code != http.StatusForbidden {
++		t.Fatalf("after the grant was taken back: %d %s", w.Code, w.Body)
++	}
++}
++
++func jsonNumber(n int64) string {
++	b, _ := json.Marshal(n)
++	return string(b)
++}
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 66d15cce0..d4c098ede 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -25,6 +25,8 @@ type fakeManagedRuns struct {
+ 	runID    string
+ 	err      error
+ 	projects []string
++	// remoteCalls records, per Changes call, whether the caller was marked remote.
++	remoteCalls []bool
+ }
+ 
+ func (f *fakeManagedRuns) List(_ context.Context, projectID string) ([]managedrunsvc.RunSummary, error) {
+@@ -33,7 +35,10 @@ func (f *fakeManagedRuns) List(_ context.Context, projectID string) ([]managedru
+ 		AllowedActions: []string{"approve_plan"}, BlockedReasons: []string{}, PendingDecisions: 1}}, nil
+ }
+ 
+-func (f *fakeManagedRuns) Create(_ context.Context, in managedrunsvc.CreateInput) (managedrunsvc.CreateResult, error) {
++func (f *fakeManagedRuns) Create(ctx context.Context, in managedrunsvc.CreateInput) (managedrunsvc.CreateResult, error) {
++	if err := refused(ctx); err != nil {
++		return managedrunsvc.CreateResult{}, err
++	}
+ 	f.created = in
+ 	if f.err != nil {
+ 		return managedrunsvc.CreateResult{}, f.err
+@@ -50,7 +55,10 @@ func (f *fakeManagedRuns) Get(_ context.Context, runID string) (managedrunsvc.Ru
+ 		HostWaits:        []engine.HostWait{{TaskID: "T01", Kind: engine.WorkReview, Scope: engine.WaitScopeHost, Reason: "host_memory"}}}, nil
+ }
+ 
+-func (f *fakeManagedRuns) Command(_ context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error) {
++func (f *fakeManagedRuns) Command(ctx context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error) {
++	if err := refused(ctx); err != nil {
++		return managedrunsvc.CommandResult{}, err
++	}
+ 	f.runID, f.command = runID, cmd
+ 	if f.err != nil {
+ 		return managedrunsvc.CommandResult{}, f.err
+@@ -58,13 +66,41 @@ func (f *fakeManagedRuns) Command(_ context.Context, runID string, cmd managedru
+ 	return managedrunsvc.CommandResult{Seq: 9, Fact: "PlanApproved"}, nil
+ }
+ 
+-func (f *fakeManagedRuns) HostStatus(context.Context) managedrunsvc.HostStatus {
++func (f *fakeManagedRuns) HostStatus(context.Context) (managedrunsvc.HostStatus, error) {
+ 	return managedrunsvc.HostStatus{MaxWorkers: 2, WorkersInUse: 2, MaxValidations: 1, MemoryGate: true, MinAvailableMB: 4096,
+ 		Memory:  &hostcap.Snapshot{AvailableMB: 3000, TotalMB: 16000, CommitLimitMB: 20000, CommitFreeMB: 9000, Probe: hostcap.ProbeOK},
+-		Waiting: []managedrunsvc.HostWaiting{{RunID: "run-1", TaskID: "T02", Kind: "worker_start", Reason: "host_workers"}}}
++		Waiting: []managedrunsvc.HostWaiting{{RunID: "run-1", TaskID: "T02", Kind: "worker_start", Reason: "host_workers"}}}, nil
++}
++
++func (f *fakeManagedRuns) Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error) {
++	f.remoteCalls = append(f.remoteCalls, managedrunsvc.IsRemoteCaller(ctx))
++	if since == 7 {
++		return managedrunsvc.Changes{RunID: runID, Since: since, LastSeq: 7}, nil
++	}
++	d, err := f.Get(ctx, runID)
++	if err != nil {
++		return managedrunsvc.Changes{}, err
++	}
++	d.LastSeq, d.HostRef = 7, managedrunsvc.HostRefLocal
++	return managedrunsvc.Changes{RunID: runID, Since: since, LastSeq: 7, Changed: true, Reset: since > 7, Detail: &d}, nil
++}
++
++func (f *fakeManagedRuns) RemoteStatus(context.Context) managedrunsvc.RemoteStatus {
++	return managedrunsvc.RemoteStatus{State: "disabled", Reason: "not enabled", Projects: []string{}, Capabilities: []string{}, Approve: "unsupported", HostRef: managedrunsvc.HostRefLocal}
++}
++
++// refused plays the service's default: a remote caller reaches nothing.
++func refused(ctx context.Context) error {
++	if managedrunsvc.IsRemoteCaller(ctx) {
++		return apierr.Forbidden("MANAGED_RUN_REMOTE_DISABLED", "off")
++	}
++	return nil
+ }
+ 
+-func (f *fakeManagedRuns) StartPlan(_ context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error) {
++func (f *fakeManagedRuns) StartPlan(ctx context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error) {
++	if err := refused(ctx); err != nil {
++		return managedrunsvc.PlanJob{}, err
++	}
+ 	f.planIn = in
+ 	if f.err != nil {
+ 		return managedrunsvc.PlanJob{}, f.err
+@@ -80,11 +116,14 @@ func (f *fakeManagedRuns) GetPlan(_ context.Context, id string) (managedrunsvc.P
+ 		Lint: json.RawMessage(`{"errors":[]}`), Attempts: 2}, nil
+ }
+ 
+-func (f *fakeManagedRuns) ListPlans(_ context.Context, projectID string) []managedrunsvc.PlanJob {
+-	return []managedrunsvc.PlanJob{{ID: "ask-1", ProjectID: projectID, State: managedrunsvc.PlanNeedsInput, Questions: []string{"which?"}}}
++func (f *fakeManagedRuns) ListPlans(_ context.Context, projectID string) ([]managedrunsvc.PlanJob, error) {
++	return []managedrunsvc.PlanJob{{ID: "ask-1", ProjectID: projectID, State: managedrunsvc.PlanNeedsInput, Questions: []string{"which?"}}}, nil
+ }
+ 
+-func (f *fakeManagedRuns) AnswerPlan(_ context.Context, id string, answers []string) (managedrunsvc.PlanJob, error) {
++func (f *fakeManagedRuns) AnswerPlan(ctx context.Context, id string, answers []string) (managedrunsvc.PlanJob, error) {
++	if err := refused(ctx); err != nil {
++		return managedrunsvc.PlanJob{}, err
++	}
+ 	f.answers = answers
+ 	return managedrunsvc.PlanJob{ID: id, ProjectID: "mer", State: managedrunsvc.PlanPlanning}, nil
+ }
+@@ -164,7 +203,7 @@ func TestManagedRunsRoutes(t *testing.T) {
+ 	}
+ 
+ 	body := `{"projectId":"mer","plan":{"schema_version":2},"requirements":{"packageId":"rp","revision":1,"ids":["REQ-01"]}}`
+-	if w := serve(h, http.MethodPost, "/api/v1/managed-runs", body, true); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_LOOPBACK_REQUIRED") {
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs", body, true); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_REMOTE_DISABLED") {
+ 		t.Fatalf("create over LAN: %d %s", w.Code, w.Body)
+ 	}
+ 	w = serve(h, http.MethodPost, "/api/v1/managed-runs", body, false)
+@@ -224,3 +263,46 @@ func TestManagedRunsNotImplementedWithoutService(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// TestManagedRunReconnectAndRemoteRoutes: the changes route answers a
++// reconnecting client from the fact sequence it holds, the remote route
++// reports the state of remote access, and a request that arrived on the
++// authenticated listener reaches the service marked as a remote caller while
++// a loopback request does not (B11).
++func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
++	f := &fakeManagedRuns{}
++	h := managedRunRouter(f)
++
++	w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/changes?since=7", "", false)
++	var same ManagedRunChangesResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &same) != nil || same.Changed || same.Detail != nil || same.LastSeq != 7 {
++		t.Fatalf("unchanged: %d %s", w.Code, w.Body)
++	}
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/changes?since=3", "", true)
++	var moved ManagedRunChangesResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &moved) != nil || !moved.Changed || moved.Reset || moved.Detail == nil ||
++		moved.Detail.LastSeq != 7 || moved.Detail.HostRef != "local" || len(moved.Detail.PendingDecisions) != 1 {
++		t.Fatalf("changed: %d %s", w.Code, w.Body)
++	}
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/changes?since=90", "", false)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"reset":true`) {
++		t.Fatalf("cursor ahead: %d %s", w.Code, w.Body)
++	}
++	if len(f.remoteCalls) != 3 || f.remoteCalls[0] || !f.remoteCalls[1] || f.remoteCalls[2] {
++		t.Fatalf("remote marks %v", f.remoteCalls)
++	}
++	for _, bad := range []string{"/api/v1/managed-runs/run-1/changes", "/api/v1/managed-runs/run-1/changes?since=x"} {
++		if w := serve(h, http.MethodGet, bad, "", false); w.Code != http.StatusBadRequest {
++			t.Fatalf("%s: %d", bad, w.Code)
++		}
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-9/changes?since=0", "", false); w.Code != http.StatusNotFound {
++		t.Fatalf("unknown run: %d", w.Code)
++	}
++
++	w = serve(h, http.MethodGet, "/api/v1/managed-run-remote", "", true)
++	var st ManagedRunRemoteResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &st) != nil || st.State != "disabled" || st.Approve != "unsupported" || st.Projects == nil {
++		t.Fatalf("remote status: %d %s", w.Code, w.Body)
++	}
++}
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 139349df6..2395aa790 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -25,6 +25,8 @@ type RunSummary struct {
+ 	// HostWaits counts the run's tasks waiting for capacity (B17).
+ 	HostWaits int   `json:"hostWaits"`
+ 	LastSeq   int64 `json:"lastSeq"`
++	// HostRef is the host the run executes on (B11): this daemon's.
++	HostRef string `json:"hostRef"`
+ }
+ 
+ // Decision is something the owner has to decide, with the actions that
+@@ -45,6 +47,10 @@ type RunDetail struct {
+ 	// HostWaits are the run's capacity waits: observations beside the
+ 	// derived state, not facts (B17, CL-68).
+ 	HostWaits []engine.HostWait `json:"hostWaits"`
++	// LastSeq is the run's last fact: a client that holds it asks Changes
++	// whether anything moved (B11).
++	LastSeq int64  `json:"lastSeq"`
++	HostRef string `json:"hostRef"`
+ }
+ 
+ // CreateInput creates a run.
+@@ -101,13 +107,17 @@ const (
+ // List returns the runs of a project (all projects when empty), newest
+ // first.
+ func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return nil, err
++	}
+ 	runs, err := s.runs(ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	out := []RunSummary{}
+ 	for _, rv := range runs {
+-		if projectID != "" && rv.ProjectID != projectID {
++		if (projectID != "" && rv.ProjectID != projectID) || !acc.sees(rv.ProjectID) {
+ 			continue
+ 		}
+ 		pc, pr, err := s.projectionWith(ctx, rv.ID)
+@@ -116,7 +126,7 @@ func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, err
+ 		}
+ 		out = append(out, RunSummary{ID: rv.ID, ProjectID: rv.ProjectID, TargetRef: rv.TargetRef, Phase: pr.Run.Phase,
+ 			WaitReason: pr.Run.WaitReason, AllowedActions: nonNil(pr.Run.AllowedActions), BlockedReasons: nonNil(pr.Run.BlockedReasons),
+-			PendingDecisions: len(PendingDecisions(pr)), HostWaits: len(pc.c.HostWaits(rv.ID, pr)), LastSeq: pr.Run.LastSeq})
++			PendingDecisions: len(PendingDecisions(pr)), HostWaits: len(pc.c.HostWaits(rv.ID, pr)), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal})
+ 	}
+ 	return out, nil
+ }
+@@ -144,10 +154,18 @@ func (s *Service) projectionWith(ctx context.Context, runID string) (*projectCon
+ 
+ // Get returns a run's derived state and its open decisions.
+ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return RunDetail{}, err
++	}
+ 	pc, pr, err := s.projectionWith(ctx, runID)
+ 	if err != nil {
+ 		return RunDetail{}, err
+ 	}
++	// A run of a project outside the grant does not exist for the caller.
++	if !acc.sees(pr.Run.ProjectID) {
++		return RunDetail{}, errRunNotFound(runID)
++	}
+ 	raw, err := json.Marshal(pr)
+ 	if err != nil {
+ 		return RunDetail{}, err
+@@ -156,25 +174,52 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 	if waits == nil {
+ 		waits = []engine.HostWait{}
+ 	}
+-	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits}, nil
++	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal}, nil
+ }
+ 
+ // HostStatus returns the host gate's limits, use, memory and waiting
+ // requests (B17).
+-func (s *Service) HostStatus(ctx context.Context) HostStatus {
+-	return s.gate.status(ctx)
++func (s *Service) HostStatus(ctx context.Context) (HostStatus, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return HostStatus{}, err
++	}
++	st := s.gate.status(ctx)
++	if !acc.remote {
++		return st, nil
++	}
++	// The limits and the memory are the host's; the waiting requests name
++	// runs, so a remote caller sees only those of its projects.
++	kept := []HostWaiting{}
++	for _, w := range st.Waiting {
++		if _, rv, err := s.controllerOfRun(ctx, w.RunID); err == nil && acc.sees(rv.ProjectID) {
++			kept = append(kept, w)
++		}
++	}
++	st.Waiting = kept
++	return st, nil
+ }
+ 
+ // Create creates a run in a configured project and starts stepping it.
+ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return CreateResult{}, err
++	}
++	if err := acc.operate(); err != nil {
++		return CreateResult{}, err
++	}
+ 	if in.ProjectID == "" || len(in.Plan) == 0 {
+ 		return CreateResult{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId and plan are required", nil)
+ 	}
++	if !acc.sees(in.ProjectID) {
++		return CreateResult{}, errNotConfigured(in.ProjectID)
++	}
+ 	pc, err := s.controller(ctx, in.ProjectID)
+ 	if err != nil {
+ 		return CreateResult{}, err
+ 	}
+-	run, rep, err := pc.c.CreateRun(ctx, Principal, engine.CreateRunInput{RunID: in.RunID, ProjectID: in.ProjectID,
++	run, rep, err := pc.c.CreateRun(ctx, acc.principal(), engine.CreateRunInput{RunID: in.RunID, ProjectID: in.ProjectID,
+ 		Plan: in.Plan, Requirements: in.Requirements})
+ 	if err != nil {
+ 		return CreateResult{}, engineError(err)
+@@ -189,14 +234,24 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
+ 
+ // Command runs one command on a run and steps the run.
+ func (s *Service) Command(ctx context.Context, runID string, cmd Command) (CommandResult, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return CommandResult{}, err
++	}
+ 	if cmd.CommandID == "" || cmd.Type == "" {
+ 		return CommandResult{}, apierr.Invalid("MANAGED_RUN_INVALID", "commandId and type are required", nil)
+ 	}
+-	pc, _, err := s.controllerOfRun(ctx, runID)
++	pc, rv, err := s.controllerOfRun(ctx, runID)
+ 	if err != nil {
+ 		return CommandResult{}, err
+ 	}
+-	res, err := s.dispatch(ctx, pc.c, runID, cmd)
++	if !acc.sees(rv.ProjectID) {
++		return CommandResult{}, errRunNotFound(runID)
++	}
++	if err := acc.command(cmd.Type); err != nil {
++		return CommandResult{}, err
++	}
++	res, err := s.dispatch(ctx, pc.c, acc.principal(), runID, cmd)
+ 	if err != nil {
+ 		return CommandResult{}, engineError(err)
+ 	}
+@@ -217,7 +272,7 @@ func decode[T any](cmd Command, set func(*T)) (T, error) {
+ 	return v, nil
+ }
+ 
+-func (s *Service) dispatch(ctx context.Context, c *engine.Controller, runID string, cmd Command) (CommandResult, error) {
++func (s *Service) dispatch(ctx context.Context, c *engine.Controller, principal, runID string, cmd Command) (CommandResult, error) {
+ 	var f fact.Fact
+ 	var err error
+ 	var lint json.RawMessage
+@@ -229,60 +284,60 @@ func (s *Service) dispatch(ctx context.Context, c *engine.Controller, runID stri
+ 			return CommandResult{}, err
+ 		}
+ 		var rep plan.Report
+-		f, rep, err = c.ProposePlan(ctx, Principal, v)
++		f, rep, err = c.ProposePlan(ctx, principal, v)
+ 		if err == nil {
+ 			lint, err = json.Marshal(rep)
+ 		}
+ 	case CmdApprovePlan:
+ 		var v engine.ApprovePlanCmd
+ 		if v, err = decode(cmd, func(x *engine.ApprovePlanCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.ApprovePlan(ctx, Principal, v)
++			f, err = c.ApprovePlan(ctx, principal, v)
+ 		}
+ 	case CmdGrantBudget:
+ 		var v engine.GrantBudgetCmd
+ 		if v, err = decode(cmd, func(x *engine.GrantBudgetCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.GrantBudget(ctx, Principal, v)
++			f, err = c.GrantBudget(ctx, principal, v)
+ 		}
+ 	case CmdApproveScopeExtension:
+ 		var v engine.ApproveScopeExtensionCmd
+ 		if v, err = decode(cmd, func(x *engine.ApproveScopeExtensionCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.ApproveScopeExtension(ctx, Principal, v)
++			f, err = c.ApproveScopeExtension(ctx, principal, v)
+ 		}
+ 	case CmdResolveHold:
+ 		var v engine.ResolveHoldCmd
+ 		if v, err = decode(cmd, func(x *engine.ResolveHoldCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.ResolveHold(ctx, Principal, v)
++			f, err = c.ResolveHold(ctx, principal, v)
+ 		}
+ 	case CmdAnswerClarification:
+ 		var v engine.AnswerClarificationCmd
+ 		if v, err = decode(cmd, func(x *engine.AnswerClarificationCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.AnswerClarification(ctx, Principal, v)
++			f, err = c.AnswerClarification(ctx, principal, v)
+ 		}
+ 	case CmdReopenTask:
+ 		var v engine.ReopenTaskCmd
+ 		if v, err = decode(cmd, func(x *engine.ReopenTaskCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.ReopenTask(ctx, Principal, v)
++			f, err = c.ReopenTask(ctx, principal, v)
+ 		}
+ 	case CmdCancel:
+ 		var v engine.CancelCmd
+ 		if v, err = decode(cmd, func(x *engine.CancelCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.Cancel(ctx, Principal, v)
++			f, err = c.Cancel(ctx, principal, v)
+ 		}
+ 	case CmdApproveApply:
+ 		var v engine.ApproveApplyCmd
+ 		if v, err = decode(cmd, func(x *engine.ApproveApplyCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.ApproveApply(ctx, Principal, v)
++			f, err = c.ApproveApply(ctx, principal, v)
+ 		}
+ 	case CmdResolveEffect:
+ 		var v engine.ResolveEffectCmd
+ 		if v, err = decode(cmd, func(x *engine.ResolveEffectCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+-			f, err = c.ResolveEffect(ctx, Principal, v)
++			f, err = c.ResolveEffect(ctx, principal, v)
+ 		}
+ 	case CmdCleanupRun:
+ 		var v engine.CleanupCmd
+ 		if v, err = decode(cmd, func(x *engine.CleanupCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+ 			var rep engine.CleanupReport
+-			if f, rep, err = c.Cleanup(ctx, Principal, v); err == nil {
++			if f, rep, err = c.Cleanup(ctx, principal, v); err == nil {
+ 				cleanup = &rep
+ 			}
+ 		}
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 1d418f687..6ac979e82 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -27,6 +27,9 @@ type Config struct {
+ 	// Host is the host-wide capacity of all projects (B17, CL-66).
+ 	Host     HostConfig               `json:"host,omitempty"`
+ 	Projects map[string]ProjectConfig `json:"projects"`
++	// Remote is the grant for callers of AO's authenticated listener (B11).
++	// Omitted: remote callers reach no managed run route.
++	Remote RemoteConfig `json:"remote,omitempty"`
+ }
+ 
+ // HostConfig limits the work all managed runs of this host do at once
+@@ -224,6 +227,9 @@ func LoadConfig(dataDir string) (Config, error) {
+ 	if err := c.Host.check(); err != nil {
+ 		return Config{}, fmt.Errorf("managed run settings %s: %w", path, err)
+ 	}
++	if err := c.Remote.check(); err != nil {
++		return Config{}, fmt.Errorf("managed run settings %s: %w", path, err)
++	}
+ 	for id, p := range c.Projects {
+ 		if err := p.check(); err != nil {
+ 			return Config{}, fmt.Errorf("managed run settings %s, project %s: %w", path, id, err)
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 86a775076..b16e10241 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -73,9 +73,19 @@ func errPlanNotFound(id string) error {
+ // StartPlan starts a plan request and returns its job at once; the agent
+ // runs in the background (GetPlan shows the result).
+ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return PlanJob{}, err
++	}
++	if err := acc.operate(); err != nil {
++		return PlanJob{}, err
++	}
+ 	if in.ProjectID == "" {
+ 		return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId is required", nil)
+ 	}
++	if !acc.sees(in.ProjectID) {
++		return PlanJob{}, errNotConfigured(in.ProjectID)
++	}
+ 	pc, err := s.controller(ctx, in.ProjectID)
+ 	if err != nil {
+ 		return PlanJob{}, err
+@@ -140,11 +150,15 @@ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error)
+ }
+ 
+ // GetPlan returns a plan request's state.
+-func (s *Service) GetPlan(_ context.Context, id string) (PlanJob, error) {
++func (s *Service) GetPlan(ctx context.Context, id string) (PlanJob, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return PlanJob{}, err
++	}
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	job, ok := s.plans[id]
+-	if !ok {
++	if !ok || !acc.sees(job.ProjectID) {
+ 		return PlanJob{}, errPlanNotFound(id)
+ 	}
+ 	return job.PlanJob, nil
+@@ -152,12 +166,16 @@ func (s *Service) GetPlan(_ context.Context, id string) (PlanJob, error) {
+ 
+ // ListPlans returns the plan requests of a project (all when empty),
+ // newest first.
+-func (s *Service) ListPlans(_ context.Context, projectID string) []PlanJob {
++func (s *Service) ListPlans(ctx context.Context, projectID string) ([]PlanJob, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return nil, err
++	}
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	out := []PlanJob{}
+ 	for _, j := range s.plans {
+-		if projectID == "" || j.ProjectID == projectID {
++		if (projectID == "" || j.ProjectID == projectID) && acc.sees(j.ProjectID) {
+ 			out = append(out, j.PlanJob)
+ 		}
+ 	}
+@@ -167,16 +185,23 @@ func (s *Service) ListPlans(_ context.Context, projectID string) []PlanJob {
+ 		}
+ 		return out[i].ID < out[j].ID
+ 	})
+-	return out
++	return out, nil
+ }
+ 
+ // AnswerPlan answers the agent's questions, in order. The answers become
+ // part of the request at the next revision and the agent runs again
+ // (CL-74).
+-func (s *Service) AnswerPlan(_ context.Context, id string, answers []string) (PlanJob, error) {
++func (s *Service) AnswerPlan(ctx context.Context, id string, answers []string) (PlanJob, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return PlanJob{}, err
++	}
++	if err := acc.operate(); err != nil {
++		return PlanJob{}, err
++	}
+ 	s.mu.Lock()
+ 	job, ok := s.plans[id]
+-	if !ok {
++	if !ok || !acc.sees(job.ProjectID) {
+ 		s.mu.Unlock()
+ 		return PlanJob{}, errPlanNotFound(id)
+ 	}
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index e4f74ae08..71ee820ca 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -113,7 +113,7 @@ func TestServicePlansARequest(t *testing.T) {
+ 	if err != nil || again.RunID != job.RunID || len(f.planner.briefs) != 1 {
+ 		t.Fatalf("repeat: %+v %v, %d agent runs", again, err, len(f.planner.briefs))
+ 	}
+-	if list := f.svc.ListPlans(ctx, "mer"); len(list) != 1 || list[0].ID != "ask-1" {
++	if list, _ := f.svc.ListPlans(ctx, "mer"); len(list) != 1 || list[0].ID != "ask-1" {
+ 		t.Fatalf("list %+v", list)
+ 	}
+ 	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
+diff --git a/backend/internal/service/managedrun/remote.go b/backend/internal/service/managedrun/remote.go
+new file mode 100644
+index 000000000..494ed04bf
+--- /dev/null
++++ b/backend/internal/service/managedrun/remote.go
+@@ -0,0 +1,245 @@
++package managedrun
++
++import (
++	"context"
++	"fmt"
++	"sort"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++)
++
++// Remote access to managed runs (B11; draft 14, CL-79..82).
++//
++// AO's authenticated listener (Connect Mobile, tunnels) authenticates with a
++// secret every paired device shares: it proves "a device of the owner", not
++// which device, and removing a device from the list revokes nothing. So a
++// caller that arrives there is one shared principal with a grant the owner
++// writes into the managed run settings:
++//
++//   - off by default: without the grant no managed run route answers a
++//     remote caller;
++//   - the grant names the projects; a run, plan or host wait of any other
++//     project does not exist for the remote caller;
++//   - "view" reads, "operate" also requests, cancels, resolves holds and
++//     answers questions;
++//   - approvals (plan, apply, scope extension, budget, an unknown effect's
++//     verdict) are never accepted remotely, whatever the grant says (D26):
++//     the shared secret cannot tell an approving device from any other.
++//
++// The grant is read again for every remote request, so taking it back in the
++// settings file ends remote access at the next request, without a restart.
++
++// Remote capabilities.
++const (
++	CapView    = "view"
++	CapOperate = "operate"
++)
++
++// RemotePrincipal is the principal of commands from the authenticated
++// listener: all paired devices share one credential.
++const RemotePrincipal = "remote-shared"
++
++// HostRefLocal names this daemon's host in run summaries. Runs execute on
++// the host that owns the ledger; another host is another daemon (draft 14.2).
++const HostRefLocal = "local"
++
++// RemoteConfig is the owner's grant for remote callers.
++type RemoteConfig struct {
++	// Enabled turns remote access to managed runs on (default off).
++	Enabled bool `json:"enabled,omitempty"`
++	// Projects are the projects a remote caller may see.
++	Projects []string `json:"projects,omitempty"`
++	// Capabilities are "view" (implied when enabled) and "operate".
++	Capabilities []string `json:"capabilities,omitempty"`
++}
++
++func (r RemoteConfig) check() error {
++	for _, c := range r.Capabilities {
++		switch c {
++		case CapView, CapOperate:
++		case "approve":
++			return fmt.Errorf("remote capability %q is not supported: paired devices share one credential, so an approval cannot be tied to a device", c)
++		default:
++			return fmt.Errorf("remote capability %q is unknown (view, operate)", c)
++		}
++	}
++	for _, p := range r.Projects {
++		if p == "" {
++			return fmt.Errorf("remote projects holds an empty project id")
++		}
++	}
++	return nil
++}
++
++func (r RemoteConfig) has(capability string) bool {
++	for _, c := range r.Capabilities {
++		if c == capability {
++			return true
++		}
++	}
++	return false
++}
++
++func (r RemoteConfig) sees(projectID string) bool {
++	for _, p := range r.Projects {
++		if p == projectID {
++			return true
++		}
++	}
++	return false
++}
++
++// RemoteStatus is the state of remote access, for the owner and for a
++// remote client that wants to know why it sees nothing.
++type RemoteStatus struct {
++	// State is "disabled" or "ready".
++	State        string   `json:"state"`
++	Reason       string   `json:"reason,omitempty"`
++	Projects     []string `json:"projects"`
++	Capabilities []string `json:"capabilities"`
++	// Approve is always "unsupported" (D26).
++	Approve string `json:"approve"`
++	HostRef string `json:"hostRef"`
++}
++
++type remoteKey struct{}
++
++// WithRemoteCaller marks ctx as a request from the authenticated remote
++// listener. The HTTP layer sets it from the listener a request arrived on,
++// never from anything the request says about itself.
++func WithRemoteCaller(ctx context.Context) context.Context {
++	return context.WithValue(ctx, remoteKey{}, true)
++}
++
++// IsRemoteCaller reports whether ctx was marked by WithRemoteCaller.
++func IsRemoteCaller(ctx context.Context) bool {
++	v, _ := ctx.Value(remoteKey{}).(bool)
++	return v
++}
++
++// access is who calls and what the grant lets them do.
++type access struct {
++	remote bool
++	grant  RemoteConfig
++}
++
++// grantNow reads the current grant. A grant that cannot be read is no grant.
++func (s *Service) grantNow() RemoteConfig {
++	if s.d.RemoteGrant == nil {
++		return s.d.Config.Remote
++	}
++	g, err := s.d.RemoteGrant()
++	if err != nil || g.check() != nil {
++		s.d.Logger.Warn("managed run remote grant unreadable; remote access stays off", "err", err)
++		return RemoteConfig{}
++	}
++	return g
++}
++
++// access resolves the caller. A remote caller without an enabled grant is
++// refused here, before anything is read.
++func (s *Service) access(ctx context.Context) (access, error) {
++	if !IsRemoteCaller(ctx) {
++		return access{}, nil
++	}
++	g := s.grantNow()
++	if !g.Enabled {
++		return access{}, apierr.Forbidden("MANAGED_RUN_REMOTE_DISABLED", "Remote access to managed runs is off on this host")
++	}
++	return access{remote: true, grant: g}, nil
++}
++
++func (a access) principal() string {
++	if a.remote {
++		return RemotePrincipal
++	}
++	return Principal
++}
++
++// sees reports whether the caller may know about a project's runs.
++func (a access) sees(projectID string) bool { return !a.remote || a.grant.sees(projectID) }
++
++// operate is required for anything that changes a run or starts work.
++func (a access) operate() error {
++	if a.remote && !a.grant.has(CapOperate) {
++		return apierr.Forbidden("MANAGED_RUN_REMOTE_FORBIDDEN", "This host grants remote callers read access to managed runs only")
++	}
++	return nil
++}
++
++// approvals are the command types that approve something or widen what a
++// run may do. They are local only.
++var approvals = map[string]bool{
++	CmdApprovePlan: true, CmdApproveApply: true, CmdApproveScopeExtension: true, CmdGrantBudget: true, CmdResolveEffect: true,
++}
++
++// command checks a command type against the caller.
++func (a access) command(cmdType string) error {
++	if !a.remote {
++		return nil
++	}
++	if approvals[cmdType] {
++		return apierr.Forbidden("MANAGED_RUN_REMOTE_UNSUPPORTED", "Approvals are made on the owning desktop; remote approval is not supported")
++	}
++	return a.operate()
++}
++
++// RemoteStatus reports whether remote callers reach managed runs, and what
++// they may do. It answers a remote caller even while access is off.
++func (s *Service) RemoteStatus(_ context.Context) RemoteStatus {
++	g := s.grantNow()
++	st := RemoteStatus{State: "disabled", Reason: "remote access to managed runs is not enabled in the managed run settings",
++		Projects: []string{}, Capabilities: []string{}, Approve: "unsupported", HostRef: HostRefLocal}
++	if !g.Enabled {
++		return st
++	}
++	st.State, st.Reason = "ready", ""
++	st.Projects = append(st.Projects, g.Projects...)
++	sort.Strings(st.Projects)
++	caps := map[string]bool{CapView: true}
++	for _, c := range g.Capabilities {
++		caps[c] = true
++	}
++	for c := range caps {
++		st.Capabilities = append(st.Capabilities, c)
++	}
++	sort.Strings(st.Capabilities)
++	if len(g.Projects) == 0 {
++		st.Reason = "no project is granted to remote callers"
++	}
++	return st
++}
++
++// Changes answers a client that reconnects with the last fact sequence it
++// has seen of a run (draft 14.4): nothing when the run did not move, else
++// the run's whole current state. It never replays events: the state is
++// derived from the ledger, so a client that was away for any time, or holds
++// a cursor from another ledger, converges with one read (AT29, AT65).
++type Changes struct {
++	RunID   string `json:"runId"`
++	Since   int64  `json:"since"`
++	LastSeq int64  `json:"lastSeq"`
++	// Changed is false when the client's state is current.
++	Changed bool `json:"changed"`
++	// Reset is true when the client's cursor is ahead of the ledger (another
++	// ledger, a restored backup): everything the client holds is stale.
++	Reset  bool       `json:"reset"`
++	Detail *RunDetail `json:"detail,omitempty"`
++}
++
++// Changes returns what changed in a run since a fact sequence.
++func (s *Service) Changes(ctx context.Context, runID string, since int64) (Changes, error) {
++	if since < 0 {
++		return Changes{}, apierr.Invalid("MANAGED_RUN_INVALID", "since is a fact sequence number, zero or more", nil)
++	}
++	d, err := s.Get(ctx, runID)
++	if err != nil {
++		return Changes{}, err
++	}
++	out := Changes{RunID: runID, Since: since, LastSeq: d.LastSeq}
++	if since == d.LastSeq {
++		return out, nil
++	}
++	out.Changed, out.Reset, out.Detail = true, since > d.LastSeq, &d
++	return out, nil
++}
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+new file mode 100644
+index 000000000..32350b1fb
+--- /dev/null
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -0,0 +1,348 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++)
++
++// remoteFixture is the service with a second project and a grant the test
++// can change between requests (the daemon reads it from the settings file).
++func remoteFixture(t *testing.T) (fixture, *RemoteConfig) {
++	t.Helper()
++	f := newFixture(t)
++	f.svc.d.Config.Projects["oth"] = f.svc.d.Config.Projects["mer"]
++	f.svc.d.Projects = twoProjects{path: f.repo}
++	grant := &RemoteConfig{}
++	f.svc.d.RemoteGrant = func() (RemoteConfig, error) { return *grant, nil }
++	return f, grant
++}
++
++// twoProjects knows the projects "mer" and "oth", both on the fixture's
++// repository.
++type twoProjects struct{ path string }
++
++func (p twoProjects) GetProject(_ context.Context, id string) (domain.ProjectRecord, bool, error) {
++	if id != "mer" && id != "oth" {
++		return domain.ProjectRecord{}, false, nil
++	}
++	return domain.ProjectRecord{ID: id, Path: p.path}, true, nil
++}
++
++// start runs the service's run loops until the test ends.
++func (f fixture) start(t *testing.T) {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	t.Cleanup(func() { cancel(); <-done })
++}
++
++// createRun creates a run of a project as the local owner and returns its ID
++// once it waits for plan approval.
++func (f fixture) createRun(t *testing.T, projectID string) string {
++	t.Helper()
++	var doc map[string]any
++	if err := json.Unmarshal(f.plan(t), &doc); err != nil {
++		t.Fatal(err)
++	}
++	doc["project_id"] = projectID
++	raw, err := json.Marshal(doc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	created, err := f.svc.Create(context.Background(), CreateInput{ProjectID: projectID, Plan: raw,
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	return created.RunID
++}
++
++func approvePlanCmd(id string, pr fact.Projection, t *testing.T) Command {
++	return Command{CommandID: id, Type: CmdApprovePlan, Payload: mustJSON(t, map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion})}
++}
++
++// AT26: without the owner's grant no managed run route answers a caller of
++// the authenticated listener; the local owner is not affected, and the
++// remote status says why.
++func TestRemoteAccessIsOffByDefault(t *testing.T) {
++	f, _ := remoteFixture(t)
++	local := context.Background()
++	remote := WithRemoteCaller(local)
++	run := f.createRun(t, "mer")
++
++	calls := map[string]func() error{
++		"list":    func() error { _, err := f.svc.List(remote, ""); return err },
++		"get":     func() error { _, err := f.svc.Get(remote, run); return err },
++		"changes": func() error { _, err := f.svc.Changes(remote, run, 0); return err },
++		"create": func() error {
++			_, err := f.svc.Create(remote, CreateInput{ProjectID: "mer", Plan: f.plan(t)})
++			return err
++		},
++		"command": func() error {
++			_, err := f.svc.Command(remote, run, Command{CommandID: "r1", Type: CmdCancel})
++			return err
++		},
++		"host":  func() error { _, err := f.svc.HostStatus(remote); return err },
++		"plans": func() error { _, err := f.svc.ListPlans(remote, ""); return err },
++		"plan":  func() error { _, err := f.svc.GetPlan(remote, "ask-1"); return err },
++		"start": func() error {
++			_, err := f.svc.StartPlan(remote, PlanInput{ProjectID: "mer", Request: planRequest()})
++			return err
++		},
++		"answer": func() error { _, err := f.svc.AnswerPlan(remote, "ask-1", []string{"x"}); return err },
++	}
++	for name, call := range calls {
++		if code := apiCode(call()); code != "MANAGED_RUN_REMOTE_DISABLED" {
++			t.Fatalf("%s from a remote caller: %s", name, code)
++		}
++	}
++	st := f.svc.RemoteStatus(remote)
++	if st.State != "disabled" || st.Reason == "" || st.Approve != "unsupported" || len(st.Projects) != 0 || len(st.Capabilities) != 0 || st.HostRef != HostRefLocal {
++		t.Fatalf("remote status %+v", st)
++	}
++	if list, err := f.svc.List(local, ""); err != nil || len(list) != 1 || list[0].HostRef != HostRefLocal {
++		t.Fatalf("local list: %+v %v", list, err)
++	}
++	// The cancel above did not reach the run.
++	if pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval); pr.Run.Cancelled {
++		t.Fatal("a refused remote command changed the run")
++	}
++}
++
++// AT27: a remote caller sees the granted projects only; a run, a plan
++// request or a command target of another project does not exist for it, and
++// a view-only grant changes nothing.
++func TestRemoteCallerSeesOnlyGrantedProjects(t *testing.T) {
++	f, grant := remoteFixture(t)
++	local := context.Background()
++	remote := WithRemoteCaller(local)
++	mer, oth := f.createRun(t, "mer"), f.createRun(t, "oth")
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++
++	list, err := f.svc.List(remote, "")
++	if err != nil || len(list) != 1 || list[0].ID != mer {
++		t.Fatalf("remote list: %+v %v", list, err)
++	}
++	if list, err := f.svc.List(remote, "oth"); err != nil || len(list) != 0 {
++		t.Fatalf("remote list of another project: %+v %v", list, err)
++	}
++	if all, _ := f.svc.List(local, ""); len(all) != 2 {
++		t.Fatalf("local list: %+v", all)
++	}
++	if _, err := f.svc.Get(remote, mer); err != nil {
++		t.Fatal(err)
++	}
++	for name, err := range map[string]error{
++		"get":     second(f.svc.Get(remote, oth)),
++		"changes": second(f.svc.Changes(remote, oth, 0)),
++		"command": second(f.svc.Command(remote, oth, Command{CommandID: "r1", Type: CmdCancel})),
++	} {
++		if apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++			t.Fatalf("%s of another project's run: %v", name, err)
++		}
++	}
++	// View only: nothing that changes a run or starts work.
++	for name, err := range map[string]error{
++		"cancel": second(f.svc.Command(remote, mer, Command{CommandID: "r2", Type: CmdCancel})),
++		"create": second(f.svc.Create(remote, CreateInput{ProjectID: "mer", Plan: f.plan(t)})),
++		"start":  second(f.svc.StartPlan(remote, PlanInput{ProjectID: "mer", Request: planRequest()})),
++		"answer": second(f.svc.AnswerPlan(remote, "ask-1", []string{"x"})),
++	} {
++		if apiCode(err) != "MANAGED_RUN_REMOTE_FORBIDDEN" {
++			t.Fatalf("%s with a view-only grant: %v", name, err)
++		}
++	}
++	// A plan request of another project is not there for the remote caller.
++	if _, err := f.svc.StartPlan(local, PlanInput{ProjectID: "oth", RequestID: "ask-oth", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	if plans, err := f.svc.ListPlans(remote, ""); err != nil || len(plans) != 0 {
++		t.Fatalf("remote plan list: %+v %v", plans, err)
++	}
++	if _, err := f.svc.GetPlan(remote, "ask-oth"); apiCode(err) != "MANAGED_RUN_PLAN_NOT_FOUND" {
++		t.Fatalf("remote read of another project's plan request: %v", err)
++	}
++	if plans, _ := f.svc.ListPlans(local, ""); len(plans) != 1 {
++		t.Fatalf("local plan list: %+v", plans)
++	}
++	st := f.svc.RemoteStatus(remote)
++	if st.State != "ready" || strings.Join(st.Projects, ",") != "mer" || strings.Join(st.Capabilities, ",") != CapView {
++		t.Fatalf("remote status %+v", st)
++	}
++}
++
++func second[T any](_ T, err error) error { return err }
++
++// D26: with "operate" a remote caller cancels and decides holds, recorded
++// under the shared remote principal; approvals are refused whatever the
++// grant, and the local owner still approves.
++func TestRemoteOperateNeverApproves(t *testing.T) {
++	f, grant := remoteFixture(t)
++	f.start(t)
++	local := context.Background()
++	remote := WithRemoteCaller(local)
++	run := f.createRun(t, "mer")
++	other := f.createRun(t, "oth")
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer", "oth"}, Capabilities: []string{CapOperate}}
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++
++	for _, typ := range []string{CmdApprovePlan, CmdApproveApply, CmdApproveScopeExtension, CmdGrantBudget, CmdResolveEffect} {
++		cmd := approvePlanCmd("r-"+typ, pr, t)
++		cmd.Type = typ
++		if _, err := f.svc.Command(remote, run, cmd); apiCode(err) != "MANAGED_RUN_REMOTE_UNSUPPORTED" {
++			t.Fatalf("remote %s: %v", typ, err)
++		}
++	}
++	if pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval); pr.Run.PlanApproved {
++		t.Fatal("a remote approval was recorded")
++	}
++	// The local owner approves the same plan.
++	if res, err := f.svc.Command(local, run, approvePlanCmd("l-approve", pr, t)); err != nil || res.Fact != string(fact.PlanApproved) {
++		t.Fatalf("local approval: %+v %v", res, err)
++	}
++	// Operate: the remote caller cancels the other run.
++	res, err := f.svc.Command(remote, other, Command{CommandID: "r-cancel", Type: CmdCancel, Payload: mustJSON(t, map[string]any{"reason": "from the phone"})})
++	if err != nil || res.Fact != string(fact.CancelRequested) {
++		t.Fatalf("remote cancel: %+v %v", res, err)
++	}
++	f.waitPhase(t, other, fact.PhaseCancelled)
++	facts, err := f.svc.d.Facts.List(local, other, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var principals []string
++	for _, fc := range facts {
++		if fc.Type == fact.CancelRequested {
++			principals = append(principals, fc.Principal)
++		}
++	}
++	if len(principals) != 1 || principals[0] != RemotePrincipal {
++		t.Fatalf("principal of the remote cancel: %v", principals)
++	}
++	if st := f.svc.RemoteStatus(remote); strings.Join(st.Capabilities, ",") != CapOperate+","+CapView || st.Approve != "unsupported" {
++		t.Fatalf("remote status %+v", st)
++	}
++}
++
++// AT30: the grant is read for every request. Taking a project or the whole
++// grant back ends the access at the next request; a grant that cannot be
++// read is no grant.
++func TestRemoteGrantIsReadPerRequest(t *testing.T) {
++	f, grant := remoteFixture(t)
++	remote := WithRemoteCaller(context.Background())
++	run := f.createRun(t, "mer")
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++	if _, err := f.svc.Get(remote, run); err != nil {
++		t.Fatal(err)
++	}
++	grant.Projects = []string{"oth"}
++	if _, err := f.svc.Get(remote, run); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++		t.Fatalf("after the project was taken back: %v", err)
++	}
++	*grant = RemoteConfig{}
++	if _, err := f.svc.Get(remote, run); apiCode(err) != "MANAGED_RUN_REMOTE_DISABLED" {
++		t.Fatalf("after the grant was taken back: %v", err)
++	}
++	f.svc.d.RemoteGrant = func() (RemoteConfig, error) {
++		return RemoteConfig{Enabled: true, Projects: []string{"mer"}}, errors.New("unreadable")
++	}
++	if _, err := f.svc.Get(remote, run); apiCode(err) != "MANAGED_RUN_REMOTE_DISABLED" {
++		t.Fatalf("with an unreadable grant: %v", err)
++	}
++}
++
++// AT29, AT65, AT70: a client that reconnects asks with the last fact
++// sequence it saw. Nothing comes back while the run stands still; after any
++// change the whole current state does, the same for a local and a remote
++// caller, without any event replay. A cursor ahead of the ledger resets.
++func TestChangesSinceTheLastSeenFact(t *testing.T) {
++	f, grant := remoteFixture(t)
++	f.start(t)
++	local := context.Background()
++	remote := WithRemoteCaller(local)
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++	run := f.createRun(t, "mer")
++	first, err := f.svc.Get(local, run)
++	if err != nil || first.LastSeq == 0 || first.HostRef != HostRefLocal {
++		t.Fatalf("detail %+v %v", first, err)
++	}
++	same, err := f.svc.Changes(remote, run, first.LastSeq)
++	if err != nil || same.Changed || same.Reset || same.Detail != nil || same.LastSeq != first.LastSeq {
++		t.Fatalf("unchanged: %+v %v", same, err)
++	}
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(local, run, approvePlanCmd("l-approve", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	moved, err := f.svc.Changes(remote, run, first.LastSeq)
++	if err != nil || !moved.Changed || moved.Reset || moved.Detail == nil || moved.LastSeq <= first.LastSeq || moved.Detail.LastSeq != moved.LastSeq {
++		t.Fatalf("changed: %+v %v", moved, err)
++	}
++	// The remote caller and the local owner read the same derived state.
++	now, err := f.svc.Get(local, run)
++	if err != nil || string(now.Projection) != string(moved.Detail.Projection) || len(now.PendingDecisions) != len(moved.Detail.PendingDecisions) {
++		t.Fatalf("local and remote state differ: %v\n%s\n%s", err, now.Projection, moved.Detail.Projection)
++	}
++	if again, err := f.svc.Changes(remote, run, moved.LastSeq); err != nil || again.Changed {
++		t.Fatalf("after catching up: %+v %v", again, err)
++	}
++	ahead, err := f.svc.Changes(local, run, moved.LastSeq+1000)
++	if err != nil || !ahead.Changed || !ahead.Reset || ahead.Detail == nil {
++		t.Fatalf("cursor ahead of the ledger: %+v %v", ahead, err)
++	}
++	if _, err := f.svc.Changes(local, run, -1); apiCode(err) != "MANAGED_RUN_INVALID" {
++		t.Fatalf("negative cursor: %v", err)
++	}
++	if _, err := f.svc.Changes(local, "run-missing", 0); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++		t.Fatalf("unknown run: %v", err)
++	}
++}
++
++// The settings refuse a grant that promises what cannot be kept.
++func TestRemoteSettings(t *testing.T) {
++	if err := (RemoteConfig{Enabled: true, Capabilities: []string{"approve"}}).check(); err == nil || !strings.Contains(err.Error(), "not supported") {
++		t.Fatalf("approve capability: %v", err)
++	}
++	if err := (RemoteConfig{Capabilities: []string{"download"}}).check(); err == nil {
++		t.Fatal("unknown capability accepted")
++	}
++	if err := (RemoteConfig{Projects: []string{""}}).check(); err == nil {
++		t.Fatal("empty project accepted")
++	}
++	dir := t.TempDir()
++	path := filepath.Join(dir, filepath.FromSlash(ConfigFile))
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	write := func(body string) {
++		t.Helper()
++		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write(`{"projects":{},"remote":{"enabled":true,"projects":["mer"],"capabilities":["view","operate"]}}`)
++	c, err := LoadConfig(dir)
++	if err != nil || !c.Remote.Enabled || !c.Remote.sees("mer") || c.Remote.sees("oth") || !c.Remote.has(CapOperate) {
++		t.Fatalf("settings %+v %v", c.Remote, err)
++	}
++	write(`{"projects":{}}`)
++	if c, err := LoadConfig(dir); err != nil || c.Remote.Enabled {
++		t.Fatalf("settings without a remote block: %+v %v", c.Remote, err)
++	}
++	write(`{"projects":{},"remote":{"enabled":true,"capabilities":["approve"]}}`)
++	if _, err := LoadConfig(dir); err == nil {
++		t.Fatal("settings with an approve capability were accepted")
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index c81777e2b..e10458d93 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -73,6 +73,10 @@ type Deps struct {
+ 	// Planners builds a project's planning agent (B18; default the headless
+ 	// CLI of the project's planner setting). Tests replace it.
+ 	Planners func(cfg ProjectConfig) engine.Planner
++	// RemoteGrant reads the owner's current grant for remote callers (B11).
++	// The daemon reads the settings file again, so a grant taken back ends
++	// remote access at the next request. Nil: Config.Remote as loaded.
++	RemoteGrant func() (RemoteConfig, error)
+ }
+ 
+ // Service runs managed runs in the daemon.
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 30ea1ff3c..831aa4523 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -491,7 +491,7 @@ func TestServiceWaitsForHostMemory(t *testing.T) {
+ 	if strings.Contains(string(d.Projection), `"phase":"held"`) {
+ 		t.Fatalf("a host wait held the run: %s", d.Projection)
+ 	}
+-	st := f.svc.HostStatus(ctx)
++	st, _ := f.svc.HostStatus(ctx)
+ 	if st.Memory == nil || st.Memory.AvailableMB != 1500 || len(st.Waiting) != 1 || st.Waiting[0].RunID != created.RunID || !st.Pressure {
+ 		t.Fatalf("host status %+v", st)
+ 	}
+@@ -510,7 +510,7 @@ func TestServiceWaitsForHostMemory(t *testing.T) {
+ 	if d, _ := f.svc.Get(ctx, created.RunID); len(d.HostWaits) != 0 {
+ 		t.Fatalf("waits after the run: %+v", d.HostWaits)
+ 	}
+-	if st := f.svc.HostStatus(ctx); st.WorkersInUse != 0 || st.ValidationsInUse != 0 || st.Pressure {
++	if st, _ := f.svc.HostStatus(ctx); st.WorkersInUse != 0 || st.ValidationsInUse != 0 || st.Pressure {
+ 		t.Fatalf("host status after the run %+v", st)
+ 	}
+ }
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 07c58d74e..0af415a30 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1391,6 +1391,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-run-remote": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Get whether remote callers reach managed runs, and what they may do */
++        get: operations["getManagedRunRemote"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/managed-runs": {
+         parameters: {
+             query?: never;
+@@ -1426,6 +1443,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-runs/{runId}/changes": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Tell a reconnecting client whether a managed run moved since a fact sequence, and its current state if so */
++        get: operations["getManagedRunChanges"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/managed-runs/{runId}/commands": {
+         parameters: {
+             query?: never;
+@@ -6201,6 +6235,17 @@ export interface components {
+             snapshot?: boolean;
+             truncated: boolean;
+         };
++        ManagedRunChangesResponse: {
++            changed: boolean;
++            detail?: components["schemas"]["ManagedRunResponse"];
++            /** Format: int64 */
++            lastSeq: number;
++            /** @description The client's cursor is ahead of the ledger: everything it holds is stale. */
++            reset: boolean;
++            runId: string;
++            /** Format: int64 */
++            since: number;
++        };
+         ManagedRunCommandRequest: {
+             commandId: string;
+             payload?: unknown;
+@@ -6324,14 +6369,33 @@ export interface components {
+             /** Format: date-time */
+             updatedAt: string;
+         };
++        ManagedRunRemoteResponse: {
++            /**
++             * @description Approvals are made on the owning desktop.
++             * @enum {string}
++             */
++            approve: "unsupported";
++            capabilities: string[];
++            hostRef: string;
++            projects: string[];
++            reason?: string;
++            /** @enum {string} */
++            state: "disabled" | "ready";
++        };
+         ManagedRunRequirements: {
+             ids: string[];
+             packageId: string;
+             revision: number;
+         };
+         ManagedRunResponse: {
++            hostRef: string;
+             /** @description Capacity waits: observations beside the derived state, not recorded facts. */
+             hostWaits: components["schemas"]["ManagedRunHostWait"][];
++            /**
++             * Format: int64
++             * @description The run's last fact sequence; pass it to the changes route to learn whether the run moved.
++             */
++            lastSeq: number;
+             pendingDecisions: components["schemas"]["ManagedRunDecision"][];
+             /** @description Derived run and task state. */
+             projection: unknown;
+@@ -6339,6 +6403,8 @@ export interface components {
+         ManagedRunSummary: {
+             allowedActions: string[];
+             blockedReasons: string[];
++            /** @description The host the run executes on; local is this daemon's. */
++            hostRef: string;
+             /** @description Tasks of the run waiting for host or run capacity. */
+             hostWaits: number;
+             id: string;
+@@ -12388,6 +12454,15 @@ export interface operations {
+                     "application/json": components["schemas"]["ManagedRunHostResponse"];
+                 };
+             };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
+             /** @description Internal Server Error */
+             500: {
+                 headers: {
+@@ -12548,6 +12623,15 @@ export interface operations {
+                     "application/json": components["schemas"]["ManagedRunPlanResponse"];
+                 };
+             };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
+             /** @description Not Found */
+             404: {
+                 headers: {
+@@ -12667,6 +12751,44 @@ export interface operations {
+             };
+         };
+     };
++    getManagedRunRemote: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunRemoteResponse"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     listManagedRuns: {
+         parameters: {
+             query?: {
+@@ -12688,6 +12810,15 @@ export interface operations {
+                     "application/json": components["schemas"]["ListManagedRunsResponse"];
+                 };
+             };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
+             /** @description Not Found */
+             404: {
+                 headers: {
+@@ -12825,6 +12956,95 @@ export interface operations {
+                     "application/json": components["schemas"]["ManagedRunResponse"];
+                 };
+             };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
++    getManagedRunChanges: {
++        parameters: {
++            query: {
++                /** @description The last fact sequence of the run the client has seen. */
++                since: number;
++            };
++            header?: never;
++            path: {
++                /** @description Managed run identifier. */
++                runId: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunChangesResponse"];
++                };
++            };
++            /** @description Bad Request */
++            400: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
+             /** @description Not Found */
+             404: {
+                 headers: {
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index 48e8e0a5b..cb0414fbf 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -109,6 +109,8 @@ const ROUTE_TEMPLATES = [
+ 	"/api/v1/managed-runs",
+ 	"/api/v1/managed-runs/{runId}",
+ 	"/api/v1/managed-runs/{runId}/commands",
++	"/api/v1/managed-runs/{runId}/changes",
++	"/api/v1/managed-run-remote",
+ 	"/api/v1/managed-run-host",
+ 	"/api/v1/managed-run-plans",
+ 	"/api/v1/managed-run-plans/{planId}",

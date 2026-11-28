@@ -1,0 +1,245 @@
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 1318eb994..835c8abb9 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -201,7 +201,9 @@ func (s *Service) Plan(ctx context.Context, runID string) (PlanDocument, error)
+ 	if !acc.sees(pr.Run.ProjectID) {
+ 		return PlanDocument{}, errRunNotFound(runID)
+ 	}
+-	raw, err := s.proposedPlan(ctx, runID)
++	// The plan in force: after the approval a later proposal is a new version
++	// that is not in force yet (its preview is run.migration).
++	raw, err := s.planWithDigest(ctx, runID, pr.Run.PlanDigest)
+ 	if err != nil {
+ 		return PlanDocument{}, err
+ 	}
+diff --git a/backend/internal/service/managedrun/migration_test.go b/backend/internal/service/managedrun/migration_test.go
+new file mode 100644
+index 000000000..36e1d7e4c
+--- /dev/null
++++ b/backend/internal/service/managedrun/migration_test.go
+@@ -0,0 +1,103 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++)
++
++// TestServicePlanMigration: a new plan version for a run that waits for its
++// apply approval goes through the same commands (AT45, CL-97). Until it is
++// in force the plan document is the approved plan; the projection carries
++// the preview the approval names. Afterwards the plan document is the new
++// version and the run comes back with a new package.
++func TestServicePlanMigration(t *testing.T) {
++	f := newFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := f.svc.Start(ctx)
++	f.planner.set(planT01)
++	job, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-m", Request: planRequest()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	job = f.waitPlan(t, "ask-m", PlanCreated, PlanFailed)
++	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "ap", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, job.RunID, fact.PhaseAwaitingApplyApproval)
++	v1 := pr.Run.PlanDigest
++
++	doc, err := f.svc.Plan(ctx, job.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var p plan.Plan
++	if err := json.Unmarshal(doc.Plan, &p); err != nil {
++		t.Fatal(err)
++	}
++	p.Tasks[0].Goal = "add the 2+2 case, with a comment"
++	raw, _ := json.Marshal(p)
++	res, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "mig", Type: CmdProposePlan, Payload: mustJSON(t, engine.ProposePlanCmd{
++		Plan: raw, Requirements: plan.Requirements{PackageID: "rp", Revision: p.Request.Revision, IDs: []string{"REQ-01"}}})})
++	if err != nil || res.Fact != string(fact.PlanProposed) {
++		t.Fatalf("propose: %+v %v", res, err)
++	}
++	doc, err = f.svc.Plan(ctx, job.RunID)
++	if err != nil || doc.Digest != string(v1) {
++		t.Fatalf("plan document while proposed: %s %v", doc.Digest, err)
++	}
++	var before plan.Plan
++	_ = json.Unmarshal(doc.Plan, &before)
++	if before.Tasks[0].Goal == p.Tasks[0].Goal {
++		t.Fatal("the plan document shows the proposed version, not the plan in force")
++	}
++	pr, err = f.svc.projection(ctx, job.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	m := pr.Run.Migration
++	if m == nil || m.Preview == nil || len(m.Preview.Changed) != 1 || !contains(pr.Run.AllowedActions, fact.ActionApprovePlan) {
++		t.Fatalf("migration %+v, actions %v", m, pr.Run.AllowedActions)
++	}
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "mig-ok", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: m.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion,
++		MigrationDigest: m.PreviewDigest})}); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitMigrated(t, job.RunID, m.PlanDigest)
++	if doc, err = f.svc.Plan(ctx, job.RunID); err != nil || doc.Digest != string(m.PlanDigest) {
++		t.Fatalf("plan document after the migration: %s %v", doc.Digest, err)
++	}
++	cancel()
++	<-done
++}
++
++// waitMigrated waits until the run's plan in force is to and the run waits
++// for its apply approval again.
++func (f fixture) waitMigrated(t *testing.T, runID string, to interface{ Short() string }) fact.Projection {
++	t.Helper()
++	pr := f.waitPhase(t, runID, fact.PhaseAwaitingApplyApproval)
++	for i := 0; i < 50 && (pr.Run.Migration != nil || pr.Run.PlanDigest.Short() != to.Short()); i++ {
++		pr = f.waitPhase(t, runID, fact.PhaseAwaitingApplyApproval)
++	}
++	if pr.Run.PlanDigest.Short() != to.Short() || len(pr.Run.Migrations) != 1 {
++		t.Fatalf("run %s: plan %s, migrations %+v", runID, pr.Run.PlanDigest.Short(), pr.Run.Migrations)
++	}
++	return pr
++}
++
++func contains(xs []string, x string) bool {
++	for _, v := range xs {
++		if v == x {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index cc482f610..10665d42b 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -11,6 +11,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+@@ -349,6 +350,13 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 
+ // proposedPlan is the plan a run currently proposes (its last PlanProposed).
+ func (s *Service) proposedPlan(ctx context.Context, runID string) ([]byte, error) {
++	return s.planWithDigest(ctx, runID, "")
++}
++
++// planWithDigest is the last proposed plan with digest d (any digest when
++// d is empty). For an approved run with a new version proposed (a plan
++// migration, AT45) the plan in force is not the last proposal.
++func (s *Service) planWithDigest(ctx context.Context, runID string, d digest.Digest) ([]byte, error) {
+ 	fs, err := s.d.Facts.List(ctx, runID, 0)
+ 	if err != nil {
+ 		return nil, err
+@@ -359,6 +367,9 @@ func (s *Service) proposedPlan(ctx context.Context, runID string) ([]byte, error
+ 			if err != nil {
+ 				return nil, err
+ 			}
++			if d != "" && pl.PlanDigest != d {
++				continue
++			}
+ 			return pl.Plan, nil
+ 		}
+ 	}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index a937973c4..d131b3c1b 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -145,6 +145,25 @@ describe("ManagedRunsView", () => {
+ 		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+ 	});
+ 
++	it("approves a new plan version with the preview it names (AT45)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run", "approve_plan"], {
++			plan_approved: true,
++			migration: { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview",
++				preview: { carried: ["T01"], changed: ["T02"], removed: [], new: [], stale: [], stop: [], manifest_remove: ["T02"] } },
++		});
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const actions = await screen.findByRole("group", { name: "Run actions" });
++		await user.click(within(actions).getByRole("button", { name: "Approve plan" }));
++		const dialog = await screen.findByRole("dialog");
++		await user.click(within(dialog).getByRole("button", { name: "Approve plan" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		const [, init] = mocks.post.mock.calls[0];
++		expect(init.body.payload).toEqual({ plan_digest: "sha256:v2", request_revision: 1, owner_policy_version: "op-1", migration_digest: "sha256:preview" });
++	});
++
+ 	it("approves the apply of the exact final package and shows its risks", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 739fe9de2..d3ce48b41 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -37,6 +37,27 @@ export type ManagedRunGuidance = {
+ 	drift?: { current?: string; changed?: string[]; reason?: string };
+ };
+ 
++/** What approving a new plan version does to the running run (engine fact.MigrationPreview). */
++export type ManagedRunMigrationPreview = {
++	carried: string[];
++	changed: string[];
++	removed: string[];
++	new: string[];
++	stale: string[];
++	stop: string[];
++	manifest_remove: string[];
++};
++
++export type ManagedRunMigration = {
++	state: "proposed" | "approved";
++	plan_digest: string;
++	approvable: boolean;
++	request_revision: number;
++	preview?: ManagedRunMigrationPreview;
++	preview_digest?: string;
++	waiting?: string[];
++};
++
+ export type ManagedRunApplyHint = {
+ 	kind: string;
+ 	target?: string;
+@@ -71,6 +92,9 @@ export type ManagedRunProjection = {
+ 		policy?: { version?: string; digest: string; changed?: { version?: string; digest: string } };
+ 		/** What the owner can do after the last apply failed (target_moved, other_mode). */
+ 		apply_hint?: ManagedRunApplyHint;
++		plan_approved?: boolean;
++		/** A new plan version for the approved run (AT45): proposed, or approved and waiting for its safe point. */
++		migration?: ManagedRunMigration;
+ 	};
+ 	tasks?: ManagedRunTask[];
+ };
+@@ -139,6 +163,12 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ 	const run = projection.run;
+ 	switch (action) {
+ 		case "approve_plan":
++			if (run.plan_approved && run.migration) {
++				// A new plan version: the approval names it and the preview shown (AT45, CL-97).
++				const m = run.migration;
++				if (m.state !== "proposed" || !m.preview_digest) return null;
++				return { type: "approve_plan", payload: { plan_digest: m.plan_digest, request_revision: run.request_revision ?? 0, owner_policy_version: run.owner_policy_version ?? "", migration_digest: m.preview_digest } };
++			}
+ 			if (!run.plan_digest) return null;
+ 			return { type: "approve_plan", payload: { plan_digest: run.plan_digest, request_revision: run.request_revision ?? 0, owner_policy_version: run.owner_policy_version ?? "" } };
+ 		case "approve_apply":

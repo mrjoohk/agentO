@@ -1,0 +1,728 @@
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 47d9c7318..fdf1e898c 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -157,9 +157,15 @@ type ProjectConfig struct {
+ 	Reviewers       map[string]ReviewerConfig `json:"reviewers"`
+ 	// ValidationProfiles are the checks plans refer to, by ID.
+ 	ValidationProfiles map[string]validate.Profile `json:"validation_profiles"`
+-	// RulesDigest is the guidance digest workers must echo (empty: not
+-	// checked).
++	// RulesDigest is a fixed guidance digest workers must echo (empty: not
++	// checked). Not together with Guidance.
+ 	RulesDigest string `json:"rules_digest,omitempty"`
++	// Guidance are the project's guidance documents in the order they apply
++	// (draft 9.2): each run pins their snapshot when it is created, its
++	// workers get the text and echo the snapshot's digest.
++	Guidance []GuidanceDoc `json:"guidance,omitempty"`
++	// GuidanceMaxBytes bounds the guidance text of a run (default 32768).
++	GuidanceMaxBytes int `json:"guidance_max_bytes,omitempty"`
+ 	// IgnoreCase compares paths case-insensitively (Windows, macOS).
+ 	IgnoreCase bool `json:"ignore_case,omitempty"`
+ 	// WorkerPermissionMode is the AO permission mode of worker sessions:
+@@ -271,6 +277,9 @@ func (p ProjectConfig) check() error {
+ 			return fmt.Errorf("paid_bindings: %q is not a worker binding", b)
+ 		}
+ 	}
++	if err := checkGuidance(p.Guidance, p.GuidanceMaxBytes, p.RulesDigest); err != nil {
++		return err
++	}
+ 	if p.QuotaWaitMinutes < 0 {
+ 		return fmt.Errorf("quota_wait_minutes %d is negative", p.QuotaWaitMinutes)
+ 	}
+diff --git a/backend/internal/service/managedrun/guidance.go b/backend/internal/service/managedrun/guidance.go
+new file mode 100644
+index 000000000..8eea8d4b6
+--- /dev/null
++++ b/backend/internal/service/managedrun/guidance.go
+@@ -0,0 +1,169 @@
++package managedrun
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/guidance"
++)
++
++// Guidance documents of a project (draft 9.2, CL-86). The settings list the
++// documents a run's workers are to follow, in the order they apply: the
++// shared rules first, then the project's. A work tree does not have to sit
++// below them, so nothing relies on a CLI finding them: the resolver reads
++// the listed files, the run pins their snapshot when it is created (D18),
++// and the engine hands the text to the workers.
++
++// MaxGuidanceDocBytes bounds one guidance document. The snapshot records
++// the hash of the whole file, so the file is read whole.
++const MaxGuidanceDocBytes = 1 << 20
++
++// guidanceCacheFor is how long an unchanged file (same size and time) is
++// trusted without reading it again. A run's Step asks on every round.
++const guidanceCacheFor = 5 * time.Second
++
++// GuidanceDoc is one guidance document of a project.
++type GuidanceDoc struct {
++	// ID names the document in the snapshot and in the workers' text
++	// (default: the file name). It is what a change notice shows; the path
++	// stays on this PC.
++	ID string `json:"id,omitempty"`
++	// Path is absolute, or relative to the project's repository.
++	Path string `json:"path"`
++}
++
++func (d GuidanceDoc) id() string {
++	if d.ID != "" {
++		return d.ID
++	}
++	return filepath.Base(filepath.FromSlash(d.Path))
++}
++
++func checkGuidance(docs []GuidanceDoc, maxBytes int, rulesDigest string) error {
++	if maxBytes < 0 {
++		return fmt.Errorf("guidance_max_bytes %d is negative", maxBytes)
++	}
++	if len(docs) > 0 && rulesDigest != "" {
++		return errors.New("guidance and rules_digest are both set: with guidance documents the digest is the snapshot's")
++	}
++	seen := map[string]bool{}
++	for i, d := range docs {
++		if d.Path == "" {
++			return fmt.Errorf("guidance[%d]: path is empty", i)
++		}
++		if seen[d.id()] {
++			return fmt.Errorf("guidance: two documents are named %q; give one an id", d.id())
++		}
++		seen[d.id()] = true
++	}
++	return nil
++}
++
++type fileStamp struct {
++	size int64
++	mod  time.Time
++}
++
++// guidanceResolver reads a project's guidance documents and builds their
++// snapshot. Files that look unchanged are not read again for a short time.
++type guidanceResolver struct {
++	repo string
++	docs []GuidanceDoc
++	max  int
++	now  func() time.Time
++
++	mu     sync.Mutex
++	stamps []fileStamp
++	snap   guidance.Snapshot
++	at     time.Time
++}
++
++func newGuidanceResolver(repo string, cfg ProjectConfig, now func() time.Time) *guidanceResolver {
++	if len(cfg.Guidance) == 0 {
++		return nil
++	}
++	if now == nil {
++		now = time.Now
++	}
++	return &guidanceResolver{repo: repo, docs: cfg.Guidance, max: cfg.GuidanceMaxBytes, now: now}
++}
++
++func (g *guidanceResolver) path(d GuidanceDoc) string {
++	p := filepath.FromSlash(d.Path)
++	if filepath.IsAbs(p) {
++		return p
++	}
++	return filepath.Join(g.repo, p)
++}
++
++// resolve is engine.Deps.Guidance. An error names the document by its ID,
++// not by its path.
++func (g *guidanceResolver) resolve(context.Context) (guidance.Snapshot, bool, error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	stamps := make([]fileStamp, len(g.docs))
++	for i, d := range g.docs {
++		st, err := os.Stat(g.path(d))
++		switch {
++		case err != nil:
++			g.stamps = nil
++			return guidance.Snapshot{}, false, fmt.Errorf("guidance document %s cannot be read", d.id())
++		case !st.Mode().IsRegular():
++			g.stamps = nil
++			return guidance.Snapshot{}, false, fmt.Errorf("guidance document %s is not a file", d.id())
++		case st.Size() > MaxGuidanceDocBytes:
++			g.stamps = nil
++			return guidance.Snapshot{}, false, fmt.Errorf("guidance document %s is larger than %d bytes", d.id(), MaxGuidanceDocBytes)
++		}
++		stamps[i] = fileStamp{size: st.Size(), mod: st.ModTime()}
++	}
++	if g.stamps != nil && g.now().Sub(g.at) < guidanceCacheFor && sameStamps(g.stamps, stamps) {
++		return g.snap, true, nil
++	}
++	docs := make([]guidance.Doc, 0, len(g.docs))
++	for _, d := range g.docs {
++		b, err := readBounded(g.path(d), MaxGuidanceDocBytes)
++		if err != nil {
++			g.stamps = nil
++			return guidance.Snapshot{}, false, fmt.Errorf("guidance document %s cannot be read", d.id())
++		}
++		docs = append(docs, guidance.Doc{ID: d.id(), Content: b})
++	}
++	g.snap, g.stamps, g.at = guidance.Build(docs, g.max), stamps, g.now()
++	return g.snap, true, nil
++}
++
++func sameStamps(a, b []fileStamp) bool {
++	if len(a) != len(b) {
++		return false
++	}
++	for i := range a {
++		if a[i].size != b[i].size || !a[i].mod.Equal(b[i].mod) {
++			return false
++		}
++	}
++	return true
++}
++
++// readBounded reads a file of at most max bytes.
++func readBounded(path string, max int64) ([]byte, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	b, err := io.ReadAll(io.LimitReader(f, max+1))
++	if err != nil {
++		return nil, err
++	}
++	if int64(len(b)) > max {
++		return nil, errors.New("too large")
++	}
++	return b, nil
++}
+diff --git a/backend/internal/service/managedrun/guidance_test.go b/backend/internal/service/managedrun/guidance_test.go
+new file mode 100644
+index 000000000..bc765e54e
+--- /dev/null
++++ b/backend/internal/service/managedrun/guidance_test.go
+@@ -0,0 +1,223 @@
++package managedrun
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"reflect"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/digest"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++func writeDoc(t *testing.T, path, content string) {
++	t.Helper()
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// The resolver reads the listed documents where they are: a shared one
++// outside the repository by its absolute path, the project's relative to
++// the repository. The snapshot names them by ID, in the settings' order.
++func TestGuidanceResolverReadsTheListedDocuments(t *testing.T) {
++	repo, shared := t.TempDir(), filepath.Join(t.TempDir(), "GLOBAL_RULES.md")
++	writeDoc(t, shared, "Never push.\n")
++	writeDoc(t, filepath.Join(repo, "docs", "PROJECT_RULES.md"), "Use pytest.\n")
++	now := time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)
++	r := newGuidanceResolver(repo, ProjectConfig{Guidance: []GuidanceDoc{{ID: "shared", Path: shared}, {Path: "docs/PROJECT_RULES.md"}}},
++		func() time.Time { return now })
++	ctx := context.Background()
++	snap, ok, err := r.resolve(ctx)
++	if err != nil || !ok || len(snap.Sources) != 2 || snap.Sources[0].ID != "shared" || snap.Sources[1].ID != "PROJECT_RULES.md" ||
++		snap.Sources[0].Digest != digest.OfBytes([]byte("Never push.\n")) || !snap.Digest.Valid() ||
++		snap.Text != "### shared\nNever push.\n\n### PROJECT_RULES.md\nUse pytest.\n\n" {
++		t.Fatalf("snapshot %+v %v %v", snap, ok, err)
++	}
++
++	// A file that looks the same (size and time) is trusted for a short
++	// while, then read again; one that looks different is read at once.
++	st, err := os.Stat(shared)
++	if err != nil {
++		t.Fatal(err)
++	}
++	writeDoc(t, shared, "Never pull.\n")
++	if err := os.Chtimes(shared, st.ModTime(), st.ModTime()); err != nil {
++		t.Fatal(err)
++	}
++	if again, _, _ := r.resolve(ctx); again.Digest != snap.Digest {
++		t.Fatal("an unchanged-looking file was read again inside the cache time")
++	}
++	now = now.Add(guidanceCacheFor + time.Second)
++	later, _, err := r.resolve(ctx)
++	if err != nil || later.Digest == snap.Digest || !strings.Contains(later.Text, "Never pull.") {
++		t.Fatalf("after the cache time: %+v %v", later, err)
++	}
++	writeDoc(t, shared, "Never push or pull.\n")
++	if grown, _, _ := r.resolve(ctx); grown.Digest == later.Digest {
++		t.Fatal("a file of another size was served from the cache")
++	}
++
++	// What cannot be used is an error that names the document, not its path.
++	big := filepath.Join(t.TempDir(), "BIG.md")
++	writeDoc(t, big, strings.Repeat("x", MaxGuidanceDocBytes+1))
++	for name, doc := range map[string]GuidanceDoc{
++		"missing":   {ID: "gone", Path: filepath.Join(repo, "nope.md")},
++		"directory": {ID: "dir", Path: "docs"},
++		"too large": {ID: "big", Path: big},
++	} {
++		bad := newGuidanceResolver(repo, ProjectConfig{Guidance: []GuidanceDoc{doc}}, nil)
++		_, _, err := bad.resolve(ctx)
++		if err == nil || !strings.Contains(err.Error(), "guidance document "+doc.ID) || strings.Contains(err.Error(), repo) || strings.Contains(err.Error(), filepath.Dir(big)) {
++			t.Fatalf("%s: %v", name, err)
++		}
++	}
++	// A document that is gone, then back: the resolver does not keep the error.
++	if err := os.Remove(shared); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, err := r.resolve(ctx); err == nil {
++		t.Fatal("a removed document resolved")
++	}
++	writeDoc(t, shared, "Never push.\n")
++	if back, _, err := r.resolve(ctx); err != nil || back.Digest != snap.Digest {
++		t.Fatalf("after the document is back: %+v %v", back, err)
++	}
++	if newGuidanceResolver(repo, ProjectConfig{}, nil) != nil {
++		t.Fatal("a project without guidance documents has a resolver")
++	}
++}
++
++func TestProjectConfigGuidanceCheck(t *testing.T) {
++	ok := ProjectConfig{WorkerBindings: map[string]string{"worker-cli": "codex"}, ReviewerBinding: "review-cli",
++		Reviewers: map[string]ReviewerConfig{"review-cli": {Kind: "claude"}},
++		Guidance:  []GuidanceDoc{{Path: "K:/shared/GLOBAL_RULES.md"}, {Path: "PROJECT_RULES.md"}}, GuidanceMaxBytes: 8000}
++	if err := ok.check(); err != nil {
++		t.Fatal(err)
++	}
++	for name, change := range map[string]func(*ProjectConfig){
++		"with a fixed digest": func(p *ProjectConfig) { p.RulesDigest = "sha256:x" },
++		"same name twice":     func(p *ProjectConfig) { p.Guidance = []GuidanceDoc{{Path: "a/RULES.md"}, {Path: "b/RULES.md"}} },
++		"empty path":          func(p *ProjectConfig) { p.Guidance = []GuidanceDoc{{ID: "x"}} },
++		"negative size":       func(p *ProjectConfig) { p.GuidanceMaxBytes = -1 },
++	} {
++		bad := ok
++		change(&bad)
++		if err := bad.check(); err == nil {
++			t.Fatalf("%s: accepted", name)
++		}
++	}
++	// Two files of one name are fine once one has an ID.
++	named := ok
++	named.Guidance = []GuidanceDoc{{ID: "shared", Path: "a/RULES.md"}, {Path: "b/RULES.md"}}
++	if err := named.check(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++var echoedRulesDigest = regexp.MustCompile(`"rules_digest":"(sha256:[0-9a-f]{64})"`)
++
++// echoWorker reports the digest its instruction told it to report, like a
++// real worker.
++type echoWorker struct {
++	*worker
++	seen chan string
++}
++
++func (e echoWorker) Wait(ctx context.Context, attempt string) (engine.WorkerOutcome, error) {
++	e.mu.Lock()
++	ins := e.pending[attempt].Instruction
++	e.mu.Unlock()
++	out, err := e.worker.Wait(ctx, attempt)
++	if m := echoedRulesDigest.FindStringSubmatch(ins); m != nil {
++		out.RulesDigest = m[1]
++	}
++	select {
++	case e.seen <- ins:
++	default:
++	}
++	return out, err
++}
++
++// AT07 through the service: a project lists its guidance documents, both
++// outside the repository and outside the work trees. A run pins them when
++// it is created; the worker gets their text and the run is adopted on the
++// snapshot's digest. A later change of a document is a notice on the run,
++// not a decision for the owner (AT08, AT56).
++func TestRunPinsTheProjectGuidance(t *testing.T) {
++	f := newFixture(t)
++	root := t.TempDir()
++	shared, project := filepath.Join(root, "GLOBAL_RULES.md"), filepath.Join(root, "mer", "PROJECT_RULES.md")
++	writeDoc(t, shared, "Never push.\n")
++	writeDoc(t, project, "Sums go in src/.\n")
++	cfg := f.svc.d.Config.Projects["mer"]
++	cfg.RulesDigest, cfg.Guidance = "", []GuidanceDoc{{Path: shared}, {Path: project}}
++	if err := cfg.check(); err != nil {
++		t.Fatal(err)
++	}
++	f.svc.d.Config.Projects["mer"] = cfg
++	seen := make(chan string, 4)
++	agents := f.svc.d.Agents
++	f.svc.d.Agents = func(projectID, repo string, c ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++		ws, w, r, err := agents(projectID, repo, c)
++		if err == nil {
++			w = echoWorker{worker: w.(*worker), seen: seen}
++		}
++		return ws, w, r, err
++	}
++	f.start(t)
++	ctx := context.Background()
++	run := f.createRun(t, "mer")
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	g := pr.Run.Guidance
++	if g == nil || !g.Digest.Valid() || len(g.Sources) != 2 || g.Sources[0].ID != "GLOBAL_RULES.md" || g.Sources[1].ID != "PROJECT_RULES.md" ||
++		g.Sources[0].Digest != digest.OfBytes([]byte("Never push.\n")) || g.Drift != nil {
++		t.Fatalf("pinned guidance %+v", g)
++	}
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("a-guid", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	select {
++	case ins := <-seen:
++		if !strings.Contains(ins, "### GLOBAL_RULES.md\nNever push.\n") || !strings.Contains(ins, "### PROJECT_RULES.md\nSums go in src/.\n") ||
++			!strings.Contains(ins, string(g.Digest)) || strings.Contains(ins, root) {
++			t.Fatalf("instruction:\n%s", ins)
++		}
++	default:
++		t.Fatal("the worker was not asked")
++	}
++	if pr.Run.Guidance.Digest != g.Digest || pr.Task("T01").Adopted == nil {
++		t.Fatalf("the run was not adopted on its snapshot: %+v %+v", pr.Run.Guidance, pr.Task("T01"))
++	}
++
++	// The project's document changes while the run waits for the owner.
++	writeDoc(t, project, "Sums go in lib/, one file per case.\n")
++	deadline := time.Now().Add(time.Minute)
++	for {
++		pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++		if pr.Run.Guidance.Drift != nil {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("the change of the guidance document was not noticed")
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if d := pr.Run.Guidance.Drift; !reflect.DeepEqual(d.Changed, []string{"PROJECT_RULES.md"}) || d.Current == g.Digest || pr.Run.Guidance.Digest != g.Digest {
++		t.Fatalf("drift %+v", pr.Run.Guidance)
++	}
++	// A notice, not a decision: the apply approval is still the only one.
++	d, err := f.svc.Get(ctx, run)
++	if err != nil || len(d.PendingDecisions) != 1 || len(pr.Run.BlockedReasons) != 0 {
++		t.Fatalf("decisions %+v blocked %v %v", d.PendingDecisions, pr.Run.BlockedReasons, err)
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index e575ac8f1..35e99a547 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++	"github.com/aoagents/agent-orchestrator/managedrun/guidance"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
+ )
+ 
+@@ -213,8 +214,12 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	for _, b := range cfg.PaidBindings {
+ 		paid[b] = true
+ 	}
++	var guide func(context.Context) (guidance.Snapshot, bool, error)
++	if r := newGuidanceResolver(rec.Path, cfg, s.d.Now); r != nil {
++		guide = r.resolve
++	}
+ 	c, err := engine.New(engine.Deps{
+-		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path,
++		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide,
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 228cfb7f5..8c29600d5 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -518,4 +518,43 @@ describe("ManagedRunsView", () => {
+ 		await screen.findByRole("region", { name: "Plan" });
+ 		expect(screen.queryByRole("region", { name: "Evidence" })).not.toBeInTheDocument();
+ 	});
++
++	it("shows the guidance the run pinned and a change of a document as a notice", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		const digest = `sha256:${"ab".repeat(32)}`;
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { guidance: { digest, truncated: true,
++			sources: [{ id: "GLOBAL_RULES.md", digest, bytes: 900, included: 900 }, { id: "PROJECT_RULES.md", digest, bytes: 5000, included: 1200 }, { id: "NOTES.md", digest, bytes: 300, included: 0 }],
++			drift: { current: "sha256:other", changed: ["PROJECT_RULES.md"] } } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "Guidance" });
++		const [global, project, notes] = within(section).getAllByRole("listitem");
++		expect(global).toHaveTextContent("GLOBAL_RULES.md");
++		expect(global).not.toHaveTextContent("size limit");
++		expect(project).toHaveTextContent("cut at the size limit");
++		expect(notes).toHaveTextContent("left out: over the size limit");
++		const notice = within(section).getByRole("status");
++		expect(notice).toHaveTextContent("Changed since then: PROJECT_RULES.md.");
++		expect(notice).toHaveTextContent("This run keeps its pinned text");
++		// A notice is not a decision: no action appears for it.
++		expect(within(section).queryByRole("button")).not.toBeInTheDocument();
++	});
++
++	it("says why the guidance cannot be compared, and shows no guidance section without a snapshot", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running"), summary("run-b", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { guidance: { digest: "sha256:aa", sources: [{ id: "RULES.md", digest: "sha256:aa", bytes: 10, included: 10 }],
++			drift: { reason: "the guidance documents cannot be read: guidance document RULES.md cannot be read" } } });
++		mocks.details["run-b"] = detail("run-b", "running", ["cancel_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "Guidance" });
++		expect(within(section).getByRole("status")).toHaveTextContent("cannot be compared right now: the guidance documents cannot be read");
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		// Only one run is open at a time; run-b pinned nothing.
++		await waitFor(() => expect(screen.queryByRole("region", { name: "Guidance" })).not.toBeInTheDocument());
++		await screen.findByRole("region", { name: "Tasks" });
++		expect(screen.queryByRole("region", { name: "Guidance" })).not.toBeInTheDocument();
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 1d13c55d3..217ff48b1 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -21,6 +21,7 @@ import {
+ 	useManagedRunEvidence,
+ 	type ManagedRunEvidenceReview,
+ 	type ManagedRunEvidenceValidation,
++	type ManagedRunGuidance,
+ 	useManagedRunHost,
+ 	useManagedRunPlan,
+ 	useManagedRunPlans,
+@@ -270,6 +271,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 
+ 			<PlanSection runId={runId} awaitingApproval={run.phase === "awaiting_plan_approval"} />
+ 
++			{run.guidance ? <GuidanceSection guidance={run.guidance} /> : null}
++
+ 			{run.phase !== "applied" && run.phase !== "cancelled" ? <ReadinessSection projectId={projectId} /> : null}
+ 
+ 			<ChangesSection runId={runId} seq={detail.data?.lastSeq ?? 0} />
+@@ -462,6 +465,33 @@ function ChangesSection({ runId, seq }: { runId: string; seq: number }) {
+ 	);
+ }
+ 
++// The guidance documents the run pinned when it was created. A later change
++// of a document is a notice: this run keeps its snapshot.
++function GuidanceSection({ guidance }: { guidance: ManagedRunGuidance }) {
++	const { t } = useTranslation();
++	const drift = guidance.drift;
++	return (
++		<section aria-label={t("managedRuns.guidance.title")}>
++			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.guidance.title")}</h3>
++			<p className="mb-2 text-[11px] text-muted-foreground">{t("managedRuns.guidance.pinned")}</p>
++			<ul className="list-none space-y-0.5 p-0">
++				{(guidance.sources ?? []).map((source) => (
++					<li key={source.id} className="flex flex-wrap items-baseline gap-x-3">
++						<span className="font-mono">{source.id}</span>
++						<span className="font-mono text-[11px] text-muted-foreground">{source.digest.slice(0, 19)}</span>
++						{source.included < source.bytes ? <span className="text-muted-foreground">{t(source.included > 0 ? "managedRuns.guidance.cut" : "managedRuns.guidance.leftOut")}</span> : null}
++					</li>
++				))}
++			</ul>
++			{drift ? (
++				<p role="status" className="mt-2 rounded-md bg-muted/40 px-3 py-2">
++					{drift.changed?.length ? t("managedRuns.guidance.drift", { docs: drift.changed.join(", ") }) : t("managedRuns.guidance.driftUnknown", { reason: drift.reason ?? "" })}
++				</p>
++			) : null}
++		</section>
++	);
++}
++
+ // The validations and reviews in the run's ledger, as recorded. Outcomes,
+ // statuses and triage states are the engine's own values, shown as they are.
+ function EvidenceSection({ runId, seq }: { runId: string; seq: number }) {
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 1ea836d97..15a4f4317 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -29,6 +29,14 @@ export type ManagedRunFinalPackage = {
+ 	package?: { risk?: Record<string, string[] | undefined> };
+ };
+ 
++/** The guidance snapshot a run pinned when it was created, and how the documents differ now. */
++export type ManagedRunGuidance = {
++	digest: string;
++	sources?: { id: string; digest: string; bytes: number; included: number }[];
++	truncated?: boolean;
++	drift?: { current?: string; changed?: string[]; reason?: string };
++};
++
+ export type ManagedRunProjection = {
+ 	run: {
+ 		id: string;
+@@ -42,6 +50,7 @@ export type ManagedRunProjection = {
+ 		request_revision?: number;
+ 		owner_policy_version?: string;
+ 		final_package?: ManagedRunFinalPackage;
++		guidance?: ManagedRunGuidance;
+ 	};
+ 	tasks?: ManagedRunTask[];
+ };
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index a7f19c874..4f56c77a8 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3710,5 +3710,11 @@
+ 	"managedRuns.evidence.hideOutput": "Ausgabe ausblenden",
+ 	"managedRuns.evidence.unusable": "nicht verwertbar",
+ 	"managedRuns.evidence.blocking": "blockierend",
+-	"managedRuns.evidence.noFindings": "Keine Befunde."
++	"managedRuns.evidence.noFindings": "Keine Befunde.",
++	"managedRuns.guidance.title": "Leitlinien",
++	"managedRuns.guidance.pinned": "Beim Anlegen des Laufs festgeschrieben. Die Worker erhalten diesen Text und bestätigen seinen Digest.",
++	"managedRuns.guidance.cut": "an der Größengrenze gekürzt",
++	"managedRuns.guidance.leftOut": "ausgelassen: über der Größengrenze",
++	"managedRuns.guidance.drift": "Seitdem geändert: {{docs}}. Dieser Lauf behält seinen festgeschriebenen Text; ein neuer Lauf nutzt die Dokumente in ihrem jetzigen Stand.",
++	"managedRuns.guidance.driftUnknown": "Die Dokumente lassen sich gerade nicht vergleichen: {{reason}}. Dieser Lauf behält seinen festgeschriebenen Text."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 8f328bcf9..795106cd8 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3691,5 +3691,11 @@
+ 	"managedRuns.evidence.hideOutput": "Hide the output",
+ 	"managedRuns.evidence.unusable": "not usable",
+ 	"managedRuns.evidence.blocking": "blocking",
+-	"managedRuns.evidence.noFindings": "No findings."
++	"managedRuns.evidence.noFindings": "No findings.",
++	"managedRuns.guidance.title": "Guidance",
++	"managedRuns.guidance.pinned": "Pinned when the run was created. Workers get this text and confirm its digest.",
++	"managedRuns.guidance.cut": "cut at the size limit",
++	"managedRuns.guidance.leftOut": "left out: over the size limit",
++	"managedRuns.guidance.drift": "Changed since then: {{docs}}. This run keeps its pinned text; a new run uses the documents as they are now.",
++	"managedRuns.guidance.driftUnknown": "The documents cannot be compared right now: {{reason}}. This run keeps its pinned text."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index d431e6b8f..16d81747f 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3779,5 +3779,11 @@
+ 	"managedRuns.evidence.hideOutput": "Ocultar la salida",
+ 	"managedRuns.evidence.unusable": "no utilizable",
+ 	"managedRuns.evidence.blocking": "bloqueante",
+-	"managedRuns.evidence.noFindings": "Sin hallazgos."
++	"managedRuns.evidence.noFindings": "Sin hallazgos.",
++	"managedRuns.guidance.title": "Directrices",
++	"managedRuns.guidance.pinned": "Fijadas al crear la ejecución. Los workers reciben este texto y confirman su digest.",
++	"managedRuns.guidance.cut": "cortado por el límite de tamaño",
++	"managedRuns.guidance.leftOut": "omitido: supera el límite de tamaño",
++	"managedRuns.guidance.drift": "Cambiaron desde entonces: {{docs}}. Esta ejecución conserva su texto fijado; una nueva usa los documentos tal como están ahora.",
++	"managedRuns.guidance.driftUnknown": "No se pueden comparar los documentos ahora: {{reason}}. Esta ejecución conserva su texto fijado."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 6ec6b057a..7b59d897e 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3779,5 +3779,11 @@
+ 	"managedRuns.evidence.hideOutput": "Masquer la sortie",
+ 	"managedRuns.evidence.unusable": "inutilisable",
+ 	"managedRuns.evidence.blocking": "bloquant",
+-	"managedRuns.evidence.noFindings": "Aucune remarque."
++	"managedRuns.evidence.noFindings": "Aucune remarque.",
++	"managedRuns.guidance.title": "Consignes",
++	"managedRuns.guidance.pinned": "Figées à la création de l'exécution. Les workers reçoivent ce texte et confirment son digest.",
++	"managedRuns.guidance.cut": "tronqué à la limite de taille",
++	"managedRuns.guidance.leftOut": "omis : au-delà de la limite de taille",
++	"managedRuns.guidance.drift": "Modifiés depuis : {{docs}}. Cette exécution garde son texte figé ; une nouvelle utilise les documents dans leur état actuel.",
++	"managedRuns.guidance.driftUnknown": "Les documents ne peuvent pas être comparés pour l'instant : {{reason}}. Cette exécution garde son texte figé."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index d1338f0a2..c65f5e7f3 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3710,5 +3710,11 @@
+ 	"managedRuns.evidence.hideOutput": "出力を隠す",
+ 	"managedRuns.evidence.unusable": "使用不可",
+ 	"managedRuns.evidence.blocking": "ブロック中",
+-	"managedRuns.evidence.noFindings": "指摘なし。"
++	"managedRuns.evidence.noFindings": "指摘なし。",
++	"managedRuns.guidance.title": "指針",
++	"managedRuns.guidance.pinned": "Run の作成時に固定されました。ワーカーはこの本文を受け取り、digest を確認します。",
++	"managedRuns.guidance.cut": "サイズ上限で切り詰め",
++	"managedRuns.guidance.leftOut": "サイズ上限のため除外",
++	"managedRuns.guidance.drift": "その後に変更: {{docs}}。この Run は固定した本文のまま進みます。新しい Run は現在の文書を使います。",
++	"managedRuns.guidance.driftUnknown": "いまは文書を比較できません: {{reason}}。この Run は固定した本文のまま進みます。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 76f74ac10..1f87c1b67 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3710,5 +3710,11 @@
+ 	"managedRuns.evidence.hideOutput": "출력 숨기기",
+ 	"managedRuns.evidence.unusable": "사용 불가",
+ 	"managedRuns.evidence.blocking": "차단",
+-	"managedRuns.evidence.noFindings": "지적 없음."
++	"managedRuns.evidence.noFindings": "지적 없음.",
++	"managedRuns.guidance.title": "지침",
++	"managedRuns.guidance.pinned": "Run을 만들 때 고정했습니다. worker는 이 본문을 받고 digest를 확인합니다.",
++	"managedRuns.guidance.cut": "길이 상한에서 잘림",
++	"managedRuns.guidance.leftOut": "길이 상한을 넘어 빠짐",
++	"managedRuns.guidance.drift": "그 뒤에 바뀜: {{docs}}. 이 Run은 고정한 본문으로 계속합니다. 새 Run은 지금의 문서를 씁니다.",
++	"managedRuns.guidance.driftUnknown": "지금은 문서를 비교할 수 없습니다: {{reason}}. 이 Run은 고정한 본문으로 계속합니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 789758907..33a698e0e 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3779,5 +3779,11 @@
+ 	"managedRuns.evidence.hideOutput": "Ocultar a saída",
+ 	"managedRuns.evidence.unusable": "não utilizável",
+ 	"managedRuns.evidence.blocking": "bloqueante",
+-	"managedRuns.evidence.noFindings": "Sem apontamentos."
++	"managedRuns.evidence.noFindings": "Sem apontamentos.",
++	"managedRuns.guidance.title": "Diretrizes",
++	"managedRuns.guidance.pinned": "Fixadas quando a execução foi criada. Os workers recebem este texto e confirmam o digest.",
++	"managedRuns.guidance.cut": "cortado no limite de tamanho",
++	"managedRuns.guidance.leftOut": "omitido: acima do limite de tamanho",
++	"managedRuns.guidance.drift": "Alterados desde então: {{docs}}. Esta execução mantém o texto fixado; uma nova usa os documentos como estão agora.",
++	"managedRuns.guidance.driftUnknown": "Não é possível comparar os documentos agora: {{reason}}. Esta execução mantém o texto fixado."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 55c1bbd56..46dcdd9b1 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3692,5 +3692,11 @@
+ 	"managedRuns.evidence.hideOutput": "隐藏输出",
+ 	"managedRuns.evidence.unusable": "不可用",
+ 	"managedRuns.evidence.blocking": "阻塞",
+-	"managedRuns.evidence.noFindings": "无问题。"
++	"managedRuns.evidence.noFindings": "无问题。",
++	"managedRuns.guidance.title": "指引",
++	"managedRuns.guidance.pinned": "在创建 Run 时固定。worker 会收到这些内容并确认其 digest。",
++	"managedRuns.guidance.cut": "已按大小上限截断",
++	"managedRuns.guidance.leftOut": "超出大小上限,未包含",
++	"managedRuns.guidance.drift": "此后有变更:{{docs}}。本次 Run 继续使用已固定的内容;新的 Run 会使用当前文档。",
++	"managedRuns.guidance.driftUnknown": "目前无法比较文档:{{reason}}。本次 Run 继续使用已固定的内容。"
+ }

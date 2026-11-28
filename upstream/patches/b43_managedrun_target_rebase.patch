@@ -1,0 +1,385 @@
+diff --git a/backend/internal/service/managedrun/apply_hint_test.go b/backend/internal/service/managedrun/apply_hint_test.go
+index 68c69f13c..e5cf861cc 100644
+--- a/backend/internal/service/managedrun/apply_hint_test.go
++++ b/backend/internal/service/managedrun/apply_hint_test.go
+@@ -12,10 +12,12 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ )
+ 
+-// B12 F18: once the target moved, an apply approval is refused in every
+-// mode. The run says so through the API with what the owner can do: put the
+-// target back and approve again, or cancel.
+-func TestApplyRefusedForAMovedTargetSaysWhatToDo(t *testing.T) {
++// B12 F18 and draft 8.5: once the target moved, an apply approval is
++// refused in every mode and the run says so through the API. The run is
++// then rebuilt on the moved target and validated again; its new package
++// comes back as the pending decision and applies on top of the owner's
++// commit.
++func TestApplyRefusedForAMovedTargetRebuildsTheRun(t *testing.T) {
+ 	f := newFixture(t)
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	done := f.svc.Start(ctx)
+@@ -31,6 +33,7 @@ func TestApplyRefusedForAMovedTargetSaysWhatToDo(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	pr = f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
++	old := pr.Run.FinalPackage
+ 
+ 	// The owner commits to the target while the run waits for the apply approval.
+ 	if err := os.WriteFile(filepath.Join(f.repo, "NOTES.md"), []byte("mine\n"), 0o644); err != nil {
+@@ -39,73 +42,90 @@ func TestApplyRefusedForAMovedTargetSaysWhatToDo(t *testing.T) {
+ 	git(t, f.g, f.repo, "add", "NOTES.md")
+ 	git(t, f.g, f.repo, "commit", "-q", "-m", "owner")
+ 	moved := git(t, f.g, f.repo, "rev-parse", "HEAD")
+-	approve := func(id, mode string) {
++	approve := func(id string, pkg *fact.FinalPackageBuiltPayload) error {
+ 		t.Helper()
+-		body := map[string]any{"package_digest": pr.Run.FinalPackage.Digest, "expected_target_sha": pr.Run.FinalPackage.ExpectedTargetSHA}
+-		if mode != "" {
+-			body["mode"] = mode
+-		}
+-		if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: id, Type: CmdApproveApply, Payload: mustJSON(t, body)}); err != nil {
+-			t.Fatal(err)
+-		}
++		_, err := f.svc.Command(ctx, created.RunID, Command{CommandID: id, Type: CmdApproveApply, Payload: mustJSON(t, map[string]any{
++			"package_digest": pkg.Digest, "expected_target_sha": pkg.ExpectedTargetSHA})})
++		return err
++	}
++	if err := approve("c-apply", old); err != nil {
++		t.Fatal(err)
+ 	}
+-	approve("c-apply", "")
+-	d, hint := f.waitApplyHint(t, created.RunID, 1)
+-	if hint.Kind != fact.ApplyHintTargetMoved || hint.Target != "refs/heads/main" || hint.Base != f.base || hint.At != moved ||
+-		!strings.Contains(hint.Text, "approve again, or cancel the run") {
++	if fs := f.waitFact(t, created.RunID, fact.ApplyFailed); len(fs) != 1 {
++		t.Fatalf("%d failed applies", len(fs))
++	}
++	if git(t, f.g, f.repo, "rev-parse", "HEAD") != moved {
++		t.Fatal("a refused apply moved the target")
++	}
++
++	// The run is rebuilt on the moved target and asks again, through the API.
++	d, pr := f.waitDetail(t, created.RunID, func(pr fact.Projection) bool {
++		return pr.Run.Phase == fact.PhaseAwaitingApplyApproval && pr.Run.FinalPackage != nil && pr.Run.FinalPackage.ExpectedTargetSHA == moved
++	})
++	hint := pr.Run.ApplyHint
++	if hint == nil || hint.Kind != fact.ApplyHintRebased || hint.Target != "refs/heads/main" || hint.Base != f.base || hint.At != moved {
+ 		t.Fatalf("hint: %+v", hint)
+ 	}
+-	// The API carries it as is, and the apply decision is still the owner's.
+-	if !strings.Contains(string(d.Projection), `"apply_hint":{"kind":"target_moved"`) || len(d.PendingDecisions) != 1 || d.PendingDecisions[0].Kind != "apply_approval" {
++	if !strings.Contains(string(d.Projection), `"apply_hint":{"kind":"rebased"`) || len(d.PendingDecisions) != 1 || d.PendingDecisions[0].Kind != "apply_approval" {
+ 		t.Fatalf("detail: decisions %+v", d.PendingDecisions)
+ 	}
+-	// A result branch is refused the same way.
+-	approve("c-apply-a3", "A3")
+-	if _, hint = f.waitApplyHint(t, created.RunID, 2); hint.Kind != fact.ApplyHintTargetMoved {
+-		t.Fatalf("hint after A3: %+v", hint)
++	// The package approved before the move is refused; the new one applies.
++	if err := approve("c-apply-old", old); err == nil {
++		t.Fatal("the package built before the move was approved")
+ 	}
+-	if out := git(t, f.g, f.repo, "for-each-ref", "refs/heads/ao/result"); out != "" {
+-		t.Fatalf("a result branch was made for a moved target: %s", out)
++	pkg := pr.Run.FinalPackage
++	if err := approve("c-apply-new", pkg); err != nil {
++		t.Fatal(err)
+ 	}
+-
+-	// The owner does what the hint says.
+-	git(t, f.g, f.repo, "branch", "owner-notes", moved)
+-	git(t, f.g, f.repo, "reset", "-q", "--hard", f.base)
+-	approve("c-apply-again", "")
+ 	pr = f.waitPhase(t, created.RunID, fact.PhaseApplied)
+-	if pr.Run.ApplyHint != nil || git(t, f.g, f.repo, "rev-parse", "HEAD") != pr.Run.FinalPackage.Tip {
+-		t.Fatalf("after the target was put back: hint %+v", pr.Run.ApplyHint)
++	if pr.Run.ApplyHint != nil || git(t, f.g, f.repo, "rev-parse", "HEAD") != pkg.Tip || git(t, f.g, f.repo, "rev-parse", "HEAD^") != moved {
++		t.Fatalf("after the rebuilt package was applied: hint %+v", pr.Run.ApplyHint)
+ 	}
+ }
+ 
+-// waitApplyHint waits for the run's n-th failed apply and returns its hint.
+-func (f fixture) waitApplyHint(t *testing.T, run string, n int) (RunDetail, *fact.ApplyHint) {
++// waitFact waits for a fact of type typ and returns those recorded.
++func (f fixture) waitFact(t *testing.T, run string, typ fact.Type) []fact.Fact {
+ 	t.Helper()
+ 	deadline := time.Now().Add(2 * time.Minute)
+ 	for {
+-		d, err := f.svc.Get(context.Background(), run)
++		fs, err := f.svc.d.Facts.List(context.Background(), run, 0)
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+-		var pr fact.Projection
+-		if err := json.Unmarshal(d.Projection, &pr); err != nil {
+-			t.Fatal(err)
++		var out []fact.Fact
++		for _, x := range fs {
++			if x.Type == typ {
++				out = append(out, x)
++			}
+ 		}
+-		fs, err := f.svc.d.Facts.List(context.Background(), run, 0)
++		if len(out) > 0 {
++			return out
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("no %s", typ)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
++
++// waitDetail waits until the run's projection satisfies ok.
++func (f fixture) waitDetail(t *testing.T, run string, ok func(fact.Projection) bool) (RunDetail, fact.Projection) {
++	t.Helper()
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		d, err := f.svc.Get(context.Background(), run)
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+-		failed := 0
+-		for _, x := range fs {
+-			if x.Type == fact.ApplyFailed {
+-				failed++
+-			}
++		var pr fact.Projection
++		if err := json.Unmarshal(d.Projection, &pr); err != nil {
++			t.Fatal(err)
+ 		}
+-		if failed >= n && pr.Run.ApplyHint != nil {
+-			return d, pr.Run.ApplyHint
++		if ok(pr) {
++			return d, pr
+ 		}
+ 		if time.Now().After(deadline) {
+-			t.Fatalf("no failed apply %d: phase %s, applied %v, failed %q", n, pr.Run.Phase, pr.Run.Applied, pr.Run.ApplyFailed)
++			t.Fatalf("phase %s (%s), hold %q, hint %+v", pr.Run.Phase, pr.Run.WaitReason, pr.Run.HoldReason, pr.Run.ApplyHint)
+ 		}
+ 		time.Sleep(20 * time.Millisecond)
+ 	}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index a71b4186d..a937973c4 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -651,7 +651,8 @@ describe("ManagedRunsView", () => {
+ 		const notice = await screen.findByRole("status", { name: "The apply did not go through" });
+ 		expect(notice).toHaveTextContent("refs/heads/main is at ba7007e355fa, not at the approved base fa63475824d2.");
+ 		expect(notice).toHaveTextContent("not even a result branch (A3)");
+-		expect(notice).toHaveTextContent("put refs/heads/main back at fa63475824d2 and approve the apply again, or cancel the run.");
++		expect(notice).toHaveTextContent("If refs/heads/main stays there, the run is rebuilt on it and validated again");
++		expect(notice).toHaveTextContent("put refs/heads/main back at fa63475824d2 and approve the apply again; or cancel the run.");
+ 		// The owner can approve again once the target is back, or cancel.
+ 		expect(screen.getByRole("button", { name: "Approve apply" })).toBeEnabled();
+ 		expect(screen.getByRole("button", { name: "Cancel run" })).toBeEnabled();
+@@ -660,6 +661,30 @@ describe("ManagedRunsView", () => {
+ 		expect(other).toHaveTextContent("Approving as A3 makes only a result branch and leaves refs/heads/main as it is.");
+ 	});
+ 
++	it("follows the rebuild on a moved target, and says when it failed", async () => {
++		const user = userEvent.setup();
++		const base = "fa63475824d206af528530b2fec689ac73f8dabc";
++		const moved = "ba7007e355fa006f8c55b3e20cd962d7cea07ba1";
++		mocks.runs = [summary("run-a", "integrating"), summary("run-b", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "integrating", ["cancel_run"], {
++			apply_hint: { kind: "rebased", target: "refs/heads/main", base, at: moved, text: "refs/heads/main moved to ba7007e355fa ..." } });
++		mocks.details["run-b"] = detail("run-b", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg2", expected_target_sha: base },
++			apply_hint: { kind: "rebase_failed", target: "refs/heads/main", base, at: moved, stage: "rebuild", paths: ["src/base.txt"],
++				reason: "T01 conflicts with refs/heads/main in src/base.txt", text: "The run could not be rebuilt ..." } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const rebuilt = await screen.findByRole("status", { name: "The apply did not go through" });
++		expect(rebuilt).toHaveTextContent("refs/heads/main moved from fa63475824d2 to ba7007e355fa. The run was rebuilt on ba7007e355fa and is validated again there");
++		// Nothing to approve until the new package is there.
++		expect(screen.queryByRole("button", { name: "Approve apply" })).not.toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		const failed = await screen.findByRole("status", { name: "The apply did not go through" });
++		expect(failed).toHaveTextContent("The run could not be rebuilt on ba7007e355fa, where refs/heads/main is now: T01 conflicts with refs/heads/main in src/base.txt. Nothing was applied, and the run stays on fa63475824d2.");
++		expect(failed).toHaveTextContent("Put refs/heads/main back at fa63475824d2 and approve the package; or, once refs/heads/main holds a fix, approve again to rebuild once more; or cancel the run.");
++		expect(screen.getByRole("button", { name: "Approve apply" })).toBeEnabled();
++	});
++
+ 	it("shows one project's runs when asked to, and all of them again", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.workspaces = [{ id: "demo", name: "Demo" }, { id: "shop", name: "Shop" }, { id: "idle", name: "Idle" }];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 0a654a8df..d84371532 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -353,17 +353,27 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ // held task is retried or given up (or its scope request approved), a
+ // worker's question is answered.
+ // The next step after a failed apply (B12 F18). A moved target is refused in
+-// every mode, so the notice says so instead of leaving the owner to retry.
++// every mode; the engine then rebuilds the run on it (draft 8.5), and the
++// notice follows that rebuild until a new package is approved.
+ function ApplyHintNotice({ hint }: { hint: ManagedRunApplyHint }) {
+ 	const { t } = useTranslation();
+ 	const target = hint.target ?? "";
+ 	const base = (hint.base ?? "").slice(0, 12);
++	const at = (hint.at ?? "").slice(0, 12);
+ 	let lines: string[];
+ 	switch (hint.kind) {
+ 		case "target_moved":
++			lines = at
++				? [t("managedRuns.applyHint.targetMoved", { target, at, base }), t("managedRuns.applyHint.targetMovedNext", { target, base })]
++				: [t("managedRuns.applyHint.targetMissing", { target, base }), t("managedRuns.applyHint.targetMissingNext", { target, base })];
++			break;
++		case "rebased":
++			lines = [t("managedRuns.applyHint.rebased", { target, base, at })];
++			break;
++		case "rebase_failed":
+ 			lines = [
+-				hint.at ? t("managedRuns.applyHint.targetMoved", { target, at: hint.at.slice(0, 12), base }) : t("managedRuns.applyHint.targetMissing", { target, base }),
+-				t("managedRuns.applyHint.targetMovedNext", { target, base }),
++				t("managedRuns.applyHint.rebaseFailed", { target, base, at, reason: hint.reason ?? "" }),
++				t("managedRuns.applyHint.rebaseFailedNext", { target, base }),
+ 			];
+ 			break;
+ 		case "other_mode":
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 2f11647e5..739fe9de2 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -44,6 +44,10 @@ export type ManagedRunApplyHint = {
+ 	base?: string;
+ 	at?: string;
+ 	mode?: string;
++	/** Why a rebuild on the moved target failed (kind "rebase_failed"). */
++	stage?: string;
++	reason?: string;
++	paths?: string[];
+ 	text: string;
+ };
+ 
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index f6adac28d..4b89adab7 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3733,6 +3733,10 @@
+ 	"managedRuns.applyHint.title": "Das Anwenden ist nicht erfolgt",
+ 	"managedRuns.applyHint.targetMoved": "{{target}} steht auf {{at}}, nicht auf der freigegebenen Basis {{base}}. Solange das Ziel dort steht, übernimmt kein Anwendungsmodus dieses Paket, auch kein Ergebnis-Branch (A3).",
+ 	"managedRuns.applyHint.targetMissing": "{{target}} existiert nicht; dieses Paket wurde für {{base}} freigegeben.",
+-	"managedRuns.applyHint.targetMovedNext": "Behalten Sie die anderen Commits auf einem eigenen Branch, setzen Sie {{target}} auf {{base}} zurück und geben Sie das Anwenden erneut frei, oder brechen Sie den Lauf ab.",
++	"managedRuns.applyHint.targetMovedNext": "Bleibt {{target}} dort, wird der Lauf darauf neu aufgebaut und erneut validiert, und das neue Paket kommt hier wieder zur Freigabe. Um dieses Paket unverändert anzuwenden, behalten Sie die anderen Commits auf einem eigenen Branch, setzen {{target}} auf {{base}} zurück und geben das Anwenden erneut frei; oder brechen Sie den Lauf ab.",
++	"managedRuns.applyHint.targetMissingNext": "Setzen Sie {{target}} wieder auf {{base}} und geben Sie das Anwenden erneut frei, oder brechen Sie den Lauf ab.",
++	"managedRuns.applyHint.rebased": "{{target}} wurde von {{base}} auf {{at}} bewegt. Der Lauf wurde auf {{at}} neu aufgebaut und wird dort erneut validiert; geben Sie das neue Paket hier frei, sobald es bereit ist, oder brechen Sie den Lauf ab.",
++	"managedRuns.applyHint.rebaseFailed": "Der Lauf konnte nicht auf {{at}} neu aufgebaut werden, wo {{target}} jetzt steht: {{reason}}. Es wurde nichts angewendet, und der Lauf bleibt auf {{base}}.",
++	"managedRuns.applyHint.rebaseFailedNext": "Setzen Sie {{target}} auf {{base}} zurück und geben Sie das Paket frei; oder geben Sie erneut frei, sobald {{target}} eine Korrektur enthält, damit der Lauf noch einmal neu aufgebaut wird; oder brechen Sie den Lauf ab.",
+ 	"managedRuns.applyHint.otherMode": "Die Vorprüfung hat diesen Modus abgelehnt. Eine Freigabe als {{mode}} erstellt nur einen Ergebnis-Branch und lässt {{target}} unverändert."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 02ef9585c..475fc72b0 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3714,6 +3714,10 @@
+ 	"managedRuns.applyHint.title": "The apply did not go through",
+ 	"managedRuns.applyHint.targetMoved": "{{target}} is at {{at}}, not at the approved base {{base}}. No apply mode takes this package while the target is there, not even a result branch (A3).",
+ 	"managedRuns.applyHint.targetMissing": "{{target}} does not exist; this package was approved for {{base}}.",
+-	"managedRuns.applyHint.targetMovedNext": "Keep the other commits on a branch of their own, put {{target}} back at {{base}} and approve the apply again, or cancel the run.",
++	"managedRuns.applyHint.targetMovedNext": "If {{target}} stays there, the run is rebuilt on it and validated again, and the new package comes back here for approval. To apply this package as it is, keep the other commits on a branch of their own, put {{target}} back at {{base}} and approve the apply again; or cancel the run.",
++	"managedRuns.applyHint.targetMissingNext": "Put {{target}} back at {{base}} and approve the apply again, or cancel the run.",
++	"managedRuns.applyHint.rebased": "{{target}} moved from {{base}} to {{at}}. The run was rebuilt on {{at}} and is validated again there; when the new package is ready, approve it here, or cancel the run.",
++	"managedRuns.applyHint.rebaseFailed": "The run could not be rebuilt on {{at}}, where {{target}} is now: {{reason}}. Nothing was applied, and the run stays on {{base}}.",
++	"managedRuns.applyHint.rebaseFailedNext": "Put {{target}} back at {{base}} and approve the package; or, once {{target}} holds a fix, approve again to rebuild once more; or cancel the run.",
+ 	"managedRuns.applyHint.otherMode": "The pre-check refused this mode. Approving as {{mode}} makes only a result branch and leaves {{target}} as it is."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index a5e3dc710..d624a5827 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3802,6 +3802,10 @@
+ 	"managedRuns.applyHint.title": "No se aplicó",
+ 	"managedRuns.applyHint.targetMoved": "{{target}} está en {{at}}, no en la base aprobada {{base}}. Mientras el destino esté ahí, ningún modo de aplicación acepta este paquete, ni siquiera una rama de resultado (A3).",
+ 	"managedRuns.applyHint.targetMissing": "{{target}} no existe; este paquete se aprobó para {{base}}.",
+-	"managedRuns.applyHint.targetMovedNext": "Deja los otros commits en una rama propia, vuelve a poner {{target}} en {{base}} y aprueba la aplicación de nuevo, o cancela la ejecución.",
++	"managedRuns.applyHint.targetMovedNext": "Si {{target}} se queda ahí, la ejecución se reconstruye sobre él y se valida de nuevo, y el nuevo paquete vuelve aquí para su aprobación. Para aplicar este paquete tal cual, deja los otros commits en una rama propia, vuelve a poner {{target}} en {{base}} y aprueba la aplicación de nuevo; o cancela la ejecución.",
++	"managedRuns.applyHint.targetMissingNext": "Vuelve a poner {{target}} en {{base}} y aprueba la aplicación de nuevo, o cancela la ejecución.",
++	"managedRuns.applyHint.rebased": "{{target}} pasó de {{base}} a {{at}}. La ejecución se reconstruyó sobre {{at}} y se valida de nuevo allí; cuando el nuevo paquete esté listo, apruébalo aquí o cancela la ejecución.",
++	"managedRuns.applyHint.rebaseFailed": "No se pudo reconstruir la ejecución sobre {{at}}, donde está ahora {{target}}: {{reason}}. No se aplicó nada y la ejecución sigue sobre {{base}}.",
++	"managedRuns.applyHint.rebaseFailedNext": "Vuelve a poner {{target}} en {{base}} y aprueba el paquete; o, cuando {{target}} tenga una corrección, aprueba de nuevo para reconstruir una vez más; o cancela la ejecución.",
+ 	"managedRuns.applyHint.otherMode": "La comprobación previa rechazó este modo. Aprobar como {{mode}} solo crea una rama de resultado y deja {{target}} como está."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 58b5020cb..bbb903a66 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3802,6 +3802,10 @@
+ 	"managedRuns.applyHint.title": "L’application n’a pas eu lieu",
+ 	"managedRuns.applyHint.targetMoved": "{{target}} est sur {{at}}, pas sur la base approuvée {{base}}. Tant que la cible est là, aucun mode d’application n’accepte ce paquet, pas même une branche de résultat (A3).",
+ 	"managedRuns.applyHint.targetMissing": "{{target}} n’existe pas ; ce paquet a été approuvé pour {{base}}.",
+-	"managedRuns.applyHint.targetMovedNext": "Gardez les autres commits sur une branche à part, remettez {{target}} sur {{base}} et approuvez de nouveau l’application, ou annulez l’exécution.",
++	"managedRuns.applyHint.targetMovedNext": "Si {{target}} reste là, l’exécution est reconstruite dessus et validée de nouveau, et le nouveau paquet revient ici pour approbation. Pour appliquer ce paquet tel quel, gardez les autres commits sur une branche à part, remettez {{target}} sur {{base}} et approuvez de nouveau l’application ; ou annulez l’exécution.",
++	"managedRuns.applyHint.targetMissingNext": "Remettez {{target}} sur {{base}} et approuvez de nouveau l’application, ou annulez l’exécution.",
++	"managedRuns.applyHint.rebased": "{{target}} est passé de {{base}} à {{at}}. L’exécution a été reconstruite sur {{at}} et y est validée de nouveau ; quand le nouveau paquet est prêt, approuvez-le ici, ou annulez l’exécution.",
++	"managedRuns.applyHint.rebaseFailed": "L’exécution n’a pas pu être reconstruite sur {{at}}, où se trouve maintenant {{target}} : {{reason}}. Rien n’a été appliqué et l’exécution reste sur {{base}}.",
++	"managedRuns.applyHint.rebaseFailedNext": "Remettez {{target}} sur {{base}} et approuvez le paquet ; ou, quand {{target}} contient une correction, approuvez de nouveau pour reconstruire une fois de plus ; ou annulez l’exécution.",
+ 	"managedRuns.applyHint.otherMode": "La vérification préalable a refusé ce mode. Approuver en {{mode}} crée seulement une branche de résultat et laisse {{target}} tel quel."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 22100b7fb..fe72aa9e6 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3733,6 +3733,10 @@
+ 	"managedRuns.applyHint.title": "適用されませんでした",
+ 	"managedRuns.applyHint.targetMoved": "{{target}} は承認時の基準 {{base}} ではなく {{at}} にあります。対象がそこにある間は、どの適用方式でも、結果ブランチ (A3) でもこのパッケージは適用できません。",
+ 	"managedRuns.applyHint.targetMissing": "{{target}} が存在しません。このパッケージは {{base}} を基準に承認されました。",
+-	"managedRuns.applyHint.targetMovedNext": "ほかのコミットは別のブランチに残し、{{target}} を {{base}} に戻してから適用を再承認するか、Run をキャンセルしてください。",
++	"managedRuns.applyHint.targetMovedNext": "{{target}} がそのままなら、Run をその上に作り直して再検証し、新しいパッケージをここで改めて承認していただきます。このパッケージをそのまま適用するには、ほかのコミットは別のブランチに残し、{{target}} を {{base}} に戻してから適用を再承認してください。Run をキャンセルすることもできます。",
++	"managedRuns.applyHint.targetMissingNext": "{{target}} を {{base}} に戻してから適用を再承認するか、Run をキャンセルしてください。",
++	"managedRuns.applyHint.rebased": "{{target}} が {{base}} から {{at}} に移動しました。Run を {{at}} の上に作り直し、そこで再検証しています。新しいパッケージの準備ができたらここで承認するか、Run をキャンセルしてください。",
++	"managedRuns.applyHint.rebaseFailed": "{{target}} が今ある {{at}} の上に Run を作り直せませんでした: {{reason}}。何も適用しておらず、Run は {{base}} の上のままです。",
++	"managedRuns.applyHint.rebaseFailedNext": "{{target}} を {{base}} に戻してパッケージを承認するか、{{target}} に修正を入れてから再承認してもう一度作り直すか、Run をキャンセルしてください。",
+ 	"managedRuns.applyHint.otherMode": "事前チェックがこの方式を拒否しました。{{mode}} で承認すると結果ブランチだけを作り、{{target}} はそのままです。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 33d29cbec..904d3b583 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3733,6 +3733,10 @@
+ 	"managedRuns.applyHint.title": "적용되지 않았습니다",
+ 	"managedRuns.applyHint.targetMoved": "{{target}}이(가) 승인 기준 {{base}}이(가) 아니라 {{at}}에 있습니다. 대상이 거기 있는 동안에는 어떤 적용 방식으로도, 결과 브랜치(A3)로도 이 패키지를 적용할 수 없습니다.",
+ 	"managedRuns.applyHint.targetMissing": "{{target}}이(가) 없습니다. 이 패키지는 {{base}} 기준으로 승인됐습니다.",
+-	"managedRuns.applyHint.targetMovedNext": "다른 commit은 별도 브랜치에 남겨 두고 {{target}}을(를) {{base}}(으)로 되돌린 뒤 적용을 다시 승인하거나, Run을 취소하세요.",
++	"managedRuns.applyHint.targetMovedNext": "{{target}}이(가) 그대로 있으면 Run을 그 위에 다시 만들어 다시 검증하고, 새 패키지를 여기서 다시 승인받습니다. 이 패키지를 그대로 적용하려면 다른 commit은 별도 브랜치에 두고 {{target}}을(를) {{base}}(으)로 되돌린 뒤 적용을 다시 승인하세요. Run을 취소할 수도 있습니다.",
++	"managedRuns.applyHint.targetMissingNext": "{{target}}을(를) {{base}}(으)로 되돌린 뒤 적용을 다시 승인하거나, Run을 취소하세요.",
++	"managedRuns.applyHint.rebased": "{{target}}이(가) {{base}}에서 {{at}}(으)로 움직였습니다. Run을 {{at}} 위에 다시 만들어 그 위에서 다시 검증하고 있습니다. 새 패키지가 준비되면 여기서 승인하거나, Run을 취소하세요.",
++	"managedRuns.applyHint.rebaseFailed": "{{target}}이(가) 지금 있는 {{at}} 위에 Run을 다시 만들지 못했습니다: {{reason}}. 아무것도 적용하지 않았고 Run은 {{base}} 위에 그대로 있습니다.",
++	"managedRuns.applyHint.rebaseFailedNext": "{{target}}을(를) {{base}}(으)로 되돌리고 패키지를 승인하거나, {{target}}에 고친 commit을 올린 뒤 다시 승인해 한 번 더 다시 만들게 하거나, Run을 취소하세요.",
+ 	"managedRuns.applyHint.otherMode": "사전 점검이 이 방식을 거부했습니다. {{mode}}(으)로 승인하면 결과 브랜치만 만들고 {{target}}은(는) 그대로 둡니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index a4f89dad5..2fa90f641 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3802,6 +3802,10 @@
+ 	"managedRuns.applyHint.title": "A aplicação não foi feita",
+ 	"managedRuns.applyHint.targetMoved": "{{target}} está em {{at}}, não na base aprovada {{base}}. Enquanto o destino estiver ali, nenhum modo de aplicação aceita este pacote, nem mesmo um branch de resultado (A3).",
+ 	"managedRuns.applyHint.targetMissing": "{{target}} não existe; este pacote foi aprovado para {{base}}.",
+-	"managedRuns.applyHint.targetMovedNext": "Mantenha os outros commits em um branch próprio, volte {{target}} para {{base}} e aprove a aplicação de novo, ou cancele a execução.",
++	"managedRuns.applyHint.targetMovedNext": "Se {{target}} continuar ali, a execução é reconstruída sobre ele e validada de novo, e o novo pacote volta aqui para aprovação. Para aplicar este pacote como está, mantenha os outros commits em um branch próprio, volte {{target}} para {{base}} e aprove a aplicação de novo; ou cancele a execução.",
++	"managedRuns.applyHint.targetMissingNext": "Volte {{target}} para {{base}} e aprove a aplicação de novo, ou cancele a execução.",
++	"managedRuns.applyHint.rebased": "{{target}} passou de {{base}} para {{at}}. A execução foi reconstruída sobre {{at}} e está sendo validada de novo ali; quando o novo pacote estiver pronto, aprove-o aqui ou cancele a execução.",
++	"managedRuns.applyHint.rebaseFailed": "Não foi possível reconstruir a execução sobre {{at}}, onde {{target}} está agora: {{reason}}. Nada foi aplicado e a execução continua sobre {{base}}.",
++	"managedRuns.applyHint.rebaseFailedNext": "Volte {{target}} para {{base}} e aprove o pacote; ou, quando {{target}} tiver uma correção, aprove de novo para reconstruir mais uma vez; ou cancele a execução.",
+ 	"managedRuns.applyHint.otherMode": "A verificação prévia recusou este modo. Aprovar como {{mode}} cria apenas um branch de resultado e deixa {{target}} como está."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 5777f1e09..b505bc536 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3715,6 +3715,10 @@
+ 	"managedRuns.applyHint.title": "未能应用",
+ 	"managedRuns.applyHint.targetMoved": "{{target}} 位于 {{at}}，而不是已批准的基准 {{base}}。目标停在那里时，任何应用方式（包括结果分支 A3）都不会接受此包。",
+ 	"managedRuns.applyHint.targetMissing": "{{target}} 不存在；此包是按 {{base}} 批准的。",
+-	"managedRuns.applyHint.targetMovedNext": "把其他提交保留在单独的分支上，将 {{target}} 移回 {{base}} 后重新批准应用，或取消此运行。",
++	"managedRuns.applyHint.targetMovedNext": "如果 {{target}} 留在那里，此运行会在其上重建并重新验证，新包会回到这里等待批准。要按原样应用此包，请把其他提交保留在单独的分支上，将 {{target}} 移回 {{base}} 后重新批准应用；或取消此运行。",
++	"managedRuns.applyHint.targetMissingNext": "将 {{target}} 移回 {{base}} 后重新批准应用，或取消此运行。",
++	"managedRuns.applyHint.rebased": "{{target}} 已从 {{base}} 移到 {{at}}。此运行已在 {{at}} 上重建，并正在那里重新验证；新包就绪后请在这里批准，或取消此运行。",
++	"managedRuns.applyHint.rebaseFailed": "无法在 {{target}} 现在所在的 {{at}} 上重建此运行：{{reason}}。没有应用任何内容，此运行仍基于 {{base}}。",
++	"managedRuns.applyHint.rebaseFailedNext": "将 {{target}} 移回 {{base}} 并批准此包；或在 {{target}} 包含修复后重新批准，再重建一次；或取消此运行。",
+ 	"managedRuns.applyHint.otherMode": "预检查拒绝了此方式。以 {{mode}} 批准只会创建结果分支，{{target}} 保持不变。"
+ }

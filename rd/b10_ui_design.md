@@ -1,0 +1,77 @@
+# B10 — 관리 실행 화면 (1단계: 목록·상세·Run 승인)
+
+문서 버전: 0.1.0
+작성일: 2026-11-19 (KST)
+근거: 초안 v0.2 §15(투영·명령), §18 B10, `b16_daemon_api_design.md`, AO `DESIGN.md`, AO `AGENTS.md`(API 계약 변경 절차)
+
+## 1. 목적과 범위
+
+지금까지 관리 실행은 PowerShell 드라이버(`b12.ps1`)로만 조작했다. AO 데스크톱 화면에서 Run을 보고 Run 단위 승인을 할 수 있게 한다.
+
+1단계(이 문서):
+- 전역 화면 "Managed runs"(사이드바 상단 항목, 경로 `/managed-runs`).
+- Run 목록: ID, 프로젝트, 단계, 결정 대기 수, 용량 대기 수. 5초 간격 조회.
+- host 게이트 요약(worker·검증 슬롯, 사용 가능 메모리, 대기 수, 압박).
+- Run 상세(행을 펼침): 대상 ref, 대기·보류 이유, 태스크(상태·turn·시도·이유), 태스크 결정 대기, 용량 대기, 위험 요약(값이 있는 항목만), 지금 할 수 없는 것(`blocked_reasons`).
+- Run 동작 버튼: 계획 승인, 적용 승인, 취소, 작업 트리 정리. 엔진이 준 `allowed_actions`에 있는 것만 보인다. 모두 확인 대화상자를 거친다.
+
+태스크 결정(같은 날 추가, patch b22): 태스크 줄에서 보류 재시도·포기(포기는 확인 뒤), 범위 확장 승인(요청한 경로를 보이고 `plan_digest`와 함께), worker 질문 답변. 엔진이 그 태스크에 `resolve_hold`·`answer_clarification`을 허용할 때만 보이고, 모두 태스크의 `last_seq`를 `expected_seq`로 보낸다.
+
+하지 않는 것:
+- 예산 추가와 재오픈. 줄에서 결정할 수 없는 결정은 목록으로 보이고 "이 화면에서는 아직 못 한다"고 적는다.
+- 계획 요청(요구 입력 → 계획 에이전트)과 질문 답변. 드라이버 `plan-request`·`plan-answer`를 쓴다.
+- diff 보기, 리뷰·검증 근거 열람.
+- Run 단위 알림(B16), 프로젝트별 진입점, 원격 host의 프로젝트.
+
+## 2. 결정
+
+| 항목 | 결정 | 이유 |
+|---|---|---|
+| 진입점 | 전역 화면 하나(Automations·Artifacts 옆) | 프로젝트별 메뉴는 `Sidebar`의 두 메뉴와 상단바 분기를 함께 고쳐야 한다. Run 목록 API는 프로젝트 필터 없이도 된다 |
+| 상태 표시 | 화면은 엔진이 도출한 `phase`·`allowed_actions`·`blocked_reasons`만 쓴다. 화면이 상태를 추론하지 않는다 | 초안 §15(클라이언트가 같은 값을 본다, AT70) |
+| 승인의 전제 | 계획 승인은 본 계획의 `plan_digest`·`request_revision`·`owner_policy_version`을, 적용 승인은 본 최종 패키지의 `digest`·`expected_target_sha`를 보낸다 | 본 것과 다른 것을 승인하지 않게(REQ-006, AT22·AT71). 거부되면 대화상자에 이유를 보인다 |
+| command ID | 클릭마다 `crypto.randomUUID()` | 같은 요청의 재전송은 HTTP 계층이 하지 않는다. 사용자가 다시 누르면 새 명령이다 |
+| 갱신 | 5초 폴링 | 관리 실행 SSE 이벤트가 없다(B16 잔여) |
+| 모르는 단계 | 번역이 없는 `phase`는 daemon이 준 이름 그대로 | daemon이 먼저 올라가도 화면이 깨지지 않게 |
+| 태스크 상태·위험 항목 이름 | 번역하지 않고 mono로 보인다 | 엔진 식별자다. 1단계에서 문자열 수를 줄인다 |
+| 텔레메트리 | 새 경로를 `ROUTE_TEMPLATES`와 `RESOURCE_SEGMENTS`에 넣었다 | Run·계획 ID가 오류 보고에 그대로 나가지 않게 |
+
+## 3. 구성 (AO `frontend/`)
+
+| 파일 | 내용 |
+|---|---|
+| `src/api/schema.ts` | OpenAPI에서 다시 생성(관리 실행 경로 7개와 DTO) |
+| `src/renderer/hooks/useManagedRuns.ts` | `useManagedRuns`, `useManagedRun`, `useManagedRunHost`, `useManagedRunCommand`, `commandForAction`, 투영의 좁은 타입 |
+| `src/renderer/components/ManagedRunsView.tsx` | 화면 |
+| `src/renderer/routes/_shell.managed-runs.tsx`, `routeTree.gen.ts` | 경로(생성 파일 포함) |
+| `src/renderer/components/Sidebar.tsx`, `ShellTopbar.tsx` | 사이드바 항목, 상단바 제목 |
+| `src/renderer/lib/api-client.ts` | 경로 서식 |
+| `src/renderer/i18n/*.json` | 문자열 57개 × 8개 언어 |
+| `src/renderer/components/ManagedRunsView.test.tsx` | 시험 8개 |
+
+Electron main, preload, daemon은 바꾸지 않았다.
+
+## 4. 개발 환경 메모 (이 PC)
+
+- K:(exFAT)는 심볼릭 링크를 만들 수 없어 `npm ci`가 `@aoagents/product-ui`(`file:` 의존) 연결에서 실패한다. `npm ci --install-links`로 설치했다. 프런트는 별칭으로 `packages/product-ui/src`를 직접 읽으므로 타입 검사·시험에는 영향이 없다. 그 패키지의 의존성은 `packages/product-ui`에서 `npm ci`로 따로 설치한다(AO CI와 같다).
+- `schema.ts`는 `frontend`에서 `npm run api:ts`로 만들었다(설치된 openapi-typescript 7.13.0. AO 루트 스크립트는 7.4.4를 고정한다. 생성 결과의 차이는 추가분 876줄뿐이었다).
+- 브라우저로 화면만 볼 때: `AO_DEV_API_TARGET=http://127.0.0.1:3911`로 `npm run dev:web`(`.claude/launch.json`의 `ao-renderer-web`).
+
+## 5. 결과 (2026-11-19)
+
+`evaluation_plan.md` 6.17절에 표가 있다. 요약:
+
+- 타입 검사 통과, 화면 시험 11개 통과, 번역 완전성 시험 통과.
+- 실제 daemon의 응답으로 브라우저에서 목록·상세·위험 요약·정리 명령 본문을 확인했다.
+- patch: `upstream/patches/b20_managedrun_ui_runs_view.patch`(b19 위 증분, 17개 파일. `schema.ts`와 `routeTree.gen.ts` 포함), `b22_managedrun_ui_task_decisions.patch`(b21 위 증분, 11개 파일).
+- 화면 → daemon 실제 왕복: 사용자 승인으로 시험용 daemon에 개발 서버 origin만 잠시 허용해 확인했다(목록·상세·계획 문서 조회, 정리 명령이 원장 seq 31로 기록). 확인 뒤 되돌렸다. 브라우저 미리 보기는 평소에는 daemon의 origin 경계에 막힌다.
+- 확인하지 못한 것: Electron 앱 자체에서의 실행, 화면의 승인 버튼으로 Run을 진행시키는 실측.
+- 2026-11-19 추가(b29~b32): 상세에 변경 내용(Changes), 검증·리뷰 근거(Evidence), 고정된 지침과 변경 알림(Guidance) 구역. 승인 전 기준선의 기존 실패는 근거 구역에 안내와 함께 보인다. 화면 시험 26개, 번역 8개 언어, 타입 검사 통과. 개발 서버 화면에 응답을 넣어 브라우저에서 여섯 구역이 그려지고 패치·검사 출력이 펼쳐지는 것을 확인했다(실제 daemon 왕복은 아님, 창이 숨겨져 화면 캡처는 못 함). 결과 표는 `evaluation_plan.md` 6.23~6.26절.
+- 이 PC의 프런트 전체 시험은 플랫폼·로캘 때문에 30개 파일이 실패한다(이번 변경과 무관한 파일들). 기준 commit과의 대조는 하지 않았다.
+
+## 6. 2단계에서 할 것
+
+1. (일부 끝남) 화면 → daemon 왕복은 개발 서버 origin으로 확인. 남은 것: Electron 개발 실행, 승인 버튼으로 진행시키는 실측.
+2. (끝남, b22) 태스크 결정: 보류 해제, 질문 답변, 범위 확장 승인. 남은 것: 예산 추가(`grant_budget`), 재오픈(`reopen_task`).
+3. (끝남, b24·b27·b29) 계획 요청 입력(요구 한 줄에 하나)과 계획 에이전트의 질문 답변, 계획 내용(태스크 목표·변경 범위·선행·완료 조건) 보기, 재계획 의견(b27), 변경 내용 보기(b29: 파일별 줄 수와 패치, 최종 패키지면 적용 승인이 적용할 내용), 검증·리뷰 근거 보기(b30: 원장의 검증·리뷰를 그대로, 통과하지 못한 검사와 지적만 펼쳐 보인다. CL-85).
+4. Run 단위 알림(B16)과 SSE로 갱신.

@@ -1,0 +1,281 @@
+package router
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/budget"
+	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+)
+
+func ledger(t *testing.T, fs ...fact.Fact) budget.Ledger {
+	t.Helper()
+	p := &plan.Plan{Tasks: []plan.Task{{ID: "T01"}, {ID: "T02"}}}
+	return budget.Compute(fs, p)
+}
+
+func route(t *testing.T, task, bucket string) fact.Fact {
+	f, err := fact.New("r1", fact.RouteDecided, fact.RouteDecidedPayload{Bucket: bucket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.TaskID = task
+	return f
+}
+
+func TestClassifyTable(t *testing.T) {
+	cases := []struct {
+		s    Signal
+		want Class
+	}{
+		{Signal{Kind: KindGate, GateOutcome: "blocked_secret"}, FIntegrity},
+		{Signal{Kind: KindGate, GateOutcome: "fail_integrity"}, FIntegrity},
+		{Signal{Kind: KindGate, GateOutcome: "fail_scope"}, FScope},
+		{Signal{Kind: KindValidation, ValidationReason: "regression"}, FRegression},
+		{Signal{Kind: KindValidation, ValidationReason: "required_failed"}, FRegression},
+		{Signal{Kind: KindValidation, ValidationReason: "integrity"}, FIntegrity},
+		{Signal{Kind: KindValidation, ValidationReason: "infra"}, FInfra},
+		{Signal{Kind: KindValidation, ValidationReason: "flaky"}, FFlaky},
+		{Signal{Kind: KindValidation, ValidationReason: "baseline_failed_no_tests"}, FPreexisting},
+		{Signal{Kind: KindIntegrationValidation, ValidationReason: "regression"}, FInteg},
+		{Signal{Kind: KindIntegrationValidation, ValidationReason: "infra"}, FInfra},
+		{Signal{Kind: KindMerge}, FMerge},
+		{Signal{Kind: KindReview}, FReview},
+		{Signal{Kind: KindReviewInvalid}, FReviewVoid},
+		{Signal{Kind: KindDispute}, FDispute},
+		{Signal{Kind: KindContract}, FContract},
+		{Signal{Kind: KindSpec}, FSpec},
+		{Signal{Kind: KindProvider, Provider: "quota"}, FQuota},
+		{Signal{Kind: KindProvider, Provider: "context"}, FContext},
+		{Signal{Kind: KindProvider, Provider: "auth"}, FAuth},
+		{Signal{Kind: KindReport, ReportStatus: fact.ReportNone}, FStall},
+		{Signal{Kind: KindReport, ReportStatus: fact.ReportNeedsInput}, FSpec},
+		{Signal{Kind: KindReport, ReportStatus: fact.ReportBlocked}, FUnknown},
+		// A report that asks for paths outside the scope (B12 F8).
+		{Signal{Kind: KindReport, ReportStatus: fact.ReportBlocked, ScopeExtensionRequested: true}, FScope},
+		{Signal{Kind: "weird"}, FUnknown},
+	}
+	for _, c := range cases {
+		if got := Classify(c.s); got != c.want {
+			t.Errorf("%+v: got %s want %s", c.s, got, c.want)
+		}
+	}
+}
+
+func TestDecideTable(t *testing.T) {
+	led := ledger(t)
+	cases := []struct {
+		c      Class
+		s      Signal
+		action string
+		bucket string
+	}{
+		{FRegression, Signal{TaskID: "T01"}, fact.ActRepair, budget.Repair},
+		{FReview, Signal{TaskID: "T01"}, fact.ActRepair, budget.Repair},
+		{FScope, Signal{TaskID: "T01"}, fact.ActRepair, budget.Repair},
+		{FScope, Signal{TaskID: "T01", ScopeExtensionRequested: true}, fact.ActRequestScopeExtension, ""},
+		{FInfra, Signal{TaskID: "T01"}, fact.ActRetryValidation, budget.InfraRetry},
+		{FFlaky, Signal{TaskID: "T01"}, fact.ActHold, ""},
+		{FPreexisting, Signal{TaskID: "T01"}, fact.ActHold, ""},
+		{FIntegrity, Signal{TaskID: "T01"}, fact.ActHold, ""},
+		{FAuth, Signal{TaskID: "T01"}, fact.ActHold, ""},
+		{FUnknown, Signal{TaskID: "T01"}, fact.ActHold, ""},
+		{FDispute, Signal{TaskID: "T01"}, fact.ActReReview, budget.Review},
+		{FContract, Signal{TaskID: "T02", Producer: "T01"}, fact.ActReopenProducer, ""},
+		{FSpec, Signal{TaskID: "T01"}, fact.ActClarify, ""},
+		{FMerge, Signal{TaskID: "T01"}, fact.ActResolveConflict, budget.Integration},
+		{FInteg, Signal{TaskID: "T01"}, fact.ActReopen, budget.Repair},
+		{FQuota, Signal{TaskID: "T01"}, fact.ActWaitQuota, ""},
+		{FContext, Signal{TaskID: "T01"}, fact.ActRotate, budget.Rotation},
+		{FStall, Signal{TaskID: "T01"}, fact.ActRequestReport, ""},
+	}
+	for _, c := range cases {
+		d := Decide(c.s, c.c, led, nil)
+		if d.Action != c.action || d.Bucket != c.bucket || !d.Signature.Valid() {
+			t.Errorf("%s: got %s/%s want %s/%s", c.c, d.Action, d.Bucket, c.action, c.bucket)
+		}
+	}
+}
+
+func TestDecideSameSignatureHolds(t *testing.T) {
+	s := Signal{Kind: KindValidation, TaskID: "T01", ValidationReason: "regression", NewFailures: []string{"c::a"},
+		Messages: []string{"expected 1, got 2 at /home/x/a_test.go:10"}}
+	first := Decide(s, FRegression, ledger(t), nil)
+	if first.Action != fact.ActRepair {
+		t.Fatalf("first: %+v", first)
+	}
+	hist := []fact.Route{{Class: string(first.Class), Action: first.Action, Signature: first.Signature}}
+	s.Messages = []string{"expected 1, got 2 at /tmp/other/a_test.go:11"} // same failure, other path and line
+	second := Decide(s, FRegression, ledger(t, route(t, "T01", budget.Repair)), hist)
+	if second.Action != fact.ActHold || !second.Escalate || !strings.Contains(second.Reason, "same failure signature") {
+		t.Fatalf("second: %+v", second)
+	}
+}
+
+func TestDecideBudgetExhaustedHolds(t *testing.T) {
+	led := ledger(t, route(t, "T01", budget.Repair), route(t, "T01", budget.Repair))
+	d := Decide(Signal{TaskID: "T01", NewFailures: []string{"x"}}, FRegression, led, nil)
+	if d.Action != fact.ActHold || d.Reason != "repair budget exhausted" {
+		t.Fatalf("%+v", d)
+	}
+	led = ledger(t, route(t, "T01", budget.InfraRetry), route(t, "T01", budget.InfraRetry))
+	if d := Decide(Signal{TaskID: "T01"}, FInfra, led, nil); d.Action != fact.ActHold {
+		t.Fatalf("infra: %+v", d)
+	}
+}
+
+func TestDecideStallOnce(t *testing.T) {
+	s := Signal{Kind: KindReport, TaskID: "T01", ReportStatus: fact.ReportNone}
+	d := Decide(s, FStall, ledger(t), nil)
+	if d.Action != fact.ActRequestReport || d.Bucket != "" {
+		t.Fatalf("first: %+v", d)
+	}
+	d = Decide(s, FStall, ledger(t), []fact.Route{{Class: string(FStall), Action: fact.ActRequestReport}})
+	if d.Action != fact.ActHold {
+		t.Fatalf("second: %+v", d)
+	}
+}
+
+func TestSignatureIgnoresLineNumbers(t *testing.T) {
+	a := Signal{Kind: KindValidation, NewFailures: []string{"c::a"}, Messages: []string{"panic at 2026-10-29T10:00:00Z in /home/u/ws1/x.go:10 (0x1f2e3d4c5b)"}}
+	b := Signal{Kind: KindValidation, NewFailures: []string{"c::a"}, Messages: []string{"panic at 2026-10-30T11:22:33Z in /tmp/ws2/x.go:99 (0xdeadbeef01)"}}
+	if Signature(a, FRegression) != Signature(b, FRegression) {
+		t.Fatalf("normalized: %q vs %q", NormalizeMessage(a.Messages[0]), NormalizeMessage(b.Messages[0]))
+	}
+}
+
+func TestSignatureDiffersByTest(t *testing.T) {
+	a := Signal{Kind: KindValidation, NewFailures: []string{"c::a"}}
+	b := Signal{Kind: KindValidation, NewFailures: []string{"c::b"}}
+	if Signature(a, FRegression) == Signature(b, FRegression) {
+		t.Fatal("different failing tests must differ")
+	}
+	if Signature(a, FRegression) == Signature(a, FReview) {
+		t.Fatal("class is part of the signature")
+	}
+}
+
+func briefInput() BriefInput {
+	return BriefInput{
+		RunID: "r1", TaskID: "T01", AttemptID: "a1", Round: 1, Action: fact.ActRepair, Class: FRegression,
+		Reason: "1 new failing test(s)", Goal: "계산기 구현", Criteria: []string{"T01-C1: Add returns the sum"},
+		WriteScope:   []string{"src/**"},
+		NewFailures:  []TestFailure{{ID: "c::b", Message: "expected 3, got -1"}, {ID: "c::a", Message: "x"}},
+		FailedChecks: []CheckFailure{{ID: "unit", Status: "FAIL", LogTail: "--- FAIL: TestAdd\nexpected 3"}},
+		Findings:     []FindingRef{{ID: "F2", Severity: "minor", Claim: "naming"}, {ID: "F1", Severity: "major", Path: "src/calc.go", Line: 4, Claim: "subtracts"}},
+		Remaining:    map[string]int64{"repair": 1, "agent_minutes": 41},
+		RulesDigest:  "sha256:rules",
+	}
+}
+
+func TestBriefDeterministic(t *testing.T) {
+	a := BuildRepairBrief(briefInput())
+	in := briefInput()
+	in.NewFailures[0], in.NewFailures[1] = in.NewFailures[1], in.NewFailures[0]
+	b := BuildRepairBrief(in)
+	if a.Text != b.Text || a.Digest != b.Digest || a.Truncated {
+		t.Fatal("brief depends on input order")
+	}
+	if strings.Index(a.Text, "c::a") > strings.Index(a.Text, "c::b") || strings.Index(a.Text, "F1") > strings.Index(a.Text, "F2") {
+		t.Fatal("lists are not in fixed order")
+	}
+}
+
+func TestBriefSizeCap(t *testing.T) {
+	in := briefInput()
+	in.FailedChecks[0].LogTail = strings.Repeat("로그 줄 아주 길게 반복된다 0123456789\n", 2000)
+	for i := 0; i < 400; i++ {
+		in.NewFailures = append(in.NewFailures, TestFailure{ID: "c::t" + strings.Repeat("x", i%7) + string(rune('A'+i%26)), Message: strings.Repeat("메시지", 60)})
+	}
+	b := BuildRepairBrief(in)
+	if b.Bytes > MaxBriefBytes || !b.Truncated || !strings.Contains(b.Text, "(일부 생략)") {
+		t.Fatalf("cap: %d bytes truncated=%v", b.Bytes, b.Truncated)
+	}
+	if !strings.HasPrefix(b.Text, "# 수정 지시") {
+		t.Fatal("header lost")
+	}
+}
+
+func TestBriefContainsFailures(t *testing.T) {
+	b := BuildRepairBrief(briefInput())
+	for _, want := range []string{"c::a", "c::b", "expected 3, got -1", "[major] F1 src/calc.go:4", "`src/**`", "repair 1", "sha256:rules", "--- FAIL: TestAdd"} {
+		if !strings.Contains(b.Text, want) {
+			t.Errorf("brief lacks %q", want)
+		}
+	}
+	r := BuildRepairBrief(BriefInput{Action: fact.ActRequestReport, RunID: "r1", TaskID: "T01", AttemptID: "a1", RulesDigest: "d"})
+	if !strings.Contains(r.Text, "완료 보고 요청") || strings.Contains(r.Text, "수정 지시") {
+		t.Fatal("report request brief")
+	}
+}
+
+func TestDecideHandoff(t *testing.T) {
+	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
+	soon := now.Add(30 * time.Minute)
+	late := now.Add(5 * time.Hour)
+	base := HandoffInput{Class: FQuota, Current: "claude", Now: now, WaitLimit: time.Hour, HandoffRemaining: 1, RotationRemaining: 2,
+		Alternatives: []Binding{{Name: "claude", Ready: true}, {Name: "api-claude", Ready: true, Paid: true}, {Name: "codex", Ready: true}},
+		Reviewer:     "codex", RequireDifferentReviewer: true}
+	in := base
+	in.ResetAt = &soon
+	if d := DecideHandoff(in); d.Action != fact.ActWaitQuota {
+		t.Fatalf("soon reset waits: %+v", d)
+	}
+	in = base
+	in.ResetAt = &late
+	d := DecideHandoff(in)
+	if d.Action != fact.ActWaitQuota || !strings.Contains(strings.Join(d.Reasons, ";"), "paid API") {
+		t.Fatalf("paid and reviewer excluded, so wait: %+v", d)
+	}
+	in.RequireDifferentReviewer = false
+	if d := DecideHandoff(in); d.Action != fact.ActHandoff || d.Target != "codex" {
+		t.Fatalf("handoff: %+v", d)
+	}
+	in = base
+	in.Alternatives = nil
+	if d := DecideHandoff(in); d.Action != fact.ActHold {
+		t.Fatalf("no reset, no binding: %+v", d)
+	}
+	if d := DecideHandoff(HandoffInput{Class: FContext, RotationRemaining: 1}); d.Action != fact.ActRotate {
+		t.Fatalf("context: %+v", d)
+	}
+}
+
+func TestDecideQuotaRepeatHolds(t *testing.T) {
+	led := budget.Compute(nil, nil)
+	s := Signal{Kind: KindProvider, TaskID: "T01", Provider: "quota"}
+	q := fact.Route{Class: string(FQuota), Action: fact.ActWaitQuota}
+	if d := Decide(s, FQuota, led, []fact.Route{q}); d.Action != fact.ActWaitQuota {
+		t.Fatalf("second quota still waits: %+v", d)
+	}
+	if d := Decide(s, FQuota, led, []fact.Route{q, q}); d.Action != fact.ActHold {
+		t.Fatalf("third quota in a row holds: %+v", d)
+	}
+	other := fact.Route{Class: string(FRegression), Action: fact.ActRepair}
+	if d := Decide(s, FQuota, led, []fact.Route{q, q, other}); d.Action != fact.ActWaitQuota {
+		t.Fatalf("progress in between resets the count: %+v", d)
+	}
+}
+
+// TestBriefClarificationsAndDispute: answered questions stay in every later
+// instruction, and a brief with review findings says how to dispute them
+// (B12 F9, F10). The report format asks for blocked with a scope request
+// (B12 F8).
+func TestBriefClarificationsAndDispute(t *testing.T) {
+	in := BriefInput{RunID: "r1", TaskID: "T02", AttemptID: "a1", Action: fact.ActRepair, Class: FReview, Goal: "round money",
+		Findings:       []FindingRef{{ID: "F1", Severity: "blocker", Path: "m.py", Line: 5, Claim: "chose without asking"}},
+		Clarifications: []Clarification{{Question: "half up or half even?", Answer: "half up", RequestRevision: 2}}}
+	text := BuildRepairBrief(in).Text
+	for _, want := range []string{"## 요구자 확인 사항", "질문: half up or half even?", "답(요구 revision 2): half up",
+		"contract_concerns에 지적마다", "\"artifact\":\"지적 ID\"", "status를 blocked로 하고 scope_extension에"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("brief lacks %q:\n%s", want, text)
+		}
+	}
+	in.Findings, in.Clarifications = nil, nil
+	if text := BuildRepairBrief(in).Text; strings.Contains(text, "요구자 확인 사항") || strings.Contains(text, "지적마다") {
+		t.Fatalf("no clarification or dispute text without them:\n%s", text)
+	}
+}

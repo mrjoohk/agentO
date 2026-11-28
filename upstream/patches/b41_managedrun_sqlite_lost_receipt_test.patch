@@ -1,0 +1,92 @@
+diff --git a/backend/internal/service/managedrun/receipt_lost_test.go b/backend/internal/service/managedrun/receipt_lost_test.go
+new file mode 100644
+index 000000000..2de27d55e
+--- /dev/null
++++ b/backend/internal/service/managedrun/receipt_lost_test.go
+@@ -0,0 +1,86 @@
++package managedrun
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++// losingReceipts loses the next Put of the SQLite receipt store: the
++// command's fact is committed, its receipt is not.
++type losingReceipts struct {
++	engine.ReceiptStore
++	mu   sync.Mutex
++	lose int
++}
++
++var errSQLiteReceiptLost = errors.New("receipt write failed")
++
++func (l *losingReceipts) Put(ctx context.Context, r engine.Receipt) error {
++	l.mu.Lock()
++	if l.lose > 0 {
++		l.lose--
++		l.mu.Unlock()
++		return errSQLiteReceiptLost
++	}
++	l.mu.Unlock()
++	return l.ReceiptStore.Put(ctx, r)
++}
++
++// CL-94 on the SQLite ledger, through the service: the plan approval's fact
++// is in the database, its receipt was not written. The same command sent
++// again succeeds with that fact (it is not "already approved"), nothing is
++// recorded twice, and the run goes on.
++func TestCommandWithALostReceiptOnTheSQLiteLedger(t *testing.T) {
++	db := sqlitetest.MustOpenAt(t, t.TempDir())
++	receipts := &losingReceipts{ReceiptStore: db.ManagedRunReceipts(time.Now)}
++	f := newFixtureWith(t, stores{facts: db.ManagedRunFacts(time.Now), effects: db.ManagedRunEffects(time.Now), receipts: receipts})
++	f.start(t)
++	ctx := context.Background()
++	run := f.createRun(t, "mer")
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	cmd := approvePlanCmd("approve-once", pr, t)
++
++	receipts.mu.Lock()
++	receipts.lose = 1
++	receipts.mu.Unlock()
++	if _, err := f.svc.Command(ctx, run, cmd); err == nil {
++		t.Fatal("the lost receipt was not reported")
++	}
++	approvals := func() []fact.Fact {
++		fs, err := f.svc.d.Facts.List(ctx, run, 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var out []fact.Fact
++		for _, x := range fs {
++			if x.Type == fact.PlanApproved {
++				out = append(out, x)
++			}
++		}
++		return out
++	}
++	first := approvals()
++	if len(first) != 1 {
++		t.Fatalf("approval facts after the first attempt: %d", len(first))
++	}
++	// The client sends the same command again.
++	res, err := f.svc.Command(ctx, run, cmd)
++	if err != nil || res.Seq != first[0].Seq || res.Fact != string(fact.PlanApproved) {
++		t.Fatalf("the same command again: %+v %v", res, err)
++	}
++	if n := len(approvals()); n != 1 {
++		t.Fatalf("approval facts after the second attempt: %d", n)
++	}
++	// And once more: now from the receipt.
++	if again, err := f.svc.Command(ctx, run, cmd); err != nil || again.Seq != res.Seq {
++		t.Fatalf("replay from the receipt: %+v %v", again, err)
++	}
++	f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++}

@@ -1,0 +1,559 @@
+package validate
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
+	"github.com/aoagents/agent-orchestrator/managedrun/pathglob"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
+)
+
+// ErrWorkspace means the validation work tree could not be prepared.
+var ErrWorkspace = errors.New("validate: cannot prepare work tree")
+
+// CheckResult is the result of one check.
+type CheckResult struct {
+	ID         string            `json:"id"`
+	Required   bool              `json:"required"`
+	Status     string            `json:"status"`
+	ExitCode   int               `json:"exit_code"`
+	DurationMS int64             `json:"duration_ms"`
+	LogPath    string            `json:"log_path,omitempty"`
+	HasTests   bool              `json:"has_tests"`
+	Tests      []testresult.Case `json:"tests,omitempty"`
+	Reruns     []string          `json:"reruns,omitempty"` // statuses of re-runs
+	Flaky      bool              `json:"flaky,omitempty"`
+	FlakyTests []string          `json:"flaky_tests,omitempty"`
+	LogTail    string            `json:"log_tail,omitempty"`
+	// Notes are warnings about the run (unreadable reports, processes left
+	// in the background).
+	Notes []string `json:"notes,omitempty"`
+}
+
+// Result is one validation run.
+type Result struct {
+	ID             string           `json:"id"`
+	Kind           string           `json:"kind"`
+	Commit         string           `json:"commit"`
+	Tree           string           `json:"tree"`
+	Outcome        string           `json:"outcome"`
+	Reason         string           `json:"reason,omitempty"`
+	Checks         []CheckResult    `json:"checks"`
+	Diff           *testresult.Diff `json:"diff,omitempty"`
+	TestCount      int              `json:"test_count"`
+	ProfileDigest  digest.Digest    `json:"profile_digest"`
+	EnvFingerprint digest.Digest    `json:"env_fingerprint"`
+	ReuseKey       digest.Digest    `json:"reuse_key"`
+	ReusedFrom     string           `json:"reused_from,omitempty"`
+	// Platform is where the checks ran (os/arch, or the runner's own name
+	// for it). A reused result keeps the platform of the run it came from.
+	Platform       string   `json:"platform,omitempty"`
+	DurationMS     int64    `json:"duration_ms"`
+	WorkspaceClass string   `json:"workspace_class"`
+	Warnings       []string `json:"warnings"`
+}
+
+// Check returns the result of check id, or nil.
+func (r *Result) Check(id string) *CheckResult {
+	for i := range r.Checks {
+		if r.Checks[i].ID == id {
+			return &r.Checks[i]
+		}
+	}
+	return nil
+}
+
+// FailedChecks lists required checks that did not pass.
+func (r *Result) FailedChecks() []string {
+	var out []string
+	for _, c := range r.Checks {
+		if c.Required && c.Status != StatusPass {
+			out = append(out, c.ID)
+		}
+	}
+	return out
+}
+
+// Request asks for one validation.
+type Request struct {
+	ID      string
+	Kind    string
+	RunID   string
+	Commit  string
+	Tree    string
+	Profile Profile
+	// WorkspaceClass is clean (fresh work tree) or pooled (reused, ignored
+	// build outputs kept). Empty means clean.
+	WorkspaceClass string
+	// Baseline is the result to compare with (nil for the baseline itself).
+	Baseline *Result
+	// Quarantine lists flaky test IDs the owner accepts with a warning.
+	Quarantine []string
+	// Prior results whose pass can be reused.
+	Prior []Result
+	// Env is the base environment of the checks (nil: os.Environ()).
+	Env []string
+	// FingerprintExtra adds tool versions and similar to the fingerprint.
+	FingerprintExtra map[string]string
+}
+
+// Runner runs validations.
+type Runner struct {
+	Git gitx.Runner
+	// Repo is the repository the work trees are created from.
+	Repo string
+	// Root holds work trees, logs and temporary directories.
+	Root string
+	// Now returns the current time (default time.Now).
+	Now func() time.Time
+	// Platform names where this runner's checks run when that is not this
+	// process's own OS and architecture (a runner that starts its checks in
+	// WSL or on another machine). It is part of the environment
+	// fingerprint: a result made on one platform is never reused for
+	// another, so a pass in WSL does not show as a pass on Windows (AT10).
+	Platform string
+}
+
+func (r Runner) platform() string {
+	if r.Platform != "" {
+		return r.Platform
+	}
+	return runtime.GOOS + "/" + runtime.GOARCH
+}
+
+func (r Runner) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// Run executes the request. Check failures are results, not errors; an
+// error means the validation could not run at all.
+func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
+	class := req.WorkspaceClass
+	if class == "" {
+		class = ClassClean
+	}
+	pd := req.Profile.Digest()
+	extra := req.FingerprintExtra
+	if r.Platform != "" {
+		extra = map[string]string{"platform": r.Platform}
+		for k, v := range req.FingerprintExtra {
+			extra[k] = v
+		}
+	}
+	fp := Fingerprint(req.Profile, class, extra)
+	key := ReuseKey(req.Tree, pd, fp, class)
+	for _, p := range req.Prior {
+		if p.ReuseKey == key && p.Outcome == Pass {
+			reused := p
+			reused.ID, reused.Kind, reused.Commit, reused.ReusedFrom, reused.DurationMS = req.ID, req.Kind, req.Commit, p.ID, 0
+			reused.Warnings = append(append([]string{}, p.Warnings...), "reused result of "+p.ID)
+			return reused, nil
+		}
+	}
+	res := Result{ID: req.ID, Kind: req.Kind, Commit: req.Commit, Tree: req.Tree, ProfileDigest: pd,
+		EnvFingerprint: fp, ReuseKey: key, WorkspaceClass: class, Checks: []CheckResult{}, Warnings: []string{}, Platform: r.platform()}
+	start := r.now()
+	ws, cleanup, err := r.workspace(ctx, req, class)
+	if err != nil {
+		return res, err
+	}
+	defer cleanup()
+	tmp := filepath.Join(r.Root, "tmp", req.ID)
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		return res, err
+	}
+	defer os.RemoveAll(tmp)
+	logDir := filepath.Join(r.Root, "logs", req.ID)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return res, err
+	}
+	base := req.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	for _, c := range req.Profile.Checks {
+		cr := r.runCheck(ctx, ws, logDir, tmp, base, req.Profile, c, 0)
+		if cr.Status == StatusFail {
+			first := cr.Tests
+			flaky := map[string]bool{}
+			for i := 1; i <= req.Profile.reruns(); i++ {
+				again := r.runCheck(ctx, ws, logDir, tmp, base, req.Profile, c, i)
+				cr.Reruns = append(cr.Reruns, again.Status)
+				cr.Notes = append(cr.Notes, again.Notes...)
+				if cr.HasTests && again.HasTests {
+					// Every rerun is compared with the first run: a test that
+					// failed there and passes in any rerun is flaky.
+					for _, id := range testresult.Flaky(first, again.Tests) {
+						flaky[id] = true
+					}
+					cr.Tests = again.Tests // the latest run is the regression view
+				}
+				if again.Status == StatusPass {
+					cr.Flaky = true
+					break
+				}
+			}
+			for id := range flaky {
+				cr.FlakyTests = append(cr.FlakyTests, id)
+			}
+			sort.Strings(cr.FlakyTests)
+			if len(cr.FlakyTests) > 0 {
+				cr.Flaky = true
+			}
+		}
+		res.Checks = append(res.Checks, cr)
+	}
+	res.DurationMS = r.now().Sub(start).Milliseconds()
+	if err := ctx.Err(); err != nil {
+		// Stopped by the caller: no verdict.
+		return res, err
+	}
+	judge(&res, req)
+	return res, nil
+}
+
+func (r Runner) workspace(ctx context.Context, req Request, class string) (string, func(), error) {
+	if class == ClassPooled {
+		dir := filepath.Join(r.Root, "pool", poolName(req.RunID))
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+				return "", nil, err
+			}
+			if err := gitx.WorktreeAdd(ctx, r.Git, r.Repo, dir, req.Commit, ""); err != nil {
+				return "", nil, fmt.Errorf("%w: %v", ErrWorkspace, err)
+			}
+		} else {
+			if _, err := r.Git.Run(ctx, gitx.Cmd{Dir: dir, Args: []string{"checkout", "-q", "-f", "--detach", req.Commit}}); err != nil {
+				return "", nil, fmt.Errorf("%w: %v", ErrWorkspace, err)
+			}
+			if _, err := r.Git.Run(ctx, gitx.Cmd{Dir: dir, Args: []string{"clean", "-q", "-ffd"}}); err != nil {
+				return "", nil, fmt.Errorf("%w: %v", ErrWorkspace, err)
+			}
+		}
+		return dir, func() {}, nil
+	}
+	dir := filepath.Join(r.Root, "ws", req.ID)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return "", nil, err
+	}
+	if err := gitx.WorktreeAdd(ctx, r.Git, r.Repo, dir, req.Commit, ""); err != nil {
+		return "", nil, fmt.Errorf("%w: %v", ErrWorkspace, err)
+	}
+	return dir, func() { _ = gitx.WorktreeRemove(context.Background(), r.Git, r.Repo, dir) }, nil
+}
+
+func poolName(run string) string {
+	if run == "" {
+		return "default"
+	}
+	return run
+}
+
+func (r Runner) runCheck(ctx context.Context, ws, logDir, tmp string, base []string, p Profile, c Check, attempt int) CheckResult {
+	cr := CheckResult{ID: c.ID, Required: c.Required}
+	if len(c.Argv) == 0 {
+		cr.Status, cr.ExitCode = StatusError, -1
+		return cr
+	}
+	removeReports(ws, c.JUnit)
+	name := c.ID
+	if attempt > 0 {
+		name = fmt.Sprintf("%s.rerun%d", c.ID, attempt)
+	}
+	cr.LogPath = filepath.Join(logDir, safeName(name)+".log")
+	logf, err := os.Create(cr.LogPath)
+	if err != nil {
+		cr.Status, cr.ExitCode = StatusError, -1
+		return cr
+	}
+	defer logf.Close()
+	timeout := time.Duration(c.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := Command(cctx, c.Argv[0], c.Argv[1:]...)
+	cmd.Dir = ws
+	cmd.Env = append(append(append(append([]string{}, base...), p.Env...), c.Env...),
+		"TEMP="+tmp, "TMP="+tmp, "TMPDIR="+tmp)
+	var tail tailBuffer
+	cmd.Stdout = multi(logf, &tail)
+	cmd.Stderr = cmd.Stdout
+	cmd.WaitDelay = 5 * time.Second
+	prepareTree(cmd)
+	start := r.now()
+	if err = cmd.Start(); err == nil {
+		// The check's own process tree (a job object on Windows).
+		afterStart(cmd)
+		err = cmd.Wait()
+	}
+	// Processes the check left in the background are ended too, so they
+	// do not hold files of the work tree.
+	killTree(cmd)
+	cr.DurationMS = r.now().Sub(start).Milliseconds()
+	cr.LogTail = tail.String()
+	var ee *exec.ExitError
+	switch {
+	case ctx.Err() != nil:
+		cr.Status, cr.ExitCode = StatusError, -1
+	case errors.Is(cctx.Err(), context.DeadlineExceeded):
+		cr.Status, cr.ExitCode = StatusTimeout, -1
+	case err == nil:
+		cr.Status = StatusPass
+	case errors.Is(err, exec.ErrWaitDelay):
+		// Exit status 0, but a background process kept the output open.
+		cr.Status = StatusPass
+		cr.Notes = append(cr.Notes, "a background process kept the output open after the check exited; it was ended")
+	case errors.As(err, &ee):
+		cr.ExitCode = ee.ExitCode()
+		cr.Status = StatusFail
+		if cr.ExitCode == 127 || cr.ExitCode == 9009 { // command not found (sh, cmd.exe)
+			cr.Status = StatusError
+		}
+	default:
+		cr.Status, cr.ExitCode = StatusError, -1
+	}
+	cases, ok, notes := readReports(ws, c.JUnit)
+	if ok {
+		cr.HasTests, cr.Tests = true, cases
+	}
+	cr.Notes = append(cr.Notes, notes...)
+	return cr
+}
+
+func safeName(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r == ':' || r == ' ' {
+			return '_'
+		}
+		return r
+	}, s)
+}
+
+// reportFiles lists files under ws matching the JUnit patterns. Only the
+// static prefix directory of each pattern is walked.
+func reportFiles(ws string, patterns []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, pat := range patterns {
+		if pathglob.Validate(pat) != nil {
+			continue
+		}
+		if !pathglob.HasWildcard(pat) {
+			p := filepath.Join(ws, filepath.FromSlash(pat))
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+			continue
+		}
+		segs := strings.Split(pat, "/")
+		var prefix []string
+		for _, s := range segs {
+			if pathglob.HasWildcard(s) {
+				break
+			}
+			prefix = append(prefix, s)
+		}
+		root := filepath.Join(append([]string{ws}, prefix...)...)
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			rel, rerr := filepath.Rel(ws, p)
+			if rerr != nil {
+				return nil
+			}
+			if pathglob.Match(pat, filepath.ToSlash(rel), false) && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+			return nil
+		})
+	}
+	sort.Strings(out)
+	return out
+}
+
+func removeReports(ws string, patterns []string) {
+	for _, p := range reportFiles(ws, patterns) {
+		_ = os.Remove(p)
+	}
+}
+
+// maxReportBytes bounds one report file read into memory.
+const maxReportBytes = 64 << 20
+
+// readReport reads a report the check wrote. Only a regular file is read
+// (a FIFO would block, a link could point at a device), opened without
+// blocking where that applies, and at most maxReportBytes of it.
+func readReport(path string) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file (%s)", fi.Mode().Type())
+	}
+	f, err := openNoBlock(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxReportBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxReportBytes {
+		return nil, fmt.Errorf("over the %d byte limit", maxReportBytes)
+	}
+	return b, nil
+}
+
+func readReports(ws string, patterns []string) ([]testresult.Case, bool, []string) {
+	files := reportFiles(ws, patterns)
+	if len(files) == 0 {
+		return nil, false, nil
+	}
+	var all []testresult.Case
+	var notes []string
+	for _, f := range files {
+		rel, _ := filepath.Rel(ws, f)
+		b, err := readReport(f)
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("report %s not read: %v", filepath.ToSlash(rel), err))
+			continue
+		}
+		cs, err := testresult.ParseJUnit(bytes.NewReader(b))
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("report %s not parsed: %v", filepath.ToSlash(rel), err))
+			continue
+		}
+		all = append(all, cs...)
+	}
+	if all == nil {
+		return nil, false, notes
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	return all, true, notes
+}
+
+// judge sets Outcome, Reason, Diff, TestCount and Warnings.
+// Precedence: infra, integrity, regression, flaky, baseline, required.
+func judge(res *Result, req Request) {
+	quarantined := map[string]bool{}
+	for _, q := range req.Quarantine {
+		quarantined[q] = true
+	}
+	var diff *testresult.Diff
+	infra, flaky, baselineNoTests, requiredFailed := false, false, false, false
+	for i := range res.Checks {
+		c := &res.Checks[i]
+		if c.HasTests {
+			res.TestCount += testresult.Executed(c.Tests)
+		}
+		for _, n := range c.Notes {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("check %s: %s", c.ID, n))
+		}
+		if !c.Required {
+			if c.Status != StatusPass {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("optional check %s: %s", c.ID, c.Status))
+			}
+			continue
+		}
+		switch c.Status {
+		case StatusTimeout, StatusError:
+			infra = true
+			continue
+		}
+		var bc *CheckResult
+		if req.Baseline != nil {
+			bc = req.Baseline.Check(c.ID)
+		}
+		if c.HasTests && bc != nil && bc.HasTests {
+			d := testresult.Compare(bc.Tests, c.Tests)
+			if diff == nil {
+				diff = &testresult.Diff{New: []string{}, Preexisting: []string{}, Fixed: []string{}, Removed: []string{}}
+			}
+			diff.New = append(diff.New, d.New...)
+			diff.Preexisting = append(diff.Preexisting, d.Preexisting...)
+			diff.Fixed = append(diff.Fixed, d.Fixed...)
+			diff.Removed = append(diff.Removed, d.Removed...)
+			diff.BaselineExecuted += d.BaselineExecuted
+			diff.CandidateExecuted += d.CandidateExecuted
+		} else if c.HasTests && c.Status == StatusFail {
+			// No baseline to compare: every failure counts as new.
+			if diff == nil {
+				diff = &testresult.Diff{New: []string{}, Preexisting: []string{}, Fixed: []string{}, Removed: []string{}}
+			}
+			diff.New = append(diff.New, testresult.Failing(c.Tests)...)
+		}
+		if c.Flaky {
+			all := len(c.FlakyTests) > 0
+			for _, ft := range c.FlakyTests {
+				if !quarantined[ft] {
+					all = false
+				}
+			}
+			if all {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("check %s: quarantined flaky tests %v", c.ID, c.FlakyTests))
+			} else {
+				flaky = true
+			}
+			continue
+		}
+		// A failing exit that no failing test explains (a coverage
+		// threshold, a lint step after the tests, a crash after the
+		// report) fails the check, unless the baseline fails the same way.
+		if c.Status == StatusFail && (!c.HasTests || len(testresult.Failing(c.Tests)) == 0) {
+			if bc != nil && bc.Status == StatusFail && (!bc.HasTests || len(testresult.Failing(bc.Tests)) == 0) {
+				baselineNoTests = true
+			} else {
+				requiredFailed = true
+			}
+		}
+	}
+	if diff != nil {
+		for _, s := range [][]string{diff.New, diff.Preexisting, diff.Fixed, diff.Removed} {
+			sort.Strings(s)
+		}
+		diff.CountDecreased = req.Baseline != nil && diff.CandidateExecuted < diff.BaselineExecuted
+		res.Diff = diff
+	}
+	switch {
+	case infra:
+		res.Outcome, res.Reason = Blocked, ReasonInfra
+	case diff != nil && diff.CountDecreased:
+		res.Outcome, res.Reason = Fail, ReasonIntegrity
+	case diff != nil && len(diff.New) > 0:
+		res.Outcome, res.Reason = Fail, ReasonRegression
+	case flaky:
+		res.Outcome, res.Reason = Blocked, ReasonFlaky
+	case baselineNoTests:
+		res.Outcome, res.Reason = Blocked, ReasonBaseline
+	case requiredFailed:
+		res.Outcome, res.Reason = Fail, ReasonRequiredFailed
+	default:
+		res.Outcome = Pass
+	}
+}

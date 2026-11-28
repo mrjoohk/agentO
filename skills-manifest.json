@@ -1,0 +1,1254 @@
+{
+  "schema_version": 1,
+  "generated_by": "scripts/build_project_template.py",
+  "hash_mode": "UTF-8 universal newlines for text; raw bytes otherwise",
+  "categories": [
+    "engineering_pipeline",
+    "agent_orchestration"
+  ],
+  "include_skills": [
+    "repo-doc-writer",
+    "cursor-task-formatter",
+    "code-reviewer",
+    "project-summarizer"
+  ],
+  "skills": [
+    "core-engineering",
+    "context-engineering",
+    "req-elicitor",
+    "if-designer",
+    "uf-designer",
+    "uf-chain-validator",
+    "uf-implementor",
+    "if-integrator",
+    "uf-if-debug-mapper",
+    "theory-decomposer",
+    "eval-planner",
+    "exp-runner",
+    "eval-runner",
+    "ci-evidence-automation",
+    "fresh-eyes-auditor",
+    "agent-orchestration",
+    "agent-executor",
+    "repo-doc-writer",
+    "cursor-task-formatter",
+    "code-reviewer",
+    "project-summarizer"
+  ],
+  "targets": [
+    "claude",
+    "codex"
+  ],
+  "files": [
+    {
+      "path": ".agents/skills/agent-executor/SKILL.md",
+      "source": "skills/agent_orchestration/agent-executor/SKILL.md",
+      "sha256": "985f09c20e625e78c5d9790368d667cd606cee841c136e3eb695b464acc44c44"
+    },
+    {
+      "path": ".agents/skills/agent-executor/references/README_kr.md",
+      "source": "skills/agent_orchestration/agent-executor/references/README_kr.md",
+      "sha256": "6800fc7ab97cc801093f4cc2f95108c7497411fdb504fb80cdc6bd0b698acce7"
+    },
+    {
+      "path": ".agents/skills/agent-executor/references/examples.md",
+      "source": "skills/agent_orchestration/agent-executor/references/examples.md",
+      "sha256": "994cd910491c2cf5e16c5ba05ccaa8325318e755a16b8f9f2a2f30c15134c22c"
+    },
+    {
+      "path": ".agents/skills/agent-executor/references/reference.md",
+      "source": "skills/agent_orchestration/agent-executor/references/reference.md",
+      "sha256": "f30956cb281b7197e26ca66c6918a4c4191896a8a59f4d50dd397143cacd6ec7"
+    },
+    {
+      "path": ".agents/skills/agent-orchestration/SKILL.md",
+      "source": "skills/agent_orchestration/agent-orchestration/SKILL.md",
+      "sha256": "f63f0748a32cf98103489a1419ae24d5702f8c27049b2abd9d7f76aec6f97a1e"
+    },
+    {
+      "path": ".agents/skills/agent-orchestration/assets/agent-role-template.md",
+      "source": "skills/agent_orchestration/agent-orchestration/assets/agent-role-template.md",
+      "sha256": "27f246ebcffdd328564d8fa887ae4c36210a151950e13c6ea825be598d028775"
+    },
+    {
+      "path": ".agents/skills/agent-orchestration/assets/orchestration-plan-template.md",
+      "source": "skills/agent_orchestration/agent-orchestration/assets/orchestration-plan-template.md",
+      "sha256": "7d3e7a83e7317e17ee03b654e8bb41d3d2eb3b05c15b9464543296266bc71013"
+    },
+    {
+      "path": ".agents/skills/agent-orchestration/references/README_kr.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/README_kr.md",
+      "sha256": "e54d0f3a71319945a344160eb14caef1e052cad7990757eeb740a7bc7b408ee5"
+    },
+    {
+      "path": ".agents/skills/agent-orchestration/references/engineering-manifest.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/engineering-manifest.md",
+      "sha256": "5f8efc1beda45b63c204ebdcae7c6ee8a42743ab4f3b54b7282a629ef5ce19bc"
+    },
+    {
+      "path": ".agents/skills/agent-orchestration/references/examples.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/examples.md",
+      "sha256": "04f84638019303774f98b52ee0cfc42a7de4209aab0b4f4446f09844299ef92f"
+    },
+    {
+      "path": ".agents/skills/agent-orchestration/references/reference.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/reference.md",
+      "sha256": "f9ee5b6003d8dd5660e429fb9a0d0eef76690fee4ecb65a8c86bff20810c7438"
+    },
+    {
+      "path": ".agents/skills/ci-evidence-automation/SKILL.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/SKILL.md",
+      "sha256": "6176cb9c4ce9b8dca6744166b732f560cbe3f97ec02afa63fea8bac3992c84ae"
+    },
+    {
+      "path": ".agents/skills/ci-evidence-automation/references/README_kr.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/README_kr.md",
+      "sha256": "aa02c6972b444e7ec3bf1d521693bfc8e376c976503a1904177386db5e319b23"
+    },
+    {
+      "path": ".agents/skills/ci-evidence-automation/references/examples.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/examples.md",
+      "sha256": "1d5e3aa1d1cfa6cce5488c3f4456dbce118ff0cf4cfae16c6835ee66d04812d2"
+    },
+    {
+      "path": ".agents/skills/ci-evidence-automation/references/mutation_runner.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/mutation_runner.md",
+      "sha256": "ac10a9e3385996847fac93fd7478e8c8f36be089687cd82e8911497a8d58a5ef"
+    },
+    {
+      "path": ".agents/skills/ci-evidence-automation/references/reference.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/reference.md",
+      "sha256": "4b714014470c2b258ff031480d40cfc0fa55c2c9c1ecdb42ead47611d52b4a8d"
+    },
+    {
+      "path": ".agents/skills/ci-evidence-automation/scripts/mutation_runner.py",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/scripts/mutation_runner.py",
+      "sha256": "67ead4cec5329f10bab5ae7f1ce2a5d839ca7a6b8fbc8316bcf72227e592f22e"
+    },
+    {
+      "path": ".agents/skills/ci-evidence-automation/scripts/test_mutation_runner.py",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/scripts/test_mutation_runner.py",
+      "sha256": "518629d74568da18a6d7a1411d797e8d0af5b11d1b98a23a81fb3eba6f3e0edf"
+    },
+    {
+      "path": ".agents/skills/code-reviewer/SKILL.md",
+      "source": "skills/coding_agent_pipeline/code-reviewer/SKILL.md",
+      "sha256": "e707980ca2a64e9da1fcdfd161a0da9b74f9eb0377ebdaab85735d4a915ca824"
+    },
+    {
+      "path": ".agents/skills/code-reviewer/assets/review_report_template.md",
+      "source": "skills/coding_agent_pipeline/code-reviewer/assets/review_report_template.md",
+      "sha256": "320ad4be7af418d758dc7c8c3db9e1bc336bb3ad0dd0c07521708bb1ca5602b9"
+    },
+    {
+      "path": ".agents/skills/code-reviewer/references/review_criteria.md",
+      "source": "skills/coding_agent_pipeline/code-reviewer/references/review_criteria.md",
+      "sha256": "7c352cda358afb8a756cb4ca56e7dfa899e696fda131852f8dd8bc79c955475e"
+    },
+    {
+      "path": ".agents/skills/context-engineering/SKILL.md",
+      "source": "skills/engineering_pipeline/context-engineering/SKILL.md",
+      "sha256": "e6bebd5f00145fef005dca1de3a7468f2a5633bcac970ac8f2fd3b891d4c785b"
+    },
+    {
+      "path": ".agents/skills/core-engineering/SKILL.md",
+      "source": "skills/engineering_pipeline/core-engineering/SKILL.md",
+      "sha256": "50364d346d1a3c1265a00457bbdfb2deaff24124764d021547c8755b3c748158"
+    },
+    {
+      "path": ".agents/skills/core-engineering/references/README_kr.md",
+      "source": "skills/engineering_pipeline/core-engineering/references/README_kr.md",
+      "sha256": "bada0345f518b3e010fa937742f197a9cdefdefafd22f68662fbdeebc48a9308"
+    },
+    {
+      "path": ".agents/skills/core-engineering/references/examples.md",
+      "source": "skills/engineering_pipeline/core-engineering/references/examples.md",
+      "sha256": "c0f04295283a00984cb3ac539ced09b9dd4f9dafcfc44dbb47584a2f053a862c"
+    },
+    {
+      "path": ".agents/skills/core-engineering/references/reference.md",
+      "source": "skills/engineering_pipeline/core-engineering/references/reference.md",
+      "sha256": "c9a13293ea2c799d9fd499125a2c0d4bb10646a93309da5de840a3c44b5092fa"
+    },
+    {
+      "path": ".agents/skills/cursor-task-formatter/SKILL.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/SKILL.md",
+      "sha256": "1c05d9845eaaa880f58b7c1dd063cd8a937b8d8c7f1bec4f76bfb1f621d15018"
+    },
+    {
+      "path": ".agents/skills/cursor-task-formatter/assets/fix_prompt_template.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/assets/fix_prompt_template.md",
+      "sha256": "da37cb622cb3d103c0325e9a066899f95f767aa8a4d345b592d8cd0f2acc5b04"
+    },
+    {
+      "path": ".agents/skills/cursor-task-formatter/assets/implement_prompt_template.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/assets/implement_prompt_template.md",
+      "sha256": "8eadf6f639686fce9a606bb9544b9ce792692569e4e7344cf196d1d3efa09332"
+    },
+    {
+      "path": ".agents/skills/cursor-task-formatter/references/prompt_patterns.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/references/prompt_patterns.md",
+      "sha256": "30cf3417163a97618758da07d02c9ea4caa90b035a1044150ce8d74933eae8d7"
+    },
+    {
+      "path": ".agents/skills/eval-planner/SKILL.md",
+      "source": "skills/engineering_pipeline/eval-planner/SKILL.md",
+      "sha256": "1702f43d279d45f8faca56f510cf6380b979eac9bcc01f513ceece5a6283d7b3"
+    },
+    {
+      "path": ".agents/skills/eval-planner/references/README_kr.md",
+      "source": "skills/engineering_pipeline/eval-planner/references/README_kr.md",
+      "sha256": "abeab7378ce65e5f22596277e6ab39e3336efbbef6f8d3a6e85ed9b596cde1b0"
+    },
+    {
+      "path": ".agents/skills/eval-planner/references/examples.md",
+      "source": "skills/engineering_pipeline/eval-planner/references/examples.md",
+      "sha256": "bb6198d2bcd402bc73ddee7eb7dad75df08c9c7b89c735fe90c9b6d4f2ae3ea9"
+    },
+    {
+      "path": ".agents/skills/eval-planner/references/reference.md",
+      "source": "skills/engineering_pipeline/eval-planner/references/reference.md",
+      "sha256": "96dd05dafeab7cba5cadfae62fbc6b420f1a6a6c41d8b536e34f2d95c3a3bf0d"
+    },
+    {
+      "path": ".agents/skills/eval-planner/scripts/test_validate_eval_plan.py",
+      "source": "skills/engineering_pipeline/eval-planner/scripts/test_validate_eval_plan.py",
+      "sha256": "93e50e57ba5eba69ba0a68ffb57472b0344023332efa488f78d6aa442b57eed0"
+    },
+    {
+      "path": ".agents/skills/eval-planner/scripts/validate_eval_plan.py",
+      "source": "skills/engineering_pipeline/eval-planner/scripts/validate_eval_plan.py",
+      "sha256": "c1a3ead8e395aa8d96d657008f6eeee5dbec338d1da6ba978f4bdfc412b808db"
+    },
+    {
+      "path": ".agents/skills/eval-runner/SKILL.md",
+      "source": "skills/engineering_pipeline/eval-runner/SKILL.md",
+      "sha256": "ea34e8b95e9f1d16cad606a17e6b2ec026b4464b1406836c7889bf697bd88aca"
+    },
+    {
+      "path": ".agents/skills/eval-runner/references/README_kr.md",
+      "source": "skills/engineering_pipeline/eval-runner/references/README_kr.md",
+      "sha256": "0dbdb5ee5ef87caae9285e1657f70c71965b3254d5deff1ac68d53b8b3b2c67d"
+    },
+    {
+      "path": ".agents/skills/eval-runner/references/examples.md",
+      "source": "skills/engineering_pipeline/eval-runner/references/examples.md",
+      "sha256": "97458d9b26ac691126e6e22bc9f7bb3eed9de5ac9c4782f1b7728735272c53f5"
+    },
+    {
+      "path": ".agents/skills/eval-runner/references/reference.md",
+      "source": "skills/engineering_pipeline/eval-runner/references/reference.md",
+      "sha256": "249910b5a37863ff01eb3cc5deb151a61257d1dc9145a2b023b937815983704c"
+    },
+    {
+      "path": ".agents/skills/eval-runner/scripts/validate_eval_report.py",
+      "source": "skills/engineering_pipeline/eval-runner/scripts/validate_eval_report.py",
+      "sha256": "b56e6c92449b6d7aed9d4819f168d9d88541249b69d3ce89384dde12c079bc02"
+    },
+    {
+      "path": ".agents/skills/exp-runner/SKILL.md",
+      "source": "skills/engineering_pipeline/exp-runner/SKILL.md",
+      "sha256": "374e658de6cf829eaef0a57312e70c6c9c32e2655bb3603bbeb40989045082b0"
+    },
+    {
+      "path": ".agents/skills/exp-runner/references/README_kr.md",
+      "source": "skills/engineering_pipeline/exp-runner/references/README_kr.md",
+      "sha256": "19b1f7ffd3d207bf3428b797210efdf4c3a876b2bbf9b4bd94393ea95dd24ade"
+    },
+    {
+      "path": ".agents/skills/exp-runner/references/reference.md",
+      "source": "skills/engineering_pipeline/exp-runner/references/reference.md",
+      "sha256": "0dd3c91ca56834e8262f88568d18176ae36ef328c7335164dc4b73ca28355f35"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/README.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/README.md",
+      "sha256": "1722d25eb043051f862321f9f557b7a0d9de9e57cd1bda51d74efb976dd91fde"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/SKILL.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/SKILL.md",
+      "sha256": "17cd8f4f1c7f4cee24cc18327c117bf15c472b9fb2c9ba8727ef4371cd7d61e2"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/assets/checks_config.template.json",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/checks_config.template.json",
+      "sha256": "de4d32383acd93fee3dfe02a53b7eaf6098317869963e1de9c9e16789d8cdb11"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/assets/disposition_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/disposition_template.md",
+      "sha256": "188b7a5bbd6326504613bb6a9f36f3527dac11dd5327e2711f947c2784318da9"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/assets/edges_header.csv",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/edges_header.csv",
+      "sha256": "bd6210925157cd7057e90b930956f53e342cab8ef4f7d2dbe4bc2bd9f8eb0f69"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/assets/report_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/report_template.md",
+      "sha256": "86a3fdf019a6c2429f738cd2461918395b1276aa89a731e0de150a5e1036b656"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/examples/example_audit_report.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/examples/example_audit_report.md",
+      "sha256": "6cbc55acc6d40d5fe9ff5467a38710877b51c7940ec486381682a7d1bc20a376"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/examples/example_ledger_rows.csv",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/examples/example_ledger_rows.csv",
+      "sha256": "cc0c019dbfe9821675fa00ff7b868222173acf4fd7ba9dc8c4c34c06905992a2"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/reference/delta_lenses.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/delta_lenses.md",
+      "sha256": "7800e8391546947e1e2124c36d70fff52d0f732bca200e436a77e07a2f69dfb3"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/reference/delta_prompt_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/delta_prompt_template.md",
+      "sha256": "b378c8796133ad12cf8233067716be77c6ec284b10a78a2b6cfb15acce16ca05"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/reference/ledger_schema.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/ledger_schema.md",
+      "sha256": "904736d77eb4176bcda87ece72a602ef8da8649f1aeb971ecd9d07e8550c312d"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/reference/spawn_prompt_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/spawn_prompt_template.md",
+      "sha256": "cb6df36050483ea2b01b93b57512d56d9339628345c8e4b5d07c13241640e54a"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/reference/triage_protocol.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/triage_protocol.md",
+      "sha256": "c466bede3ac998443ef8c82461dfeb8a9c7e597819afa43dcc56b0592e514942"
+    },
+    {
+      "path": ".agents/skills/fresh-eyes-auditor/scripts/graph_checks.py",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/scripts/graph_checks.py",
+      "sha256": "8705c27ac2888506fae1436b0f5ae8528080ce228b3439af558f97306465f179"
+    },
+    {
+      "path": ".agents/skills/if-designer/SKILL.md",
+      "source": "skills/engineering_pipeline/if-designer/SKILL.md",
+      "sha256": "439c25d4edff040f72c76b4a79eb1734ab8fdb1779e9527a934076b4696466ed"
+    },
+    {
+      "path": ".agents/skills/if-designer/assets/if_decomposition_template.md",
+      "source": "skills/engineering_pipeline/if-designer/assets/if_decomposition_template.md",
+      "sha256": "5bede2eebea1d21ed0ab1a97aa8fcf7d3cede8e7f0ff6917f8e4140dfd67f1ac"
+    },
+    {
+      "path": ".agents/skills/if-designer/assets/if_list_template.md",
+      "source": "skills/engineering_pipeline/if-designer/assets/if_list_template.md",
+      "sha256": "79c00e25fe9d5a3aabd215e511361c4ddcd20602b3c00011442e49c69ecd5b67"
+    },
+    {
+      "path": ".agents/skills/if-designer/references/examples.md",
+      "source": "skills/engineering_pipeline/if-designer/references/examples.md",
+      "sha256": "b621a6fb8f56c400def9550d8ffc1596487f4ae15e95bb8ecd93acd8a7aa7651"
+    },
+    {
+      "path": ".agents/skills/if-designer/references/reference.md",
+      "source": "skills/engineering_pipeline/if-designer/references/reference.md",
+      "sha256": "d29ba7cff9c8484a78c22fa09174b8e6815c880a0340dd5d3cc0d1d063796a09"
+    },
+    {
+      "path": ".agents/skills/if-designer/scripts/validate_if_design.py",
+      "source": "skills/engineering_pipeline/if-designer/scripts/validate_if_design.py",
+      "sha256": "f0ab9629cf65482a5983fb7d44bde91f8309496bc55f6f74c0b724374c14828f"
+    },
+    {
+      "path": ".agents/skills/if-integrator/SKILL.md",
+      "source": "skills/engineering_pipeline/if-integrator/SKILL.md",
+      "sha256": "d4a7cd4eafbffcdf11eb5a293a3025f463657ef71d3b684a83236196d8b82f3e"
+    },
+    {
+      "path": ".agents/skills/if-integrator/references/README_kr.md",
+      "source": "skills/engineering_pipeline/if-integrator/references/README_kr.md",
+      "sha256": "763da97dc10c9c65b342d19fa3893e023f27a9ce1b9a83d8b7baa93b409ea1b9"
+    },
+    {
+      "path": ".agents/skills/if-integrator/references/examples.md",
+      "source": "skills/engineering_pipeline/if-integrator/references/examples.md",
+      "sha256": "a9513e71fe3bebeae7ef7da30996265f223c8bbc496ba4fe215a4d86cf98d9a5"
+    },
+    {
+      "path": ".agents/skills/if-integrator/references/reference.md",
+      "source": "skills/engineering_pipeline/if-integrator/references/reference.md",
+      "sha256": "7340d7a03627a74b7af6ececd4b894fcc839d837a6581114dccc3f058c8c73df"
+    },
+    {
+      "path": ".agents/skills/project-summarizer/SKILL.md",
+      "source": "skills/general/project-summarizer/SKILL.md",
+      "sha256": "8dca18f305c3bcd4c9492ee2cb7416898e6a26a23eb0303ed426fde13e7adcfb"
+    },
+    {
+      "path": ".agents/skills/project-summarizer/references/template.md",
+      "source": "skills/general/project-summarizer/references/template.md",
+      "sha256": "9d1404a7757929198eb0801a76f06cc24f978dadd2d481193c173d1a22aeb0c7"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/SKILL.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/SKILL.md",
+      "sha256": "7cc7b75cdd75ca614fffc14d217366090cf91ae964104e9443e29b2654057194"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/assets/architecture_template.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/assets/architecture_template.md",
+      "sha256": "f2daf12bdb18ba87c438974740d20fb87cb63d6f2e09b41b82841913714eb4b0"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/assets/overview_template.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/assets/overview_template.md",
+      "sha256": "b28d27f146663fbdfe60a531c38ad53a105bc0fc8406e66d1d9483b24fb04ea9"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/assets/task_template.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/assets/task_template.md",
+      "sha256": "8d842b38d4fdf19f885c5864fd0e13edeee83efdc090c1366715ed723389e79a"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/references/format.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/references/format.md",
+      "sha256": "9b8bea563d3ea59853cb7720d3dec9cd403758e54ad8f0c40e905db909496a6c"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/scripts/validate_docs.py",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/scripts/validate_docs.py",
+      "sha256": "6c119e535aa8a62e8e2324a571b61b31d5ebbc9e6f29200a854d7af5da583490"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/scripts/validate_docs.sh",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/scripts/validate_docs.sh",
+      "sha256": "b2e17c3f43d3b5affc27640054a086e36f672b8ec1e7cb36e69b8420dd2cd191"
+    },
+    {
+      "path": ".agents/skills/repo-doc-writer/tests/test_validate_docs.py",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/tests/test_validate_docs.py",
+      "sha256": "b2d991dd7e0af21a41fae4d73185af494bd1c0059b9bcaf3685cebd157a2042a"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/SKILL.md",
+      "source": "skills/engineering_pipeline/req-elicitor/SKILL.md",
+      "sha256": "337f5c4bd0e00ff74353b035a8c317553fcef72b5e6be6d7cd34def477f07ff0"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/assets/assumptions_constraints_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/assumptions_constraints_template.md",
+      "sha256": "82923771b0e6ace02b79da22a4801d4f3930ef2ec06b73951ebc1efeeb948ff4"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/assets/clarification_log_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/clarification_log_template.md",
+      "sha256": "679260ad2e009415b4e6b8e84562b470a3e3c26959f5df93f2bb52106a8e00e5"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/assets/problem_statement_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/problem_statement_template.md",
+      "sha256": "d988d79e6359f11c275c56c092f0314bb46d518d27ce7527b089cce2d9a77073"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/assets/requirements_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/requirements_template.md",
+      "sha256": "c2e6eead8179a158a08fc75240fef423a6ce97b08bb00ac53cac5e501d43f734"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/references/examples.md",
+      "source": "skills/engineering_pipeline/req-elicitor/references/examples.md",
+      "sha256": "734c442a0ea21ed2122c36885bb470f40a4a8fc216bdeaee04a46a7624bae323"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/references/reference.md",
+      "source": "skills/engineering_pipeline/req-elicitor/references/reference.md",
+      "sha256": "5994affd43dd59913309c751532099007abce5250760e423212aae86d34c7cce"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/scripts/test_validate_requirements.py",
+      "source": "skills/engineering_pipeline/req-elicitor/scripts/test_validate_requirements.py",
+      "sha256": "20df20f15ea2cd94569ddcd64cf6855c0ecc753fb001aa3fbae64ad788f63dd7"
+    },
+    {
+      "path": ".agents/skills/req-elicitor/scripts/validate_requirements.py",
+      "source": "skills/engineering_pipeline/req-elicitor/scripts/validate_requirements.py",
+      "sha256": "87dfa40c797db0b4bd95725ba004da8cd10a70a797bb48203cae3ed004f49330"
+    },
+    {
+      "path": ".agents/skills/theory-decomposer/SKILL.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/SKILL.md",
+      "sha256": "9f10dd7471c9844faa4eae588e32baf0b2b5d3578ed2608bbaca929dbd6cbdd3"
+    },
+    {
+      "path": ".agents/skills/theory-decomposer/references/README_kr.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/references/README_kr.md",
+      "sha256": "0822d577d479ecb5d02974f8ced9b58bbf7f1f162f20132ac926d0c1d249ab36"
+    },
+    {
+      "path": ".agents/skills/theory-decomposer/references/examples.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/references/examples.md",
+      "sha256": "2000105d9fdb5e6d2ff5c34590a335820a9f024b32874539ff39047d2658c17c"
+    },
+    {
+      "path": ".agents/skills/theory-decomposer/references/reference.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/references/reference.md",
+      "sha256": "4f6912d0ea0a5a50d30e45368acc9203cab0b6ac115b21cfef7ef93f2ffc518c"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/SKILL.md",
+      "sha256": "ad69f9fbdb36222bb43e6fef1fcae6faa6cdf0606fca90629869e0777113264f"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/assets/contracts.example.json",
+      "source": "skills/engineering_pipeline/uf-chain-validator/assets/contracts.example.json",
+      "sha256": "c75238e03391e90a73244befbdad965c4293657412947e45fdbf4eff4471e50f"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/references/README_kr.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/references/README_kr.md",
+      "sha256": "ad5244b083813673fc9dab590519964e0d7fb897b3fbdd48e53a1d9c3af8fdaf"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/references/examples.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/references/examples.md",
+      "sha256": "ea2a9c2705458398ebe746cd7b4736987ff7ac8002015810e497cae249673d57"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/references/reference.md",
+      "sha256": "b16ff23b0112b3418fbf9bce99b38f279d9686dd4ec4266c7bd77f776c5cda1a"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/scripts/tests/test_optional_uf_views.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/tests/test_optional_uf_views.py",
+      "sha256": "1dd63a8638193458b2eb2567580c41a4595c157ddb3bf7ba75d5239230303e5c"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/scripts/validate_contract_fields.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/validate_contract_fields.py",
+      "sha256": "f4672b8a6a3e011512696e46396d65b0ea9fc22af0202194319533394c0af60f"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/scripts/validate_test_paths.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/validate_test_paths.py",
+      "sha256": "fa754c6e6062e693d56647e0555aa8faa99cb8b38e248b5d693614bbcea5f11b"
+    },
+    {
+      "path": ".agents/skills/uf-chain-validator/scripts/validate_uf_views.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/validate_uf_views.py",
+      "sha256": "f6c92b70b344a6e52caba33d1b3f9dfa0b6e64d8c8fd10b142d93e401ab5827c"
+    },
+    {
+      "path": ".agents/skills/uf-designer/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-designer/SKILL.md",
+      "sha256": "8cd89d3f233d7643cf7ab14c897e8994a7206561bd7112acf9bdcbb25b5309e6"
+    },
+    {
+      "path": ".agents/skills/uf-designer/assets/uf_block_template.md",
+      "source": "skills/engineering_pipeline/uf-designer/assets/uf_block_template.md",
+      "sha256": "9c24e662c0e898dd84e3e3d70586e7b2c730e2a68d08cda4da0cdc26fd15f42f"
+    },
+    {
+      "path": ".agents/skills/uf-designer/assets/uf_views_source.example.md",
+      "source": "skills/engineering_pipeline/uf-designer/assets/uf_views_source.example.md",
+      "sha256": "e5eb2d266f33ffd2e439e3534cde6776db213f846a5188de5eb16b1845051054"
+    },
+    {
+      "path": ".agents/skills/uf-designer/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-designer/references/reference.md",
+      "sha256": "c5a3961e72d598c6f7353697979f9e0b9a49bfe37865a5cd5fcb7426394c2305"
+    },
+    {
+      "path": ".agents/skills/uf-designer/references/uf_views.md",
+      "source": "skills/engineering_pipeline/uf-designer/references/uf_views.md",
+      "sha256": "98019d27b6910c50e748419f3ea6371cf2dbc14d4ef7ec293609ea82fe361a04"
+    },
+    {
+      "path": ".agents/skills/uf-designer/scripts/tests/test_uf_views.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/tests/test_uf_views.py",
+      "sha256": "d6277d19691827ae3f718d0a3546b98f569f314e137e1bed9d79b7ee9604c476"
+    },
+    {
+      "path": ".agents/skills/uf-designer/scripts/tests/test_validate_uf_design.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/tests/test_validate_uf_design.py",
+      "sha256": "96bf39c1d0b355a0172675a36d8bf8bc94a0b0efd3b0c88195b955010a5aaac4"
+    },
+    {
+      "path": ".agents/skills/uf-designer/scripts/uf_views.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/uf_views.py",
+      "sha256": "911184c2f25f4c8f2f7e7b9f0a722212700710a8a89a40f1d01024114d7cbd60"
+    },
+    {
+      "path": ".agents/skills/uf-designer/scripts/validate_uf_design.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/validate_uf_design.py",
+      "sha256": "9060137e5a2569c57aafde300b0a6ef22648e51309ed926e9649628035570c1e"
+    },
+    {
+      "path": ".agents/skills/uf-if-debug-mapper/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/SKILL.md",
+      "sha256": "4d9931fcb20fb04d1a2a36da025e485d45982899bdc651c35f26e2caddf4ff31"
+    },
+    {
+      "path": ".agents/skills/uf-if-debug-mapper/references/README_kr.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/references/README_kr.md",
+      "sha256": "78ea2875d6f12cb997f0e986490cbba290f50111f2f6136cea4dbe6931aa4802"
+    },
+    {
+      "path": ".agents/skills/uf-if-debug-mapper/references/examples.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/references/examples.md",
+      "sha256": "3821b50e937a51bf2d8c489e5ec9f62521fcf7396edc838d0ba1745d89096535"
+    },
+    {
+      "path": ".agents/skills/uf-if-debug-mapper/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/references/reference.md",
+      "sha256": "6f33273adac73c2c07f9c60009f91708a867a91cb434ded2bf863b6877cb9179"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-implementor/SKILL.md",
+      "sha256": "dad17c35e5fdcacaceffb7ada621941ae37e0c57db69b277ba622e15e011cb4c"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/assets/test-template.py",
+      "source": "skills/engineering_pipeline/uf-implementor/assets/test-template.py",
+      "sha256": "d9411d5a0c4b0bb8e7575fdf3800a4af1fdd7f2028cb607585c6e57531b133b9"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/assets/uf-module-template.py",
+      "source": "skills/engineering_pipeline/uf-implementor/assets/uf-module-template.py",
+      "sha256": "ba71c677b2397c3945292b41ae6a8efbd9ef0a6089d3c173bfb143a6d6a59350"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/references/README_kr.md",
+      "source": "skills/engineering_pipeline/uf-implementor/references/README_kr.md",
+      "sha256": "daf70b6266d54e5c92cf56dea2388c4201c96d93d71e2821b166c8381b5a671e"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/references/examples.md",
+      "source": "skills/engineering_pipeline/uf-implementor/references/examples.md",
+      "sha256": "709e2ecdf349ded08e0b157e191710abfd70c656d69f6f04714e86e32ba2cceb"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-implementor/references/reference.md",
+      "sha256": "d529ec4d85fa87a5af89e694933c60c8b4b9ad32bbcec892ba83242d18d863ba"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/scripts/test_validate_uf_impl.py",
+      "source": "skills/engineering_pipeline/uf-implementor/scripts/test_validate_uf_impl.py",
+      "sha256": "3c2ae3f4b9421c981b565734e89f986a97b5c51c733bbb14308d7073d7ebf445"
+    },
+    {
+      "path": ".agents/skills/uf-implementor/scripts/validate_uf_impl.py",
+      "source": "skills/engineering_pipeline/uf-implementor/scripts/validate_uf_impl.py",
+      "sha256": "4262cece4da17b60d381258460cd243393e9176905913c80413b393f8eaecbe2"
+    },
+    {
+      "path": ".claude/skills/agent-executor/SKILL.md",
+      "source": "skills/agent_orchestration/agent-executor/SKILL.md",
+      "sha256": "985f09c20e625e78c5d9790368d667cd606cee841c136e3eb695b464acc44c44"
+    },
+    {
+      "path": ".claude/skills/agent-executor/references/README_kr.md",
+      "source": "skills/agent_orchestration/agent-executor/references/README_kr.md",
+      "sha256": "6800fc7ab97cc801093f4cc2f95108c7497411fdb504fb80cdc6bd0b698acce7"
+    },
+    {
+      "path": ".claude/skills/agent-executor/references/examples.md",
+      "source": "skills/agent_orchestration/agent-executor/references/examples.md",
+      "sha256": "994cd910491c2cf5e16c5ba05ccaa8325318e755a16b8f9f2a2f30c15134c22c"
+    },
+    {
+      "path": ".claude/skills/agent-executor/references/reference.md",
+      "source": "skills/agent_orchestration/agent-executor/references/reference.md",
+      "sha256": "f30956cb281b7197e26ca66c6918a4c4191896a8a59f4d50dd397143cacd6ec7"
+    },
+    {
+      "path": ".claude/skills/agent-orchestration/SKILL.md",
+      "source": "skills/agent_orchestration/agent-orchestration/SKILL.md",
+      "sha256": "f63f0748a32cf98103489a1419ae24d5702f8c27049b2abd9d7f76aec6f97a1e"
+    },
+    {
+      "path": ".claude/skills/agent-orchestration/assets/agent-role-template.md",
+      "source": "skills/agent_orchestration/agent-orchestration/assets/agent-role-template.md",
+      "sha256": "27f246ebcffdd328564d8fa887ae4c36210a151950e13c6ea825be598d028775"
+    },
+    {
+      "path": ".claude/skills/agent-orchestration/assets/orchestration-plan-template.md",
+      "source": "skills/agent_orchestration/agent-orchestration/assets/orchestration-plan-template.md",
+      "sha256": "7d3e7a83e7317e17ee03b654e8bb41d3d2eb3b05c15b9464543296266bc71013"
+    },
+    {
+      "path": ".claude/skills/agent-orchestration/references/README_kr.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/README_kr.md",
+      "sha256": "e54d0f3a71319945a344160eb14caef1e052cad7990757eeb740a7bc7b408ee5"
+    },
+    {
+      "path": ".claude/skills/agent-orchestration/references/engineering-manifest.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/engineering-manifest.md",
+      "sha256": "5f8efc1beda45b63c204ebdcae7c6ee8a42743ab4f3b54b7282a629ef5ce19bc"
+    },
+    {
+      "path": ".claude/skills/agent-orchestration/references/examples.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/examples.md",
+      "sha256": "04f84638019303774f98b52ee0cfc42a7de4209aab0b4f4446f09844299ef92f"
+    },
+    {
+      "path": ".claude/skills/agent-orchestration/references/reference.md",
+      "source": "skills/agent_orchestration/agent-orchestration/references/reference.md",
+      "sha256": "f9ee5b6003d8dd5660e429fb9a0d0eef76690fee4ecb65a8c86bff20810c7438"
+    },
+    {
+      "path": ".claude/skills/ci-evidence-automation/SKILL.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/SKILL.md",
+      "sha256": "6176cb9c4ce9b8dca6744166b732f560cbe3f97ec02afa63fea8bac3992c84ae"
+    },
+    {
+      "path": ".claude/skills/ci-evidence-automation/references/README_kr.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/README_kr.md",
+      "sha256": "aa02c6972b444e7ec3bf1d521693bfc8e376c976503a1904177386db5e319b23"
+    },
+    {
+      "path": ".claude/skills/ci-evidence-automation/references/examples.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/examples.md",
+      "sha256": "1d5e3aa1d1cfa6cce5488c3f4456dbce118ff0cf4cfae16c6835ee66d04812d2"
+    },
+    {
+      "path": ".claude/skills/ci-evidence-automation/references/mutation_runner.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/mutation_runner.md",
+      "sha256": "ac10a9e3385996847fac93fd7478e8c8f36be089687cd82e8911497a8d58a5ef"
+    },
+    {
+      "path": ".claude/skills/ci-evidence-automation/references/reference.md",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/references/reference.md",
+      "sha256": "4b714014470c2b258ff031480d40cfc0fa55c2c9c1ecdb42ead47611d52b4a8d"
+    },
+    {
+      "path": ".claude/skills/ci-evidence-automation/scripts/mutation_runner.py",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/scripts/mutation_runner.py",
+      "sha256": "67ead4cec5329f10bab5ae7f1ce2a5d839ca7a6b8fbc8316bcf72227e592f22e"
+    },
+    {
+      "path": ".claude/skills/ci-evidence-automation/scripts/test_mutation_runner.py",
+      "source": "skills/engineering_pipeline/ci-evidence-automation/scripts/test_mutation_runner.py",
+      "sha256": "518629d74568da18a6d7a1411d797e8d0af5b11d1b98a23a81fb3eba6f3e0edf"
+    },
+    {
+      "path": ".claude/skills/code-reviewer/SKILL.md",
+      "source": "skills/coding_agent_pipeline/code-reviewer/SKILL.md",
+      "sha256": "e707980ca2a64e9da1fcdfd161a0da9b74f9eb0377ebdaab85735d4a915ca824"
+    },
+    {
+      "path": ".claude/skills/code-reviewer/assets/review_report_template.md",
+      "source": "skills/coding_agent_pipeline/code-reviewer/assets/review_report_template.md",
+      "sha256": "320ad4be7af418d758dc7c8c3db9e1bc336bb3ad0dd0c07521708bb1ca5602b9"
+    },
+    {
+      "path": ".claude/skills/code-reviewer/references/review_criteria.md",
+      "source": "skills/coding_agent_pipeline/code-reviewer/references/review_criteria.md",
+      "sha256": "7c352cda358afb8a756cb4ca56e7dfa899e696fda131852f8dd8bc79c955475e"
+    },
+    {
+      "path": ".claude/skills/context-engineering/SKILL.md",
+      "source": "skills/engineering_pipeline/context-engineering/SKILL.md",
+      "sha256": "e6bebd5f00145fef005dca1de3a7468f2a5633bcac970ac8f2fd3b891d4c785b"
+    },
+    {
+      "path": ".claude/skills/core-engineering/SKILL.md",
+      "source": "skills/engineering_pipeline/core-engineering/SKILL.md",
+      "sha256": "50364d346d1a3c1265a00457bbdfb2deaff24124764d021547c8755b3c748158"
+    },
+    {
+      "path": ".claude/skills/core-engineering/references/README_kr.md",
+      "source": "skills/engineering_pipeline/core-engineering/references/README_kr.md",
+      "sha256": "bada0345f518b3e010fa937742f197a9cdefdefafd22f68662fbdeebc48a9308"
+    },
+    {
+      "path": ".claude/skills/core-engineering/references/examples.md",
+      "source": "skills/engineering_pipeline/core-engineering/references/examples.md",
+      "sha256": "c0f04295283a00984cb3ac539ced09b9dd4f9dafcfc44dbb47584a2f053a862c"
+    },
+    {
+      "path": ".claude/skills/core-engineering/references/reference.md",
+      "source": "skills/engineering_pipeline/core-engineering/references/reference.md",
+      "sha256": "c9a13293ea2c799d9fd499125a2c0d4bb10646a93309da5de840a3c44b5092fa"
+    },
+    {
+      "path": ".claude/skills/cursor-task-formatter/SKILL.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/SKILL.md",
+      "sha256": "1c05d9845eaaa880f58b7c1dd063cd8a937b8d8c7f1bec4f76bfb1f621d15018"
+    },
+    {
+      "path": ".claude/skills/cursor-task-formatter/assets/fix_prompt_template.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/assets/fix_prompt_template.md",
+      "sha256": "da37cb622cb3d103c0325e9a066899f95f767aa8a4d345b592d8cd0f2acc5b04"
+    },
+    {
+      "path": ".claude/skills/cursor-task-formatter/assets/implement_prompt_template.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/assets/implement_prompt_template.md",
+      "sha256": "8eadf6f639686fce9a606bb9544b9ce792692569e4e7344cf196d1d3efa09332"
+    },
+    {
+      "path": ".claude/skills/cursor-task-formatter/references/prompt_patterns.md",
+      "source": "skills/coding_agent_pipeline/cursor-task-formatter/references/prompt_patterns.md",
+      "sha256": "30cf3417163a97618758da07d02c9ea4caa90b035a1044150ce8d74933eae8d7"
+    },
+    {
+      "path": ".claude/skills/eval-planner/SKILL.md",
+      "source": "skills/engineering_pipeline/eval-planner/SKILL.md",
+      "sha256": "1702f43d279d45f8faca56f510cf6380b979eac9bcc01f513ceece5a6283d7b3"
+    },
+    {
+      "path": ".claude/skills/eval-planner/references/README_kr.md",
+      "source": "skills/engineering_pipeline/eval-planner/references/README_kr.md",
+      "sha256": "abeab7378ce65e5f22596277e6ab39e3336efbbef6f8d3a6e85ed9b596cde1b0"
+    },
+    {
+      "path": ".claude/skills/eval-planner/references/examples.md",
+      "source": "skills/engineering_pipeline/eval-planner/references/examples.md",
+      "sha256": "bb6198d2bcd402bc73ddee7eb7dad75df08c9c7b89c735fe90c9b6d4f2ae3ea9"
+    },
+    {
+      "path": ".claude/skills/eval-planner/references/reference.md",
+      "source": "skills/engineering_pipeline/eval-planner/references/reference.md",
+      "sha256": "96dd05dafeab7cba5cadfae62fbc6b420f1a6a6c41d8b536e34f2d95c3a3bf0d"
+    },
+    {
+      "path": ".claude/skills/eval-planner/scripts/test_validate_eval_plan.py",
+      "source": "skills/engineering_pipeline/eval-planner/scripts/test_validate_eval_plan.py",
+      "sha256": "93e50e57ba5eba69ba0a68ffb57472b0344023332efa488f78d6aa442b57eed0"
+    },
+    {
+      "path": ".claude/skills/eval-planner/scripts/validate_eval_plan.py",
+      "source": "skills/engineering_pipeline/eval-planner/scripts/validate_eval_plan.py",
+      "sha256": "c1a3ead8e395aa8d96d657008f6eeee5dbec338d1da6ba978f4bdfc412b808db"
+    },
+    {
+      "path": ".claude/skills/eval-runner/SKILL.md",
+      "source": "skills/engineering_pipeline/eval-runner/SKILL.md",
+      "sha256": "ea34e8b95e9f1d16cad606a17e6b2ec026b4464b1406836c7889bf697bd88aca"
+    },
+    {
+      "path": ".claude/skills/eval-runner/references/README_kr.md",
+      "source": "skills/engineering_pipeline/eval-runner/references/README_kr.md",
+      "sha256": "0dbdb5ee5ef87caae9285e1657f70c71965b3254d5deff1ac68d53b8b3b2c67d"
+    },
+    {
+      "path": ".claude/skills/eval-runner/references/examples.md",
+      "source": "skills/engineering_pipeline/eval-runner/references/examples.md",
+      "sha256": "97458d9b26ac691126e6e22bc9f7bb3eed9de5ac9c4782f1b7728735272c53f5"
+    },
+    {
+      "path": ".claude/skills/eval-runner/references/reference.md",
+      "source": "skills/engineering_pipeline/eval-runner/references/reference.md",
+      "sha256": "249910b5a37863ff01eb3cc5deb151a61257d1dc9145a2b023b937815983704c"
+    },
+    {
+      "path": ".claude/skills/eval-runner/scripts/validate_eval_report.py",
+      "source": "skills/engineering_pipeline/eval-runner/scripts/validate_eval_report.py",
+      "sha256": "b56e6c92449b6d7aed9d4819f168d9d88541249b69d3ce89384dde12c079bc02"
+    },
+    {
+      "path": ".claude/skills/exp-runner/SKILL.md",
+      "source": "skills/engineering_pipeline/exp-runner/SKILL.md",
+      "sha256": "374e658de6cf829eaef0a57312e70c6c9c32e2655bb3603bbeb40989045082b0"
+    },
+    {
+      "path": ".claude/skills/exp-runner/references/README_kr.md",
+      "source": "skills/engineering_pipeline/exp-runner/references/README_kr.md",
+      "sha256": "19b1f7ffd3d207bf3428b797210efdf4c3a876b2bbf9b4bd94393ea95dd24ade"
+    },
+    {
+      "path": ".claude/skills/exp-runner/references/reference.md",
+      "source": "skills/engineering_pipeline/exp-runner/references/reference.md",
+      "sha256": "0dd3c91ca56834e8262f88568d18176ae36ef328c7335164dc4b73ca28355f35"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/README.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/README.md",
+      "sha256": "1722d25eb043051f862321f9f557b7a0d9de9e57cd1bda51d74efb976dd91fde"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/SKILL.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/SKILL.md",
+      "sha256": "17cd8f4f1c7f4cee24cc18327c117bf15c472b9fb2c9ba8727ef4371cd7d61e2"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/assets/checks_config.template.json",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/checks_config.template.json",
+      "sha256": "de4d32383acd93fee3dfe02a53b7eaf6098317869963e1de9c9e16789d8cdb11"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/assets/disposition_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/disposition_template.md",
+      "sha256": "188b7a5bbd6326504613bb6a9f36f3527dac11dd5327e2711f947c2784318da9"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/assets/edges_header.csv",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/edges_header.csv",
+      "sha256": "bd6210925157cd7057e90b930956f53e342cab8ef4f7d2dbe4bc2bd9f8eb0f69"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/assets/report_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/assets/report_template.md",
+      "sha256": "86a3fdf019a6c2429f738cd2461918395b1276aa89a731e0de150a5e1036b656"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/examples/example_audit_report.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/examples/example_audit_report.md",
+      "sha256": "6cbc55acc6d40d5fe9ff5467a38710877b51c7940ec486381682a7d1bc20a376"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/examples/example_ledger_rows.csv",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/examples/example_ledger_rows.csv",
+      "sha256": "cc0c019dbfe9821675fa00ff7b868222173acf4fd7ba9dc8c4c34c06905992a2"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/reference/delta_lenses.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/delta_lenses.md",
+      "sha256": "7800e8391546947e1e2124c36d70fff52d0f732bca200e436a77e07a2f69dfb3"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/reference/delta_prompt_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/delta_prompt_template.md",
+      "sha256": "b378c8796133ad12cf8233067716be77c6ec284b10a78a2b6cfb15acce16ca05"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/reference/ledger_schema.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/ledger_schema.md",
+      "sha256": "904736d77eb4176bcda87ece72a602ef8da8649f1aeb971ecd9d07e8550c312d"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/reference/spawn_prompt_template.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/spawn_prompt_template.md",
+      "sha256": "cb6df36050483ea2b01b93b57512d56d9339628345c8e4b5d07c13241640e54a"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/reference/triage_protocol.md",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/reference/triage_protocol.md",
+      "sha256": "c466bede3ac998443ef8c82461dfeb8a9c7e597819afa43dcc56b0592e514942"
+    },
+    {
+      "path": ".claude/skills/fresh-eyes-auditor/scripts/graph_checks.py",
+      "source": "skills/engineering_pipeline/fresh-eyes-auditor/scripts/graph_checks.py",
+      "sha256": "8705c27ac2888506fae1436b0f5ae8528080ce228b3439af558f97306465f179"
+    },
+    {
+      "path": ".claude/skills/if-designer/SKILL.md",
+      "source": "skills/engineering_pipeline/if-designer/SKILL.md",
+      "sha256": "439c25d4edff040f72c76b4a79eb1734ab8fdb1779e9527a934076b4696466ed"
+    },
+    {
+      "path": ".claude/skills/if-designer/assets/if_decomposition_template.md",
+      "source": "skills/engineering_pipeline/if-designer/assets/if_decomposition_template.md",
+      "sha256": "5bede2eebea1d21ed0ab1a97aa8fcf7d3cede8e7f0ff6917f8e4140dfd67f1ac"
+    },
+    {
+      "path": ".claude/skills/if-designer/assets/if_list_template.md",
+      "source": "skills/engineering_pipeline/if-designer/assets/if_list_template.md",
+      "sha256": "79c00e25fe9d5a3aabd215e511361c4ddcd20602b3c00011442e49c69ecd5b67"
+    },
+    {
+      "path": ".claude/skills/if-designer/references/examples.md",
+      "source": "skills/engineering_pipeline/if-designer/references/examples.md",
+      "sha256": "b621a6fb8f56c400def9550d8ffc1596487f4ae15e95bb8ecd93acd8a7aa7651"
+    },
+    {
+      "path": ".claude/skills/if-designer/references/reference.md",
+      "source": "skills/engineering_pipeline/if-designer/references/reference.md",
+      "sha256": "d29ba7cff9c8484a78c22fa09174b8e6815c880a0340dd5d3cc0d1d063796a09"
+    },
+    {
+      "path": ".claude/skills/if-designer/scripts/validate_if_design.py",
+      "source": "skills/engineering_pipeline/if-designer/scripts/validate_if_design.py",
+      "sha256": "f0ab9629cf65482a5983fb7d44bde91f8309496bc55f6f74c0b724374c14828f"
+    },
+    {
+      "path": ".claude/skills/if-integrator/SKILL.md",
+      "source": "skills/engineering_pipeline/if-integrator/SKILL.md",
+      "sha256": "d4a7cd4eafbffcdf11eb5a293a3025f463657ef71d3b684a83236196d8b82f3e"
+    },
+    {
+      "path": ".claude/skills/if-integrator/references/README_kr.md",
+      "source": "skills/engineering_pipeline/if-integrator/references/README_kr.md",
+      "sha256": "763da97dc10c9c65b342d19fa3893e023f27a9ce1b9a83d8b7baa93b409ea1b9"
+    },
+    {
+      "path": ".claude/skills/if-integrator/references/examples.md",
+      "source": "skills/engineering_pipeline/if-integrator/references/examples.md",
+      "sha256": "a9513e71fe3bebeae7ef7da30996265f223c8bbc496ba4fe215a4d86cf98d9a5"
+    },
+    {
+      "path": ".claude/skills/if-integrator/references/reference.md",
+      "source": "skills/engineering_pipeline/if-integrator/references/reference.md",
+      "sha256": "7340d7a03627a74b7af6ececd4b894fcc839d837a6581114dccc3f058c8c73df"
+    },
+    {
+      "path": ".claude/skills/project-summarizer/SKILL.md",
+      "source": "skills/general/project-summarizer/SKILL.md",
+      "sha256": "8dca18f305c3bcd4c9492ee2cb7416898e6a26a23eb0303ed426fde13e7adcfb"
+    },
+    {
+      "path": ".claude/skills/project-summarizer/references/template.md",
+      "source": "skills/general/project-summarizer/references/template.md",
+      "sha256": "9d1404a7757929198eb0801a76f06cc24f978dadd2d481193c173d1a22aeb0c7"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/SKILL.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/SKILL.md",
+      "sha256": "7cc7b75cdd75ca614fffc14d217366090cf91ae964104e9443e29b2654057194"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/assets/architecture_template.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/assets/architecture_template.md",
+      "sha256": "f2daf12bdb18ba87c438974740d20fb87cb63d6f2e09b41b82841913714eb4b0"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/assets/overview_template.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/assets/overview_template.md",
+      "sha256": "b28d27f146663fbdfe60a531c38ad53a105bc0fc8406e66d1d9483b24fb04ea9"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/assets/task_template.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/assets/task_template.md",
+      "sha256": "8d842b38d4fdf19f885c5864fd0e13edeee83efdc090c1366715ed723389e79a"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/references/format.md",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/references/format.md",
+      "sha256": "9b8bea563d3ea59853cb7720d3dec9cd403758e54ad8f0c40e905db909496a6c"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/scripts/validate_docs.py",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/scripts/validate_docs.py",
+      "sha256": "6c119e535aa8a62e8e2324a571b61b31d5ebbc9e6f29200a854d7af5da583490"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/scripts/validate_docs.sh",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/scripts/validate_docs.sh",
+      "sha256": "b2e17c3f43d3b5affc27640054a086e36f672b8ec1e7cb36e69b8420dd2cd191"
+    },
+    {
+      "path": ".claude/skills/repo-doc-writer/tests/test_validate_docs.py",
+      "source": "skills/coding_agent_pipeline/repo-doc-writer/tests/test_validate_docs.py",
+      "sha256": "b2d991dd7e0af21a41fae4d73185af494bd1c0059b9bcaf3685cebd157a2042a"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/SKILL.md",
+      "source": "skills/engineering_pipeline/req-elicitor/SKILL.md",
+      "sha256": "337f5c4bd0e00ff74353b035a8c317553fcef72b5e6be6d7cd34def477f07ff0"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/assets/assumptions_constraints_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/assumptions_constraints_template.md",
+      "sha256": "82923771b0e6ace02b79da22a4801d4f3930ef2ec06b73951ebc1efeeb948ff4"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/assets/clarification_log_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/clarification_log_template.md",
+      "sha256": "679260ad2e009415b4e6b8e84562b470a3e3c26959f5df93f2bb52106a8e00e5"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/assets/problem_statement_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/problem_statement_template.md",
+      "sha256": "d988d79e6359f11c275c56c092f0314bb46d518d27ce7527b089cce2d9a77073"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/assets/requirements_template.md",
+      "source": "skills/engineering_pipeline/req-elicitor/assets/requirements_template.md",
+      "sha256": "c2e6eead8179a158a08fc75240fef423a6ce97b08bb00ac53cac5e501d43f734"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/references/examples.md",
+      "source": "skills/engineering_pipeline/req-elicitor/references/examples.md",
+      "sha256": "734c442a0ea21ed2122c36885bb470f40a4a8fc216bdeaee04a46a7624bae323"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/references/reference.md",
+      "source": "skills/engineering_pipeline/req-elicitor/references/reference.md",
+      "sha256": "5994affd43dd59913309c751532099007abce5250760e423212aae86d34c7cce"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/scripts/test_validate_requirements.py",
+      "source": "skills/engineering_pipeline/req-elicitor/scripts/test_validate_requirements.py",
+      "sha256": "20df20f15ea2cd94569ddcd64cf6855c0ecc753fb001aa3fbae64ad788f63dd7"
+    },
+    {
+      "path": ".claude/skills/req-elicitor/scripts/validate_requirements.py",
+      "source": "skills/engineering_pipeline/req-elicitor/scripts/validate_requirements.py",
+      "sha256": "87dfa40c797db0b4bd95725ba004da8cd10a70a797bb48203cae3ed004f49330"
+    },
+    {
+      "path": ".claude/skills/theory-decomposer/SKILL.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/SKILL.md",
+      "sha256": "9f10dd7471c9844faa4eae588e32baf0b2b5d3578ed2608bbaca929dbd6cbdd3"
+    },
+    {
+      "path": ".claude/skills/theory-decomposer/references/README_kr.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/references/README_kr.md",
+      "sha256": "0822d577d479ecb5d02974f8ced9b58bbf7f1f162f20132ac926d0c1d249ab36"
+    },
+    {
+      "path": ".claude/skills/theory-decomposer/references/examples.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/references/examples.md",
+      "sha256": "2000105d9fdb5e6d2ff5c34590a335820a9f024b32874539ff39047d2658c17c"
+    },
+    {
+      "path": ".claude/skills/theory-decomposer/references/reference.md",
+      "source": "skills/engineering_pipeline/theory-decomposer/references/reference.md",
+      "sha256": "4f6912d0ea0a5a50d30e45368acc9203cab0b6ac115b21cfef7ef93f2ffc518c"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/SKILL.md",
+      "sha256": "ad69f9fbdb36222bb43e6fef1fcae6faa6cdf0606fca90629869e0777113264f"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/assets/contracts.example.json",
+      "source": "skills/engineering_pipeline/uf-chain-validator/assets/contracts.example.json",
+      "sha256": "c75238e03391e90a73244befbdad965c4293657412947e45fdbf4eff4471e50f"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/references/README_kr.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/references/README_kr.md",
+      "sha256": "ad5244b083813673fc9dab590519964e0d7fb897b3fbdd48e53a1d9c3af8fdaf"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/references/examples.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/references/examples.md",
+      "sha256": "ea2a9c2705458398ebe746cd7b4736987ff7ac8002015810e497cae249673d57"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-chain-validator/references/reference.md",
+      "sha256": "b16ff23b0112b3418fbf9bce99b38f279d9686dd4ec4266c7bd77f776c5cda1a"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/scripts/tests/test_optional_uf_views.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/tests/test_optional_uf_views.py",
+      "sha256": "1dd63a8638193458b2eb2567580c41a4595c157ddb3bf7ba75d5239230303e5c"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/scripts/validate_contract_fields.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/validate_contract_fields.py",
+      "sha256": "f4672b8a6a3e011512696e46396d65b0ea9fc22af0202194319533394c0af60f"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/scripts/validate_test_paths.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/validate_test_paths.py",
+      "sha256": "fa754c6e6062e693d56647e0555aa8faa99cb8b38e248b5d693614bbcea5f11b"
+    },
+    {
+      "path": ".claude/skills/uf-chain-validator/scripts/validate_uf_views.py",
+      "source": "skills/engineering_pipeline/uf-chain-validator/scripts/validate_uf_views.py",
+      "sha256": "f6c92b70b344a6e52caba33d1b3f9dfa0b6e64d8c8fd10b142d93e401ab5827c"
+    },
+    {
+      "path": ".claude/skills/uf-designer/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-designer/SKILL.md",
+      "sha256": "8cd89d3f233d7643cf7ab14c897e8994a7206561bd7112acf9bdcbb25b5309e6"
+    },
+    {
+      "path": ".claude/skills/uf-designer/assets/uf_block_template.md",
+      "source": "skills/engineering_pipeline/uf-designer/assets/uf_block_template.md",
+      "sha256": "9c24e662c0e898dd84e3e3d70586e7b2c730e2a68d08cda4da0cdc26fd15f42f"
+    },
+    {
+      "path": ".claude/skills/uf-designer/assets/uf_views_source.example.md",
+      "source": "skills/engineering_pipeline/uf-designer/assets/uf_views_source.example.md",
+      "sha256": "e5eb2d266f33ffd2e439e3534cde6776db213f846a5188de5eb16b1845051054"
+    },
+    {
+      "path": ".claude/skills/uf-designer/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-designer/references/reference.md",
+      "sha256": "c5a3961e72d598c6f7353697979f9e0b9a49bfe37865a5cd5fcb7426394c2305"
+    },
+    {
+      "path": ".claude/skills/uf-designer/references/uf_views.md",
+      "source": "skills/engineering_pipeline/uf-designer/references/uf_views.md",
+      "sha256": "98019d27b6910c50e748419f3ea6371cf2dbc14d4ef7ec293609ea82fe361a04"
+    },
+    {
+      "path": ".claude/skills/uf-designer/scripts/tests/test_uf_views.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/tests/test_uf_views.py",
+      "sha256": "d6277d19691827ae3f718d0a3546b98f569f314e137e1bed9d79b7ee9604c476"
+    },
+    {
+      "path": ".claude/skills/uf-designer/scripts/tests/test_validate_uf_design.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/tests/test_validate_uf_design.py",
+      "sha256": "96bf39c1d0b355a0172675a36d8bf8bc94a0b0efd3b0c88195b955010a5aaac4"
+    },
+    {
+      "path": ".claude/skills/uf-designer/scripts/uf_views.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/uf_views.py",
+      "sha256": "911184c2f25f4c8f2f7e7b9f0a722212700710a8a89a40f1d01024114d7cbd60"
+    },
+    {
+      "path": ".claude/skills/uf-designer/scripts/validate_uf_design.py",
+      "source": "skills/engineering_pipeline/uf-designer/scripts/validate_uf_design.py",
+      "sha256": "9060137e5a2569c57aafde300b0a6ef22648e51309ed926e9649628035570c1e"
+    },
+    {
+      "path": ".claude/skills/uf-if-debug-mapper/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/SKILL.md",
+      "sha256": "4d9931fcb20fb04d1a2a36da025e485d45982899bdc651c35f26e2caddf4ff31"
+    },
+    {
+      "path": ".claude/skills/uf-if-debug-mapper/references/README_kr.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/references/README_kr.md",
+      "sha256": "78ea2875d6f12cb997f0e986490cbba290f50111f2f6136cea4dbe6931aa4802"
+    },
+    {
+      "path": ".claude/skills/uf-if-debug-mapper/references/examples.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/references/examples.md",
+      "sha256": "3821b50e937a51bf2d8c489e5ec9f62521fcf7396edc838d0ba1745d89096535"
+    },
+    {
+      "path": ".claude/skills/uf-if-debug-mapper/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-if-debug-mapper/references/reference.md",
+      "sha256": "6f33273adac73c2c07f9c60009f91708a867a91cb434ded2bf863b6877cb9179"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/SKILL.md",
+      "source": "skills/engineering_pipeline/uf-implementor/SKILL.md",
+      "sha256": "dad17c35e5fdcacaceffb7ada621941ae37e0c57db69b277ba622e15e011cb4c"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/assets/test-template.py",
+      "source": "skills/engineering_pipeline/uf-implementor/assets/test-template.py",
+      "sha256": "d9411d5a0c4b0bb8e7575fdf3800a4af1fdd7f2028cb607585c6e57531b133b9"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/assets/uf-module-template.py",
+      "source": "skills/engineering_pipeline/uf-implementor/assets/uf-module-template.py",
+      "sha256": "ba71c677b2397c3945292b41ae6a8efbd9ef0a6089d3c173bfb143a6d6a59350"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/references/README_kr.md",
+      "source": "skills/engineering_pipeline/uf-implementor/references/README_kr.md",
+      "sha256": "daf70b6266d54e5c92cf56dea2388c4201c96d93d71e2821b166c8381b5a671e"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/references/examples.md",
+      "source": "skills/engineering_pipeline/uf-implementor/references/examples.md",
+      "sha256": "709e2ecdf349ded08e0b157e191710abfd70c656d69f6f04714e86e32ba2cceb"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/references/reference.md",
+      "source": "skills/engineering_pipeline/uf-implementor/references/reference.md",
+      "sha256": "d529ec4d85fa87a5af89e694933c60c8b4b9ad32bbcec892ba83242d18d863ba"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/scripts/test_validate_uf_impl.py",
+      "source": "skills/engineering_pipeline/uf-implementor/scripts/test_validate_uf_impl.py",
+      "sha256": "3c2ae3f4b9421c981b565734e89f986a97b5c51c733bbb14308d7073d7ebf445"
+    },
+    {
+      "path": ".claude/skills/uf-implementor/scripts/validate_uf_impl.py",
+      "source": "skills/engineering_pipeline/uf-implementor/scripts/validate_uf_impl.py",
+      "sha256": "4262cece4da17b60d381258460cd243393e9176905913c80413b393f8eaecbe2"
+    }
+  ]
+}

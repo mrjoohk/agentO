@@ -1,0 +1,19 @@
+{
+  "packageId": "b12-calc-sub",
+  "title": "뺄셈과 거듭제곱",
+  "requirements": [
+    {
+      "id": "REQ-01",
+      "text": "calc/sub.py에 sub(a, b)를 만든다. a - b를 돌려준다.",
+      "acceptance": ["tests/test_sub.py의 시험이 pytest로 통과한다"],
+      "risk": "low"
+    },
+    {
+      "id": "REQ-02",
+      "text": "calc/power.py에 power(a, b)를 만든다. a의 b제곱을 돌려주고, b가 음수면 ValueError를 낸다.",
+      "acceptance": ["tests/test_power.py의 시험이 음수 지수의 경우를 포함해 pytest로 통과한다"],
+      "risk": "low"
+    }
+  ],
+  "notes": "기존 calc/add.py와 같은 형식으로 쓴다. calc/__init__.py는 바꾸지 않는다."
+}

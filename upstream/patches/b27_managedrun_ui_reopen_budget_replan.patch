@@ -1,0 +1,509 @@
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 29c60c663..c3327e5c9 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
+ 	listError: null as string | null,
+ 	plans: [] as Array<Record<string, unknown>>,
+ 	planDocs: {} as Record<string, unknown>,
++	remote: null as Record<string, unknown> | null,
+ }));
+ 
+ vi.mock("../lib/api-client", () => ({
+@@ -63,6 +64,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.listError = null;
+ 		mocks.plans = [];
+ 		mocks.planDocs = {};
++		mocks.remote = { state: "disabled", projects: [], capabilities: [], approve: "unsupported", hostRef: "local" };
+ 		mocks.post.mockReset();
+ 		mocks.post.mockResolvedValue({ data: { seq: 9, fact: "PlanApproved" }, error: undefined });
+ 		mocks.get.mockReset();
+@@ -72,6 +74,7 @@ describe("ManagedRunsView", () => {
+ 			if (path === "/api/v1/managed-runs/{runId}") return { data: mocks.details[init?.params?.path?.runId ?? ""], error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}/plan") return { data: mocks.planDocs[init?.params?.path?.runId ?? ""] ?? { runId: "", planDigest: "sha256:plan", plan: { tasks: [] } }, error: undefined };
+ 			if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans }, error: undefined };
++			if (path === "/api/v1/managed-run-remote") return { data: mocks.remote, error: undefined };
+ 			return { data: undefined, error: `unexpected ${path}` };
+ 		});
+ 	});
+@@ -196,7 +199,7 @@ describe("ManagedRunsView", () => {
+ 		const actions = await screen.findByRole("group", { name: "Run actions" });
+ 		expect(within(actions).getAllByRole("button").map((button) => button.textContent)).toEqual(["Cancel run"]);
+ 		expect(screen.getByText("T02 needs a decision (hold): the same failure twice")).toBeInTheDocument();
+-		expect(screen.getByText(/Budget grants and reopening a task are not available/)).toBeInTheDocument();
++		expect(screen.getByText(/cannot be made on this screen yet/)).toBeInTheDocument();
+ 		// A task the engine offers no decision for has no decision buttons.
+ 		expect(screen.queryByRole("group", { name: "Decide T02" })).not.toBeInTheDocument();
+ 		expect(screen.getByRole("region", { name: "Capacity waits" })).toHaveTextContent("T03 host_workers — 2 of 2 worker slots in use");
+@@ -327,4 +330,60 @@ describe("ManagedRunsView", () => {
+ 		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+ 		expect(mocks.post.mock.calls[0]).toEqual(["/api/v1/managed-run-plans/{planId}/answers", { params: { path: { planId: "p1" } }, body: { answers: ["float", "calc/div.py"] } }]);
+ 	});
++
++	it("grants the budget a held task ran out of and reopens an integrated task with a reason", async () => {
++		const user = userEvent.setup();
++		heldRun([
++			{ id: "T01", state: "held", hold_reason: "budget_exhausted:repair", allowed_actions: ["resolve_hold", "grant_budget"], last_seq: 60 },
++			{ id: "T02", state: "integrated", allowed_actions: ["reopen_task"], last_seq: 55 },
++		]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await user.click(await screen.findByRole("button", { name: "Grant budget: repair +1" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "grant_budget", payload: { task_id: "T01", bucket: "repair", delta: 1, plan_digest: "sha256:plan" } });
++
++		// The reason field appears only after asking to reopen.
++		expect(screen.queryByRole("textbox", { name: "Why reopen T02" })).not.toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Reopen task" }));
++		const submit = screen.getByRole("button", { name: "Reopen task" });
++		expect(submit).toBeDisabled();
++		await user.type(screen.getByRole("textbox", { name: "Why reopen T02" }), "the division result is wrong");
++		await user.click(submit);
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
++		expect(mocks.post.mock.calls[1][1].body).toMatchObject({ type: "reopen_task", payload: { task_id: "T02", expected_seq: 55, reason: "the division result is wrong" } });
++	});
++
++	it("sends a plan back with what should change while the daemon still holds its request", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		const request = { packageId: "rp-1", title: "Multiply", requirements: [{ id: "REQ-01", text: "mul works" }] };
++		mocks.plans = [{ id: "p1", projectId: "demo", state: "created", runId: "run-a", request, questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" }];
++		mocks.post.mockResolvedValue({ data: { id: "p2", state: "planning" }, error: undefined });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const send = await screen.findByRole("button", { name: "Ask for a new plan" });
++		expect(send).toBeDisabled();
++		await user.type(screen.getByRole("textbox", { name: "What should change in this plan" }), "one task is enough");
++		await user.click(send);
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0]).toEqual(["/api/v1/managed-run-plans", { body: { projectId: "demo", runId: "run-a", feedback: "one task is enough", request } }]);
++		expect(await screen.findByText("A new plan was requested.")).toBeInTheDocument();
++	});
++
++	it("shows whether remote callers reach managed runs", async () => {
++		renderView();
++		expect(await screen.findByTestId("managed-run-remote")).toHaveTextContent("Remote access off");
++	});
++
++	it("does not offer a plan revision when the daemon no longer holds the request", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await screen.findByRole("region", { name: "Plan" });
++		expect(screen.queryByRole("button", { name: "Ask for a new plan" })).not.toBeInTheDocument();
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 12e35fc7d..c99a90b6d 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -12,12 +12,17 @@ import { Input } from "./ui/input";
+ import {
+ 	commandForAction,
+ 	commandForTaskAction,
++	exhaustedBudget,
++	planRevisionFromJob,
+ 	projectionOf,
+ 	useManagedRun,
+ 	useManagedRunCommand,
+ 	useManagedRunHost,
+ 	useManagedRunPlan,
++	useManagedRunPlans,
++	useManagedRunRemote,
+ 	useManagedRuns,
++	useStartManagedRunPlan,
+ 	type ManagedRunAction,
+ 	type ManagedRunHost,
+ 	type ManagedRunProjection,
+@@ -54,6 +59,7 @@ export function ManagedRunsView() {
+ 	const { t } = useTranslation();
+ 	const runs = useManagedRuns();
+ 	const host = useManagedRunHost();
++	const remote = useManagedRunRemote();
+ 	const workspaces = useWorkspaceQuery().data ?? [];
+ 	const showPageTitle = hidesShellTopbar();
+ 	const [expanded, setExpanded] = useState<string | null>(null);
+@@ -69,6 +75,7 @@ export function ManagedRunsView() {
+ 					{!showPageTitle ? <p className="truncate text-xs text-muted-foreground">{t("managedRuns.description")}</p> : null}
+ 				</div>
+ 				<div className="workspace-topbar-actions flex shrink-0 items-center gap-3">
++					{remote.data ? <span className="shrink-0 text-[11px] text-muted-foreground" data-testid="managed-run-remote">{remote.data.state === "ready" ? t("managedRuns.remote.on", { capabilities: remote.data.capabilities.join(", ") }) : t("managedRuns.remote.off")}</span> : null}
+ 					{host.data ? <HostStatus host={host.data} /> : null}
+ 					<TopbarButton variant="primary" className="topbar-control--labeled" onClick={() => setRequestOpen(true)}><Plus className="size-icon-md" aria-hidden="true" />{t("managedRuns.requests.new")}</TopbarButton>
+ 				</div>
+@@ -256,7 +263,7 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 				</section>
+ 			) : null}
+ 
+-			<PlanSection runId={runId} />
++			<PlanSection runId={runId} awaitingApproval={run.phase === "awaiting_plan_approval"} />
+ 
+ 			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} /> : null}
+ 
+@@ -293,7 +300,11 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ function TaskRow({ task, busy, onDecide }: { task: ManagedRunTask; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
+ 	const { t } = useTranslation();
+ 	const [answer, setAnswer] = useState("");
++	const [reason, setReason] = useState("");
++	const [reopening, setReopening] = useState(false);
+ 	const canResolve = task.allowed_actions?.includes("resolve_hold") ?? false;
++	const canReopen = task.allowed_actions?.includes("reopen_task") ?? false;
++	const budget = task.allowed_actions?.includes("grant_budget") ? exhaustedBudget(task) : null;
+ 	const canAnswer = task.allowed_actions?.includes("answer_clarification") ?? false;
+ 	const scope = canResolve ? task.scope_extension ?? [] : [];
+ 	return (
+@@ -309,10 +320,18 @@ function TaskRow({ task, busy, onDecide }: { task: ManagedRunTask; busy: boolean
+ 			{canResolve ? (
+ 				<div className="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.task.decide", { task: task.id })}>
+ 					{scope.length > 0 ? <Button size="sm" disabled={busy} onClick={() => onDecide("approve_scope")}>{t("managedRuns.task.approveScope")}</Button> : null}
++					{budget ? <Button size="sm" disabled={busy} onClick={() => onDecide("grant_budget")}>{t("managedRuns.task.grantBudget", { bucket: budget.bucket, delta: budget.delta })}</Button> : null}
+ 					<Button size="sm" variant="outline" disabled={busy} onClick={() => onDecide("retry")}>{t("managedRuns.task.retry")}</Button>
+ 					<Button size="sm" variant="outline" disabled={busy} onClick={() => onDecide("abandon")}>{t("managedRuns.task.abandon")}</Button>
+ 				</div>
+ 			) : null}
++			{canReopen && !reopening ? <div className="mt-2"><Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => setReopening(true)}>{t("managedRuns.task.reopen")}</Button></div> : null}
++			{canReopen && reopening ? (
++				<form className="mt-2 flex max-w-xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); onDecide("reopen", reason); setReason(""); setReopening(false); }}>
++					<Input aria-label={t("managedRuns.task.reopen.label", { task: task.id })} placeholder={t("managedRuns.task.reopen.placeholder")} value={reason} onChange={(event) => setReason(event.target.value)} />
++					<Button type="submit" size="sm" variant="outline" disabled={busy || reason.trim() === ""}>{t("managedRuns.task.reopen")}</Button>
++				</form>
++			) : null}
+ 			{canAnswer ? (
+ 				<form className="mt-2 flex max-w-xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); onDecide("answer", answer); }}>
+ 					<Input aria-label={t("managedRuns.task.answer.label", { task: task.id })} placeholder={t("managedRuns.task.answer.placeholder")} value={answer} onChange={(event) => setAnswer(event.target.value)} />
+@@ -326,10 +345,16 @@ function TaskRow({ task, busy, onDecide }: { task: ManagedRunTask; busy: boolean
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+-function PlanSection({ runId }: { runId: string }) {
++function PlanSection({ runId, awaitingApproval }: { runId: string; awaitingApproval: boolean }) {
+ 	const { t } = useTranslation();
+ 	const plan = useManagedRunPlan(runId);
+ 	const tasks = plan.data?.plan.tasks ?? [];
++	// A plan that waits for approval can be sent back with what should change,
++	// while the daemon still holds the request it was made from.
++	const job = (useManagedRunPlans().data ?? []).find((item) => item.runId === runId && item.state === "created");
++	const revise = useStartManagedRunPlan();
++	const [feedback, setFeedback] = useState("");
++	const [sent, setSent] = useState(false);
+ 	return (
+ 		<section aria-label={t("managedRuns.plan.title")}>
+ 			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.plan.title")}</h3>
+@@ -351,6 +376,14 @@ function PlanSection({ runId }: { runId: string }) {
+ 					))}
+ 				</div>
+ 			) : null}
++			{awaitingApproval && job ? (
++				<form className="mt-3 flex max-w-2xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); const body = planRevisionFromJob(job, runId, feedback); if (body) revise.mutate(body, { onSuccess: () => { setFeedback(""); setSent(true); } }); }}>
++					<Input aria-label={t("managedRuns.plan.revise.label")} placeholder={t("managedRuns.plan.revise.label")} value={feedback} onChange={(event) => { setFeedback(event.target.value); setSent(false); }} />
++					<Button type="submit" size="sm" variant="outline" disabled={revise.isPending || feedback.trim() === ""}>{t("managedRuns.plan.revise.send")}</Button>
++				</form>
++			) : null}
++			{revise.error ? <p role="alert" className="mt-2 text-destructive">{revise.error.message}</p> : null}
++			{sent ? <p role="status" className="mt-2 text-muted-foreground">{t("managedRuns.plan.revise.sent")}</p> : null}
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 028b5b52e..2e7825766 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -123,7 +123,17 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ }
+ 
+ /** What the owner can decide about one task from this screen. */
+-export type ManagedRunTaskAction = "retry" | "abandon" | "approve_scope" | "answer";
++export type ManagedRunTaskAction = "retry" | "abandon" | "approve_scope" | "answer" | "reopen" | "grant_budget";
++
++/**
++ * The budget a held task ran out of, from its hold reason, and what one grant
++ * adds: one more round, or half an hour for the time budgets.
++ */
++export function exhaustedBudget(task: ManagedRunTask): { bucket: string; delta: number } | null {
++	const match = /^budget_exhausted:([a-z_]+)$/.exec(task.hold_reason ?? "");
++	if (!match) return null;
++	return { bucket: match[1], delta: match[1].endsWith("_minutes") ? 30 : 1 };
++}
+ 
+ /**
+  * The command for a task decision. expected_seq is the task's last fact the
+@@ -141,6 +151,15 @@ export function commandForTaskAction(action: ManagedRunTaskAction, projection: M
+ 		case "answer":
+ 			if (answer.trim() === "") return null;
+ 			return { type: "answer_clarification", payload: { ...base, answer: answer.trim() } };
++		case "reopen":
++			if (answer.trim() === "") return null;
++			return { type: "reopen_task", payload: { ...base, reason: answer.trim() } };
++		case "grant_budget": {
++			const budget = exhaustedBudget(task);
++			if (!budget || !projection.run.plan_digest) return null;
++			// A grant names the plan it was decided for; the engine releases the hold itself.
++			return { type: "grant_budget", payload: { task_id: task.id, bucket: budget.bucket, delta: budget.delta, plan_digest: projection.run.plan_digest } };
++		}
+ 	}
+ }
+ 
+@@ -244,3 +263,28 @@ export function planRequestFromForm(projectId: string, title: string, requiremen
+ 		},
+ 	};
+ }
++
++export type ManagedRunRemote = components["schemas"]["ManagedRunRemoteResponse"];
++
++/** Whether callers of the authenticated remote listener reach managed runs. */
++export function useManagedRunRemote() {
++	return useQuery({
++		queryKey: ["managed-runs", "remote"],
++		queryFn: async () => {
++			const { data, error } = await apiClient.GET("/api/v1/managed-run-remote");
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ?? null;
++		},
++		refetchInterval: 30_000,
++	});
++}
++
++/**
++ * Asks the planning agent for another plan of a run that still waits for its
++ * plan approval. The request package is the one the plan was made from, which
++ * the daemon keeps only while it runs: without it there is nothing to revise.
++ */
++export function planRevisionFromJob(job: ManagedRunPlanJob | undefined, runId: string, feedback: string): ManagedRunPlanInput | null {
++	if (!job || feedback.trim() === "") return null;
++	return { projectId: job.projectId, runId, feedback: feedback.trim(), request: job.request };
++}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 738f8300d..b3b49db2e 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3620,7 +3620,7 @@
+ 	"managedRuns.tasks.attempt": "Versuch {{n}}",
+ 	"managedRuns.taskDecisions.title": "Aufgabenentscheidungen",
+ 	"managedRuns.taskDecisions.item": "{{task}} braucht eine Entscheidung ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Angehaltene Aufgaben und Fragen entscheidest du oben in der Aufgabenliste. Budgetfreigaben und das Wiederöffnen einer Aufgabe sind auf diesem Bildschirm noch nicht möglich.",
++	"managedRuns.taskDecisions.hint": "Diese Entscheidungen sind auf diesem Bildschirm noch nicht möglich. Nutze die Befehlszeile oder die API.",
+ 	"managedRuns.capacity.title": "Warten auf Kapazität",
+ 	"managedRuns.risk.title": "Risikoübersicht",
+ 	"managedRuns.risk.none": "Nichts markiert.",
+@@ -3671,5 +3671,14 @@
+ 	"managedRuns.requests.form.notes": "Hinweise für den Planungsagenten",
+ 	"managedRuns.requests.form.invalid": "Wähle ein Projekt und schreibe mindestens eine Anforderung.",
+ 	"managedRuns.requests.form.cancel": "Abbrechen",
+-	"managedRuns.requests.form.submit": "Plan anfordern"
++	"managedRuns.requests.form.submit": "Plan anfordern",
++	"managedRuns.task.reopen": "Aufgabe wieder öffnen",
++	"managedRuns.task.reopen.label": "Warum {{task}} wieder öffnen",
++	"managedRuns.task.reopen.placeholder": "Grund…",
++	"managedRuns.task.grantBudget": "Budget gewähren: {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "Was soll sich an diesem Plan ändern",
++	"managedRuns.plan.revise.send": "Neuen Plan anfordern",
++	"managedRuns.plan.revise.sent": "Ein neuer Plan wurde angefordert.",
++	"managedRuns.remote.off": "Fernzugriff aus",
++	"managedRuns.remote.on": "Fernzugriff an: {{capabilities}}"
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 54692668a..57bcf6d36 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3601,7 +3601,7 @@
+ 	"managedRuns.tasks.attempt": "attempt {{n}}",
+ 	"managedRuns.taskDecisions.title": "Task decisions",
+ 	"managedRuns.taskDecisions.item": "{{task}} needs a decision ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Decide held tasks and questions in the task list above. Budget grants and reopening a task are not available on this screen yet.",
++	"managedRuns.taskDecisions.hint": "These decisions cannot be made on this screen yet. Use the command line or the API.",
+ 	"managedRuns.capacity.title": "Capacity waits",
+ 	"managedRuns.risk.title": "Risk summary",
+ 	"managedRuns.risk.none": "Nothing flagged.",
+@@ -3652,5 +3652,14 @@
+ 	"managedRuns.requests.form.notes": "Notes for the planning agent",
+ 	"managedRuns.requests.form.invalid": "Choose a project and write at least one requirement.",
+ 	"managedRuns.requests.form.cancel": "Cancel",
+-	"managedRuns.requests.form.submit": "Request plan"
++	"managedRuns.requests.form.submit": "Request plan",
++	"managedRuns.task.reopen": "Reopen task",
++	"managedRuns.task.reopen.label": "Why reopen {{task}}",
++	"managedRuns.task.reopen.placeholder": "Reason…",
++	"managedRuns.task.grantBudget": "Grant budget: {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "What should change in this plan",
++	"managedRuns.plan.revise.send": "Ask for a new plan",
++	"managedRuns.plan.revise.sent": "A new plan was requested.",
++	"managedRuns.remote.off": "Remote access off",
++	"managedRuns.remote.on": "Remote access on: {{capabilities}}"
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index ba3e8e502..294d5f942 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3689,7 +3689,7 @@
+ 	"managedRuns.tasks.attempt": "intento {{n}}",
+ 	"managedRuns.taskDecisions.title": "Decisiones de tareas",
+ 	"managedRuns.taskDecisions.item": "{{task}} necesita una decisión ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Decide las tareas en pausa y las preguntas en la lista de tareas de arriba. Conceder presupuesto y reabrir una tarea aún no están disponibles en esta pantalla.",
++	"managedRuns.taskDecisions.hint": "Estas decisiones aún no se pueden tomar en esta pantalla. Usa la línea de comandos o la API.",
+ 	"managedRuns.capacity.title": "Esperas de capacidad",
+ 	"managedRuns.risk.title": "Resumen de riesgos",
+ 	"managedRuns.risk.none": "Nada señalado.",
+@@ -3740,5 +3740,14 @@
+ 	"managedRuns.requests.form.notes": "Notas para el agente de planificación",
+ 	"managedRuns.requests.form.invalid": "Elige un proyecto y escribe al menos un requisito.",
+ 	"managedRuns.requests.form.cancel": "Cancelar",
+-	"managedRuns.requests.form.submit": "Solicitar plan"
++	"managedRuns.requests.form.submit": "Solicitar plan",
++	"managedRuns.task.reopen": "Reabrir tarea",
++	"managedRuns.task.reopen.label": "Por qué reabrir {{task}}",
++	"managedRuns.task.reopen.placeholder": "Motivo…",
++	"managedRuns.task.grantBudget": "Conceder presupuesto: {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "Qué debe cambiar en este plan",
++	"managedRuns.plan.revise.send": "Pedir un plan nuevo",
++	"managedRuns.plan.revise.sent": "Se solicitó un plan nuevo.",
++	"managedRuns.remote.off": "Acceso remoto desactivado",
++	"managedRuns.remote.on": "Acceso remoto activado: {{capabilities}}"
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 7060ea9f6..41c9f7430 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3689,7 +3689,7 @@
+ 	"managedRuns.tasks.attempt": "tentative {{n}}",
+ 	"managedRuns.taskDecisions.title": "Décisions sur les tâches",
+ 	"managedRuns.taskDecisions.item": "{{task}} attend une décision ({{kind}}) : {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Décidez des tâches en suspens et des questions dans la liste des tâches ci-dessus. L'octroi de budget et la réouverture d'une tâche ne sont pas encore disponibles sur cet écran.",
++	"managedRuns.taskDecisions.hint": "Ces décisions ne sont pas encore possibles sur cet écran. Utilisez la ligne de commande ou l'API.",
+ 	"managedRuns.capacity.title": "Attentes de capacité",
+ 	"managedRuns.risk.title": "Résumé des risques",
+ 	"managedRuns.risk.none": "Rien à signaler.",
+@@ -3740,5 +3740,14 @@
+ 	"managedRuns.requests.form.notes": "Notes pour l'agent de planification",
+ 	"managedRuns.requests.form.invalid": "Choisissez un projet et écrivez au moins une exigence.",
+ 	"managedRuns.requests.form.cancel": "Annuler",
+-	"managedRuns.requests.form.submit": "Demander le plan"
++	"managedRuns.requests.form.submit": "Demander le plan",
++	"managedRuns.task.reopen": "Rouvrir la tâche",
++	"managedRuns.task.reopen.label": "Pourquoi rouvrir {{task}}",
++	"managedRuns.task.reopen.placeholder": "Raison…",
++	"managedRuns.task.grantBudget": "Accorder du budget : {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "Ce qui doit changer dans ce plan",
++	"managedRuns.plan.revise.send": "Demander un nouveau plan",
++	"managedRuns.plan.revise.sent": "Un nouveau plan a été demandé.",
++	"managedRuns.remote.off": "Accès distant désactivé",
++	"managedRuns.remote.on": "Accès distant activé : {{capabilities}}"
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index e391233cc..9bb9459dd 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3620,7 +3620,7 @@
+ 	"managedRuns.tasks.attempt": "試行 {{n}}",
+ 	"managedRuns.taskDecisions.title": "タスクの決定",
+ 	"managedRuns.taskDecisions.item": "{{task}} は決定が必要です ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "保留中のタスクと質問は上のタスク一覧で決定します。予算の追加とタスクの再オープンはまだこの画面ではできません。",
++	"managedRuns.taskDecisions.hint": "これらの決定はまだこの画面ではできません。コマンドラインまたは API を使ってください。",
+ 	"managedRuns.capacity.title": "容量待ち",
+ 	"managedRuns.risk.title": "リスクの要約",
+ 	"managedRuns.risk.none": "指摘はありません。",
+@@ -3671,5 +3671,14 @@
+ 	"managedRuns.requests.form.notes": "計画エージェントへのメモ",
+ 	"managedRuns.requests.form.invalid": "プロジェクトを選び、要求を 1 つ以上書いてください。",
+ 	"managedRuns.requests.form.cancel": "キャンセル",
+-	"managedRuns.requests.form.submit": "計画を依頼"
++	"managedRuns.requests.form.submit": "計画を依頼",
++	"managedRuns.task.reopen": "タスクを再オープン",
++	"managedRuns.task.reopen.label": "{{task}} を再オープンする理由",
++	"managedRuns.task.reopen.placeholder": "理由…",
++	"managedRuns.task.grantBudget": "予算を追加: {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "この計画で変えたい点",
++	"managedRuns.plan.revise.send": "新しい計画を依頼",
++	"managedRuns.plan.revise.sent": "新しい計画を依頼しました。",
++	"managedRuns.remote.off": "リモートアクセス オフ",
++	"managedRuns.remote.on": "リモートアクセス オン: {{capabilities}}"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 9a9b7b2cb..ae4eb26b3 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3620,7 +3620,7 @@
+ 	"managedRuns.tasks.attempt": "시도 {{n}}",
+ 	"managedRuns.taskDecisions.title": "태스크 결정",
+ 	"managedRuns.taskDecisions.item": "{{task}}에 결정이 필요합니다 ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "보류된 태스크와 질문은 위 태스크 목록에서 결정합니다. 예산 추가와 태스크 재오픈은 아직 이 화면에서 할 수 없습니다.",
++	"managedRuns.taskDecisions.hint": "이 결정들은 아직 이 화면에서 할 수 없습니다. 명령줄이나 API를 쓰세요.",
+ 	"managedRuns.capacity.title": "용량 대기",
+ 	"managedRuns.risk.title": "위험 요약",
+ 	"managedRuns.risk.none": "표시된 항목이 없습니다.",
+@@ -3671,5 +3671,14 @@
+ 	"managedRuns.requests.form.notes": "계획 에이전트에게 전할 메모",
+ 	"managedRuns.requests.form.invalid": "프로젝트를 고르고 요구사항을 하나 이상 적으세요.",
+ 	"managedRuns.requests.form.cancel": "취소",
+-	"managedRuns.requests.form.submit": "계획 요청"
++	"managedRuns.requests.form.submit": "계획 요청",
++	"managedRuns.task.reopen": "태스크 재오픈",
++	"managedRuns.task.reopen.label": "{{task}}을(를) 재오픈하는 이유",
++	"managedRuns.task.reopen.placeholder": "이유…",
++	"managedRuns.task.grantBudget": "예산 추가: {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "이 계획에서 바꿀 점",
++	"managedRuns.plan.revise.send": "새 계획 요청",
++	"managedRuns.plan.revise.sent": "새 계획을 요청했습니다.",
++	"managedRuns.remote.off": "원격 접근 꺼짐",
++	"managedRuns.remote.on": "원격 접근 켜짐: {{capabilities}}"
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 0b74a9d9c..d5f52843e 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3689,7 +3689,7 @@
+ 	"managedRuns.tasks.attempt": "tentativa {{n}}",
+ 	"managedRuns.taskDecisions.title": "Decisões de tarefas",
+ 	"managedRuns.taskDecisions.item": "{{task}} precisa de uma decisão ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Decida as tarefas em espera e as perguntas na lista de tarefas acima. Conceder orçamento e reabrir uma tarefa ainda não estão disponíveis nesta tela.",
++	"managedRuns.taskDecisions.hint": "Estas decisões ainda não podem ser tomadas nesta tela. Use a linha de comando ou a API.",
+ 	"managedRuns.capacity.title": "Esperas por capacidade",
+ 	"managedRuns.risk.title": "Resumo de riscos",
+ 	"managedRuns.risk.none": "Nada sinalizado.",
+@@ -3740,5 +3740,14 @@
+ 	"managedRuns.requests.form.notes": "Notas para o agente de planejamento",
+ 	"managedRuns.requests.form.invalid": "Escolha um projeto e escreva pelo menos um requisito.",
+ 	"managedRuns.requests.form.cancel": "Cancelar",
+-	"managedRuns.requests.form.submit": "Solicitar plano"
++	"managedRuns.requests.form.submit": "Solicitar plano",
++	"managedRuns.task.reopen": "Reabrir tarefa",
++	"managedRuns.task.reopen.label": "Por que reabrir {{task}}",
++	"managedRuns.task.reopen.placeholder": "Motivo…",
++	"managedRuns.task.grantBudget": "Conceder orçamento: {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "O que deve mudar neste plano",
++	"managedRuns.plan.revise.send": "Pedir um novo plano",
++	"managedRuns.plan.revise.sent": "Um novo plano foi solicitado.",
++	"managedRuns.remote.off": "Acesso remoto desativado",
++	"managedRuns.remote.on": "Acesso remoto ativado: {{capabilities}}"
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 75aeb8c91..aa4529f3f 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3602,7 +3602,7 @@
+ 	"managedRuns.tasks.attempt": "第 {{n}} 次尝试",
+ 	"managedRuns.taskDecisions.title": "任务决定",
+ 	"managedRuns.taskDecisions.item": "{{task}} 需要决定 ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "搁置的任务和问题请在上方任务列表中决定。追加预算和重新打开任务暂时无法在此界面完成。",
++	"managedRuns.taskDecisions.hint": "这些决定暂时无法在此界面完成。请使用命令行或 API。",
+ 	"managedRuns.capacity.title": "容量等待",
+ 	"managedRuns.risk.title": "风险摘要",
+ 	"managedRuns.risk.none": "没有标记的项目。",
+@@ -3653,5 +3653,14 @@
+ 	"managedRuns.requests.form.notes": "给计划代理的备注",
+ 	"managedRuns.requests.form.invalid": "请选择项目并至少填写一条需求。",
+ 	"managedRuns.requests.form.cancel": "取消",
+-	"managedRuns.requests.form.submit": "请求计划"
++	"managedRuns.requests.form.submit": "请求计划",
++	"managedRuns.task.reopen": "重新打开任务",
++	"managedRuns.task.reopen.label": "重新打开 {{task}} 的原因",
++	"managedRuns.task.reopen.placeholder": "原因…",
++	"managedRuns.task.grantBudget": "追加预算: {{bucket}} +{{delta}}",
++	"managedRuns.plan.revise.label": "此计划需要修改的内容",
++	"managedRuns.plan.revise.send": "请求新计划",
++	"managedRuns.plan.revise.sent": "已请求新计划。",
++	"managedRuns.remote.off": "远程访问已关闭",
++	"managedRuns.remote.on": "远程访问已开启: {{capabilities}}"
+ }

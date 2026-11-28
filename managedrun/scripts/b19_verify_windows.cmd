@@ -1,0 +1,193 @@
+@echo off
+rem B19 (cleanup of a finished run's work trees, host gate tuning after the 7th
+rem B12 run) on top of B18 (plan agent) and B17: the same full regression as b16_verify_windows.cmd on the PC's AO
+rem checkout (B01, B15a, B15b, B16, B12 prep and F14 in it), plus what B17
+rem added: the host gate of the managed run service (host-wide worker and
+rem validation limits, memory gate, order across runs, host status route),
+rem the engine's gate points and the hostcap memory probe (it reads this PC).
+rem The full suites of the touched AO packages run too. AO's own suite has
+rem tests that fail on Windows before any change: nine in the session manager
+rem and domain (b15a_verify_windows.cmd), and nine in the Chat service, HTTP
+rem and daemon packages (found 2026-11-12). They are skipped in the checkout
+rem and run at the base commit in a temporary work tree under %TEMP%, where
+rem each must fail too. Two session manager tests depend on timing and fail
+rem only under load on a slow PC, at the base commit as well; they run alone,
+rem up to three times. Never pushes.
+rem Log: b19_verify_windows.log next to this file.
+setlocal EnableExtensions
+set "HERE=%~dp0"
+for %%I in ("%HERE%..") do set "MR=%%~fI"
+for %%I in ("%HERE%..\..") do set "AGENTO=%%~fI"
+set "AO=%AGENTO%\upstream\agent-orchestrator"
+set "LOG=%HERE%b19_verify_windows.log"
+set "GOTOOLCHAIN=auto"
+set "T=-count=1 -timeout 90m"
+set "SM_KNOWN=^(TestSpawnAsyncChat_PublishesStartChecklist|TestChatStartsPassTheAOToolServerWithOnlyDaemonCoordinates|TestInterfaceTransitionReservedTranscriptRequiresUntouchedTerminal|TestSpawn_DefaultsBranchUnderDevNamespaceForDevDataDir|TestSpawnAndRestore_PrependsResolvedBinaryAndNodeDirsToRuntimePATH|TestSpawn_DoesNotAddNodeRuntimeForNativeBinary|TestSend_NoEnterNudgeAfterTheOperatorTypes)$"
+set "SM_TIMING=^(TestInterfaceTransitionNativeHistoryOwnership|TestSpawn_AfterStartPromptReservesCallerDeadlineForFallbackDelivery)$"
+set "CHAT_KNOWN=^(TestHandoffHistoryFilesPointAtAgentsAOHasNoAnswersFor|TestHandoffHistoryFilesSkipChatsOlderThanTheSession|TestRecordReportedArtifactSkipsWhatItCannotShow|TestSaveRenderAsArtifactWritesTheServedPage)$"
+set "HTTP_KNOWN=^(TestListDirsRejectsRelativeAndMissingPaths|TestBridgeStatusConcurrentSecurePairing|TestArtifactFileRouteServesOnlyRegularFilesInsideTheDirectory|TestProjectsAPI_Clone)$"
+set "DAEMON_KNOWN=^(TestStabilizeWorkingDirectoryChdirsToDataDir)$"
+set "AO_SHA=e16e6f002213131036762c7e045580ae6d69a99e"
+set "BASEWT=%TEMP%\ao-b19-base"
+set "DOM_KNOWN=^(TestBuildHandoffNoteStaysUnderTheCapAndKeepsTheLatestTurn|TestHandoffNoteKeepsArtifactsWithinTheByteCap)$"
+set FAILS=0
+echo [b19 verify] %DATE% %TIME% > "%LOG%"
+if not "%GIT_CONFIG_COUNT%"=="" (echo GIT_CONFIG_COUNT was already set in this window; run from a new cmd window >> "%LOG%" & goto :fail)
+if not exist "%AO%\backend\internal\service\managedrun\hostgate.go" (echo B17 sources are not in %AO% >> "%LOG%" & goto :fail)
+
+echo --- managedrun into the AO checkout >> "%LOG%"
+robocopy "%MR%" "%AO%\managedrun" /MIR /XF *.log /NFL /NDL /NJH /NJS /NP >> "%LOG%" 2>&1
+if errorlevel 8 goto :fail
+git -C "%AO%" status --short >> "%LOG%" 2>&1
+
+pushd "%AO%\backend" || goto :fail
+go version >> "%LOG%" 2>&1 || goto :failpop
+echo --- build and vet >> "%LOG%"
+go build ./... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "backend go build"
+set "GOWORK=off"
+go build ./... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "backend go build without go.work, as the Docker build"
+set "GOWORK="
+go vet ./internal/adapters/managedrunsession/... ./internal/session_manager/... ./internal/service/chat/... ./internal/service/managedrun/... ./internal/domain/... ./internal/httpd/... ./internal/daemon/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "go vet adapter, session manager, chat, managed run service, domain, HTTP, daemon"
+echo --- B19 tests >> "%LOG%"
+if not exist "%AO%\backend\internal\adapters\managedrunsession\remove_test.go" (echo B19 sources are not in %AO% >> "%LOG%" & goto :fail)
+go test %T% -v -run "TestRemoveEndsTheSessionAndItsWorkTree" ./internal/adapters/managedrunsession/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "cleanup adapter: ends the session and removes its work tree, repeat, kept directory"
+go test %T% -v -run "TestServiceRunsFromCreateToApplied|TestServiceRunsOnSQLiteLedger|TestHostGateSettle" ./internal/service/managedrun/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "cleanup command in the service on both ledgers, a finished validation frees its memory"
+echo --- B18 tests >> "%LOG%"
+if not exist "%AO%\backend\internal\service\managedrun\planning.go" (echo B18 sources are not in %AO% >> "%LOG%" & goto :fail)
+go test %T% -v -run "TestServicePlan|TestPlanSettings" ./internal/service/managedrun/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "plan agent service: request to run, repair, questions, revision, failures, settings"
+go test %T% -v -run "TestManagedRunPlanRoutes|TestManagedRunsNotImplementedWithoutService" ./internal/httpd/controllers/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "plan request routes: loopback-only start and answer, LAN read"
+echo --- B17 tests >> "%LOG%"
+go test %T% -v -run "TestHost|TestServiceWaitsForHostMemory" ./internal/service/managedrun/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "host gate: workers across runs, validation slot, memory, settle, unknown memory, observed runs, order, resume, settings, service wait"
+echo --- B16 tests >> "%LOG%"
+go test %T% -v ./internal/service/managedrun/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "managed run service: create to applied (memory and SQLite ledger), restart, notifications, settings"
+go test %T% -v -run "ManagedRuns|RouteSpecParity|MatchesEmbedded" ./internal/httpd/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "managed run routes, LAN refusal, route and spec parity, generated spec"
+echo --- B15b tests >> "%LOG%"
+go test %T% -v ./internal/adapters/managedrunsession/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "managed run session adapter: rotation, wrappers, engine on AO sessions"
+go test %T% -v -run "ManagedRun|EnvOverlay" ./internal/session_manager/... ./internal/lifecycle/... ./internal/service/chat/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "single prompter in the session manager and the Chat service"
+go test %T% -v -run "ManagedRunInput" ./internal/httpd/envelope/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "managed run input is a 409 MANAGED_RUN_SESSION"
+echo --- full suites of the touched packages >> "%LOG%"
+go test %T% ./internal/lifecycle/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "all lifecycle tests"
+rem The timing tests first, on a quiet machine: right after the full session
+rem manager suite its background cleanups load the PC for about a minute.
+call :timing
+go test %T% -skip "%SM_KNOWN%|%SM_TIMING%" ./internal/session_manager/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "session manager tests except the known Windows failures and the timing tests"
+go test %T% -skip "%CHAT_KNOWN%" ./internal/service/chat/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "Chat service tests except the known Windows failures"
+go test %T% -skip "%DOM_KNOWN%" ./internal/domain/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "domain tests except the known Windows failures"
+go test %T% -skip "%HTTP_KNOWN%" ./internal/httpd/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "HTTP tests except the known Windows failures"
+go test %T% -skip "%DAEMON_KNOWN%" ./internal/daemon/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "daemon tests except the known Windows failure"
+go test %T% ./internal/storage/... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "all storage tests, B01"
+popd
+
+echo --- the known Windows failures at the base commit %AO_SHA% >> "%LOG%"
+if exist "%BASEWT%" git -C "%AO%" worktree remove --force "%BASEWT%" >> "%LOG%" 2>&1
+git -C "%AO%" worktree add --detach "%BASEWT%" %AO_SHA% >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "temporary work tree at the base commit"
+if not exist "%BASEWT%\backend" goto :nobase
+pushd "%BASEWT%\backend"
+call :atbase "%SM_KNOWN%" ./internal/session_manager/ 7 sm "the 7 known session manager failures also fail at the base commit"
+call :atbase "%DOM_KNOWN%" ./internal/domain/ 2 dom "the 2 known domain failures also fail at the base commit"
+call :atbase "%CHAT_KNOWN%" ./internal/service/chat/ 4 chat "the 4 known Chat service failures also fail at the base commit"
+call :atbase "%HTTP_KNOWN%" ./internal/httpd/controllers/ 4 http "the 4 known HTTP failures also fail at the base commit"
+call :atbase "%DAEMON_KNOWN%" ./internal/daemon/ 1 daemon "the known daemon failure also fails at the base commit"
+popd
+git -C "%AO%" worktree remove --force "%BASEWT%" >> "%LOG%" 2>&1
+:nobase
+
+echo --- managedrun >> "%LOG%"
+pushd "%AO%\managedrun" || goto :fail
+gofmt -l . >> "%LOG%" 2>&1
+go vet ./... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "managedrun go vet"
+go test %T% -v -run "TestCleanup" ./engine >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "engine cleanup: saved work trees removed, unsaved kept or preserved, cancelled run, busy session"
+go test %T% -v ./planner >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "planner: request checks, deterministic brief, proposal parser, plan assembly"
+go test %T% -v -run "TestDraftPlan" ./engine >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "engine draft plan: approvable run, repair, attempt limit, owner values, questions and revision, failures"
+go test %T% -v -run "TestPlannerRunsHeadless" ./clireview >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "headless CLI planner"
+go test %T% -v ./hostcap >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "hostcap: GlobalMemoryStatusEx reads this PC, meminfo parsing, fixed probe"
+go test %T% -v -run "TestHostGate|TestHostWaits" ./engine >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "engine host gate points: baseline, starts, reviews, resume, run-limit waits"
+go test %T% -v -run "TestE2ERotation|TestE2EPollingWorker|TestE2EConfigAddedDuringOpenTurn|TestParseResult|TestRenderBrief|TestReview|TestDefaultCommands" ./engine ./review ./clireview >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "managedrun turn polling, open-turn git guard, rotation port, review brief and result, headless CLI reviewer"
+go test %T% ./... >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "managedrun all tests"
+popd
+
+echo --- summary: %FAILS% failed >> "%LOG%"
+findstr /b /l /c:"[OK]" /c:"[FAIL" "%LOG%"
+if not "%FAILS%"=="0" goto :fail
+echo PASS >> "%LOG%"
+echo PASS - log: %LOG%
+exit /b 0
+
+:timing
+rem Timing tests: alone, up to three attempts; one pass is enough.
+set "TRY=1"
+:timingloop
+go test %T% -v -run "%SM_TIMING%" ./internal/session_manager/ >> "%LOG%" 2>&1
+if not errorlevel 1 goto :timingok
+if %TRY% GEQ 3 goto :timingfail
+set /a TRY+=1
+goto :timingloop
+:timingok
+>> "%LOG%" echo [OK] the 2 timing tests of the session manager, run alone (attempt %TRY%)
+exit /b 0
+:timingfail
+set /a FAILS+=1
+>> "%LOG%" echo [FAIL] the 2 timing tests of the session manager failed three times run alone
+exit /b 0
+
+:atbase
+rem %1 pattern, %2 package, %3 expected failures, %4 log tag, %5 label. Each
+rem known test must fail at the base commit, or the change is what breaks it.
+go test %T% -v -run %1 %2 > "%HERE%b19_base_%~4.log" 2>&1
+type "%HERE%b19_base_%~4.log" >> "%LOG%"
+set "NFAIL=0"
+for /f %%N in ('findstr /b /c:"--- FAIL: " "%HERE%b19_base_%~4.log" ^| find /c /v ""') do set "NFAIL=%%N"
+if %NFAIL% GEQ %~3 goto :atbaseok
+set /a FAILS+=1
+>> "%LOG%" echo [FAIL only %NFAIL% fail at base] %~5
+exit /b 0
+:atbaseok
+>> "%LOG%" echo [OK] %~5
+exit /b 0
+
+:mark
+rem No parenthesised block here: a ")" in a label would end it.
+if not "%~1"=="0" goto :markfail
+>> "%LOG%" echo [OK] %~2
+exit /b 0
+:markfail
+set /a FAILS+=1
+>> "%LOG%" echo [FAIL %~1] %~2
+exit /b 0
+
+:failpop
+popd
+:fail
+echo FAIL >> "%LOG%"
+echo FAIL - log: %LOG%
+exit /b 1

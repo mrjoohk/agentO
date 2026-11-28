@@ -1,0 +1,103 @@
+{
+  "host": {
+    "max_workers": {{HOST_MAX_WORKERS}},
+    "max_validations": 1,
+    "memory": {
+      "enabled": true,
+      "min_available_mb": 4096,
+      "min_commit_free_mb": 8192,
+      "settle_sec": 45,
+      "on_unknown": "allow"
+    }
+  },
+  "projects": {
+    "{{PROJECT_ID}}": {
+      "worker_bindings": {
+        "worker-codex": "codex",
+        "worker-claude": "claude-code"
+      },
+      "reviewer_binding": "review-claude",
+      "reviewers": {
+        "review-claude": {
+          "kind": "claude",
+          "timeout_sec": 1200
+        },
+        "review-codex": {
+          "kind": "codex",
+          "timeout_sec": 1200
+        }
+      },
+      "validation_profiles": {
+        "pytest": {
+          "id": "pytest",
+          "checks": [
+            {
+              "id": "unit",
+              "required": true,
+              "timeout_sec": 600,
+              "argv": [
+                "python",
+                "-m",
+                "pytest",
+                "-q",
+                "--junitxml=build/junit.xml"
+              ],
+              "junit": [
+                "build/junit.xml"
+              ]
+            }
+          ]
+        },
+        "pytest-policy": {
+          "id": "pytest-policy",
+          "checks": [
+            {
+              "id": "unit",
+              "required": true,
+              "timeout_sec": 600,
+              "argv": [
+                "python",
+                "-m",
+                "pytest",
+                "-q",
+                "--junitxml=build/junit.xml"
+              ],
+              "junit": [
+                "build/junit.xml"
+              ]
+            },
+            {
+              "id": "policy",
+              "required": true,
+              "timeout_sec": 120,
+              "argv": [
+                "python",
+                "-I",
+                "-B",
+                "{{CHECKS_DIR}}\\policy.py"
+              ]
+            }
+          ]
+        }
+      },
+{{GUIDANCE}}      "ignore_case": true,
+      "worker_permission_mode": "auto",
+      "planner": {
+        "kind": "claude",
+        "timeout_sec": 900,
+        "max_attempts": 3
+      },
+      "plan_defaults": {
+        "worker_binding": "worker-codex",
+        "validation_profile_id": "pytest",
+        "owner_policy_version": "b12-op-1",
+        "limits": {
+          "max_parallel_workers": 2,
+          "max_tasks": 4,
+          "run_agent_minutes": 120,
+          "run_validation_minutes": 60
+        }
+      }
+    }
+  }
+}

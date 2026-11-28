@@ -1,0 +1,1435 @@
+diff --git a/backend/internal/adapters/managedrunsession/overlay.go b/backend/internal/adapters/managedrunsession/overlay.go
+new file mode 100644
+index 0000000..a13689f
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/overlay.go
+@@ -0,0 +1,121 @@
++package managedrunsession
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"runtime"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/envguard"
++)
++
++// SessionReader reads one session.
++type SessionReader interface {
++	Session(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
++}
++
++// NoTransportProtocol is the value of GIT_ALLOW_PROTOCOL in a managed
++// session: a list naming no real protocol. With the variable set, git allows
++// only the listed protocols and ignores every protocol.*.allow setting of the
++// user or repository, so no transport (file, ssh, https, remote helpers) is
++// allowed. Pushing fails whatever push rules the repository has, without the
++// overlay reading its configuration; fetching and cloning fail too, which a
++// managed worker does not need (it works from the base commit, and the
++// engine runs validation and its own git in its own environment).
++// protocol.allow=never is set as well, for a child that drops the variable.
++const NoTransportProtocol = "ao-managed-none"
++
++// Overlay finishes the launch environment of managed run sessions with the
++// managed run module's rules (envguard): provider keys and publish tokens
++// blank, no prompts, credential helpers reset, the general push block, and
++// no git transport at all (NoTransportProtocol). Register it as the session manager's EnvOverlay; every
++// environment AO builds for a session passes through it (spawn, resume, wake,
++// restart, interface transitions, the session's background agent runs).
++//
++// It reads nothing but the session record and works the same at every
++// launch, before or after the session has a work tree: the push block does
++// not depend on the work tree's remotes (no transport is allowed). An
++// unreadable record is treated as a managed one (fail closed): such a launch
++// gets the managed environment even if it was an ordinary session.
++type Overlay struct {
++	Sessions SessionReader
++	// Timeout bounds the record read (default 10s).
++	Timeout time.Duration
++	// Log receives a warning when a record cannot be read (default slog).
++	Log *slog.Logger
++}
++
++// OverlayEnv implements session_manager.EnvOverlay.
++func (o *Overlay) OverlayEnv(id domain.SessionID, env map[string]string) map[string]string {
++	timeout := o.Timeout
++	if timeout <= 0 {
++		timeout = 10 * time.Second
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	rec, ok, err := o.Sessions.Session(ctx, id)
++	switch {
++	case err != nil:
++		log := o.Log
++		if log == nil {
++			log = slog.Default()
++		}
++		log.Warn("managedrunsession: session record unreadable at launch; applying the managed environment", "session", id, "err", err)
++	case !ok || !rec.IsManagedRun():
++		return env
++	}
++	return toMap(ManagedEnv(toList(env)), env)
++}
++
++// ManagedEnv is env with the managed overlay and no git transport.
++func ManagedEnv(env []string) []string {
++	out := envguard.WorkerEnv(env, envguard.Options{Set: map[string]string{"GIT_ALLOW_PROTOCOL": NoTransportProtocol}})
++	n := 0
++	kept := out[:0]
++	for _, kv := range out {
++		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "GIT_CONFIG_COUNT") {
++			n, _ = strconv.Atoi(v)
++			continue
++		}
++		kept = append(kept, kv)
++	}
++	return append(kept, fmt.Sprintf("GIT_CONFIG_KEY_%d=protocol.allow", n), fmt.Sprintf("GIT_CONFIG_VALUE_%d=never", n),
++		"GIT_CONFIG_COUNT="+strconv.Itoa(n+1))
++}
++
++func toList(env map[string]string) []string {
++	out := make([]string, 0, len(env))
++	for k, v := range env {
++		out = append(out, k+"="+v)
++	}
++	sort.Strings(out)
++	return out
++}
++
++// toMap turns the overlaid list back into a map, keeping the spelling of keys
++// the launch already had (Windows keys are case-insensitive).
++func toMap(list []string, orig map[string]string) map[string]string {
++	spelled := map[string]string{}
++	if runtime.GOOS == "windows" {
++		for k := range orig {
++			spelled[strings.ToUpper(k)] = k
++		}
++	}
++	out := make(map[string]string, len(list))
++	for _, kv := range list {
++		k, v, ok := strings.Cut(kv, "=")
++		if !ok {
++			continue
++		}
++		if s, ok := spelled[strings.ToUpper(k)]; ok {
++			k = s
++		}
++		out[k] = v
++	}
++	return out
++}
+diff --git a/backend/internal/adapters/managedrunsession/residue.go b/backend/internal/adapters/managedrunsession/residue.go
+new file mode 100644
+index 0000000..3c8b08c
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/residue.go
+@@ -0,0 +1,45 @@
++package managedrunsession
++
++import (
++	"context"
++	"fmt"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// launchResidue lists the paths that differ from the work tree's HEAD right
++// after AO created the session and before any instruction: files AO itself
++// wrote while preparing the launch (agent hook settings such as
++// .claude/settings.local.json, post-create command output) that no ignore
++// rule covers. The candidate freeze would take them as the worker's changes
++// and the scope gate would hold the task after a full turn, so Create refuses
++// such a work tree up front with the paths named.
++func launchResidue(ctx context.Context, g gitx.Runner, dir string) ([]string, error) {
++	res, err := g.Run(ctx, gitx.Cmd{Dir: dir, Args: []string{"--no-optional-locks", "status", "--porcelain=v1", "-z",
++		"--untracked-files=all", "--no-renames", "--ignore-submodules=none"}})
++	if err != nil {
++		return nil, err
++	}
++	var out []string
++	for _, entry := range strings.Split(string(res.Stdout), "\x00") {
++		if len(entry) > 3 {
++			out = append(out, entry[3:])
++		}
++	}
++	return out, nil
++}
++
++func residueError(paths []string) error {
++	shown := paths
++	if len(shown) > 10 {
++		shown = shown[:10]
++	}
++	more := ""
++	if len(paths) > len(shown) {
++		more = fmt.Sprintf(" and %d more", len(paths)-len(shown))
++	}
++	return fmt.Errorf("managedrunsession: AO left changes in the new work tree before any instruction (%s%s); "+
++		"they would count as the worker's changes. Ignore them in the repository (.gitignore or .git/info/exclude) "+
++		"or use a harness that writes no work tree files, then retry", strings.Join(shown, ", "), more)
++}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+new file mode 100644
+index 0000000..ec98853
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -0,0 +1,337 @@
++// Package managedrunsession implements the managed run engine's work tree and
++// worker ports on AO sessions (B15a; seams SEAM-01, SEAM-05, SEAM-12 of the
++// managed run design).
++//
++// One attempt is one AO Chat session. Creating the work tree pre-creates the
++// attempt branch at the exact base commit and spawns the session on it with no
++// prompt, so the work tree exists (and its path is known) before any
++// instruction. Instructions go in as session messages keyed by the engine's
++// request ID; the engine waits for the turn of the exact request it sent
++// (engine.RequestWorker), reads the turn's end from the conversation's turn
++// rows and the worker's completion report from its last assistant message.
++//
++// Every environment AO builds for such a session is finished by Overlay
++// (registered as the session manager's EnvOverlay): provider keys blank, no
++// git transport, by the managed run module's own rules.
++package managedrunsession
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/managedrun/digest"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// Sessions is the part of the session manager and store the adapter uses.
++type Sessions interface {
++	// Spawn creates the session (session_manager.Manager.Spawn).
++	Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, error)
++	// SessionByClientRequest finds the session a create request made.
++	SessionByClientRequest(ctx context.Context, key string) (domain.SessionRecord, bool, error)
++	// Session reads one session.
++	Session(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error)
++	// Send delivers a message; a repeated clientMessageID is not delivered
++	// twice (Manager.SendSemantic).
++	Send(ctx context.Context, id domain.SessionID, message, clientMessageID string) error
++	// Kill ends the session and removes a clean work tree.
++	Kill(ctx context.Context, id domain.SessionID) error
++}
++
++// Conversations reads a session's Chat transcript.
++type Conversations interface {
++	// TurnForClientMessage returns the turn a sent message started.
++	TurnForClientMessage(ctx context.Context, session domain.SessionID, clientMessageID string) (string, bool, error)
++	// LatestTurn returns the session's most recent turn, if any.
++	LatestTurn(ctx context.Context, session domain.SessionID) (domain.ConversationTurn, bool, error)
++	// Turn reads one turn.
++	Turn(ctx context.Context, turnID string) (domain.ConversationTurn, error)
++	// TurnMessages returns the messages of one turn in order.
++	TurnMessages(ctx context.Context, session domain.SessionID, turnID string) ([]domain.ConversationMessage, error)
++	// PendingInteractions reports an open approval or input request.
++	PendingInteractions(ctx context.Context, session domain.SessionID) (bool, error)
++}
++
++// Config wires an Adapter.
++type Config struct {
++	Sessions      Sessions
++	Conversations Conversations
++	// Git runs git in the project repository (pre-creating attempt branches).
++	Git gitx.Runner
++	// ProjectID and Repo name the AO project the run works on.
++	ProjectID domain.ProjectID
++	Repo      string
++	// Harnesses maps the plan's worker bindings to AO harnesses.
++	Harnesses map[string]domain.AgentHarness
++	// PollInterval is how often Wait reads the turn (default 2s).
++	PollInterval time.Duration
++}
++
++// Adapter is engine.Workspace and engine.Worker over AO sessions. It keeps
++// no state of its own: everything is read from AO, so a restarted daemon
++// continues where it was.
++type Adapter struct {
++	cfg Config
++}
++
++var (
++	_ engine.Workspace     = (*Adapter)(nil)
++	_ engine.Worker        = (*Adapter)(nil)
++	_ engine.RequestWorker = (*Adapter)(nil)
++)
++
++// New returns an Adapter.
++func New(cfg Config) (*Adapter, error) {
++	if cfg.Sessions == nil || cfg.Conversations == nil || cfg.Git == nil || cfg.ProjectID == "" || cfg.Repo == "" {
++		return nil, errors.New("managedrunsession: sessions, conversations, git, project and repository are required")
++	}
++	if cfg.PollInterval <= 0 {
++		cfg.PollInterval = 2 * time.Second
++	}
++	return &Adapter{cfg: cfg}, nil
++}
++
++// ClientRequestKey is the create request of an attempt's session.
++func ClientRequestKey(attemptID string) string {
++	return domain.ManagedRunRequestPrefix + "ws:" + attemptID
++}
++
++func (a *Adapter) session(ctx context.Context, attemptID string) (domain.SessionRecord, bool, error) {
++	return a.cfg.Sessions.SessionByClientRequest(ctx, ClientRequestKey(attemptID))
++}
++
++// Path implements engine.Workspace: the work tree of the attempt's session,
++// or "" before the session exists.
++func (a *Adapter) Path(spec engine.WorkspaceSpec) string {
++	rec, ok, err := a.session(context.Background(), spec.AttemptID)
++	if err != nil || !ok {
++		return ""
++	}
++	return rec.Metadata.WorkspacePath
++}
++
++// Create implements engine.Workspace. A repeated call returns the attempt's
++// existing session. Otherwise the attempt branch is created at the base
++// commit (or must already be there), the session is spawned on it without a
++// prompt, and its new work tree must hold no changes: files AO wrote while
++// preparing the launch that no ignore rule covers would count as the worker's.
++func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine.WorkspaceInfo, error) {
++	if rec, ok, err := a.session(ctx, spec.AttemptID); err != nil {
++		return engine.WorkspaceInfo{}, err
++	} else if ok && rec.Metadata.WorkspacePath != "" {
++		return engine.WorkspaceInfo{Path: rec.Metadata.WorkspacePath}, nil
++	}
++	harness, ok := a.cfg.Harnesses[spec.Binding]
++	if !ok {
++		return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: no AO harness for binding %q", spec.Binding)
++	}
++	if spec.Branch == "" || spec.BaseSHA == "" {
++		return engine.WorkspaceInfo{}, errors.New("managedrunsession: attempt branch and base commit are required")
++	}
++	if err := a.ensureBranch(ctx, spec.Branch, spec.BaseSHA); err != nil {
++		return engine.WorkspaceInfo{}, err
++	}
++	key := ClientRequestKey(spec.AttemptID)
++	rec, err := a.cfg.Sessions.Spawn(ctx, ports.SpawnConfig{
++		ProjectID:         a.cfg.ProjectID,
++		Kind:              domain.KindWorker,
++		Harness:           harness,
++		Branch:            spec.Branch,
++		RequestedMode:     domain.SessionModeChat,
++		DisplayName:       fmt.Sprintf("managed %s/%s", spec.RunID, spec.TaskID),
++		KeepDisplayName:   true,
++		ClientRequestID:   key,
++		ClientRequestHash: string(digest.OfBytes([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", spec.RunID, spec.TaskID, spec.AttemptID, spec.BaseSHA, spec.Branch, harness)))),
++	})
++	if err != nil {
++		return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: spawn session for %s: %w", spec.AttemptID, err)
++	}
++	path := rec.Metadata.WorkspacePath
++	if path == "" {
++		// The spawn result may predate the work tree's record; read it again.
++		if again, ok, err := a.cfg.Sessions.Session(ctx, rec.ID); err == nil && ok {
++			path = again.Metadata.WorkspacePath
++		}
++	}
++	if path == "" {
++		return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: session %s has no work tree", rec.ID)
++	}
++	if _, turned, err := a.cfg.Conversations.LatestTurn(ctx, rec.ID); err != nil {
++		return engine.WorkspaceInfo{}, err
++	} else if !turned {
++		residue, err := launchResidue(ctx, a.cfg.Git, path)
++		if err != nil {
++			return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: read the new work tree of %s: %w", rec.ID, err)
++		}
++		if len(residue) > 0 {
++			return engine.WorkspaceInfo{}, residueError(residue)
++		}
++	}
++	return engine.WorkspaceInfo{Path: path}, nil
++}
++
++// ensureBranch creates refs/heads/<branch> at base, or accepts it if it is
++// already there. A branch elsewhere is refused: it is not this attempt's.
++func (a *Adapter) ensureBranch(ctx context.Context, branch, base string) error {
++	ref := "refs/heads/" + branch
++	cur, exists, err := gitx.ResolveRef(ctx, a.cfg.Git, a.cfg.Repo, ref)
++	if err != nil {
++		return err
++	}
++	if exists {
++		if cur != base {
++			return fmt.Errorf("managedrunsession: branch %s is at %s, not the base %s", branch, cur, base)
++		}
++		return nil
++	}
++	if err := gitx.UpdateRef(ctx, a.cfg.Git, a.cfg.Repo, ref, base, ""); err != nil {
++		// Another create of the same attempt may have made it meanwhile.
++		if cur, exists, rerr := gitx.ResolveRef(ctx, a.cfg.Git, a.cfg.Repo, ref); rerr == nil && exists && cur == base {
++			return nil
++		}
++		return err
++	}
++	return nil
++}
++
++// Remove implements engine.Workspace. The engine does not remove work trees
++// yet (cancelled runs keep their evidence); ending a session from here comes
++// with the cleanup effect.
++func (a *Adapter) Remove(_ context.Context, info engine.WorkspaceInfo) error {
++	return fmt.Errorf("managedrunsession: removing work tree %s is not supported yet; end its session in AO", info.Path)
++}
++
++// Send implements engine.Worker. Start, repair and report requests go to the
++// attempt's session as messages keyed by the request ID (a repeated ID is not
++// delivered twice); a new session (rotation, handoff) is not supported yet.
++func (a *Adapter) Send(ctx context.Context, req engine.WorkerRequest) error {
++	switch req.Kind {
++	case engine.SendStart, engine.SendRepair, engine.SendReportRequest:
++	default:
++		return fmt.Errorf("managedrunsession: %s needs a new session, which is not supported yet", req.Kind)
++	}
++	if req.RequestID == "" {
++		return errors.New("managedrunsession: an instruction needs a request ID")
++	}
++	rec, ok, err := a.session(ctx, req.AttemptID)
++	if err != nil {
++		return err
++	}
++	if !ok {
++		return fmt.Errorf("managedrunsession: attempt %s has no session", req.AttemptID)
++	}
++	return a.cfg.Sessions.Send(ctx, rec.ID, req.Instruction, req.RequestID)
++}
++
++// Delivered implements engine.RequestWorker: the instruction started a turn
++// in the attempt's session.
++func (a *Adapter) Delivered(ctx context.Context, attemptID, requestID string) (bool, error) {
++	rec, ok, err := a.session(ctx, attemptID)
++	if err != nil || !ok {
++		return false, err
++	}
++	_, found, err := a.cfg.Conversations.TurnForClientMessage(ctx, rec.ID, requestID)
++	return found, err
++}
++
++// Wait implements engine.Worker. Which turn is the worker's is known only by
++// the request that started it (a person or another automation can type into
++// the session too), so the engine calls WaitRequest.
++func (a *Adapter) Wait(_ context.Context, attemptID string) (engine.WorkerOutcome, error) {
++	return engine.WorkerOutcome{}, fmt.Errorf("managedrunsession: waiting on attempt %s needs the request ID of its instruction", attemptID)
++}
++
++// WaitRequest implements engine.RequestWorker: it blocks until the turn the
++// instruction started ends and returns the worker's completion report. A
++// session that ends first is an error.
++func (a *Adapter) WaitRequest(ctx context.Context, attemptID, requestID string) (engine.WorkerOutcome, error) {
++	tick := time.NewTicker(a.cfg.PollInterval)
++	defer tick.Stop()
++	for {
++		rec, ok, err := a.session(ctx, attemptID)
++		if err != nil {
++			return engine.WorkerOutcome{}, err
++		}
++		if !ok {
++			return engine.WorkerOutcome{}, fmt.Errorf("managedrunsession: attempt %s has no session", attemptID)
++		}
++		turnID, found, err := a.cfg.Conversations.TurnForClientMessage(ctx, rec.ID, requestID)
++		if err != nil {
++			return engine.WorkerOutcome{}, err
++		}
++		if found {
++			turn, err := a.cfg.Conversations.Turn(ctx, turnID)
++			if err != nil {
++				return engine.WorkerOutcome{}, err
++			}
++			if turn.State.Terminal() {
++				return a.outcome(ctx, rec.ID, turn)
++			}
++		}
++		if rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
++			return engine.WorkerOutcome{}, fmt.Errorf("managedrunsession: session %s of attempt %s ended before the turn of %s did", rec.ID, attemptID, requestID)
++		}
++		select {
++		case <-ctx.Done():
++			return engine.WorkerOutcome{}, ctx.Err()
++		case <-tick.C:
++		}
++	}
++}
++
++func (a *Adapter) outcome(ctx context.Context, id domain.SessionID, turn domain.ConversationTurn) (engine.WorkerOutcome, error) {
++	msgs, err := a.cfg.Conversations.TurnMessages(ctx, id, turn.ID)
++	if err != nil {
++		return engine.WorkerOutcome{}, err
++	}
++	text := ""
++	for _, m := range msgs {
++		if m.Role == domain.MessageRoleAssistant && m.TurnID == turn.ID {
++			text = m.Text
++		}
++	}
++	out, ok := engine.ParseCompletionReport(text)
++	if !ok && turn.ErrorMessage != "" {
++		out.Summary = turn.ErrorMessage
++	}
++	if turn.StartedAt != nil && turn.CompletedAt != nil && turn.CompletedAt.After(*turn.StartedAt) {
++		out.DurationMS = turn.CompletedAt.Sub(*turn.StartedAt).Milliseconds()
++	}
++	if turn.UsageLimit != nil {
++		out.Signal = "quota"
++		out.ResetAt = turn.UsageLimit.ResetsAt
++	}
++	return out, nil
++}
++
++// State implements engine.Worker.
++func (a *Adapter) State(ctx context.Context, attemptID string) (engine.SessionState, error) {
++	rec, ok, err := a.session(ctx, attemptID)
++	if err != nil {
++		return "", err
++	}
++	if !ok || rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
++		return engine.SessionGone, nil
++	}
++	pending, err := a.cfg.Conversations.PendingInteractions(ctx, rec.ID)
++	if err != nil {
++		return "", err
++	}
++	if pending || rec.Activity.State == domain.ActivityWaitingInput || rec.Activity.State == domain.ActivityBlocked {
++		return engine.SessionBlocked, nil
++	}
++	if rec.Activity.State == domain.ActivityActive {
++		return engine.SessionBusy, nil
++	}
++	if turn, found, err := a.cfg.Conversations.LatestTurn(ctx, rec.ID); err != nil {
++		return "", err
++	} else if found && !turn.State.Terminal() {
++		return engine.SessionBusy, nil
++	}
++	return engine.SessionIdle, nil
++}
+diff --git a/backend/internal/adapters/managedrunsession/session_test.go b/backend/internal/adapters/managedrunsession/session_test.go
+new file mode 100644
+index 0000000..4614d4d
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/session_test.go
+@@ -0,0 +1,646 @@
++package managedrunsession
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/backend/internal/process"
++	"github.com/aoagents/agent-orchestrator/managedrun/effect"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/envguard"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/review"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++const testRules = "sha256:managedrunsession-test"
++
++// testGit returns a git runner that reads no user or system configuration.
++func testGit(t *testing.T) gitx.Runner {
++	t.Helper()
++	empty := filepath.Join(t.TempDir(), "gitconfig")
++	if err := os.WriteFile(empty, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	env := append(gitx.WithoutRepoVars(os.Environ()), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+empty,
++		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
++	return gitx.ExecRunner{BaseEnv: env}
++}
++
++func gitRun(t *testing.T, g gitx.Runner, dir string, args ...string) string {
++	t.Helper()
++	out, err := gitx.Out(context.Background(), g, dir, args...)
++	if err != nil {
++		t.Fatalf("git %v: %v", args, err)
++	}
++	return out
++}
++
++func newRepo(t *testing.T, g gitx.Runner) (string, string) {
++	t.Helper()
++	dir := t.TempDir()
++	gitRun(t, g, dir, "init", "-q", "-b", "main")
++	if err := os.MkdirAll(filepath.Join(dir, "src"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	for p, c := range map[string]string{".gitignore": "build/\n", "src/base.txt": "1+1=2\n"} {
++		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(p)), []byte(c), 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	gitRun(t, g, dir, "add", "-A")
++	gitRun(t, g, dir, "commit", "-q", "-m", "base")
++	return dir, gitRun(t, g, dir, "rev-parse", "HEAD")
++}
++
++// fakeAO plays AO's session manager and Chat store in AO's order: Spawn
++// writes the session row (no work tree path yet), creates a real git work
++// tree on the given branch, prepares it (hook files, if set), launches the
++// agent with an environment passed through the overlay as runtimeEnvChecked
++// does, and records the work tree path only after the launch. A message
++// starts a turn that the scripted agent completes at once.
++type fakeAO struct {
++	t       *testing.T
++	git     gitx.Runner
++	repo    string
++	root    string
++	overlay *Overlay
++	agent   func(rec domain.SessionRecord, msg string) (reply string, usage *domain.ConversationUsageLimit)
++	// prepare writes files into a new work tree before the launch (AO's
++	// agent hook installers, post-create commands).
++	prepare map[string]string
++
++	mu        sync.Mutex
++	n         int
++	sessions  map[domain.SessionID]domain.SessionRecord
++	byRequest map[string]domain.SessionID
++	spawns    []ports.SpawnConfig
++	launchEnv map[domain.SessionID]map[string]string
++	turns     map[string]domain.ConversationTurn
++	byMessage map[string]string // session|clientMessageID -> turn
++	latest    map[domain.SessionID]string
++	messages  map[string][]domain.ConversationMessage
++	sent      []string
++	readErr   error
++	pending   bool
++}
++
++func newFakeAO(t *testing.T, g gitx.Runner, repo string) *fakeAO {
++	f := &fakeAO{t: t, git: g, repo: repo, root: t.TempDir(), sessions: map[domain.SessionID]domain.SessionRecord{},
++		byRequest: map[string]domain.SessionID{}, launchEnv: map[domain.SessionID]map[string]string{},
++		turns: map[string]domain.ConversationTurn{}, byMessage: map[string]string{}, latest: map[domain.SessionID]string{},
++		messages: map[string][]domain.ConversationMessage{}}
++	f.overlay = &Overlay{Sessions: f}
++	return f
++}
++
++func (f *fakeAO) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, error) {
++	f.mu.Lock()
++	if id, ok := f.byRequest[cfg.ClientRequestID]; ok {
++		rec := f.sessions[id]
++		f.mu.Unlock()
++		return rec, nil
++	}
++	f.n++
++	id := domain.SessionID(fmt.Sprintf("mer-%d", f.n))
++	f.spawns = append(f.spawns, cfg)
++	f.mu.Unlock()
++	rec := domain.SessionRecord{ID: id, ProjectID: cfg.ProjectID, Kind: cfg.Kind, Harness: cfg.Harness, Mode: cfg.RequestedMode,
++		ClientRequestID: cfg.ClientRequestID, Activity: domain.Activity{State: domain.ActivityIdle},
++		Metadata: domain.SessionMetadata{Branch: cfg.Branch}}
++	f.mu.Lock()
++	f.sessions[id], f.byRequest[cfg.ClientRequestID] = rec, id
++	f.mu.Unlock()
++	path := filepath.Join(f.root, string(id))
++	if _, err := f.git.Run(ctx, gitx.Cmd{Dir: f.repo, Args: []string{"worktree", "add", path, cfg.Branch}}); err != nil {
++		return domain.SessionRecord{}, err
++	}
++	for p, c := range f.prepare {
++		full := filepath.Join(path, filepath.FromSlash(p))
++		_ = os.MkdirAll(filepath.Dir(full), 0o755)
++		if err := os.WriteFile(full, []byte(c), 0o644); err != nil {
++			return domain.SessionRecord{}, err
++		}
++	}
++	// The provider launch: AO builds the environment and the overlay finishes
++	// it, before the session row has its work tree path.
++	env := f.overlay.OverlayEnv(id, map[string]string{"OPENAI_API_KEY": "sk-host", "PATH": os.Getenv("PATH"), "HOME": f.root})
++	f.mu.Lock()
++	f.launchEnv[id] = env
++	rec.Metadata.WorkspacePath = path
++	f.sessions[id] = rec
++	f.mu.Unlock()
++	return rec, nil
++}
++
++func (f *fakeAO) SessionByClientRequest(_ context.Context, key string) (domain.SessionRecord, bool, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	id, ok := f.byRequest[key]
++	if !ok {
++		return domain.SessionRecord{}, false, nil
++	}
++	return f.sessions[id], true, nil
++}
++
++func (f *fakeAO) Session(_ context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.readErr != nil {
++		return domain.SessionRecord{}, false, f.readErr
++	}
++	rec, ok := f.sessions[id]
++	return rec, ok, nil
++}
++
++func (f *fakeAO) Send(_ context.Context, id domain.SessionID, message, cmid string) error {
++	f.mu.Lock()
++	key := string(id) + "|" + cmid
++	if _, dup := f.byMessage[key]; dup {
++		f.mu.Unlock()
++		return nil
++	}
++	rec := f.sessions[id]
++	f.sent = append(f.sent, cmid)
++	turnID := fmt.Sprintf("turn-%d", len(f.turns)+1)
++	start := time.Date(2026, 11, 2, 9, 0, len(f.turns), 0, time.UTC)
++	f.turns[turnID] = domain.ConversationTurn{ID: turnID, State: domain.TurnStateRunning, StartedAt: &start}
++	f.byMessage[key], f.latest[id] = turnID, turnID
++	agent := f.agent
++	f.mu.Unlock()
++	reply, usage := agent(rec, message)
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	end := start.Add(90 * time.Second)
++	t := f.turns[turnID]
++	t.State, t.CompletedAt, t.UsageLimit = domain.TurnStateCompleted, &end, usage
++	f.turns[turnID] = t
++	f.messages[turnID] = []domain.ConversationMessage{
++		{TurnID: turnID, Role: domain.MessageRoleUser, Text: message},
++		{TurnID: turnID, Role: domain.MessageRoleAssistant, Text: "working on it"},
++		{TurnID: turnID, Role: domain.MessageRoleAssistant, Text: reply},
++	}
++	return nil
++}
++
++func (f *fakeAO) Kill(context.Context, domain.SessionID) error { return nil }
++
++func (f *fakeAO) TurnForClientMessage(_ context.Context, id domain.SessionID, cmid string) (string, bool, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	turn, ok := f.byMessage[string(id)+"|"+cmid]
++	return turn, ok, nil
++}
++
++func (f *fakeAO) LatestTurn(_ context.Context, id domain.SessionID) (domain.ConversationTurn, bool, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	turn, ok := f.latest[id]
++	if !ok {
++		return domain.ConversationTurn{}, false, nil
++	}
++	return f.turns[turn], true, nil
++}
++
++func (f *fakeAO) Turn(_ context.Context, id string) (domain.ConversationTurn, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	t, ok := f.turns[id]
++	if !ok {
++		return t, errors.New("no turn")
++	}
++	return t, nil
++}
++
++func (f *fakeAO) TurnMessages(_ context.Context, _ domain.SessionID, turn string) ([]domain.ConversationMessage, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return append([]domain.ConversationMessage(nil), f.messages[turn]...), nil
++}
++
++func (f *fakeAO) PendingInteractions(context.Context, domain.SessionID) (bool, error) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.pending, nil
++}
++
++// writesAndReports is an agent that adds src/t01.txt and reports done.
++func writesAndReports(rec domain.SessionRecord, _ string) (string, *domain.ConversationUsageLimit) {
++	p := filepath.Join(rec.Metadata.WorkspacePath, "src", "t01.txt")
++	_ = os.WriteFile(p, []byte("2+2=4\n"), 0o644)
++	return "변경을 마쳤습니다.\n```json\n" + `{"status":"done","summary":"added src/t01.txt","self_checks":[],"open_issues":[],"contract_concerns":[],"scope_extension":[],"rules_digest":"` + testRules + `"}` + "\n```", nil
++}
++
++func newAdapter(t *testing.T, f *fakeAO) *Adapter {
++	t.Helper()
++	a, err := New(Config{Sessions: f, Conversations: f, Git: f.git, ProjectID: "mer", Repo: f.repo,
++		Harnesses: map[string]domain.AgentHarness{"worker-cli": domain.HarnessCodex}, PollInterval: time.Millisecond})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return a
++}
++
++type approve struct{}
++
++func (approve) Review(context.Context, engine.ReviewRequest) (review.Result, error) {
++	return review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}}, nil
++}
++
++// The managed run engine runs from plan to applied change with AO sessions as
++// its work trees and workers: the session is spawned on the attempt branch at
++// the base commit with no prompt, launched with the managed environment, given
++// the start instruction by request ID, and its completion report is read from
++// the transcript.
++func TestEngineRunsOnAOSessions(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	ids := 0
++	c, err := engine.New(engine.Deps{
++		Facts: fact.NewMemStore(nil), Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
++		Git: g, Repo: repo, DataDir: t.TempDir(), Workspaces: a, Worker: a, Reviewer: approve{},
++		Profiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
++			{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
++		RulesDigest: testRules, ReviewerBinding: "review-cli",
++		NewID: func(prefix string) string { ids++; return fmt.Sprintf("%s-%03d", prefix, ids) },
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := plan.Plan{
++		SchemaVersion: plan.SchemaVersion, ProjectID: "mer", Request: plan.Request{PackageID: "rp", Revision: 1},
++		Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
++		Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: base},
++		Providers:   plan.Providers{AllowedBindings: []string{"worker-cli", "review-cli"}},
++		Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
++		Tasks: []plan.Task{{ID: "T01", Goal: "add the 2+2 case", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"src/t01.txt"},
++			ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{"worker-cli"}},
++			CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
++	}
++	raw, _ := json.Marshal(p)
++	run, rep, err := c.CreateRun(ctx, "owner", engine.CreateRunInput{ProjectID: "mer", Plan: raw,
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil || !rep.Approvable() {
++		t.Fatalf("create: %v %+v", err, rep.Errors)
++	}
++	pr, _ := c.Projection(ctx, run)
++	if _, err := c.ApprovePlan(ctx, "owner", engine.ApprovePlanCmd{ID: "a1", RunID: run, PlanDigest: pr.Run.PlanDigest,
++		RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion}); err != nil {
++		t.Fatal(err)
++	}
++	pr, err = c.RunUntilQuiescent(ctx, run, 400)
++	if err != nil || pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
++		t.Fatalf("phase %s (%s) err %v tasks %+v", pr.Run.Phase, pr.Run.WaitReason, err, pr.Tasks)
++	}
++
++	if len(f.spawns) != 1 {
++		t.Fatalf("spawns = %d", len(f.spawns))
++	}
++	sp := f.spawns[0]
++	attempt := pr.Task("T01").Attempt
++	if sp.ClientRequestID != ClientRequestKey(attempt) || sp.Prompt != "" || sp.RequestedMode != domain.SessionModeChat ||
++		sp.Harness != domain.HarnessCodex || sp.Kind != domain.KindWorker || sp.Branch == "" || sp.ClientRequestHash == "" {
++		t.Fatalf("spawn config %+v (attempt %s)", sp, attempt)
++	}
++	if tip := gitRun(t, g, repo, "rev-parse", "refs/heads/"+sp.Branch); tip == "" {
++		t.Fatal("attempt branch missing")
++	}
++	// The session's work tree started at the exact base commit.
++	if got := gitRun(t, g, repo, "merge-base", "--is-ancestor", base, "refs/heads/"+sp.Branch); got != "" {
++		t.Fatalf("merge-base output %q", got)
++	}
++	env := f.launchEnv["mer-1"]
++	if v, ok := env["OPENAI_API_KEY"]; !ok || v != "" || env["GIT_ALLOW_PROTOCOL"] != NoTransportProtocol {
++		t.Fatalf("launch env key = %q, %v; GIT_ALLOW_PROTOCOL %q", v, ok, env["GIT_ALLOW_PROTOCOL"])
++	}
++	list := make([]string, 0, len(env))
++	for k, v := range env {
++		list = append(list, k+"="+v)
++	}
++	if vs := envguard.Verify(list); len(vs) != 0 {
++		t.Fatalf("launch env violations: %+v", vs)
++	}
++	if len(f.sent) != 1 || f.sent[0] != "start:"+attempt {
++		t.Fatalf("sent = %v", f.sent)
++	}
++
++	if _, err := c.ApproveApply(ctx, "owner", engine.ApproveApplyCmd{ID: "ap1", RunID: run,
++		PackageDigest: pr.Run.FinalPackage.Digest, ExpectedTargetSHA: pr.Run.FinalPackage.ExpectedTargetSHA}); err != nil {
++		t.Fatal(err)
++	}
++	pr, err = c.RunUntilQuiescent(ctx, run, 400)
++	if err != nil || pr.Run.Phase != fact.PhaseApplied {
++		t.Fatalf("apply: phase %s (%s) err %v", pr.Run.Phase, pr.Run.WaitReason, err)
++	}
++	if got := gitRun(t, g, repo, "show", "refs/heads/main:src/t01.txt"); got != "2+2=4" {
++		t.Fatalf("applied file %q", got)
++	}
++}
++
++// Create spawns one session per attempt on its branch at the base commit and
++// returns it again on a repeat (even after the worker committed); it refuses
++// a branch elsewhere, an unknown binding, and a new work tree AO left changes
++// in. Send keys instructions by request ID and refuses new-session kinds.
++func TestCreateAndSend(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	spec := engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", BaseSHA: base, Branch: "ao/mr/T01-a1", Binding: "worker-cli"}
++	if p := a.Path(spec); p != "" {
++		t.Fatalf("path before create = %q", p)
++	}
++	info, err := a.Create(ctx, spec)
++	if err != nil || info.Path == "" || a.Path(spec) != info.Path {
++		t.Fatalf("create = %+v, %v; path %q", info, err, a.Path(spec))
++	}
++	req := engine.WorkerRequest{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", Kind: engine.SendStart, RequestID: "start:T01-a1", Instruction: "go"}
++	if ok, err := a.Delivered(ctx, "T01-a1", req.RequestID); err != nil || ok {
++		t.Fatalf("delivered before send: %v %v", ok, err)
++	}
++	if err := a.Send(ctx, req); err != nil || len(f.sent) != 1 {
++		t.Fatalf("send: %v, sent %v", err, f.sent)
++	}
++	if err := a.Send(ctx, req); err != nil || len(f.sent) != 1 {
++		t.Fatalf("repeated send delivered again: %v, sent %v", err, f.sent)
++	}
++	if ok, err := a.Delivered(ctx, "T01-a1", req.RequestID); err != nil || !ok {
++		t.Fatalf("delivered after send: %v %v", ok, err)
++	}
++	// The worker commits on the attempt branch; a repeated create still
++	// returns its session instead of refusing the moved branch.
++	gitRun(t, g, info.Path, "add", "-A")
++	gitRun(t, g, info.Path, "commit", "-q", "-m", "worker")
++	if again, err := a.Create(ctx, spec); err != nil || again.Path != info.Path || len(f.spawns) != 1 {
++		t.Fatalf("second create = %+v, %v, spawns %d", again, err, len(f.spawns))
++	}
++	for _, r := range []engine.WorkerRequest{
++		{AttemptID: "T01-a1", Kind: engine.SendRotate, RequestID: "T01-a1:9"},
++		{AttemptID: "T01-a1", Kind: engine.SendHandoff, RequestID: "T01-a1:9"},
++		{AttemptID: "T01-a1", Kind: engine.SendRepair},
++		{AttemptID: "T09-a1", Kind: engine.SendRepair, RequestID: "T09-a1:1"},
++	} {
++		if err := a.Send(ctx, r); err == nil {
++			t.Fatalf("%+v accepted", r)
++		}
++	}
++	// A branch already elsewhere is not this attempt's: no session.
++	other := spec
++	other.AttemptID, other.Branch = "T01-a2", "taken"
++	gitRun(t, g, repo, "branch", "taken")
++	gitRun(t, g, repo, "commit", "-q", "--allow-empty", "-m", "moved")
++	gitRun(t, g, repo, "branch", "-f", "taken", "HEAD")
++	if _, err := a.Create(ctx, other); err == nil || len(f.spawns) != 1 {
++		t.Fatalf("branch elsewhere: %v, spawns %d", err, len(f.spawns))
++	}
++	if _, err := a.Create(ctx, engine.WorkspaceSpec{AttemptID: "x", Branch: "b", BaseSHA: base, Binding: "unknown"}); err == nil {
++		t.Fatal("unknown binding accepted")
++	}
++	// AO's launch preparation leaves a file no ignore rule covers: refused
++	// before any instruction, with the path named; ignored, it is accepted.
++	f.prepare = map[string]string{".claude/settings.local.json": "{}\n", "build/out.txt": "ignored\n"}
++	third := spec
++	third.AttemptID, third.Branch = "T01-a3", "ao/mr/T01-a3"
++	if _, err := a.Create(ctx, third); err == nil || !strings.Contains(err.Error(), ".claude/settings.local.json") || strings.Contains(err.Error(), "build/") {
++		t.Fatalf("launch residue: %v", err)
++	}
++	if err := os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte("/.claude/settings.local.json\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if info, err := a.Create(ctx, third); err != nil || info.Path == "" {
++		t.Fatalf("after ignoring the hook file: %+v, %v", info, err)
++	}
++}
++
++// WaitRequest reads the report from the last assistant message of the turn
++// the request started, not from a later turn someone else started; a turn
++// with a usage limit carries the quota signal; a session that ends first and
++// a cancelled context stop it. Plain Wait refuses (the turn is unknown).
++func TestWaitReadsReportAndQuota(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	reset := time.Date(2026, 11, 2, 18, 0, 0, 0, time.UTC)
++	replies := []struct {
++		text  string
++		usage *domain.ConversationUsageLimit
++	}{
++		{`{"status":"needs_input","summary":"which file?","rules_digest":"` + testRules + `"}`, nil},
++		{"You've hit your limit · resets 6pm", &domain.ConversationUsageLimit{ResetsAt: &reset}},
++		{`{"status":"done","summary":"a person asked something else"}`, nil},
++	}
++	n := 0
++	f.agent = func(domain.SessionRecord, string) (string, *domain.ConversationUsageLimit) {
++		r := replies[n]
++		n++
++		return r.text, r.usage
++	}
++	a := newAdapter(t, f)
++	spec := engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", BaseSHA: base, Branch: "ao/mr/T01-a1", Binding: "worker-cli"}
++	if _, err := a.Create(ctx, spec); err != nil {
++		t.Fatal(err)
++	}
++	send := func(id string) {
++		t.Helper()
++		if err := a.Send(ctx, engine.WorkerRequest{AttemptID: "T01-a1", Kind: engine.SendRepair, RequestID: id, Instruction: "go"}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	send("T01-a1:1")
++	send("T01-a1:2")
++	// Someone types into the session afterwards: the latest turn is theirs.
++	if err := f.Send(ctx, "mer-1", "unrelated", "ui-message-1"); err != nil {
++		t.Fatal(err)
++	}
++	out, err := a.WaitRequest(ctx, "T01-a1", "T01-a1:1")
++	if err != nil || out.Status != fact.ReportNeedsInput || out.Summary != "which file?" || out.RulesDigest != testRules || out.DurationMS != 90_000 || out.Signal != "" {
++		t.Fatalf("first outcome %+v, %v", out, err)
++	}
++	// A new adapter (a restarted daemon) reads the same turn: nothing is
++	// kept in memory.
++	b := newAdapter(t, f)
++	out, err = b.WaitRequest(ctx, "T01-a1", "T01-a1:2")
++	if err != nil || out.Status != fact.ReportNone || out.Signal != "quota" || out.ResetAt == nil || !out.ResetAt.Equal(reset) {
++		t.Fatalf("quota outcome %+v, %v", out, err)
++	}
++	if _, err := a.Wait(ctx, "T01-a1"); err == nil {
++		t.Fatal("plain Wait succeeded")
++	}
++	// A turn that does not end: WaitRequest stops with the context, or with
++	// the session's end.
++	f.mu.Lock()
++	tr := f.turns["turn-2"]
++	tr.State = domain.TurnStateRunning
++	f.turns["turn-2"] = tr
++	f.mu.Unlock()
++	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
++	defer cancel()
++	if _, err := a.WaitRequest(cctx, "T01-a1", "T01-a1:2"); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("running turn: %v", err)
++	}
++	f.mu.Lock()
++	rec := f.sessions["mer-1"]
++	rec.Activity.State = domain.ActivityExited
++	f.sessions["mer-1"] = rec
++	f.mu.Unlock()
++	if _, err := a.WaitRequest(ctx, "T01-a1", "T01-a1:2"); err == nil || !strings.Contains(err.Error(), "ended") {
++		t.Fatalf("session ended: %v", err)
++	}
++	if _, err := a.WaitRequest(ctx, "T09-a1", "T09-a1:1"); err == nil {
++		t.Fatal("wait on an attempt without a session succeeded")
++	}
++}
++
++// State maps AO session facts onto the engine's session states.
++func TestStateMapping(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	if st, err := a.State(ctx, "T01-a1"); err != nil || st != engine.SessionGone {
++		t.Fatalf("no session: %s %v", st, err)
++	}
++	if _, err := a.Create(ctx, engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", BaseSHA: base, Branch: "ao/mr/T01-a1", Binding: "worker-cli"}); err != nil {
++		t.Fatal(err)
++	}
++	set := func(fn func(*domain.SessionRecord)) {
++		f.mu.Lock()
++		rec := f.sessions["mer-1"]
++		fn(&rec)
++		f.sessions["mer-1"] = rec
++		f.mu.Unlock()
++	}
++	cases := []struct {
++		name    string
++		mutate  func(*domain.SessionRecord)
++		pending bool
++		running bool
++		want    engine.SessionState
++	}{
++		{"idle", func(r *domain.SessionRecord) { r.Activity.State = domain.ActivityIdle }, false, false, engine.SessionIdle},
++		{"hibernated is idle", func(r *domain.SessionRecord) { now := time.Now(); r.HibernatedAt = &now }, false, false, engine.SessionIdle},
++		{"active", func(r *domain.SessionRecord) { r.HibernatedAt = nil; r.Activity.State = domain.ActivityActive }, false, false, engine.SessionBusy},
++		{"turn running", func(r *domain.SessionRecord) { r.Activity.State = domain.ActivityIdle }, false, true, engine.SessionBusy},
++		{"waiting input", func(r *domain.SessionRecord) { r.Activity.State = domain.ActivityWaitingInput }, false, false, engine.SessionBlocked},
++		{"pending approval", func(r *domain.SessionRecord) { r.Activity.State = domain.ActivityIdle }, true, false, engine.SessionBlocked},
++		{"exited", func(r *domain.SessionRecord) { r.Activity.State = domain.ActivityExited }, false, false, engine.SessionGone},
++		{"terminated", func(r *domain.SessionRecord) { r.Activity.State = domain.ActivityIdle; r.IsTerminated = true }, false, false, engine.SessionGone},
++	}
++	for _, c := range cases {
++		set(c.mutate)
++		f.mu.Lock()
++		f.pending = c.pending
++		delete(f.latest, "mer-1")
++		if c.running {
++			f.turns["turn-x"] = domain.ConversationTurn{ID: "turn-x", State: domain.TurnStateRunning}
++			f.latest["mer-1"] = "turn-x"
++		}
++		f.mu.Unlock()
++		if st, err := a.State(ctx, "T01-a1"); err != nil || st != c.want {
++			t.Errorf("%s: %s %v, want %s", c.name, st, err, c.want)
++		}
++	}
++}
++
++// The overlay finishes only managed run sessions, the same way with or
++// without a work tree: keys blank, the general push block, no git transport.
++// An unreadable record gets the managed environment (fail closed).
++func TestOverlay(t *testing.T) {
++	g := testGit(t)
++	repo, _ := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	o := f.overlay
++	f.sessions["plain"] = domain.SessionRecord{ID: "plain", ClientRequestID: "ui-1", Metadata: domain.SessionMetadata{WorkspacePath: repo}}
++	f.sessions["managed"] = domain.SessionRecord{ID: "managed", ClientRequestID: ClientRequestKey("T01-a1"), Metadata: domain.SessionMetadata{WorkspacePath: repo}}
++	f.sessions["new"] = domain.SessionRecord{ID: "new", ClientRequestID: ClientRequestKey("T01-a2")}
++	base := map[string]string{"OPENAI_API_KEY": "sk-host", "GH_TOKEN": "gho_x", "KEEP": "1",
++		"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.allow", "GIT_CONFIG_VALUE_0": "always"}
++
++	if env := o.OverlayEnv("plain", base); env["OPENAI_API_KEY"] != "sk-host" || len(env) != len(base) {
++		t.Fatalf("plain session changed: %v", env)
++	}
++	managed := func(id domain.SessionID) map[string]string {
++		t.Helper()
++		env := o.OverlayEnv(id, base)
++		if env["OPENAI_API_KEY"] != "" || env["GH_TOKEN"] != "" || env["KEEP"] != "1" || env["GIT_TERMINAL_PROMPT"] != "0" ||
++			env["GIT_ALLOW_PROTOCOL"] != NoTransportProtocol {
++			t.Fatalf("%s env = %v", id, env)
++		}
++		n, _ := strconv.Atoi(env["GIT_CONFIG_COUNT"])
++		if n < 3 || env[fmt.Sprintf("GIT_CONFIG_KEY_%d", n-1)] != "protocol.allow" || env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", n-1)] != "never" ||
++			env["GIT_CONFIG_KEY_0"] != "protocol.allow" || env["GIT_CONFIG_VALUE_0"] != "always" {
++			t.Fatalf("%s git config entries: %v", id, env)
++		}
++		list := make([]string, 0, len(env))
++		for k, v := range env {
++			list = append(list, k+"="+v)
++		}
++		if vs := envguard.Verify(list); len(vs) != 0 {
++			t.Fatalf("%s violations: %+v", id, vs)
++		}
++		return env
++	}
++	if a, b := managed("managed"), managed("new"); fmt.Sprint(a) != fmt.Sprint(b) {
++		t.Fatalf("environment depends on the work tree:\n%v\n%v", a, b)
++	}
++	if base["OPENAI_API_KEY"] != "sk-host" {
++		t.Fatal("the launch's own map was changed")
++	}
++	f.readErr = errors.New("database is locked")
++	managed("plain")
++}
++
++// The managed environment refuses every git transport, even a push to a
++// local path the repository's configuration allows explicitly.
++func TestManagedEnvRefusesTransports(t *testing.T) {
++	g := testGit(t)
++	repo, _ := newRepo(t, g)
++	remote := t.TempDir()
++	gitRun(t, g, remote, "init", "-q", "--bare")
++	gitRun(t, g, repo, "remote", "add", "origin", remote)
++	gitRun(t, g, repo, "config", "remote.origin.pushurl", remote)
++	gitRun(t, g, repo, "config", "protocol.file.allow", "always")
++	host := append(gitx.WithoutRepoVars(os.Environ()), "GIT_CONFIG_NOSYSTEM=1")
++	if out, err := (plainGit{env: host}).push(repo); err != nil {
++		t.Fatalf("control push without the overlay failed: %v\n%s", err, out)
++	}
++	env := ManagedEnv(host)
++	// Without the guard's own command-line push block (SafeArgs), to see
++	// what the session's environment alone does.
++	res, err := plainGit{env: env}.push(repo)
++	if err == nil || !strings.Contains(res, "not allowed") {
++		t.Fatalf("push in the managed environment: %v\n%s", err, res)
++	}
++}
++
++// plainGit runs git with exactly the given environment.
++type plainGit struct{ env []string }
++
++func (p plainGit) push(dir string) (string, error) {
++	cmd := process.CommandContext(context.Background(), "git", "push", "origin", "HEAD:refs/heads/main")
++	cmd.Dir, cmd.Env = dir, p.env
++	out, err := cmd.CombinedOutput()
++	return string(out), err
++}
+diff --git a/backend/internal/domain/session.go b/backend/internal/domain/session.go
+index 6a563a9..cede343 100644
+--- a/backend/internal/domain/session.go
++++ b/backend/internal/domain/session.go
+@@ -509,6 +509,17 @@ type SessionControllerOwner struct {
+ }
+ 
+ // ControllerOwner returns the fields that fence process/controller ownership.
++// ManagedRunRequestPrefix starts the ClientRequestID of a session the managed
++// run module created for one attempt (managedrun, SEAM-01). Such a session is
++// driven by that module: AO sends it no automatic input of its own and its
++// launches get the module's environment overlay.
++const ManagedRunRequestPrefix = "managedrun:"
++
++// IsManagedRun reports whether the managed run module drives the session.
++func (r SessionRecord) IsManagedRun() bool {
++	return strings.HasPrefix(r.ClientRequestID, ManagedRunRequestPrefix)
++}
++
+ func (r SessionRecord) ControllerOwner() SessionControllerOwner {
+ 	return SessionControllerOwner{
+ 		Harness:                r.Harness,
+diff --git a/backend/internal/lifecycle/managed_run_test.go b/backend/internal/lifecycle/managed_run_test.go
+new file mode 100644
+index 0000000..26fa236
+--- /dev/null
++++ b/backend/internal/lifecycle/managed_run_test.go
+@@ -0,0 +1,53 @@
++package lifecycle
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++)
++
++// A session the managed run module drives gets no lifecycle nudge: its
++// failures are routed by that module (SEAM-03). The send is suppressed, not
++// accounted, so nothing is stamped as delivered.
++func TestSendOnceSuppressesManagedRunSessions(t *testing.T) {
++	st := newFakeStore()
++	msg := &fakeMessenger{}
++	m := New(st, msg)
++	st.sessions["mer-1"] = domain.SessionRecord{
++		ID: "mer-1", Harness: domain.HarnessAider, Mode: domain.SessionModeTUI,
++		Activity:        domain.Activity{State: domain.ActivityIdle},
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1",
++	}
++	outcome, err := m.sendOnce(ctx, "mer-1", "", "tracker-comment:1", "1", "review this", 0, false)
++	if err != nil || outcome != sendOnceSuppressed || len(msg.msgs) != 0 {
++		t.Fatalf("managed: outcome %v, err %v, sent %d", outcome, err, len(msg.msgs))
++	}
++	// The same session without the marker is nudged as before.
++	rec := st.sessions["mer-1"]
++	rec.ClientRequestID = "ui-request-1"
++	st.sessions["mer-1"] = rec
++	outcome, err = m.sendOnce(ctx, "mer-1", "", "tracker-comment:1", "1", "review this", 0, false)
++	if err != nil || len(msg.msgs) != 1 {
++		t.Fatalf("plain: outcome %v, err %v, sent %d", outcome, err, len(msg.msgs))
++	}
++}
++
++type unreadableSessions struct{ *fakeStore }
++
++func (unreadableSessions) GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error) {
++	return domain.SessionRecord{}, false, errors.New("database is locked")
++}
++
++// An unreadable session record suppresses the nudge too (it might be a
++// managed session) and reports the error.
++func TestSendOnceFailsClosedOnUnreadableSession(t *testing.T) {
++	st := newFakeStore()
++	msg := &fakeMessenger{}
++	m := New(unreadableSessions{st}, msg)
++	outcome, err := m.sendOnce(ctx, "mer-1", "", "tracker-comment:1", "1", "review this", 0, false)
++	if err == nil || outcome != sendOnceSuppressed || len(msg.msgs) != 0 {
++		t.Fatalf("outcome %v, err %v, sent %d", outcome, err, len(msg.msgs))
++	}
++}
+diff --git a/backend/internal/lifecycle/reactions.go b/backend/internal/lifecycle/reactions.go
+index c055cf1..6e6ce27 100644
+--- a/backend/internal/lifecycle/reactions.go
++++ b/backend/internal/lifecycle/reactions.go
+@@ -930,6 +930,15 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
+ 	if m.guard == nil {
+ 		return sendOnceAccounted, nil
+ 	}
++	// The managed run module routes failures of its sessions itself (SEAM-03):
++	// AO pastes nothing into them. Suppressed, not accounted, so nothing is
++	// stamped as delivered.
++	// An unreadable record suppresses too: it might be a managed session.
++	if rec, ok, err := m.store.GetSession(ctx, id); err != nil {
++		return sendOnceSuppressed, err
++	} else if ok && rec.IsManagedRun() {
++		return sendOnceSuppressed, nil
++	}
+ 	m.react.mu.Lock()
+ 	defer m.react.mu.Unlock()
+ 
+diff --git a/backend/internal/session_manager/managed_run_test.go b/backend/internal/session_manager/managed_run_test.go
+new file mode 100644
+index 0000000..84540f9
+--- /dev/null
++++ b/backend/internal/session_manager/managed_run_test.go
+@@ -0,0 +1,70 @@
++package sessionmanager
++
++import (
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// A managed run session is reviewed and repaired by the managed run module:
++// AO's own review and its CI/review re-prompts start off (SEAM-04).
++func TestSeedRecordTurnsOffAutomaticInputForManagedRuns(t *testing.T) {
++	now := time.Now().UTC()
++	project := domain.ProjectConfig{AutoReview: true}
++	managed := seedRecord(ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker,
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1"}, project, now)
++	if !managed.IsManagedRun() || managed.AutoReviewEnabled || managed.AutoInjectCI || managed.AutoInjectReview {
++		t.Fatalf("managed seed = review %v, inject CI %v, inject review %v, managed %v",
++			managed.AutoReviewEnabled, managed.AutoInjectCI, managed.AutoInjectReview, managed.IsManagedRun())
++	}
++	plain := seedRecord(ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, ClientRequestID: "ui-1"}, project, now)
++	if plain.IsManagedRun() || !plain.AutoReviewEnabled || !plain.AutoInjectCI || !plain.AutoInjectReview {
++		t.Fatalf("plain seed changed: %+v", plain)
++	}
++}
++
++type recordingOverlay struct{ ids []domain.SessionID }
++
++func (o *recordingOverlay) OverlayEnv(id domain.SessionID, env map[string]string) map[string]string {
++	o.ids = append(o.ids, id)
++	out := make(map[string]string, len(env)+1)
++	for k, v := range env {
++		out[k] = v
++	}
++	out["OPENAI_API_KEY"] = ""
++	out["AO_TEST_OVERLAY"] = string(id)
++	return out
++}
++
++// The overlay finishes the environment after the project and account
++// environment, so the keys it blanks stay blank whatever the project sets.
++func TestEnvOverlayFinishesLaunchEnvironment(t *testing.T) {
++	exe := filepath.Join(t.TempDir(), "ao")
++	deps := Deps{DataDir: t.TempDir(), Executable: func() (string, error) { return exe, nil }}
++	projectEnv := map[string]string{"OPENAI_API_KEY": "sk-project", "PROJECT_FLAG": "1"}
++
++	plain := New(deps)
++	if env := plain.runtimeEnv("mer-1", "mer", "", projectEnv); env["OPENAI_API_KEY"] != "sk-project" || env["AO_TEST_OVERLAY"] != "" {
++		t.Fatalf("without overlay: key %q overlay %q", env["OPENAI_API_KEY"], env["AO_TEST_OVERLAY"])
++	}
++
++	overlay := &recordingOverlay{}
++	deps.EnvOverlay = overlay
++	m := New(deps)
++	env := m.runtimeEnv("mer-1", "mer", "", projectEnv)
++	if v, ok := env["OPENAI_API_KEY"]; !ok || v != "" {
++		t.Fatalf("overlay did not win over the project env: %q, %v", v, ok)
++	}
++	if env["AO_TEST_OVERLAY"] != "mer-1" || env["PROJECT_FLAG"] != "1" {
++		t.Fatalf("env = %v", env)
++	}
++	if _, err := m.runtimeEnvChecked("mer-1", "mer", "", projectEnv, ""); err != nil {
++		t.Fatal(err)
++	}
++	if len(overlay.ids) != 2 || overlay.ids[0] != "mer-1" {
++		t.Fatalf("overlay calls = %v", overlay.ids)
++	}
++}
+diff --git a/backend/internal/session_manager/manager.go b/backend/internal/session_manager/manager.go
+index 6e8036f..657d880 100644
+--- a/backend/internal/session_manager/manager.go
++++ b/backend/internal/session_manager/manager.go
+@@ -518,6 +518,8 @@ type Manager struct {
+ 	// user-paced waits reported through the activity boundary remain unbounded.
+ 	interfaceTransition interfaceTransitionConfig
+ 	logger              *slog.Logger
++	// envOverlay is Deps.EnvOverlay (nil: none).
++	envOverlay EnvOverlay
+ 
+ 	// shellTerminalsMu guards shellTerminals: it is late-bound (see
+ 	// ShellTerminalCloser) after Manager already exists, so a setter mutates it
+@@ -869,6 +871,18 @@ type Deps struct {
+ 	// Logger receives spawn-time diagnostics (e.g. when the session PATH
+ 	// cannot be pinned to the daemon binary). Nil defaults to slog.Default().
+ 	Logger *slog.Logger
++	// EnvOverlay finishes the environment of every launch (spawn, resume,
++	// wake, restart, interface transition) of the sessions it claims: the
++	// managed run module blanks provider keys and blocks pushes there
++	// (SEAM-01). Nil leaves environments as built.
++	EnvOverlay EnvOverlay
++}
++
++// EnvOverlay finishes a launch environment. OverlayEnv returns env unchanged
++// for a session it does not claim. It cannot fail a launch: it applies what it
++// can and records an incomplete overlay for the session's owner to refuse.
++type EnvOverlay interface {
++	OverlayEnv(id domain.SessionID, env map[string]string) map[string]string
+ }
+ 
+ func (m *Manager) beginAgentSwitchAttempt() error {
+@@ -941,6 +955,7 @@ func New(d Deps) *Manager {
+ 			staleIdleLimit: interfaceTransitionStaleIdleLimit,
+ 		},
+ 		logger:         d.Logger,
++		envOverlay:     d.EnvOverlay,
+ 		workspaceGates: make(map[domain.ProjectID]*sync.Mutex),
+ 	}
+ 	if m.clock == nil {
+@@ -5700,6 +5715,9 @@ func normalizeWorkspacePath(p string) string {
+ // ---- helpers ----
+ 
+ func seedRecord(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, now time.Time) domain.SessionRecord {
++	// A managed run session is reviewed and repaired by the managed run
++	// module; AO's own review and CI/review re-prompts stay off (SEAM-04).
++	managed := strings.HasPrefix(cfg.ClientRequestID, domain.ManagedRunRequestPrefix)
+ 	return domain.SessionRecord{
+ 		ProjectID:         cfg.ProjectID,
+ 		IssueID:           cfg.IssueID,
+@@ -5718,9 +5736,9 @@ func seedRecord(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, now t
+ 		Metadata:          domain.SessionMetadata{Permissions: applySpawnAgentConfig(effectiveAgentConfig(cfg.Harness, cfg.Kind, projectConfig), cfg.AgentConfig).Permissions},
+ 		RequestedOutput:   cfg.RequestedOutput,
+ 		OutputType:        domain.SessionOutputNone,
+-		AutoReviewEnabled: projectConfig.AutoReview,
+-		AutoInjectReview:  true,
+-		AutoInjectCI:      true,
++		AutoReviewEnabled: projectConfig.AutoReview && !managed,
++		AutoInjectReview:  !managed,
++		AutoInjectCI:      !managed,
+ 	}
+ }
+ 
+@@ -6297,10 +6315,19 @@ func (m *Manager) runtimeEnvChecked(id domain.SessionID, project domain.ProjectI
+ 	if err != nil {
+ 		m.logger.Warn("session PATH not pinned to the daemon binary; `ao hooks` callbacks may resolve to a different ao and activity tracking will stall",
+ 			"session", id, "error", err)
+-		return env, accountErr
++		return m.overlayEnv(id, env), accountErr
+ 	}
+ 	setProtectedEnv(env, "PATH", path, caseInsensitive)
+-	return env, accountErr
++	return m.overlayEnv(id, env), accountErr
++}
++
++// overlayEnv applies Deps.EnvOverlay last, after the account environment, so
++// the keys it blanks stay blank.
++func (m *Manager) overlayEnv(id domain.SessionID, env map[string]string) map[string]string {
++	if m.envOverlay == nil {
++		return env
++	}
++	return m.envOverlay.OverlayEnv(id, env)
+ }
+ 
+ // applyAgentAccountEnv runs each provider's CLI under the session's account.

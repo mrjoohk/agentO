@@ -1,0 +1,1545 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index d178dc5d3..730ea4072 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3235,6 +3235,32 @@ paths:
+       summary: Fetch link-preview metadata (Open Graph) for an external URL
+       tags:
+       - link-preview
++  /api/v1/managed-run-host:
++    get:
++      operationId: getManagedRunHost
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunHostResponse'
++          description: OK
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: 'Get the host-wide capacity of managed runs: limits, use, memory and
++        waiting work'
++      tags:
++      - managed-runs
+   /api/v1/managed-runs:
+     get:
+       operationId: listManagedRuns
+@@ -17799,6 +17825,140 @@ components:
+       - kind
+       - allowedActions
+       type: object
++    ManagedRunHostMemory:
++      properties:
++        availableMb:
++          format: int64
++          type: integer
++        commitFreeMb:
++          format: int64
++          type: integer
++        commitLimitMb:
++          format: int64
++          type: integer
++        error:
++          type: string
++        measuredAt:
++          format: date-time
++          type: string
++        probe:
++          enum:
++          - ok
++          - unknown
++          type: string
++        totalMb:
++          format: int64
++          type: integer
++      required:
++      - availableMb
++      - totalMb
++      - commitLimitMb
++      - commitFreeMb
++      - measuredAt
++      - probe
++      type: object
++    ManagedRunHostResponse:
++      properties:
++        maxValidations:
++          description: 0 means no host-wide validation limit.
++          type: integer
++        maxWorkers:
++          description: 0 means no host-wide worker limit.
++          type: integer
++        memory:
++          $ref: '#/components/schemas/ManagedRunHostMemory'
++        memoryGate:
++          type: boolean
++        minAvailableMb:
++          format: int64
++          type: integer
++        minCommitFreeMb:
++          format: int64
++          type: integer
++        pressure:
++          type: boolean
++        pressureAt:
++          format: date-time
++          type:
++          - "null"
++          - string
++        unsettledMb:
++          format: int64
++          type: integer
++        validationsInUse:
++          type: integer
++        waiting:
++          items:
++            $ref: '#/components/schemas/ManagedRunHostWaiting'
++          type: array
++        workersInUse:
++          type: integer
++      required:
++      - maxWorkers
++      - workersInUse
++      - maxValidations
++      - validationsInUse
++      - memoryGate
++      - minAvailableMb
++      - minCommitFreeMb
++      - unsettledMb
++      - pressure
++      - waiting
++      type: object
++    ManagedRunHostWait:
++      properties:
++        detail:
++          type: string
++        kind:
++          enum:
++          - worker_start
++          - worker_resume
++          - validation
++          - review
++          type: string
++        reason:
++          type: string
++        scope:
++          enum:
++          - host
++          - run
++          type: string
++        seen:
++          format: date-time
++          type: string
++        since:
++          format: date-time
++          type: string
++        taskId:
++          type: string
++      required:
++      - kind
++      - scope
++      - reason
++      - since
++      - seen
++      type: object
++    ManagedRunHostWaiting:
++      properties:
++        detail:
++          type: string
++        kind:
++          type: string
++        reason:
++          type: string
++        runId:
++          type: string
++        since:
++          format: date-time
++          type: string
++        taskId:
++          type: string
++      required:
++      - runId
++      - kind
++      - reason
++      - since
++      type: object
+     ManagedRunRequirements:
+       properties:
+         ids:
+@@ -17816,6 +17976,12 @@ components:
+       type: object
+     ManagedRunResponse:
+       properties:
++        hostWaits:
++          description: 'Capacity waits: observations beside the derived state, not
++            recorded facts.'
++          items:
++            $ref: '#/components/schemas/ManagedRunHostWait'
++          type: array
+         pendingDecisions:
+           items:
+             $ref: '#/components/schemas/ManagedRunDecision'
+@@ -17825,6 +17991,7 @@ components:
+       required:
+       - projection
+       - pendingDecisions
++      - hostWaits
+       type: object
+     ManagedRunSummary:
+       properties:
+@@ -17836,6 +18003,9 @@ components:
+           items:
+             type: string
+           type: array
++        hostWaits:
++          description: Tasks of the run waiting for host or run capacity.
++          type: integer
+         id:
+           type: string
+         lastSeq:
+@@ -17859,6 +18029,7 @@ components:
+       - allowedActions
+       - blockedReasons
+       - pendingDecisions
++      - hostWaits
+       - lastSeq
+       type: object
+     MarkAllNotificationsReadRequest:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index d83d28c97..d8561031a 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -308,6 +308,10 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunResponse":                        "ManagedRunResponse",
+ 	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
++	"ControllersManagedRunHostWait":                        "ManagedRunHostWait",
++	"ControllersManagedRunHostMemory":                      "ManagedRunHostMemory",
++	"ControllersManagedRunHostWaiting":                     "ManagedRunHostWaiting",
++	"ControllersManagedRunHostResponse":                    "ManagedRunHostResponse",
+ 	"ControllersListAutomationsQuery":                      "ListAutomationsQuery",
+ 	"ControllersListAutomationRunsQuery":                   "ListAutomationRunsQuery",
+ 	"ControllersCreateAutomationRequest":                   "CreateAutomationRequest",
+@@ -789,7 +793,7 @@ func automationOperations() []operation {
+ 	}
+ }
+ 
+-// managedRunOperations declares the managed run routes (B16). Must stay 1:1
++// managedRunOperations declares the managed run routes (B16, B17). Must stay 1:1
+ // with ManagedRunsController.Register. Create and commands answer 403 to a
+ // LAN caller (remote approval is not supported).
+ func managedRunOperations() []operation {
+@@ -806,6 +810,7 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs", id: "createManagedRun", tag: "managed-runs", summary: "Create a managed run from a plan", reqBody: controllers.CreateManagedRunRequest{}, resps: append([]respUnit{{http.StatusCreated, controllers.CreateManagedRunResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-run-host", id: "getManagedRunHost", tag: "managed-runs", summary: "Get the host-wide capacity of managed runs: limits, use, memory and waiting work", resps: []respUnit{{http.StatusOK, controllers.ManagedRunHostResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 	}
+ }
+ 
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 321180856..61e8a7020 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3898,6 +3898,7 @@ type ManagedRunSummary struct {
+ 	AllowedActions   []string `json:"allowedActions"`
+ 	BlockedReasons   []string `json:"blockedReasons"`
+ 	PendingDecisions int      `json:"pendingDecisions"`
++	HostWaits        int      `json:"hostWaits" description:"Tasks of the run waiting for host or run capacity."`
+ 	LastSeq          int64    `json:"lastSeq"`
+ }
+ 
+@@ -3942,6 +3943,57 @@ type ManagedRunDecision struct {
+ type ManagedRunResponse struct {
+ 	Projection       any                  `json:"projection" description:"Derived run and task state."`
+ 	PendingDecisions []ManagedRunDecision `json:"pendingDecisions"`
++	HostWaits        []ManagedRunHostWait `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
++}
++
++// ManagedRunHostWait is a task (or the run, without taskId) that waits for
++// capacity: the host gate (scope host) or a limit of its own run (scope run).
++type ManagedRunHostWait struct {
++	TaskID string    `json:"taskId,omitempty"`
++	Kind   string    `json:"kind" enum:"worker_start,worker_resume,validation,review"`
++	Scope  string    `json:"scope" enum:"host,run"`
++	Reason string    `json:"reason"`
++	Detail string    `json:"detail,omitempty"`
++	Since  time.Time `json:"since"`
++	Seen   time.Time `json:"seen"`
++}
++
++// ManagedRunHostMemory is one memory measurement of the host, in MiB.
++type ManagedRunHostMemory struct {
++	AvailableMB   int64     `json:"availableMb"`
++	TotalMB       int64     `json:"totalMb"`
++	CommitLimitMB int64     `json:"commitLimitMb"`
++	CommitFreeMB  int64     `json:"commitFreeMb"`
++	MeasuredAt    time.Time `json:"measuredAt"`
++	Probe         string    `json:"probe" enum:"ok,unknown"`
++	Error         string    `json:"error,omitempty"`
++}
++
++// ManagedRunHostWaiting is a request the host gate refused and still waits.
++type ManagedRunHostWaiting struct {
++	RunID  string    `json:"runId"`
++	TaskID string    `json:"taskId,omitempty"`
++	Kind   string    `json:"kind"`
++	Reason string    `json:"reason"`
++	Detail string    `json:"detail,omitempty"`
++	Since  time.Time `json:"since"`
++}
++
++// ManagedRunHostResponse is the host gate: host-wide limits and use of all
++// managed runs, the memory reading and the waiting requests (B17).
++type ManagedRunHostResponse struct {
++	MaxWorkers       int                     `json:"maxWorkers" description:"0 means no host-wide worker limit."`
++	WorkersInUse     int                     `json:"workersInUse"`
++	MaxValidations   int                     `json:"maxValidations" description:"0 means no host-wide validation limit."`
++	ValidationsInUse int                     `json:"validationsInUse"`
++	MemoryGate       bool                    `json:"memoryGate"`
++	MinAvailableMB   int64                   `json:"minAvailableMb"`
++	MinCommitFreeMB  int64                   `json:"minCommitFreeMb"`
++	Memory           *ManagedRunHostMemory   `json:"memory,omitempty"`
++	UnsettledMB      int64                   `json:"unsettledMb"`
++	Pressure         bool                    `json:"pressure"`
++	PressureAt       *time.Time              `json:"pressureAt,omitempty"`
++	Waiting          []ManagedRunHostWaiting `json:"waiting"`
+ }
+ 
+ // ManagedRunCommandRequest is the command envelope: a stable client command
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index f8be4fbb6..6fecebb10 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -23,6 +23,7 @@ type ManagedRunService interface {
+ 	Create(ctx context.Context, in managedrunsvc.CreateInput) (managedrunsvc.CreateResult, error)
+ 	Get(ctx context.Context, runID string) (managedrunsvc.RunDetail, error)
+ 	Command(ctx context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error)
++	HostStatus(ctx context.Context) managedrunsvc.HostStatus
+ }
+ 
+ // ManagedRunsController serves /api/v1/managed-runs.
+@@ -34,6 +35,7 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ 	r.Post("/managed-runs", c.create)
+ 	r.Get("/managed-runs/{runId}", c.get)
+ 	r.Post("/managed-runs/{runId}/commands", c.command)
++	r.Get("/managed-run-host", c.host)
+ }
+ 
+ // refuseLAN keeps managed run changes on the owning desktop: remote approval
+@@ -106,7 +108,32 @@ func (c *ManagedRunsController) get(w http.ResponseWriter, r *http.Request) {
+ 	for _, x := range d.PendingDecisions {
+ 		decisions = append(decisions, ManagedRunDecision(x))
+ 	}
+-	envelope.WriteJSON(w, http.StatusOK, ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions})
++	waits := make([]ManagedRunHostWait, 0, len(d.HostWaits))
++	for _, x := range d.HostWaits {
++		waits = append(waits, ManagedRunHostWait{TaskID: x.TaskID, Kind: string(x.Kind), Scope: x.Scope, Reason: x.Reason,
++			Detail: x.Detail, Since: x.Since, Seen: x.Seen})
++	}
++	envelope.WriteJSON(w, http.StatusOK, ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits})
++}
++
++// host reports the host gate (B17). A read: LAN callers may see it.
++func (c *ManagedRunsController) host(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-host")
++		return
++	}
++	st := c.Svc.HostStatus(r.Context())
++	out := ManagedRunHostResponse{MaxWorkers: st.MaxWorkers, WorkersInUse: st.WorkersInUse, MaxValidations: st.MaxValidations,
++		ValidationsInUse: st.ValidationsInUse, MemoryGate: st.MemoryGate, MinAvailableMB: st.MinAvailableMB, MinCommitFreeMB: st.MinCommitFreeMB,
++		UnsettledMB: st.UnsettledMB, Pressure: st.Pressure, PressureAt: st.PressureAt, Waiting: make([]ManagedRunHostWaiting, 0, len(st.Waiting))}
++	if m := st.Memory; m != nil {
++		out.Memory = &ManagedRunHostMemory{AvailableMB: m.AvailableMB, TotalMB: m.TotalMB, CommitLimitMB: m.CommitLimitMB,
++			CommitFreeMB: m.CommitFreeMB, MeasuredAt: m.MeasuredAt, Probe: m.Probe, Error: m.Error}
++	}
++	for _, x := range st.Waiting {
++		out.Waiting = append(out.Waiting, ManagedRunHostWaiting(x))
++	}
++	envelope.WriteJSON(w, http.StatusOK, out)
+ }
+ 
+ func (c *ManagedRunsController) command(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 489bb47c9..2559bd788 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -13,6 +13,8 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
+ )
+ 
+ type fakeManagedRuns struct {
+@@ -42,7 +44,8 @@ func (f *fakeManagedRuns) Get(_ context.Context, runID string) (managedrunsvc.Ru
+ 		return managedrunsvc.RunDetail{}, apierr.NotFound("MANAGED_RUN_NOT_FOUND", "no")
+ 	}
+ 	return managedrunsvc.RunDetail{Projection: json.RawMessage(`{"run":{"id":"run-1","phase":"held"}}`),
+-		PendingDecisions: []managedrunsvc.Decision{{Scope: "run", Kind: "hold", AllowedActions: []string{"resolve_hold"}}}}, nil
++		PendingDecisions: []managedrunsvc.Decision{{Scope: "run", Kind: "hold", AllowedActions: []string{"resolve_hold"}}},
++		HostWaits:        []engine.HostWait{{TaskID: "T01", Kind: engine.WorkReview, Scope: engine.WaitScopeHost, Reason: "host_memory"}}}, nil
+ }
+ 
+ func (f *fakeManagedRuns) Command(_ context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error) {
+@@ -53,6 +56,12 @@ func (f *fakeManagedRuns) Command(_ context.Context, runID string, cmd managedru
+ 	return managedrunsvc.CommandResult{Seq: 9, Fact: "PlanApproved"}, nil
+ }
+ 
++func (f *fakeManagedRuns) HostStatus(context.Context) managedrunsvc.HostStatus {
++	return managedrunsvc.HostStatus{MaxWorkers: 2, WorkersInUse: 2, MaxValidations: 1, MemoryGate: true, MinAvailableMB: 4096,
++		Memory:  &hostcap.Snapshot{AvailableMB: 3000, TotalMB: 16000, CommitLimitMB: 20000, CommitFreeMB: 9000, Probe: hostcap.ProbeOK},
++		Waiting: []managedrunsvc.HostWaiting{{RunID: "run-1", TaskID: "T02", Kind: "worker_start", Reason: "host_workers"}}}
++}
++
+ func managedRunRouter(svc ManagedRunService) http.Handler {
+ 	r := chi.NewRouter()
+ 	r.Route("/api/v1", func(r chi.Router) { (&ManagedRunsController{Svc: svc}).Register(r) })
+@@ -96,7 +105,8 @@ func TestManagedRunsRoutes(t *testing.T) {
+ 
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1", "", false)
+ 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"projection":{"run":{"id":"run-1","phase":"held"}}`) ||
+-		!strings.Contains(w.Body.String(), `"allowedActions":["resolve_hold"]`) {
++		!strings.Contains(w.Body.String(), `"allowedActions":["resolve_hold"]`) ||
++		!strings.Contains(w.Body.String(), `"hostWaits":[{"taskId":"T01","kind":"review","scope":"host","reason":"host_memory"`) {
+ 		t.Fatalf("get: %d %s", w.Code, w.Body)
+ 	}
+ 	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-x", "", false); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "MANAGED_RUN_NOT_FOUND") {
+@@ -112,6 +122,13 @@ func TestManagedRunsRoutes(t *testing.T) {
+ 		f.command.Type != "approve_plan" || !strings.Contains(string(f.command.Payload), `"plan_digest":"sha256:x"`) {
+ 		t.Fatalf("command: %d %s, got %+v", w.Code, w.Body, f.command)
+ 	}
++	// The host gate is a read: LAN callers may see it (B17).
++	w = serve(h, http.MethodGet, "/api/v1/managed-run-host", "", true)
++	var host ManagedRunHostResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &host) != nil || host.WorkersInUse != 2 || host.Memory == nil ||
++		host.Memory.AvailableMB != 3000 || len(host.Waiting) != 1 || host.Waiting[0].Reason != "host_workers" {
++		t.Fatalf("host: %d %s", w.Code, w.Body)
++	}
+ 	f.err = apierr.Conflict("MANAGED_RUN_PRECONDITION", "stale", nil)
+ 	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/run-1/commands", cmd, false); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "MANAGED_RUN_PRECONDITION") {
+ 		t.Fatalf("precondition: %d %s", w.Code, w.Body)
+@@ -123,6 +140,7 @@ func TestManagedRunsNotImplementedWithoutService(t *testing.T) {
+ 	for _, c := range []struct{ method, path string }{
+ 		{http.MethodGet, "/api/v1/managed-runs"}, {http.MethodPost, "/api/v1/managed-runs"},
+ 		{http.MethodGet, "/api/v1/managed-runs/run-1"}, {http.MethodPost, "/api/v1/managed-runs/run-1/commands"},
++		{http.MethodGet, "/api/v1/managed-run-host"},
+ 	} {
+ 		if w := serve(h, c.method, c.path, "{}", false); w.Code != http.StatusNotImplemented {
+ 			t.Fatalf("%s %s: %d", c.method, c.path, w.Code)
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 585827239..0690ce1f4 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -22,7 +22,9 @@ type RunSummary struct {
+ 	AllowedActions   []string `json:"allowedActions"`
+ 	BlockedReasons   []string `json:"blockedReasons"`
+ 	PendingDecisions int      `json:"pendingDecisions"`
+-	LastSeq          int64    `json:"lastSeq"`
++	// HostWaits counts the run's tasks waiting for capacity (B17).
++	HostWaits int   `json:"hostWaits"`
++	LastSeq   int64 `json:"lastSeq"`
+ }
+ 
+ // Decision is something the owner has to decide, with the actions that
+@@ -40,6 +42,9 @@ type Decision struct {
+ type RunDetail struct {
+ 	Projection       json.RawMessage `json:"projection"`
+ 	PendingDecisions []Decision      `json:"pendingDecisions"`
++	// HostWaits are the run's capacity waits: observations beside the
++	// derived state, not facts (B17, CL-68).
++	HostWaits []engine.HostWait `json:"hostWaits"`
+ }
+ 
+ // CreateInput creates a run.
+@@ -100,13 +105,13 @@ func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, err
+ 		if projectID != "" && rv.ProjectID != projectID {
+ 			continue
+ 		}
+-		pr, err := s.projection(ctx, rv.ID)
++		pc, pr, err := s.projectionWith(ctx, rv.ID)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 		out = append(out, RunSummary{ID: rv.ID, ProjectID: rv.ProjectID, TargetRef: rv.TargetRef, Phase: pr.Run.Phase,
+ 			WaitReason: pr.Run.WaitReason, AllowedActions: nonNil(pr.Run.AllowedActions), BlockedReasons: nonNil(pr.Run.BlockedReasons),
+-			PendingDecisions: len(PendingDecisions(pr)), LastSeq: pr.Run.LastSeq})
++			PendingDecisions: len(PendingDecisions(pr)), HostWaits: len(pc.c.HostWaits(rv.ID, pr)), LastSeq: pr.Run.LastSeq})
+ 	}
+ 	return out, nil
+ }
+@@ -115,20 +120,26 @@ func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, err
+ // facts and the approved plan without taking the controller's lock, so a
+ // read never waits for a running step.
+ func (s *Service) projection(ctx context.Context, runID string) (fact.Projection, error) {
++	_, pr, err := s.projectionWith(ctx, runID)
++	return pr, err
++}
++
++// projectionWith is projection with the run's controller.
++func (s *Service) projectionWith(ctx context.Context, runID string) (*projectController, fact.Projection, error) {
+ 	pc, _, err := s.controllerOfRun(ctx, runID)
+ 	if err != nil {
+-		return fact.Projection{}, err
++		return nil, fact.Projection{}, err
+ 	}
+ 	pr, err := pc.c.Projection(ctx, runID)
+ 	if err != nil {
+-		return fact.Projection{}, engineError(err)
++		return nil, fact.Projection{}, engineError(err)
+ 	}
+-	return pr, nil
++	return pc, pr, nil
+ }
+ 
+ // Get returns a run's derived state and its open decisions.
+ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+-	pr, err := s.projection(ctx, runID)
++	pc, pr, err := s.projectionWith(ctx, runID)
+ 	if err != nil {
+ 		return RunDetail{}, err
+ 	}
+@@ -136,7 +147,17 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 	if err != nil {
+ 		return RunDetail{}, err
+ 	}
+-	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr)}, nil
++	waits := pc.c.HostWaits(runID, pr)
++	if waits == nil {
++		waits = []engine.HostWait{}
++	}
++	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits}, nil
++}
++
++// HostStatus returns the host gate's limits, use, memory and waiting
++// requests (B17).
++func (s *Service) HostStatus(ctx context.Context) HostStatus {
++	return s.gate.status(ctx)
+ }
+ 
+ // Create creates a run in a configured project and starts stepping it.
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 1a7d4da7e..0d3b5a6c5 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -11,6 +11,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+@@ -22,9 +23,121 @@ const ConfigFile = "managedrun/config.json"
+ 
+ // Config is the owner's managed run settings.
+ type Config struct {
++	// Host is the host-wide capacity of all projects (B17, CL-66).
++	Host     HostConfig               `json:"host,omitempty"`
+ 	Projects map[string]ProjectConfig `json:"projects"`
+ }
+ 
++// HostConfig limits the work all managed runs of this host do at once
++// (B17). Omitted values take the defaults; a zero limit means no limit.
++type HostConfig struct {
++	// MaxWorkers is the number of active worker tasks of all runs
++	// (default 2, the draft's "전체 2").
++	MaxWorkers *int `json:"max_workers,omitempty"`
++	// MaxValidations is the number of validations running at once
++	// (default 1, the draft's single validation runner).
++	MaxValidations *int         `json:"max_validations,omitempty"`
++	Memory         MemoryConfig `json:"memory,omitempty"`
++}
++
++// MemoryConfig is the memory gate: work starts only when the host keeps
++// MinAvailableMB of physical memory and MinCommitFreeMB of commit headroom
++// after the work's estimate. Zero values take the defaults.
++type MemoryConfig struct {
++	// Enabled turns the gate off when false (default on).
++	Enabled         *bool `json:"enabled,omitempty"`
++	MinAvailableMB  int   `json:"min_available_mb,omitempty"`
++	MinCommitFreeMB int   `json:"min_commit_free_mb,omitempty"`
++	// SettleSec is how long an admitted start counts with its estimate,
++	// before the measurement shows it.
++	SettleSec int `json:"settle_sec,omitempty"`
++	// OnUnknown is "allow" (default: slot limits only) or "wait" when the
++	// memory cannot be read (CL-69).
++	OnUnknown           string `json:"on_unknown,omitempty"`
++	DefaultWorkerMB     int    `json:"default_worker_mb,omitempty"`
++	DefaultReviewMB     int    `json:"default_review_mb,omitempty"`
++	DefaultValidationMB int    `json:"default_validation_mb,omitempty"`
++}
++
++// ProjectMemory is a project's memory estimates in MB: per worker binding,
++// for its reviewer, per validation profile. Missing ones take the host
++// defaults. They are initial values until measured.
++type ProjectMemory struct {
++	Workers            map[string]int `json:"workers,omitempty"`
++	ReviewerMB         int            `json:"reviewer_mb,omitempty"`
++	ValidationProfiles map[string]int `json:"validation_profiles,omitempty"`
++}
++
++// Host gate defaults (B17 design 4).
++const (
++	DefaultHostMaxWorkers     = 2
++	DefaultHostMaxValidations = 1
++	DefaultMinAvailableMB     = 4096
++	DefaultMinCommitFreeMB    = 8192
++	DefaultSettleSec          = 45
++	DefaultWorkerMB           = 1500
++	DefaultReviewMB           = 1000
++	DefaultValidationMB       = 2000
++	OnUnknownAllow            = "allow"
++	OnUnknownWait             = "wait"
++)
++
++// hostLimits is HostConfig with the defaults applied.
++type hostLimits struct {
++	maxWorkers, maxValidations       int
++	memory                           bool
++	minAvailable, minCommitFree      int64
++	settle                           time.Duration
++	waitOnUnknown                    bool
++	workerMB, reviewMB, validationMB int64
++}
++
++func (h HostConfig) limits() hostLimits {
++	or := func(v *int, d int) int {
++		if v == nil {
++			return d
++		}
++		return *v
++	}
++	def := func(v, d int) int64 {
++		if v == 0 {
++			return int64(d)
++		}
++		return int64(v)
++	}
++	m := h.Memory
++	return hostLimits{
++		maxWorkers: or(h.MaxWorkers, DefaultHostMaxWorkers), maxValidations: or(h.MaxValidations, DefaultHostMaxValidations),
++		memory:       m.Enabled == nil || *m.Enabled,
++		minAvailable: def(m.MinAvailableMB, DefaultMinAvailableMB), minCommitFree: def(m.MinCommitFreeMB, DefaultMinCommitFreeMB),
++		settle:        time.Duration(def(m.SettleSec, DefaultSettleSec)) * time.Second,
++		waitOnUnknown: m.OnUnknown == OnUnknownWait,
++		workerMB:      def(m.DefaultWorkerMB, DefaultWorkerMB), reviewMB: def(m.DefaultReviewMB, DefaultReviewMB),
++		validationMB: def(m.DefaultValidationMB, DefaultValidationMB),
++	}
++}
++
++func (h HostConfig) check() error {
++	for name, v := range map[string]*int{"max_workers": h.MaxWorkers, "max_validations": h.MaxValidations} {
++		if v != nil && *v < 0 {
++			return fmt.Errorf("host.%s must not be negative", name)
++		}
++	}
++	m := h.Memory
++	for name, v := range map[string]int{"min_available_mb": m.MinAvailableMB, "min_commit_free_mb": m.MinCommitFreeMB, "settle_sec": m.SettleSec,
++		"default_worker_mb": m.DefaultWorkerMB, "default_review_mb": m.DefaultReviewMB, "default_validation_mb": m.DefaultValidationMB} {
++		if v < 0 {
++			return fmt.Errorf("host.memory.%s must not be negative", name)
++		}
++	}
++	switch m.OnUnknown {
++	case "", OnUnknownAllow, OnUnknownWait:
++	default:
++		return fmt.Errorf("host.memory.on_unknown %q: allow or wait", m.OnUnknown)
++	}
++	return nil
++}
++
+ // ProjectConfig enables managed runs for one AO project.
+ type ProjectConfig struct {
+ 	// WorkerBindings maps the plan's worker bindings to AO harnesses
+@@ -46,6 +159,8 @@ type ProjectConfig struct {
+ 	// and a managed worker session may not leave it (NoEscalation, B12 F14), so
+ 	// the modes without a sandbox (default, bypass-permissions) are refused.
+ 	WorkerPermissionMode string `json:"worker_permission_mode,omitempty"`
++	// Memory is the project's memory estimates for the host gate (B17).
++	Memory ProjectMemory `json:"memory,omitempty"`
+ }
+ 
+ // ReviewerConfig is one reviewer binding: a known CLI (kind "claude" or
+@@ -75,6 +190,9 @@ func LoadConfig(dataDir string) (Config, error) {
+ 	if c.Projects == nil {
+ 		c.Projects = map[string]ProjectConfig{}
+ 	}
++	if err := c.Host.check(); err != nil {
++		return Config{}, fmt.Errorf("managed run settings %s: %w", path, err)
++	}
+ 	for id, p := range c.Projects {
+ 		if err := p.check(); err != nil {
+ 			return Config{}, fmt.Errorf("managed run settings %s, project %s: %w", path, id, err)
+@@ -110,5 +228,24 @@ func (p ProjectConfig) check() error {
+ 			return fmt.Errorf("validation profile %q has id %q", id, prof.ID)
+ 		}
+ 	}
++	for b, mb := range p.Memory.Workers {
++		if _, ok := p.WorkerBindings[b]; !ok {
++			return fmt.Errorf("memory.workers: %q is not a worker binding", b)
++		}
++		if mb < 0 {
++			return fmt.Errorf("memory.workers.%s must not be negative", b)
++		}
++	}
++	for id, mb := range p.Memory.ValidationProfiles {
++		if _, ok := p.ValidationProfiles[id]; !ok {
++			return fmt.Errorf("memory.validation_profiles: %q is not a validation profile", id)
++		}
++		if mb < 0 {
++			return fmt.Errorf("memory.validation_profiles.%s must not be negative", id)
++		}
++	}
++	if p.Memory.ReviewerMB < 0 {
++		return errors.New("memory.reviewer_mb must not be negative")
++	}
+ 	return nil
+ }
+diff --git a/backend/internal/service/managedrun/hostgate.go b/backend/internal/service/managedrun/hostgate.go
+new file mode 100644
+index 000000000..df947f727
+--- /dev/null
++++ b/backend/internal/service/managedrun/hostgate.go
+@@ -0,0 +1,365 @@
++package managedrun
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"sort"
++	"sync"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
++)
++
++// Host gate refusal reasons (B17).
++const (
++	ReasonHostWorkers       = "host_workers"
++	ReasonHostValidations   = "host_validations"
++	ReasonHostMemory        = "host_memory"
++	ReasonHostMemoryUnknown = "host_memory_unknown"
++	ReasonHostQueue         = "host_queue"
++)
++
++// hostGate admits the work of every managed run on this host against the
++// owner's host limits and the measured memory (B17, CL-65). It records no
++// facts: worker slots are counted from the runs' projections (and from the
++// counts each request carries), validation slots while the validation
++// runs, and refused requests wait in arrival order across runs.
++type hostGate struct {
++	lim      hostLimits
++	projects map[string]ProjectMemory
++	probe    hostcap.Probe
++	now      func() time.Time
++	interval time.Duration
++	log      *slog.Logger
++	// wake steps a run soon; it is called without the lock.
++	wake func(run string)
++
++	mu          sync.Mutex
++	counts      map[string]engine.RunCount
++	validations int
++	recent      []admission
++	waiting     map[string]*waiter
++	last        hostcap.Snapshot
++	pressure    bool
++	pressureAt  time.Time
++}
++
++type admission struct {
++	at time.Time
++	mb int64
++}
++
++type waiter struct {
++	run, task    string
++	kind         engine.WorkKind
++	mb           int64
++	first, asked time.Time
++	reason       string
++	detail       string
++}
++
++func newHostGate(c Config, probe hostcap.Probe, now func() time.Time, interval time.Duration, log *slog.Logger, wake func(string)) *hostGate {
++	projects := map[string]ProjectMemory{}
++	for id, p := range c.Projects {
++		projects[id] = p.Memory
++	}
++	return &hostGate{lim: c.Host.limits(), projects: projects, probe: probe, now: now, interval: interval, log: log, wake: wake,
++		counts: map[string]engine.RunCount{}, waiting: map[string]*waiter{}}
++}
++
++func workerKind(k engine.WorkKind) bool { return k == engine.WorkStart || k == engine.WorkResume }
++
++// need is the memory estimate of req in MB.
++func (g *hostGate) need(req engine.HostRequest) int64 {
++	pm := g.projects[req.ProjectID]
++	switch req.Kind {
++	case engine.WorkStart, engine.WorkResume:
++		if v := pm.Workers[req.Binding]; v > 0 {
++			return int64(v)
++		}
++		return g.lim.workerMB
++	case engine.WorkReview:
++		if pm.ReviewerMB > 0 {
++			return int64(pm.ReviewerMB)
++		}
++		return g.lim.reviewMB
++	case engine.WorkValidation:
++		if v := pm.ValidationProfiles[req.ProfileID]; v > 0 {
++			return int64(v)
++		}
++		return g.lim.validationMB
++	}
++	return 0
++}
++
++// workersUsed is the host's worker slots in use: active tasks less the
++// resumes not yet admitted.
++func (g *hostGate) workersUsed() int {
++	n := 0
++	for _, c := range g.counts {
++		n += c.Active - c.ResumesPending
++	}
++	return n
++}
++
++func (g *hostGate) unsettled(now time.Time) int64 {
++	keep := g.recent[:0]
++	var sum int64
++	for _, a := range g.recent {
++		if now.Sub(a.at) < g.lim.settle {
++			keep = append(keep, a)
++			sum += a.mb
++		}
++	}
++	g.recent = keep
++	return sum
++}
++
++func (g *hostGate) prune(now time.Time) {
++	for k, w := range g.waiting {
++		if now.Sub(w.asked) > 2*g.interval {
++			delete(g.waiting, k)
++		}
++	}
++}
++
++// Admit implements engine.HostGate (B17 design 6.2).
++func (g *hostGate) Admit(ctx context.Context, req engine.HostRequest) engine.HostDecision {
++	g.mu.Lock()
++	now := g.now()
++	g.counts[req.RunID] = req.Run
++	g.prune(now)
++	key := req.RunID + "|" + req.TaskID + "|" + string(req.Kind)
++	first := now
++	if w, ok := g.waiting[key]; ok {
++		first = w.first
++	}
++	need := g.need(req)
++
++	// Older waiters of other runs keep their place (6.4). A waiting resume
++	// keeps its place ahead of any new start (CL-63 across runs).
++	var olderWorkers, olderValidations int
++	var olderMB int64
++	for k, w := range g.waiting {
++		if w.run == req.RunID || k == key {
++			continue
++		}
++		older := w.first.Before(first)
++		if workerKind(w.kind) && (older || (req.Kind == engine.WorkStart && w.kind == engine.WorkResume)) {
++			olderWorkers++
++		}
++		if w.kind == engine.WorkValidation && older {
++			olderValidations++
++		}
++		if older {
++			olderMB += w.mb
++		}
++	}
++
++	reason, detail := "", ""
++	refuse := func(r, d string) {
++		if reason == "" {
++			reason, detail = r, d
++		}
++	}
++	switch {
++	case workerKind(req.Kind) && g.lim.maxWorkers > 0:
++		used := g.workersUsed()
++		if used+1 > g.lim.maxWorkers {
++			refuse(ReasonHostWorkers, fmt.Sprintf("%d of %d worker slots in use", used, g.lim.maxWorkers))
++		} else if used+olderWorkers+1 > g.lim.maxWorkers {
++			refuse(ReasonHostQueue, fmt.Sprintf("%d earlier request(s) of other runs wait for a worker slot", olderWorkers))
++		}
++	case req.Kind == engine.WorkValidation && g.lim.maxValidations > 0:
++		if g.validations+1 > g.lim.maxValidations {
++			refuse(ReasonHostValidations, fmt.Sprintf("%d of %d validations running", g.validations, g.lim.maxValidations))
++		} else if g.validations+olderValidations+1 > g.lim.maxValidations {
++			refuse(ReasonHostQueue, fmt.Sprintf("%d earlier validation(s) of other runs wait", olderValidations))
++		}
++	}
++	if reason == "" && g.lim.memory {
++		snap := g.probe.Measure(ctx)
++		g.last = snap
++		if !snap.Known() {
++			if g.lim.waitOnUnknown {
++				refuse(ReasonHostMemoryUnknown, snap.Error)
++			}
++		} else {
++			uns := g.unsettled(now)
++			avail := snap.AvailableMB - uns - need
++			commit := snap.CommitFreeMB - uns - need
++			switch {
++			case avail < g.lim.minAvailable || commit < g.lim.minCommitFree:
++				d := fmt.Sprintf("available %d MB, commit free %d MB; this work %d MB, just admitted %d MB, floors %d / %d MB",
++					snap.AvailableMB, snap.CommitFreeMB, need, uns, g.lim.minAvailable, g.lim.minCommitFree)
++				if snap.TotalMB > 0 && need+g.lim.minAvailable > snap.TotalMB {
++					d = fmt.Sprintf("never fits: estimate %d MB + floor %d MB > physical %d MB", need, g.lim.minAvailable, snap.TotalMB)
++				}
++				refuse(ReasonHostMemory, d)
++			case avail-olderMB < g.lim.minAvailable || commit-olderMB < g.lim.minCommitFree:
++				refuse(ReasonHostQueue, fmt.Sprintf("%d MB kept for earlier requests of other runs", olderMB))
++			}
++		}
++	}
++
++	if reason != "" {
++		g.waiting[key] = &waiter{run: req.RunID, task: req.TaskID, kind: req.Kind, mb: need, first: first, asked: now, reason: reason, detail: detail}
++		g.mu.Unlock()
++		return engine.HostDecision{Reason: reason, Detail: detail}
++	}
++	delete(g.waiting, key)
++	if g.lim.memory {
++		g.recent = append(g.recent, admission{at: now, mb: need})
++	}
++	c := g.counts[req.RunID]
++	switch req.Kind {
++	case engine.WorkStart:
++		c.Active++
++	case engine.WorkResume:
++		if c.ResumesPending > 0 {
++			c.ResumesPending--
++		}
++	}
++	g.counts[req.RunID] = c
++	d := engine.HostDecision{OK: true}
++	if req.Kind == engine.WorkValidation {
++		g.validations++
++		var once sync.Once
++		d.Release = func() { once.Do(g.releaseValidation) }
++	}
++	g.mu.Unlock()
++	return d
++}
++
++func (g *hostGate) releaseValidation() {
++	g.mu.Lock()
++	g.validations--
++	runs := g.waitingRuns()
++	g.mu.Unlock()
++	g.wakeAll(runs)
++}
++
++// waitingRuns lists the runs with waiting requests, oldest first.
++func (g *hostGate) waitingRuns() []string {
++	first := map[string]time.Time{}
++	for _, w := range g.waiting {
++		if t, ok := first[w.run]; !ok || w.first.Before(t) {
++			first[w.run] = w.first
++		}
++	}
++	runs := make([]string, 0, len(first))
++	for r := range first {
++		runs = append(runs, r)
++	}
++	sort.Slice(runs, func(i, j int) bool { return first[runs[i]].Before(first[runs[j]]) })
++	return runs
++}
++
++func (g *hostGate) wakeAll(runs []string) {
++	if g.wake == nil {
++		return
++	}
++	for _, r := range runs {
++		g.wake(r)
++	}
++}
++
++// observe takes a run's projection after its steps: its slot count is
++// exact again. A run that gave up slots wakes the runs that wait. It also
++// notes memory pressure while work runs (6.5).
++func (g *hostGate) observe(ctx context.Context, pr fact.Projection) {
++	g.mu.Lock()
++	run := pr.Run.ID
++	before := g.counts[run]
++	var now engine.RunCount
++	if finished(pr.Run.Phase) {
++		delete(g.counts, run)
++	} else {
++		now = engine.CountRun(pr)
++		g.counts[run] = now
++	}
++	var wake []string
++	if now.Active-now.ResumesPending < before.Active-before.ResumesPending {
++		wake = g.waitingRuns()
++	}
++	g.mu.Unlock()
++	g.checkPressure(ctx)
++	g.wakeAll(wake)
++}
++
++func (g *hostGate) checkPressure(ctx context.Context) {
++	if !g.lim.memory {
++		return
++	}
++	snap := g.probe.Measure(ctx)
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.last = snap
++	low := snap.Known() && snap.AvailableMB < g.lim.minAvailable/2
++	switch {
++	case low && !g.pressure:
++		g.pressure, g.pressureAt = true, g.now()
++		g.log.Warn("managedrun: host memory pressure while work runs; new work waits",
++			"available_mb", snap.AvailableMB, "commit_free_mb", snap.CommitFreeMB)
++	case !low && g.pressure:
++		g.pressure = false
++	}
++}
++
++// HostStatus is the host gate's state (GET /api/v1/managed-run-host).
++type HostStatus struct {
++	MaxWorkers       int               `json:"maxWorkers"`
++	WorkersInUse     int               `json:"workersInUse"`
++	MaxValidations   int               `json:"maxValidations"`
++	ValidationsInUse int               `json:"validationsInUse"`
++	MemoryGate       bool              `json:"memoryGate"`
++	MinAvailableMB   int64             `json:"minAvailableMb"`
++	MinCommitFreeMB  int64             `json:"minCommitFreeMb"`
++	Memory           *hostcap.Snapshot `json:"memory,omitempty"`
++	UnsettledMB      int64             `json:"unsettledMb"`
++	Pressure         bool              `json:"pressure"`
++	PressureAt       *time.Time        `json:"pressureAt,omitempty"`
++	Waiting          []HostWaiting     `json:"waiting"`
++}
++
++// HostWaiting is a request the host gate refused and that is still asked.
++type HostWaiting struct {
++	RunID  string    `json:"runId"`
++	TaskID string    `json:"taskId,omitempty"`
++	Kind   string    `json:"kind"`
++	Reason string    `json:"reason"`
++	Detail string    `json:"detail,omitempty"`
++	Since  time.Time `json:"since"`
++}
++
++func (g *hostGate) status(ctx context.Context) HostStatus {
++	if g.lim.memory {
++		snap := g.probe.Measure(ctx)
++		g.mu.Lock()
++		g.last = snap
++		g.mu.Unlock()
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	now := g.now()
++	g.prune(now)
++	st := HostStatus{MaxWorkers: g.lim.maxWorkers, WorkersInUse: g.workersUsed(), MaxValidations: g.lim.maxValidations,
++		ValidationsInUse: g.validations, MemoryGate: g.lim.memory, MinAvailableMB: g.lim.minAvailable, MinCommitFreeMB: g.lim.minCommitFree,
++		UnsettledMB: g.unsettled(now), Pressure: g.pressure, Waiting: []HostWaiting{}}
++	if g.lim.memory {
++		snap := g.last
++		st.Memory = &snap
++	}
++	if g.pressure {
++		at := g.pressureAt
++		st.PressureAt = &at
++	}
++	for _, w := range g.waiting {
++		st.Waiting = append(st.Waiting, HostWaiting{RunID: w.run, TaskID: w.task, Kind: string(w.kind), Reason: w.reason, Detail: w.detail, Since: w.first})
++	}
++	sort.Slice(st.Waiting, func(i, j int) bool { return st.Waiting[i].Since.Before(st.Waiting[j].Since) })
++	return st
++}
+diff --git a/backend/internal/service/managedrun/hostgate_test.go b/backend/internal/service/managedrun/hostgate_test.go
+new file mode 100644
+index 000000000..ae1224ca7
+--- /dev/null
++++ b/backend/internal/service/managedrun/hostgate_test.go
+@@ -0,0 +1,249 @@
++package managedrun
++
++import (
++	"context"
++	"io"
++	"log/slog"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
++)
++
++type gateWorld struct {
++	g     *hostGate
++	probe *hostcap.Fixed
++	now   time.Time
++	mu    sync.Mutex
++	woken []string
++}
++
++func newGateWorld(t *testing.T, c Config) *gateWorld {
++	t.Helper()
++	w := &gateWorld{probe: &hostcap.Fixed{S: hostcap.Snapshot{AvailableMB: 40000, TotalMB: 64000, CommitLimitMB: 120000, CommitFreeMB: 100000}},
++		now: time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)}
++	w.g = newHostGate(c, w.probe, func() time.Time { return w.now }, 3*time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)),
++		func(run string) { w.mu.Lock(); w.woken = append(w.woken, run); w.mu.Unlock() })
++	return w
++}
++
++func (w *gateWorld) admit(run, task string, kind engine.WorkKind, n engine.RunCount) engine.HostDecision {
++	return w.g.Admit(context.Background(), engine.HostRequest{RunID: run, ProjectID: "mer", TaskID: task, Kind: kind, Binding: "worker-cli",
++		ProfileID: "native", Run: n})
++}
++
++func (w *gateWorld) tick(d time.Duration) { w.now = w.now.Add(d) }
++
++func (w *gateWorld) wokenRuns() []string {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	out := w.woken
++	w.woken = nil
++	return out
++}
++
++func want(t *testing.T, d engine.HostDecision, ok bool, reason string) {
++	t.Helper()
++	if d.OK != ok || (!ok && d.Reason != reason) {
++		t.Fatalf("decision %+v, want ok=%v reason=%s", d, ok, reason)
++	}
++}
++
++func intp(v int) *int { return &v }
++
++func projection(run, phase string, states ...fact.TaskState) fact.Projection {
++	pr := fact.Projection{Run: fact.RunView{ID: run, Phase: phase}}
++	for _, s := range states {
++		pr.Tasks = append(pr.Tasks, fact.TaskView{State: s})
++	}
++	return pr
++}
++
++// AT79: the host limit counts the workers of every run.
++func TestHostGateWorkersAcrossRuns(t *testing.T) {
++	w := newGateWorld(t, Config{})
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++	want(t, w.admit("B", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++	d := w.admit("A", "T02", engine.WorkStart, engine.RunCount{Active: 1})
++	want(t, d, false, ReasonHostWorkers)
++	if !strings.Contains(d.Detail, "2 of 2") {
++		t.Fatalf("detail %q", d.Detail)
++	}
++	// B's task ends: its projection frees the slot and wakes A.
++	w.g.observe(context.Background(), projection("B", fact.PhaseRunning, fact.StateIntegrated))
++	if r := w.wokenRuns(); len(r) != 1 || r[0] != "A" {
++		t.Fatalf("woken %v", r)
++	}
++	want(t, w.admit("A", "T02", engine.WorkStart, engine.RunCount{Active: 1}), true, "")
++	if st := w.g.status(context.Background()); st.WorkersInUse != 2 || len(st.Waiting) != 0 {
++		t.Fatalf("status %+v", st)
++	}
++	// Zero means no host limit.
++	w = newGateWorld(t, Config{Host: HostConfig{MaxWorkers: intp(0)}})
++	for i := 0; i < 5; i++ {
++		want(t, w.admit("A", "T0"+string(rune('1'+i)), engine.WorkStart, engine.RunCount{Active: i}), true, "")
++	}
++}
++
++// AT80: one validation at a time; its release wakes the waiting run.
++func TestHostGateValidationSlot(t *testing.T) {
++	w := newGateWorld(t, Config{})
++	a := w.admit("A", "", engine.WorkValidation, engine.RunCount{})
++	want(t, a, true, "")
++	want(t, w.admit("B", "T01", engine.WorkValidation, engine.RunCount{}), false, ReasonHostValidations)
++	a.Release()
++	a.Release() // once only
++	if r := w.wokenRuns(); len(r) != 1 || r[0] != "B" {
++		t.Fatalf("woken %v", r)
++	}
++	b := w.admit("B", "T01", engine.WorkValidation, engine.RunCount{})
++	want(t, b, true, "")
++	if w.g.validations != 1 {
++		t.Fatalf("validations %d", w.g.validations)
++	}
++	b.Release()
++	if w.g.validations != 0 {
++		t.Fatalf("validations %d after release", w.g.validations)
++	}
++}
++
++// AT81: work waits while memory is short and goes on when it returns;
++// project estimates replace the defaults.
++func TestHostGateMemory(t *testing.T) {
++	c := Config{Projects: map[string]ProjectConfig{"mer": {Memory: ProjectMemory{ValidationProfiles: map[string]int{"native": 6000}}}}}
++	w := newGateWorld(t, c)
++	w.probe.S.AvailableMB = 5000 // 5000 - 1500 < 4096
++	d := w.admit("A", "T01", engine.WorkStart, engine.RunCount{})
++	want(t, d, false, ReasonHostMemory)
++	if !strings.Contains(d.Detail, "available 5000 MB") || !strings.Contains(d.Detail, "this work 1500 MB") {
++		t.Fatalf("detail %q", d.Detail)
++	}
++	w.probe.S.AvailableMB = 9000
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++	// The project's validation estimate (6000) is used.
++	w.tick(time.Minute)
++	want(t, w.admit("A", "", engine.WorkValidation, engine.RunCount{Active: 1}), false, ReasonHostMemory)
++	// Commit headroom counts as well.
++	w.probe.S.AvailableMB, w.probe.S.CommitFreeMB = 40000, 9000
++	want(t, w.admit("B", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostMemory)
++	// An estimate that cannot fit even on an idle host says so.
++	w = newGateWorld(t, Config{Projects: map[string]ProjectConfig{"mer": {Memory: ProjectMemory{Workers: map[string]int{"worker-cli": 70000}}}}})
++	if d := w.admit("A", "T01", engine.WorkStart, engine.RunCount{}); d.OK || !strings.Contains(d.Detail, "never fits") {
++		t.Fatalf("never fits: %+v", d)
++	}
++	// The gate can be turned off.
++	off := false
++	w = newGateWorld(t, Config{Host: HostConfig{Memory: MemoryConfig{Enabled: &off}}})
++	w.probe.S.AvailableMB = 10
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++}
++
++// AT82: a start that the measurement does not show yet still counts.
++func TestHostGateSettle(t *testing.T) {
++	w := newGateWorld(t, Config{})
++	w.probe.S.AvailableMB = 7500 // one 1500 MB start fits above 4096, two do not
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++	want(t, w.admit("B", "T01", engine.WorkReview, engine.RunCount{}), true, "") // 7500-1500-1000 = 5000
++	want(t, w.admit("C", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostMemory)
++	w.tick(46 * time.Second) // settled: the probe value is trusted again
++	want(t, w.admit("C", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++}
++
++// AT83: an unreadable memory allows by default and waits when configured.
++func TestHostGateUnknownMemory(t *testing.T) {
++	w := newGateWorld(t, Config{})
++	w.probe.S = hostcap.Snapshot{Probe: hostcap.ProbeUnknown, Error: "no probe"}
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++	if st := w.g.status(context.Background()); st.Memory == nil || st.Memory.Probe != hostcap.ProbeUnknown {
++		t.Fatalf("status %+v", st)
++	}
++	w = newGateWorld(t, Config{Host: HostConfig{Memory: MemoryConfig{OnUnknown: OnUnknownWait}}})
++	w.probe.S = hostcap.Snapshot{Probe: hostcap.ProbeUnknown, Error: "no probe"}
++	if d := w.admit("A", "T01", engine.WorkStart, engine.RunCount{}); d.OK || d.Reason != ReasonHostMemoryUnknown || d.Detail != "no probe" {
++		t.Fatalf("decision %+v", d)
++	}
++}
++
++// AT84: the projections observed at start count before any new work.
++func TestHostGateCountsObservedRuns(t *testing.T) {
++	w := newGateWorld(t, Config{})
++	w.g.observe(context.Background(), projection("A", fact.PhaseRunning, fact.StateImplementing, fact.StateReviewing, fact.StateReady))
++	want(t, w.admit("B", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostWorkers)
++	// A finished run holds nothing.
++	w.g.observe(context.Background(), projection("A", fact.PhaseApplied, fact.StateIntegrated))
++	want(t, w.admit("B", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++}
++
++// AT85: a request that waited first gets the next slot; a waiter that is no
++// longer asked loses its place.
++func TestHostGateOrder(t *testing.T) {
++	w := newGateWorld(t, Config{})
++	w.g.observe(context.Background(), projection("X", fact.PhaseRunning, fact.StateImplementing, fact.StateImplementing))
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostWorkers)
++	w.tick(time.Second)
++	w.g.observe(context.Background(), projection("X", fact.PhaseRunning, fact.StateImplementing, fact.StateIntegrated))
++	// B asks first after the slot frees, but A waited.
++	want(t, w.admit("B", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostQueue)
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), true, "")
++	// Memory is kept for older waiters as well.
++	w = newGateWorld(t, Config{})
++	w.probe.S.AvailableMB = 5000
++	want(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostMemory)
++	w.tick(time.Second)
++	w.probe.S.AvailableMB = 6000 // fits A (1500) or B (1000) above 4096, not both
++	want(t, w.admit("B", "T01", engine.WorkReview, engine.RunCount{}), false, ReasonHostQueue)
++	// A stops asking (held, cancelled): after 2 x interval B goes.
++	w.tick(7 * time.Second)
++	want(t, w.admit("B", "T01", engine.WorkReview, engine.RunCount{}), true, "")
++}
++
++// AT87: a resume waiting for a slot goes before new starts of other runs,
++// and two resumes do not block each other.
++func TestHostGateResume(t *testing.T) {
++	w := newGateWorld(t, Config{})
++	w.g.observe(context.Background(), projection("B", fact.PhaseRunning, fact.StateImplementing))
++	w.g.observe(context.Background(), projection("C", fact.PhaseRunning, fact.StateImplementing))
++	a := engine.RunCount{Active: 1, ResumesPending: 1}
++	want(t, w.admit("A", "T01", engine.WorkResume, a), false, ReasonHostWorkers)
++	w.tick(time.Second)
++	w.g.observe(context.Background(), projection("C", fact.PhaseRunning, fact.StateIntegrated))
++	want(t, w.admit("B", "T02", engine.WorkStart, engine.RunCount{Active: 1}), false, ReasonHostQueue)
++	want(t, w.admit("A", "T01", engine.WorkResume, a), true, "")
++	if st := w.g.status(context.Background()); st.WorkersInUse != 2 {
++		t.Fatalf("in use %d", st.WorkersInUse)
++	}
++
++	w = newGateWorld(t, Config{})
++	want(t, w.admit("A", "T01", engine.WorkResume, engine.RunCount{Active: 1, ResumesPending: 1}), true, "")
++	want(t, w.admit("D", "T01", engine.WorkResume, engine.RunCount{Active: 1, ResumesPending: 1}), true, "")
++	want(t, w.admit("E", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostWorkers)
++}
++
++// TestHostConfigCheck: the host settings are checked with the rest.
++func TestHostConfigCheck(t *testing.T) {
++	base := ProjectConfig{WorkerBindings: map[string]string{"worker-cli": "codex"}, ReviewerBinding: "r",
++		Reviewers: map[string]ReviewerConfig{"r": {Kind: "claude"}}}
++	if err := (HostConfig{MaxWorkers: intp(-1)}).check(); err == nil {
++		t.Fatal("negative max_workers accepted")
++	}
++	if err := (HostConfig{Memory: MemoryConfig{OnUnknown: "maybe"}}).check(); err == nil {
++		t.Fatal("bad on_unknown accepted")
++	}
++	p := base
++	p.Memory = ProjectMemory{Workers: map[string]int{"other": 100}}
++	if err := p.check(); err == nil {
++		t.Fatal("estimate for an unknown binding accepted")
++	}
++	p.Memory = ProjectMemory{ValidationProfiles: map[string]int{"native": 100}}
++	if err := p.check(); err == nil {
++		t.Fatal("estimate for an unknown profile accepted")
++	}
++	l := HostConfig{}.limits()
++	if l.maxWorkers != 2 || l.maxValidations != 1 || !l.memory || l.minAvailable != 4096 || l.minCommitFree != 8192 || l.settle != 45*time.Second {
++		t.Fatalf("defaults %+v", l)
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 5a18f5d31..ad6aa126a 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
+ )
+ 
+ // Principal is the authenticated principal of commands that reach the
+@@ -66,6 +67,9 @@ type Deps struct {
+ 	Interval time.Duration
+ 	// Now is the clock (default time.Now).
+ 	Now func() time.Time
++	// Probe measures the host's memory for the host gate (B17; default the
++	// running system).
++	Probe hostcap.Probe
+ }
+ 
+ // Service runs managed runs in the daemon.
+@@ -76,6 +80,7 @@ type Service struct {
+ 	controllers map[string]*projectController
+ 	loops       map[string]chan struct{} // run -> wake-up
+ 	notified    map[string]notice        // run|task -> the decision notified
++	gate        *hostGate
+ 	ctx         context.Context
+ 	wg          sync.WaitGroup
+ }
+@@ -107,8 +112,13 @@ func New(d Deps) (*Service, error) {
+ 	if d.Now == nil {
+ 		d.Now = time.Now
+ 	}
+-	return &Service{d: d, controllers: map[string]*projectController{}, loops: map[string]chan struct{}{},
+-		notified: map[string]notice{}}, nil
++	if d.Probe == nil {
++		d.Probe = hostcap.System{Now: d.Now}
++	}
++	s := &Service{d: d, controllers: map[string]*projectController{}, loops: map[string]chan struct{}{},
++		notified: map[string]notice{}}
++	s.gate = newHostGate(d.Config, d.Probe, d.Now, d.Interval, d.Logger, s.wake)
++	return s, nil
+ }
+ 
+ // AOAgents is the daemon's Agents: AO sessions for work trees and workers
+@@ -169,7 +179,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path,
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+-		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now,
++		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 	})
+ 	if err != nil {
+ 		return nil, err
+@@ -191,6 +201,19 @@ func (s *Service) Start(ctx context.Context) <-chan struct{} {
+ 	if err != nil {
+ 		s.d.Logger.Warn("managedrun: list runs at start", "error", err)
+ 	}
++	// The host gate learns every unfinished run's slots before any run
++	// steps: Chat sessions survive a daemon restart (B17 design 5.1).
++	for _, r := range runs {
++		if r.Applied || r.Cancelled {
++			continue
++		}
++		pr, err := s.projection(ctx, r.ID)
++		if err != nil {
++			s.d.Logger.Warn("managedrun: projection at start", "run", r.ID, "error", err)
++			continue
++		}
++		s.gate.observe(ctx, pr)
++	}
+ 	for _, r := range runs {
+ 		// The run view here has no plan; Applied and Cancelled come from
+ 		// the facts alone.
+@@ -244,6 +267,7 @@ func (s *Service) loop(ctx context.Context, runID string, wake chan struct{}) {
+ 			s.d.Logger.Warn("managedrun: step", "run", runID, "error", err)
+ 		}
+ 		if err == nil {
++			s.gate.observe(ctx, pr)
+ 			s.syncNotices(ctx, pr)
+ 			if finished(pr.Run.Phase) {
+ 				return
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 5b3c6c99d..767d5d33d 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/review"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+@@ -118,11 +119,12 @@ func (n *notifier) Resolve(_ context.Context, r ports.NotificationResolution) er
+ }
+ 
+ type fixture struct {
+-	svc  *Service
+-	g    gitx.Runner
+-	repo string
+-	base string
+-	note *notifier
++	svc   *Service
++	probe *hostcap.Fixed
++	g     gitx.Runner
++	repo  string
++	base  string
++	note  *notifier
+ }
+ 
+ type stores struct {
+@@ -159,8 +161,11 @@ func newFixtureWith(t *testing.T, st stores) fixture {
+ 		ValidationProfiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
+ 			{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
+ 	}}}
++	probe := &hostcap.Fixed{S: roomy}
+ 	svc, err := New(Deps{DataDir: data, Config: cfg, Facts: st.facts, Effects: st.effects,
+ 		Receipts: st.receipts, Projects: projects{path: repo}, Git: g, Notify: note, Interval: 20 * time.Millisecond,
++		// A roomy fixed host, so the test does not depend on this machine's memory (B17).
++		Probe: probe,
+ 		Agents: func(projectID, repoPath string, _ ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
+ 			w := &worker{pending: map[string]engine.WorkerRequest{}}
+ 			return engine.GitWorkspaces{Git: g, Repo: repoPath, Root: filepath.Join(data, "wt")}, w, approve{}, nil
+@@ -168,9 +173,11 @@ func newFixtureWith(t *testing.T, st stores) fixture {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	return fixture{svc: svc, g: g, repo: repo, base: base, note: note}
++	return fixture{svc: svc, probe: probe, g: g, repo: repo, base: base, note: note}
+ }
+ 
++var roomy = hostcap.Snapshot{AvailableMB: 32000, TotalMB: 64000, CommitLimitMB: 96000, CommitFreeMB: 64000}
++
+ func (f fixture) plan(t *testing.T) json.RawMessage {
+ 	t.Helper()
+ 	p := plan.Plan{
+@@ -401,3 +408,70 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
+ 	}
+ 	return raw
+ }
++
++// TestServiceWaitsForHostMemory: with the host short of memory an approved
++// run starts nothing, shows why in its read model and the host status, and
++// goes on once memory is back (B17, AT81 through the service).
++func TestServiceWaitsForHostMemory(t *testing.T) {
++	f := newFixture(t)
++	short := roomy
++	short.AvailableMB = 1500 // below the 4096 MB floor and below half of it (pressure)
++	f.probe.Set(short)
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++
++	created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: f.plan(t),
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pr := f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-approve", Type: CmdApprovePlan, Payload: mustJSON(t, map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(time.Minute)
++	var d RunDetail
++	for {
++		d, err = f.svc.Get(ctx, created.RunID)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(d.HostWaits) > 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("no host wait: %s", d.Projection)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if w := d.HostWaits[0]; w.Kind != engine.WorkValidation || w.Reason != ReasonHostMemory || w.TaskID != "" {
++		t.Fatalf("wait %+v", d.HostWaits)
++	}
++	if strings.Contains(string(d.Projection), `"phase":"held"`) {
++		t.Fatalf("a host wait held the run: %s", d.Projection)
++	}
++	st := f.svc.HostStatus(ctx)
++	if st.Memory == nil || st.Memory.AvailableMB != 1500 || len(st.Waiting) != 1 || st.Waiting[0].RunID != created.RunID || !st.Pressure {
++		t.Fatalf("host status %+v", st)
++	}
++	if list, _ := f.svc.List(ctx, "mer"); len(list) != 1 || list[0].HostWaits != 1 {
++		t.Fatalf("list %+v", list)
++	}
++	fs, _ := f.svc.d.Facts.List(ctx, created.RunID, 0)
++	for _, x := range fs {
++		if x.Type == fact.BaselineCompleted || x.Type == fact.HoldRaised {
++			t.Fatalf("%s while memory was short", x.Type)
++		}
++	}
++
++	f.probe.Set(roomy)
++	f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
++	if d, _ := f.svc.Get(ctx, created.RunID); len(d.HostWaits) != 0 {
++		t.Fatalf("waits after the run: %+v", d.HostWaits)
++	}
++	if st := f.svc.HostStatus(ctx); st.WorkersInUse != 0 || st.ValidationsInUse != 0 || st.Pressure {
++		t.Fatalf("host status after the run %+v", st)
++	}
++}

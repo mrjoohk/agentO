@@ -1,0 +1,398 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 7a81e26df..1131de41b 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -22161,6 +22161,11 @@ components:
+           type: string
+         projectId:
+           type: string
++        queue:
++          description: Let the run wait in line when another run of the project's
++            target is not finished. Without it such a request is refused with MANAGED_RUN_TARGET_BUSY
++            before the agent is asked.
++          type: boolean
+         request:
+           $ref: '#/components/schemas/ManagedRunPlanPackage'
+         requestId:
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 9aff8a40c..0c3acb951 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4183,6 +4183,7 @@ type StartManagedRunPlanRequest struct {
+ 	Request   ManagedRunPlanPackage `json:"request" required:"true"`
+ 	RunID     string                `json:"runId,omitempty" description:"Revise the plan of this unapproved run instead of creating a run."`
+ 	Feedback  string                `json:"feedback,omitempty" description:"What the owner wants changed in the plan shown to them."`
++	Queue     bool                  `json:"queue,omitempty" description:"Let the run wait in line when another run of the project's target is not finished. Without it such a request is refused with MANAGED_RUN_TARGET_BUSY before the agent is asked."`
+ }
+ 
+ // AnswerManagedRunPlanRequest answers the planning agent's questions, in
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 1ec927c80..e9e24781e 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -388,7 +388,7 @@ func (c *ManagedRunsController) startPlan(w http.ResponseWriter, r *http.Request
+ 		return
+ 	}
+ 	job, err := c.Svc.StartPlan(callerContext(r), managedrunsvc.PlanInput{ProjectID: req.ProjectID, RequestID: req.RequestID,
+-		Request: planRequest(req.Request), RunID: req.RunID, Feedback: req.Feedback})
++		Request: planRequest(req.Request), RunID: req.RunID, Feedback: req.Feedback, Queue: req.Queue})
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index b16e10241..cc482f610 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -34,6 +34,10 @@ type PlanInput struct {
+ 	Request   planner.Request `json:"request"`
+ 	RunID     string          `json:"runId,omitempty"`
+ 	Feedback  string          `json:"feedback,omitempty"`
++	// Queue lets the run the plan becomes wait in line when another run of
++	// the project's target is not finished (D22). Without it a new request
++	// for a busy target is refused before the agent is asked.
++	Queue bool `json:"queue,omitempty"`
+ }
+ 
+ // PlanJob is the state of one plan request. It lives in the daemon's
+@@ -64,6 +68,7 @@ type planJob struct {
+ 	PlanJob
+ 	feedback string
+ 	revise   bool
++	queue    bool
+ }
+ 
+ func errPlanNotFound(id string) error {
+@@ -109,7 +114,22 @@ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error)
+ 		return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", fmt.Sprintf("requestId %q is not a valid id", id), nil)
+ 	}
+ 	job := &planJob{PlanJob: PlanJob{ID: id, ProjectID: in.ProjectID, State: PlanPlanning, Request: req, Questions: []string{},
+-		StartedAt: s.d.Now().UTC(), UpdatedAt: s.d.Now().UTC()}, feedback: in.Feedback}
++		StartedAt: s.d.Now().UTC(), UpdatedAt: s.d.Now().UTC()}, feedback: in.Feedback, queue: in.Queue}
++	s.mu.Lock()
++	_, repeated := s.plans[id]
++	s.mu.Unlock()
++	if in.RunID == "" && !in.Queue && !repeated {
++		// The agent's call is not spent on a plan that cannot become a run.
++		// (A repeated request ID is the same job, whatever became of it.)
++		busy, err := pc.c.TargetBusy(ctx, in.ProjectID, planDefaults(in.ProjectID, cfg).TargetRef)
++		if err != nil {
++			return PlanJob{}, engineError(err)
++		}
++		if busy != "" {
++			return PlanJob{}, apierr.Conflict("MANAGED_RUN_TARGET_BUSY",
++				fmt.Sprintf("run %s is not finished on this project's target; ask with queue to wait in line", busy), map[string]any{"activeRun": busy})
++		}
++	}
+ 	if in.RunID != "" {
+ 		// A revision: the run must be this project's, unapproved, and at
+ 		// the request's revision.
+@@ -124,9 +144,12 @@ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error)
+ 		switch {
+ 		case rv.ProjectID != in.ProjectID:
+ 			return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", fmt.Sprintf("run %s belongs to project %s", in.RunID, rv.ProjectID), nil)
+-		case pr.Run.Phase != fact.PhaseAwaitingPlanApproval:
++		// A plan waiting for approval can be revised, and so can a draft:
++		// a plan with errors, or one whose target moved while the run was
++		// queued (CL-91).
++		case pr.Run.Phase != fact.PhaseAwaitingPlanApproval && pr.Run.Phase != fact.PhaseDraft:
+ 			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
+-				fmt.Sprintf("run %s is %s: only a plan waiting for approval can be revised", in.RunID, pr.Run.Phase), nil)
++				fmt.Sprintf("run %s is %s: only a plan that is not approved yet can be revised", in.RunID, pr.Run.Phase), nil)
+ 		case pr.Run.RequestRevision != req.Revision:
+ 			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
+ 				fmt.Sprintf("run %s is at request revision %d, the request says %d", in.RunID, pr.Run.RequestRevision, req.Revision), nil)
+@@ -311,7 +334,7 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 			return
+ 		}
+ 	} else {
+-		res, err := s.Create(ctx, CreateInput{ProjectID: in.ProjectID, RunID: "run-" + id, Plan: out.Plan, Requirements: out.Request.Coverage()})
++		res, err := s.Create(ctx, CreateInput{ProjectID: in.ProjectID, RunID: "run-" + id, Plan: out.Plan, Requirements: out.Request.Coverage(), Queue: in.queue})
+ 		if err != nil {
+ 			fail(err)
+ 			return
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index 71ee820ca..3088c5981 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -306,3 +306,54 @@ func TestPlanSettings(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// A plan request for a target that another run still has is refused before
++// the planning agent is asked: its call is not spent on a plan that cannot
++// become a run. With queue the agent plans and the run waits in line (D22).
++// When its turn comes the plan can be revised through the agent, also when
++// the run is a draft because the target moved.
++func TestServicePlanRequestForABusyTarget(t *testing.T) {
++	f := newFixture(t)
++	f.start(t)
++	ctx := context.Background()
++	f.planner.set(planT01)
++	first := f.createRun(t, "mer")
++
++	_, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-busy", Request: planRequest()})
++	if apiCode(err) != "MANAGED_RUN_TARGET_BUSY" || !strings.Contains(err.Error(), first) {
++		t.Fatalf("a plan request for a busy target: %v", err)
++	}
++	f.planner.mu.Lock()
++	asked := len(f.planner.briefs)
++	f.planner.mu.Unlock()
++	if asked != 0 {
++		t.Fatalf("the planning agent was asked %d times for a request that was refused", asked)
++	}
++
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-queue", Request: planRequest(), Queue: true}); err != nil {
++		t.Fatal(err)
++	}
++	job := f.waitPlan(t, "ask-queue", PlanCreated, PlanFailed)
++	if job.State != PlanCreated || job.RunID != "run-ask-queue" {
++		t.Fatalf("job %+v", job)
++	}
++	pr := f.waitPhase(t, job.RunID, fact.PhaseQueued)
++	if pr.Run.QueuedBehind != first {
++		t.Fatalf("queued behind %q", pr.Run.QueuedBehind)
++	}
++	// A queued run's plan is not revised: it is not this run's turn.
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-early", Request: planRequest(), RunID: job.RunID, Feedback: "smaller"}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("revising a queued run: %v", err)
++	}
++	if _, err := f.svc.Command(ctx, first, Command{CommandID: "cancel-first", Type: CmdCancel}); err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	// Its turn: the owner asks the agent for a revision.
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-revise", Request: planRequest(), RunID: job.RunID, Feedback: "keep it as small"}); err != nil {
++		t.Fatal(err)
++	}
++	if rev := f.waitPlan(t, "ask-revise", PlanCreated, PlanFailed); rev.State != PlanCreated || rev.RunID != job.RunID {
++		t.Fatalf("revision %+v", rev)
++	}
++}
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index dbaf86fa6..e4b3e4ae6 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -186,7 +186,8 @@ func TestRemoteCallerSeesOnlyGrantedProjects(t *testing.T) {
+ 		}
+ 	}
+ 	// A plan request of another project is not there for the remote caller.
+-	if _, err := f.svc.StartPlan(local, PlanInput{ProjectID: "oth", RequestID: "ask-oth", Request: planRequest()}); err != nil {
++	// (oth has an unfinished run, so the request asks to wait in line.)
++	if _, err := f.svc.StartPlan(local, PlanInput{ProjectID: "oth", RequestID: "ask-oth", Request: planRequest(), Queue: true}); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if plans, err := f.svc.ListPlans(remote, ""); err != nil || len(plans) != 0 {
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index de362d050..17ea61ae5 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -7841,6 +7841,8 @@ export interface components {
+             /** @description What the owner wants changed in the plan shown to them. */
+             feedback?: string;
+             projectId: string;
++            /** @description Let the run wait in line when another run of the project's target is not finished. Without it such a request is refused with MANAGED_RUN_TARGET_BUSY before the agent is asked. */
++            queue?: boolean;
+             request: components["schemas"]["ManagedRunPlanPackage"];
+             /** @description Optional stable ID; repeating it returns the same plan request. */
+             requestId?: string;
+diff --git a/frontend/src/renderer/components/ManagedRunPlanRequests.tsx b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
+index b09ac2c95..21aea5e0c 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
+@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
+ import { X } from "lucide-react";
+ import { Badge } from "./ui/badge";
+ import { Button } from "./ui/button";
++import { Checkbox } from "./ui/checkbox";
+ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
+ import { Input } from "./ui/input";
+ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+@@ -37,6 +38,7 @@ export function ManagedRunPlanRequestDialog({ open, projects, onOpenChange }: {
+ 	const [title, setTitle] = useState("");
+ 	const [requirements, setRequirements] = useState("");
+ 	const [notes, setNotes] = useState("");
++	const [queue, setQueue] = useState(false);
+ 	const [invalid, setInvalid] = useState(false);
+ 	const onlyProject = projects.length === 1 ? projects[0].id : "";
+ 
+@@ -54,7 +56,7 @@ export function ManagedRunPlanRequestDialog({ open, projects, onOpenChange }: {
+ 
+ 	function submit(event: FormEvent) {
+ 		event.preventDefault();
+-		const body = planRequestFromForm(projectId, title, requirements, notes);
++		const body = planRequestFromForm(projectId, title, requirements, notes, queue);
+ 		if (!body) {
+ 			setInvalid(true);
+ 			return;
+@@ -99,6 +101,13 @@ export function ManagedRunPlanRequestDialog({ open, projects, onOpenChange }: {
+ 							<label htmlFor="managed-run-request-notes" className={onboardingFormLabelClass}>{t("managedRuns.requests.form.notes")}</label>
+ 							<textarea id="managed-run-request-notes" value={notes} onChange={(event) => setNotes(event.target.value)} className={cn(textareaClass, "min-h-16")} />
+ 						</div>
++						<div className="flex items-start gap-2">
++							<Checkbox id="managed-run-request-queue" className="mt-0.5" checked={queue} onCheckedChange={(checked) => setQueue(checked === true)} aria-describedby="managed-run-request-queue-hint" />
++							<div className="flex flex-col gap-1">
++								<label htmlFor="managed-run-request-queue" className={onboardingFormLabelClass}>{t("managedRuns.requests.form.queue")}</label>
++								<p id="managed-run-request-queue-hint" className={onboardingFieldHintClass}>{t("managedRuns.requests.form.queueHint")}</p>
++							</div>
++						</div>
+ 						{invalid ? <p role="alert" className={onboardingFieldErrorClass}>{t("managedRuns.requests.form.invalid")}</p> : null}
+ 						{start.error ? <p role="alert" className={onboardingFieldErrorClass}>{start.error.message}</p> : null}
+ 					</div>
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index f0539cd08..4e24e4bef 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -310,9 +310,28 @@ describe("ManagedRunsView", () => {
+ 		expect(init.body.request.packageId).toMatch(/^rp-[0-9a-f]{12}$/);
+ 		expect(init.body.request.title).toBe("Multiply and divide");
+ 		expect(init.body.request.requirements).toEqual([{ id: "REQ-01", text: "mul(a, b) returns a * b" }, { id: "REQ-02", text: "div(a, b) raises on zero" }]);
++		// Not asked for: the request does not wait in line.
++		expect(init.body.queue).toBeUndefined();
+ 		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+ 	});
+ 
++	it("can ask for a plan whose run waits in line for a busy target", async () => {
++		const user = userEvent.setup();
++		mocks.post.mockResolvedValue({ data: { id: "plan-2", state: "planning" }, error: undefined });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Request a plan" }));
++		const dialog = await screen.findByRole("dialog");
++		await user.type(within(dialog).getByLabelText("Requirements"), "sub(a, b) returns a - b");
++		const queue = within(dialog).getByRole("checkbox", { name: "Wait in line if the target is in use" });
++		expect(queue).not.toBeChecked();
++		expect(queue).toHaveAccessibleDescription(/refused while another run of the project is not finished/);
++		await user.click(queue);
++		expect(queue).toBeChecked();
++		await user.click(within(dialog).getByRole("button", { name: "Request plan" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0][1].body.queue).toBe(true);
++	});
++
+ 	it("lists open plan requests and sends the answers to the agent's questions in order", async () => {
+ 		const user = userEvent.setup();
+ 		const job = (id: string, state: string, extra: Record<string, unknown> = {}) => ({ id, projectId: "demo", state, request: { packageId: "rp", title: `Request ${id}`, requirements: [] }, questions: [], approvable: false, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z", ...extra });
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 8cb0a1207..c22438a47 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -260,12 +260,14 @@ export function useAnswerManagedRunPlan() {
+  * A request package from the form: one requirement per non-empty line, with
+  * the IDs REQ-01, REQ-02, ... the plan's tasks refer to.
+  */
+-export function planRequestFromForm(projectId: string, title: string, requirementLines: string, notes: string): ManagedRunPlanInput | null {
++export function planRequestFromForm(projectId: string, title: string, requirementLines: string, notes: string, queue = false): ManagedRunPlanInput | null {
+ 	const texts = requirementLines.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
+ 	if (projectId === "" || texts.length === 0) return null;
+ 	const suffix = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+ 	return {
+ 		projectId,
++		// Only sent when asked for: without it a busy target refuses the request.
++		...(queue ? { queue: true } : {}),
+ 		request: {
+ 			packageId: `rp-${suffix}`,
+ 			title: title.trim() || undefined,
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index add0c860e..16a941673 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3720,5 +3720,7 @@
+ 	"managedRuns.evidence.baselineFailures": "Das ist der Stand vor dem Lauf. Was hier bereits fehlschlägt, wird keiner Aufgabe angelastet.",
+ 	"managedRuns.phase.queued": "In Warteschlange",
+ 	"managedRuns.unmanaged.title": "Aktivität außerhalb dieses Laufs",
+-	"managedRuns.unmanaged.hint": "In diesem Projekt bemerkt, während der Lauf offen war. Der Lauf verwendet diese Änderungen nicht; prüfen Sie sie, bevor Sie das Anwenden freigeben."
++	"managedRuns.unmanaged.hint": "In diesem Projekt bemerkt, während der Lauf offen war. Der Lauf verwendet diese Änderungen nicht; prüfen Sie sie, bevor Sie das Anwenden freigeben.",
++	"managedRuns.requests.form.queue": "Einreihen, wenn das Ziel belegt ist",
++	"managedRuns.requests.form.queueHint": "Ohne diese Option wird die Anfrage abgelehnt, solange ein anderer Lauf des Projekts nicht beendet ist, noch bevor der Agent gefragt wird."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 585dbf7b6..9deba7c5c 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3701,5 +3701,7 @@
+ 	"managedRuns.evidence.baselineFailures": "This is the state before the run. What fails here already is not counted against a task.",
+ 	"managedRuns.phase.queued": "Queued",
+ 	"managedRuns.unmanaged.title": "Activity outside this run",
+-	"managedRuns.unmanaged.hint": "Seen in this project while the run was open. The run does not use these changes; check them before you approve the apply."
++	"managedRuns.unmanaged.hint": "Seen in this project while the run was open. The run does not use these changes; check them before you approve the apply.",
++	"managedRuns.requests.form.queue": "Wait in line if the target is in use",
++	"managedRuns.requests.form.queueHint": "Without this, a request is refused while another run of the project is not finished, before the agent is asked."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index d6898d30c..68066d4fd 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3789,5 +3789,7 @@
+ 	"managedRuns.evidence.baselineFailures": "Este es el estado previo a la ejecución. Lo que ya falla aquí no se atribuye a ninguna tarea.",
+ 	"managedRuns.phase.queued": "En cola",
+ 	"managedRuns.unmanaged.title": "Actividad fuera de esta ejecución",
+-	"managedRuns.unmanaged.hint": "Detectada en este proyecto mientras la ejecución estaba abierta. La ejecución no usa estos cambios; revísalos antes de aprobar la aplicación."
++	"managedRuns.unmanaged.hint": "Detectada en este proyecto mientras la ejecución estaba abierta. La ejecución no usa estos cambios; revísalos antes de aprobar la aplicación.",
++	"managedRuns.requests.form.queue": "Esperar en cola si el destino está en uso",
++	"managedRuns.requests.form.queueHint": "Sin esto, la solicitud se rechaza mientras otra ejecución del proyecto no haya terminado, antes de consultar al agente."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 15ecc133b..92647a899 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3789,5 +3789,7 @@
+ 	"managedRuns.evidence.baselineFailures": "C'est l'état avant l'exécution. Ce qui échoue déjà ici n'est imputé à aucune tâche.",
+ 	"managedRuns.phase.queued": "En file d'attente",
+ 	"managedRuns.unmanaged.title": "Activité hors de cette exécution",
+-	"managedRuns.unmanaged.hint": "Observée dans ce projet pendant que l'exécution était ouverte. L'exécution n'utilise pas ces changements ; vérifiez-les avant d'approuver l'application."
++	"managedRuns.unmanaged.hint": "Observée dans ce projet pendant que l'exécution était ouverte. L'exécution n'utilise pas ces changements ; vérifiez-les avant d'approuver l'application.",
++	"managedRuns.requests.form.queue": "Attendre son tour si la cible est occupée",
++	"managedRuns.requests.form.queueHint": "Sans cela, la demande est refusée tant qu'une autre exécution du projet n'est pas terminée, avant que l'agent ne soit sollicité."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index d47785c04..ac5eab43f 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3720,5 +3720,7 @@
+ 	"managedRuns.evidence.baselineFailures": "これは Run 開始前の状態です。ここで既に失敗しているものはタスクの失敗に数えません。",
+ 	"managedRuns.phase.queued": "待機列",
+ 	"managedRuns.unmanaged.title": "この Run の外の活動",
+-	"managedRuns.unmanaged.hint": "Run が開いている間にこのプロジェクトで検出されました。Run はこれらの変更を使いません。適用を承認する前に確認してください。"
++	"managedRuns.unmanaged.hint": "Run が開いている間にこのプロジェクトで検出されました。Run はこれらの変更を使いません。適用を承認する前に確認してください。",
++	"managedRuns.requests.form.queue": "対象が使用中なら順番を待つ",
++	"managedRuns.requests.form.queueHint": "選択しない場合、プロジェクトの別の Run が終わっていない間は、エージェントに依頼する前に要求が拒否されます。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 08fe6963e..db81e0506 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3720,5 +3720,7 @@
+ 	"managedRuns.evidence.baselineFailures": "Run을 시작하기 전의 상태입니다. 여기서 이미 실패하는 것은 태스크의 실패로 세지 않습니다.",
+ 	"managedRuns.phase.queued": "대기열",
+ 	"managedRuns.unmanaged.title": "이 Run 밖의 활동",
+-	"managedRuns.unmanaged.hint": "Run이 열려 있는 동안 이 프로젝트에서 보였습니다. Run은 이 변경을 쓰지 않습니다. 적용을 승인하기 전에 확인하세요."
++	"managedRuns.unmanaged.hint": "Run이 열려 있는 동안 이 프로젝트에서 보였습니다. Run은 이 변경을 쓰지 않습니다. 적용을 승인하기 전에 확인하세요.",
++	"managedRuns.requests.form.queue": "대상이 사용 중이면 줄을 서기",
++	"managedRuns.requests.form.queueHint": "선택하지 않으면, 이 프로젝트의 다른 Run이 끝나지 않은 동안에는 에이전트에게 묻기 전에 요청이 거부됩니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 7bb276670..ba071b1b7 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3789,5 +3789,7 @@
+ 	"managedRuns.evidence.baselineFailures": "Este é o estado antes da execução. O que já falha aqui não é atribuído a nenhuma tarefa.",
+ 	"managedRuns.phase.queued": "Na fila",
+ 	"managedRuns.unmanaged.title": "Atividade fora desta execução",
+-	"managedRuns.unmanaged.hint": "Vista neste projeto enquanto a execução estava aberta. A execução não usa essas alterações; verifique-as antes de aprovar a aplicação."
++	"managedRuns.unmanaged.hint": "Vista neste projeto enquanto a execução estava aberta. A execução não usa essas alterações; verifique-as antes de aprovar a aplicação.",
++	"managedRuns.requests.form.queue": "Aguardar na fila se o destino estiver em uso",
++	"managedRuns.requests.form.queueHint": "Sem isto, o pedido é recusado enquanto outra execução do projeto não terminar, antes de o agente ser consultado."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 6bba9ccae..7bcd2bdee 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3702,5 +3702,7 @@
+ 	"managedRuns.evidence.baselineFailures": "这是 Run 开始前的状态。此处已有的失败不计入任务。",
+ 	"managedRuns.phase.queued": "排队中",
+ 	"managedRuns.unmanaged.title": "本次 Run 之外的活动",
+-	"managedRuns.unmanaged.hint": "在 Run 进行期间于本项目中发现。Run 不会使用这些更改;请在批准应用前检查。"
++	"managedRuns.unmanaged.hint": "在 Run 进行期间于本项目中发现。Run 不会使用这些更改;请在批准应用前检查。",
++	"managedRuns.requests.form.queue": "目标被占用时排队等待",
++	"managedRuns.requests.form.queueHint": "不勾选时,只要项目的另一个 Run 尚未结束,请求会在询问代理之前被拒绝。"
+ }

@@ -1,0 +1,142 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 1131de41b..4ee60572c 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18633,6 +18633,10 @@ components:
+           type: array
+         outcome:
+           type: string
++        platform:
++          description: Where the checks ran (os/arch). A result is never reused across
++            platforms.
++          type: string
+         reason:
+           type: string
+         reusedFrom:
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 0c3acb951..fee4adfb0 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4015,6 +4015,7 @@ type ManagedRunEvidenceValidation struct {
+ 	Outcome         string                    `json:"outcome"`
+ 	Reason          string                    `json:"reason,omitempty"`
+ 	ReusedFrom      string                    `json:"reusedFrom,omitempty" description:"The validation whose result was reused for the same tree and profile."`
++	Platform        string                    `json:"platform,omitempty" description:"Where the checks ran (os/arch). A result is never reused across platforms."`
+ 	ManifestVersion int                       `json:"manifestVersion,omitempty"`
+ 	DurationMS      int64                     `json:"durationMs"`
+ 	TestCount       int                       `json:"testCount"`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index e9e24781e..1d90e8977 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -196,7 +196,7 @@ func (c *ManagedRunsController) evidence(w http.ResponseWriter, r *http.Request)
+ 		Validations: make([]ManagedRunEvidenceValidation, 0, len(ev.Validations)), Reviews: make([]ManagedRunEvidenceReview, 0, len(ev.Reviews))}
+ 	for _, v := range ev.Validations {
+ 		ov := ManagedRunEvidenceValidation{ID: v.ID, Kind: v.Kind, TaskID: v.TaskID, Commit: v.Commit, Outcome: v.Outcome, Reason: v.Reason,
+-			ReusedFrom: v.ReusedFrom, ManifestVersion: v.ManifestVersion, DurationMS: v.DurationMS, TestCount: v.TestCount,
++			ReusedFrom: v.ReusedFrom, Platform: v.Platform, ManifestVersion: v.ManifestVersion, DurationMS: v.DurationMS, TestCount: v.TestCount,
+ 			NewFailures: v.NewFailures, Warnings: v.Warnings, Seq: v.Seq, At: v.At, Checks: make([]ManagedRunEvidenceCheck, 0, len(v.Checks))}
+ 		for _, ch := range v.Checks {
+ 			ov.Checks = append(ov.Checks, ManagedRunEvidenceCheck(ch))
+diff --git a/backend/internal/service/managedrun/evidence.go b/backend/internal/service/managedrun/evidence.go
+index 2d69d1c03..d43f01b19 100644
+--- a/backend/internal/service/managedrun/evidence.go
++++ b/backend/internal/service/managedrun/evidence.go
+@@ -47,11 +47,14 @@ type EvidenceValidation struct {
+ 	// Kind is baseline, candidate, integration or final.
+ 	Kind string `json:"kind"`
+ 	// TaskID is set for a task's validation.
+-	TaskID          string          `json:"taskId,omitempty"`
+-	Commit          string          `json:"commit"`
+-	Outcome         string          `json:"outcome"`
+-	Reason          string          `json:"reason,omitempty"`
+-	ReusedFrom      string          `json:"reusedFrom,omitempty"`
++	TaskID     string `json:"taskId,omitempty"`
++	Commit     string `json:"commit"`
++	Outcome    string `json:"outcome"`
++	Reason     string `json:"reason,omitempty"`
++	ReusedFrom string `json:"reusedFrom,omitempty"`
++	// Platform is where the checks ran (os/arch); empty for a result
++	// recorded before platforms were kept.
++	Platform        string          `json:"platform,omitempty"`
+ 	ManifestVersion int             `json:"manifestVersion,omitempty"`
+ 	DurationMS      int64           `json:"durationMs"`
+ 	TestCount       int             `json:"testCount"`
+@@ -149,7 +152,7 @@ func evidenceValidation(f fact.Fact, pl fact.ValidationPayload, logs bool) Evide
+ 	if len(pl.Result) == 0 || json.Unmarshal(pl.Result, &res) != nil {
+ 		return v
+ 	}
+-	v.TestCount = res.TestCount
++	v.TestCount, v.Platform = res.TestCount, res.Platform
+ 	v.Warnings = append(v.Warnings, res.Warnings...)
+ 	for _, c := range res.Checks {
+ 		ec := EvidenceCheck{ID: c.ID, Required: c.Required, Status: c.Status, ExitCode: c.ExitCode, DurationMS: c.DurationMS,
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 57c017048..8fc849655 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"os"
+ 	"path/filepath"
++	"runtime"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+@@ -317,7 +318,8 @@ func runToApplied(t *testing.T, f fixture) {
+ 	for _, v := range ev.Validations {
+ 		kinds[v.Kind]++
+ 		byID[v.ID] = v
+-		if v.Outcome != "pass" || len(v.Checks) != 1 || v.Checks[0].ID != "unit" || v.Checks[0].Status != validate.StatusPass || v.Checks[0].LogTail != "" {
++		if v.Outcome != "pass" || len(v.Checks) != 1 || v.Checks[0].ID != "unit" || v.Checks[0].Status != validate.StatusPass || v.Checks[0].LogTail != "" ||
++			v.Platform != runtime.GOOS+"/"+runtime.GOARCH {
+ 			t.Fatalf("validation %+v", v)
+ 		}
+ 	}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 17ea61ae5..35a85e450 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6434,6 +6434,8 @@ export interface components {
+             /** @description Tests failing here and not in the baseline. */
+             newFailures: string[];
+             outcome: string;
++            /** @description Where the checks ran (os/arch). A result is never reused across platforms. */
++            platform?: string;
+             reason?: string;
+             /** @description The validation whose result was reused for the same tree and profile. */
+             reusedFrom?: string;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 386f880c0..5fc8c824a 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -479,7 +479,7 @@ describe("ManagedRunsView", () => {
+ 		const at = "2026-11-19T00:00:00Z";
+ 		mocks.evidence["run-a"] = { runId: "run-a", lastSeq: 20,
+ 			validations: [
+-				{ id: "val-base", kind: "baseline", commit: "aaa", outcome: "pass", durationMs: 1500, testCount: 4, newFailures: [], warnings: [], seq: 7, at,
++				{ id: "val-base", kind: "baseline", commit: "aaa", outcome: "pass", platform: "windows/amd64", durationMs: 1500, testCount: 4, newFailures: [], warnings: [], seq: 7, at,
+ 					checks: [{ id: "unit", required: true, status: "PASS", exitCode: 0, durationMs: 1500, tests: 4, failed: [], failedCount: 0, flaky: false, notes: [] }] },
+ 				{ id: "val-t1", kind: "candidate", taskId: "T01", commit: "bbb", outcome: "fail", reason: "required check failed", durationMs: 2300, testCount: 5, newFailures: ["tests/test_div.py::test_zero"], warnings: [], seq: 12, at,
+ 					checks: [
+@@ -502,6 +502,8 @@ describe("ManagedRunsView", () => {
+ 		expect(baseline).toHaveTextContent("pass");
+ 		expect(baseline).toHaveTextContent("Tests: 4");
+ 		expect(baseline).toHaveTextContent("1.5s");
++		// Where the checks ran: a pass elsewhere is not a pass here.
++		expect(baseline).toHaveTextContent("windows/amd64");
+ 		// A passing check adds nothing to the outcome.
+ 		expect(within(baseline).queryByRole("list")).not.toBeInTheDocument();
+ 		expect(task).toHaveTextContent("Task T01");
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index e95c73d8c..9fe2f9908 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -582,6 +582,7 @@ function ValidationRow({ validation }: { validation: ManagedRunEvidenceValidatio
+ 				<span className={cn("font-mono", passed ? "text-muted-foreground" : "text-destructive")}>{validation.outcome}</span>
+ 				<span className="tabular-nums text-muted-foreground">{t("managedRuns.evidence.tests", { n: validation.testCount })}</span>
+ 				<span className="tabular-nums text-muted-foreground">{seconds(validation.durationMs)}</span>
++				{validation.platform ? <span className="font-mono text-[11px] text-muted-foreground">{validation.platform}</span> : null}
+ 				{validation.reusedFrom ? <span className="text-muted-foreground">{t("managedRuns.evidence.reused", { id: validation.reusedFrom })}</span> : null}
+ 				<span className="font-mono text-[11px] text-muted-foreground">{validation.id}</span>
+ 			</div>

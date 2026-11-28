@@ -1,0 +1,370 @@
+diff --git a/backend/internal/service/managedrun/apply_hint_test.go b/backend/internal/service/managedrun/apply_hint_test.go
+new file mode 100644
+index 000000000..68c69f13c
+--- /dev/null
++++ b/backend/internal/service/managedrun/apply_hint_test.go
+@@ -0,0 +1,112 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++// B12 F18: once the target moved, an apply approval is refused in every
++// mode. The run says so through the API with what the owner can do: put the
++// target back and approve again, or cancel.
++func TestApplyRefusedForAMovedTargetSaysWhatToDo(t *testing.T) {
++	f := newFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++
++	created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: f.plan(t)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pr := f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-approve", Type: CmdApprovePlan, Payload: mustJSON(t, map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
++
++	// The owner commits to the target while the run waits for the apply approval.
++	if err := os.WriteFile(filepath.Join(f.repo, "NOTES.md"), []byte("mine\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	git(t, f.g, f.repo, "add", "NOTES.md")
++	git(t, f.g, f.repo, "commit", "-q", "-m", "owner")
++	moved := git(t, f.g, f.repo, "rev-parse", "HEAD")
++	approve := func(id, mode string) {
++		t.Helper()
++		body := map[string]any{"package_digest": pr.Run.FinalPackage.Digest, "expected_target_sha": pr.Run.FinalPackage.ExpectedTargetSHA}
++		if mode != "" {
++			body["mode"] = mode
++		}
++		if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: id, Type: CmdApproveApply, Payload: mustJSON(t, body)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	approve("c-apply", "")
++	d, hint := f.waitApplyHint(t, created.RunID, 1)
++	if hint.Kind != fact.ApplyHintTargetMoved || hint.Target != "refs/heads/main" || hint.Base != f.base || hint.At != moved ||
++		!strings.Contains(hint.Text, "approve again, or cancel the run") {
++		t.Fatalf("hint: %+v", hint)
++	}
++	// The API carries it as is, and the apply decision is still the owner's.
++	if !strings.Contains(string(d.Projection), `"apply_hint":{"kind":"target_moved"`) || len(d.PendingDecisions) != 1 || d.PendingDecisions[0].Kind != "apply_approval" {
++		t.Fatalf("detail: decisions %+v", d.PendingDecisions)
++	}
++	// A result branch is refused the same way.
++	approve("c-apply-a3", "A3")
++	if _, hint = f.waitApplyHint(t, created.RunID, 2); hint.Kind != fact.ApplyHintTargetMoved {
++		t.Fatalf("hint after A3: %+v", hint)
++	}
++	if out := git(t, f.g, f.repo, "for-each-ref", "refs/heads/ao/result"); out != "" {
++		t.Fatalf("a result branch was made for a moved target: %s", out)
++	}
++
++	// The owner does what the hint says.
++	git(t, f.g, f.repo, "branch", "owner-notes", moved)
++	git(t, f.g, f.repo, "reset", "-q", "--hard", f.base)
++	approve("c-apply-again", "")
++	pr = f.waitPhase(t, created.RunID, fact.PhaseApplied)
++	if pr.Run.ApplyHint != nil || git(t, f.g, f.repo, "rev-parse", "HEAD") != pr.Run.FinalPackage.Tip {
++		t.Fatalf("after the target was put back: hint %+v", pr.Run.ApplyHint)
++	}
++}
++
++// waitApplyHint waits for the run's n-th failed apply and returns its hint.
++func (f fixture) waitApplyHint(t *testing.T, run string, n int) (RunDetail, *fact.ApplyHint) {
++	t.Helper()
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		d, err := f.svc.Get(context.Background(), run)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var pr fact.Projection
++		if err := json.Unmarshal(d.Projection, &pr); err != nil {
++			t.Fatal(err)
++		}
++		fs, err := f.svc.d.Facts.List(context.Background(), run, 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		failed := 0
++		for _, x := range fs {
++			if x.Type == fact.ApplyFailed {
++				failed++
++			}
++		}
++		if failed >= n && pr.Run.ApplyHint != nil {
++			return d, pr.Run.ApplyHint
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("no failed apply %d: phase %s, applied %v, failed %q", n, pr.Run.Phase, pr.Run.Applied, pr.Run.ApplyFailed)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 5fc8c824a..a71b4186d 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -634,6 +634,32 @@ describe("ManagedRunsView", () => {
+ 		await waitFor(() => expect(screen.queryByRole("region", { name: "Activity outside this run" })).not.toBeInTheDocument());
+ 	});
+ 
++	it("says what to do when the apply was refused because the target moved", async () => {
++		const user = userEvent.setup();
++		const base = "fa63475824d206af528530b2fec689ac73f8dabc";
++		const moved = "ba7007e355fa006f8c55b3e20cd962d7cea07ba1";
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: base },
++			wait_reason: `apply_failed: target is not at the approved base: refs/heads/main is at ${moved}, approved base ${base}`,
++			apply_hint: { kind: "target_moved", target: "refs/heads/main", base, at: moved, text: "refs/heads/main is at ba7007e355fa ..." } });
++		mocks.details["run-b"] = detail("run-b", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg2", expected_target_sha: base },
++			apply_hint: { kind: "other_mode", target: "refs/heads/main", mode: "A3", text: "approve again as A3" } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const notice = await screen.findByRole("status", { name: "The apply did not go through" });
++		expect(notice).toHaveTextContent("refs/heads/main is at ba7007e355fa, not at the approved base fa63475824d2.");
++		expect(notice).toHaveTextContent("not even a result branch (A3)");
++		expect(notice).toHaveTextContent("put refs/heads/main back at fa63475824d2 and approve the apply again, or cancel the run.");
++		// The owner can approve again once the target is back, or cancel.
++		expect(screen.getByRole("button", { name: "Approve apply" })).toBeEnabled();
++		expect(screen.getByRole("button", { name: "Cancel run" })).toBeEnabled();
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		const other = await screen.findByRole("status", { name: "The apply did not go through" });
++		expect(other).toHaveTextContent("Approving as A3 makes only a result branch and leaves refs/heads/main as it is.");
++	});
++
+ 	it("shows one project's runs when asked to, and all of them again", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.workspaces = [{ id: "demo", name: "Demo" }, { id: "shop", name: "Shop" }, { id: "idle", name: "Idle" }];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 9fe2f9908..0a654a8df 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -31,6 +31,7 @@ import {
+ 	useManagedRuns,
+ 	useStartManagedRunPlan,
+ 	type ManagedRunAction,
++	type ManagedRunApplyHint,
+ 	type ManagedRunHost,
+ 	type ManagedRunProjection,
+ 	type ManagedRunSummary,
+@@ -262,6 +263,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</div>
+ 			) : null}
+ 			{cleanupResult ? <p role="status" className="text-muted-foreground">{cleanupResult}</p> : null}
++			{run.apply_hint ? <ApplyHintNotice hint={run.apply_hint} /> : null}
+ 			{run.policy?.changed ? (
+ 				<p role="status" className="rounded-md bg-muted/40 px-3 py-2">{t("managedRuns.policy.changed")}</p>
+ 			) : null}
+@@ -350,7 +352,35 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ // One task and, when the engine allows it, the owner's decision about it: a
+ // held task is retried or given up (or its scope request approved), a
+ // worker's question is answered.
+-function TaskRow({ task, busy, onDecide }: { task: ManagedRunTask; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
++// The next step after a failed apply (B12 F18). A moved target is refused in
++// every mode, so the notice says so instead of leaving the owner to retry.
++function ApplyHintNotice({ hint }: { hint: ManagedRunApplyHint }) {
++	const { t } = useTranslation();
++	const target = hint.target ?? "";
++	const base = (hint.base ?? "").slice(0, 12);
++	let lines: string[];
++	switch (hint.kind) {
++		case "target_moved":
++			lines = [
++				hint.at ? t("managedRuns.applyHint.targetMoved", { target, at: hint.at.slice(0, 12), base }) : t("managedRuns.applyHint.targetMissing", { target, base }),
++				t("managedRuns.applyHint.targetMovedNext", { target, base }),
++			];
++			break;
++		case "other_mode":
++			lines = [t("managedRuns.applyHint.otherMode", { mode: hint.mode ?? "", target })];
++			break;
++		default:
++			lines = [hint.text];
++	}
++	return (
++		<section role="status" aria-label={t("managedRuns.applyHint.title")} className="rounded-md bg-muted/40 px-3 py-2">
++			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.applyHint.title")}</h3>
++			{lines.map((line) => <p key={line} className="mb-0.5">{line}</p>)}
++		</section>
++	);
++}
++
++function TaskRow({ task, busy, onDecide }:{ task: ManagedRunTask; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
+ 	const { t } = useTranslation();
+ 	const [answer, setAnswer] = useState("");
+ 	const [reason, setReason] = useState("");
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 5d846b1cc..2f11647e5 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -37,6 +37,16 @@ export type ManagedRunGuidance = {
+ 	drift?: { current?: string; changed?: string[]; reason?: string };
+ };
+ 
++export type ManagedRunApplyHint = {
++	kind: string;
++	target?: string;
++	/** The approved base and where the target was found (empty: the ref did not exist). */
++	base?: string;
++	at?: string;
++	mode?: string;
++	text: string;
++};
++
+ export type ManagedRunProjection = {
+ 	run: {
+ 		id: string;
+@@ -55,6 +65,8 @@ export type ManagedRunProjection = {
+ 		unmanaged?: { kind: string; id: string; detail: string }[];
+ 		/** The owner policy the run was approved under, and the one the host changed to since. */
+ 		policy?: { version?: string; digest: string; changed?: { version?: string; digest: string } };
++		/** What the owner can do after the last apply failed (target_moved, other_mode). */
++		apply_hint?: ManagedRunApplyHint;
+ 	};
+ 	tasks?: ManagedRunTask[];
+ };
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 474a885f5..f6adac28d 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3729,5 +3729,10 @@
+ 	"managedRuns.action.resolveHold": "Lauf fortsetzen",
+ 	"managedRuns.confirm.resolveHold.title": "Diesen Lauf fortsetzen?",
+ 	"managedRuns.confirm.resolveHold.description": "Der Lauf geht dort weiter, wo er angehalten wurde. Wurde er wegen einer geänderten Eigentümerrichtlinie angehalten, läuft er unter der neuen Richtlinie weiter: Das Ergebnis wird erneut validiert und paketiert und braucht eine neue Freigabe zum Anwenden.",
+-	"managedRuns.policy.changed": "Die Eigentümerrichtlinie wurde geändert, nachdem dieser Lauf freigegeben wurde. Was er bisher validiert und geprüft hat, wurde nach der alten Richtlinie beurteilt."
++	"managedRuns.policy.changed": "Die Eigentümerrichtlinie wurde geändert, nachdem dieser Lauf freigegeben wurde. Was er bisher validiert und geprüft hat, wurde nach der alten Richtlinie beurteilt.",
++	"managedRuns.applyHint.title": "Das Anwenden ist nicht erfolgt",
++	"managedRuns.applyHint.targetMoved": "{{target}} steht auf {{at}}, nicht auf der freigegebenen Basis {{base}}. Solange das Ziel dort steht, übernimmt kein Anwendungsmodus dieses Paket, auch kein Ergebnis-Branch (A3).",
++	"managedRuns.applyHint.targetMissing": "{{target}} existiert nicht; dieses Paket wurde für {{base}} freigegeben.",
++	"managedRuns.applyHint.targetMovedNext": "Behalten Sie die anderen Commits auf einem eigenen Branch, setzen Sie {{target}} auf {{base}} zurück und geben Sie das Anwenden erneut frei, oder brechen Sie den Lauf ab.",
++	"managedRuns.applyHint.otherMode": "Die Vorprüfung hat diesen Modus abgelehnt. Eine Freigabe als {{mode}} erstellt nur einen Ergebnis-Branch und lässt {{target}} unverändert."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index e9359ed0d..02ef9585c 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3710,5 +3710,10 @@
+ 	"managedRuns.action.resolveHold": "Continue the run",
+ 	"managedRuns.confirm.resolveHold.title": "Continue this run?",
+ 	"managedRuns.confirm.resolveHold.description": "The run goes on from where it was held. If it was held for a changed owner policy, it goes on under the new policy: the result is validated and packaged again and needs a new apply approval.",
+-	"managedRuns.policy.changed": "The owner policy changed after this run was approved. What it validated and reviewed so far was judged under the old policy."
++	"managedRuns.policy.changed": "The owner policy changed after this run was approved. What it validated and reviewed so far was judged under the old policy.",
++	"managedRuns.applyHint.title": "The apply did not go through",
++	"managedRuns.applyHint.targetMoved": "{{target}} is at {{at}}, not at the approved base {{base}}. No apply mode takes this package while the target is there, not even a result branch (A3).",
++	"managedRuns.applyHint.targetMissing": "{{target}} does not exist; this package was approved for {{base}}.",
++	"managedRuns.applyHint.targetMovedNext": "Keep the other commits on a branch of their own, put {{target}} back at {{base}} and approve the apply again, or cancel the run.",
++	"managedRuns.applyHint.otherMode": "The pre-check refused this mode. Approving as {{mode}} makes only a result branch and leaves {{target}} as it is."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index fc409121c..a5e3dc710 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3798,5 +3798,10 @@
+ 	"managedRuns.action.resolveHold": "Continuar la ejecución",
+ 	"managedRuns.confirm.resolveHold.title": "¿Continuar esta ejecución?",
+ 	"managedRuns.confirm.resolveHold.description": "La ejecución sigue desde donde quedó en espera. Si se detuvo por un cambio en la política del propietario, sigue con la nueva política: el resultado se valida y empaqueta de nuevo y necesita una nueva aprobación de aplicación.",
+-	"managedRuns.policy.changed": "La política del propietario cambió después de aprobar esta ejecución. Lo validado y revisado hasta ahora se juzgó con la política anterior."
++	"managedRuns.policy.changed": "La política del propietario cambió después de aprobar esta ejecución. Lo validado y revisado hasta ahora se juzgó con la política anterior.",
++	"managedRuns.applyHint.title": "No se aplicó",
++	"managedRuns.applyHint.targetMoved": "{{target}} está en {{at}}, no en la base aprobada {{base}}. Mientras el destino esté ahí, ningún modo de aplicación acepta este paquete, ni siquiera una rama de resultado (A3).",
++	"managedRuns.applyHint.targetMissing": "{{target}} no existe; este paquete se aprobó para {{base}}.",
++	"managedRuns.applyHint.targetMovedNext": "Deja los otros commits en una rama propia, vuelve a poner {{target}} en {{base}} y aprueba la aplicación de nuevo, o cancela la ejecución.",
++	"managedRuns.applyHint.otherMode": "La comprobación previa rechazó este modo. Aprobar como {{mode}} solo crea una rama de resultado y deja {{target}} como está."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 523fd8210..58b5020cb 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3798,5 +3798,10 @@
+ 	"managedRuns.action.resolveHold": "Poursuivre l'exécution",
+ 	"managedRuns.confirm.resolveHold.title": "Poursuivre cette exécution ?",
+ 	"managedRuns.confirm.resolveHold.description": "L'exécution reprend là où elle a été suspendue. Si elle l'a été pour un changement de la politique du propriétaire, elle continue sous la nouvelle politique : le résultat est validé et empaqueté à nouveau et demande une nouvelle approbation d'application.",
+-	"managedRuns.policy.changed": "La politique du propriétaire a changé après l'approbation de cette exécution. Ce qu'elle a validé et revu jusqu'ici a été jugé selon l'ancienne politique."
++	"managedRuns.policy.changed": "La politique du propriétaire a changé après l'approbation de cette exécution. Ce qu'elle a validé et revu jusqu'ici a été jugé selon l'ancienne politique.",
++	"managedRuns.applyHint.title": "L’application n’a pas eu lieu",
++	"managedRuns.applyHint.targetMoved": "{{target}} est sur {{at}}, pas sur la base approuvée {{base}}. Tant que la cible est là, aucun mode d’application n’accepte ce paquet, pas même une branche de résultat (A3).",
++	"managedRuns.applyHint.targetMissing": "{{target}} n’existe pas ; ce paquet a été approuvé pour {{base}}.",
++	"managedRuns.applyHint.targetMovedNext": "Gardez les autres commits sur une branche à part, remettez {{target}} sur {{base}} et approuvez de nouveau l’application, ou annulez l’exécution.",
++	"managedRuns.applyHint.otherMode": "La vérification préalable a refusé ce mode. Approuver en {{mode}} crée seulement une branche de résultat et laisse {{target}} tel quel."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 914cc6126..22100b7fb 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3729,5 +3729,10 @@
+ 	"managedRuns.action.resolveHold": "Run を続行",
+ 	"managedRuns.confirm.resolveHold.title": "この Run を続行しますか?",
+ 	"managedRuns.confirm.resolveHold.description": "Run は保留された場所から続行します。所有者ポリシーの変更で保留された場合は新しいポリシーで続行し、結果は再検証・再パッケージされ、新しい適用承認が必要です。",
+-	"managedRuns.policy.changed": "この Run の承認後に所有者ポリシーが変更されました。これまでの検証とレビューは古いポリシーで判定されています。"
++	"managedRuns.policy.changed": "この Run の承認後に所有者ポリシーが変更されました。これまでの検証とレビューは古いポリシーで判定されています。",
++	"managedRuns.applyHint.title": "適用されませんでした",
++	"managedRuns.applyHint.targetMoved": "{{target}} は承認時の基準 {{base}} ではなく {{at}} にあります。対象がそこにある間は、どの適用方式でも、結果ブランチ (A3) でもこのパッケージは適用できません。",
++	"managedRuns.applyHint.targetMissing": "{{target}} が存在しません。このパッケージは {{base}} を基準に承認されました。",
++	"managedRuns.applyHint.targetMovedNext": "ほかのコミットは別のブランチに残し、{{target}} を {{base}} に戻してから適用を再承認するか、Run をキャンセルしてください。",
++	"managedRuns.applyHint.otherMode": "事前チェックがこの方式を拒否しました。{{mode}} で承認すると結果ブランチだけを作り、{{target}} はそのままです。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 6b3bd1965..33d29cbec 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3729,5 +3729,10 @@
+ 	"managedRuns.action.resolveHold": "Run 계속하기",
+ 	"managedRuns.confirm.resolveHold.title": "이 Run을 계속할까요?",
+ 	"managedRuns.confirm.resolveHold.description": "Run은 보류된 곳에서 이어 갑니다. 소유자 정책이 바뀌어 보류된 경우에는 새 정책으로 이어 가며, 결과를 다시 검증하고 패키지를 다시 만들고 적용 승인을 새로 받아야 합니다.",
+-	"managedRuns.policy.changed": "이 Run을 승인한 뒤에 소유자 정책이 바뀌었습니다. 지금까지의 검증과 리뷰는 옛 정책으로 판정된 것입니다."
++	"managedRuns.policy.changed": "이 Run을 승인한 뒤에 소유자 정책이 바뀌었습니다. 지금까지의 검증과 리뷰는 옛 정책으로 판정된 것입니다.",
++	"managedRuns.applyHint.title": "적용되지 않았습니다",
++	"managedRuns.applyHint.targetMoved": "{{target}}이(가) 승인 기준 {{base}}이(가) 아니라 {{at}}에 있습니다. 대상이 거기 있는 동안에는 어떤 적용 방식으로도, 결과 브랜치(A3)로도 이 패키지를 적용할 수 없습니다.",
++	"managedRuns.applyHint.targetMissing": "{{target}}이(가) 없습니다. 이 패키지는 {{base}} 기준으로 승인됐습니다.",
++	"managedRuns.applyHint.targetMovedNext": "다른 commit은 별도 브랜치에 남겨 두고 {{target}}을(를) {{base}}(으)로 되돌린 뒤 적용을 다시 승인하거나, Run을 취소하세요.",
++	"managedRuns.applyHint.otherMode": "사전 점검이 이 방식을 거부했습니다. {{mode}}(으)로 승인하면 결과 브랜치만 만들고 {{target}}은(는) 그대로 둡니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 577645212..a4f89dad5 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3798,5 +3798,10 @@
+ 	"managedRuns.action.resolveHold": "Continuar a execução",
+ 	"managedRuns.confirm.resolveHold.title": "Continuar esta execução?",
+ 	"managedRuns.confirm.resolveHold.description": "A execução continua de onde ficou em espera. Se ficou em espera por mudança na política do proprietário, continua sob a nova política: o resultado é validado e empacotado de novo e precisa de nova aprovação de aplicação.",
+-	"managedRuns.policy.changed": "A política do proprietário mudou depois que esta execução foi aprovada. O que ela validou e revisou até agora foi julgado pela política antiga."
++	"managedRuns.policy.changed": "A política do proprietário mudou depois que esta execução foi aprovada. O que ela validou e revisou até agora foi julgado pela política antiga.",
++	"managedRuns.applyHint.title": "A aplicação não foi feita",
++	"managedRuns.applyHint.targetMoved": "{{target}} está em {{at}}, não na base aprovada {{base}}. Enquanto o destino estiver ali, nenhum modo de aplicação aceita este pacote, nem mesmo um branch de resultado (A3).",
++	"managedRuns.applyHint.targetMissing": "{{target}} não existe; este pacote foi aprovado para {{base}}.",
++	"managedRuns.applyHint.targetMovedNext": "Mantenha os outros commits em um branch próprio, volte {{target}} para {{base}} e aprove a aplicação de novo, ou cancele a execução.",
++	"managedRuns.applyHint.otherMode": "A verificação prévia recusou este modo. Aprovar como {{mode}} cria apenas um branch de resultado e deixa {{target}} como está."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 6f6794166..5777f1e09 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3711,5 +3711,10 @@
+ 	"managedRuns.action.resolveHold": "继续运行",
+ 	"managedRuns.confirm.resolveHold.title": "继续此运行?",
+ 	"managedRuns.confirm.resolveHold.description": "运行将从被搁置处继续。如因所有者策略变更而被搁置,将按新策略继续:结果会重新验证和打包,并需要新的应用批准。",
+-	"managedRuns.policy.changed": "此运行获批后所有者策略已变更。目前已完成的验证和评审是按旧策略判定的。"
++	"managedRuns.policy.changed": "此运行获批后所有者策略已变更。目前已完成的验证和评审是按旧策略判定的。",
++	"managedRuns.applyHint.title": "未能应用",
++	"managedRuns.applyHint.targetMoved": "{{target}} 位于 {{at}}，而不是已批准的基准 {{base}}。目标停在那里时，任何应用方式（包括结果分支 A3）都不会接受此包。",
++	"managedRuns.applyHint.targetMissing": "{{target}} 不存在；此包是按 {{base}} 批准的。",
++	"managedRuns.applyHint.targetMovedNext": "把其他提交保留在单独的分支上，将 {{target}} 移回 {{base}} 后重新批准应用，或取消此运行。",
++	"managedRuns.applyHint.otherMode": "预检查拒绝了此方式。以 {{mode}} 批准只会创建结果分支，{{target}} 保持不变。"
+ }

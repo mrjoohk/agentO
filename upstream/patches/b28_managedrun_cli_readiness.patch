@@ -1,0 +1,1005 @@
+diff --git a/backend/internal/daemon/daemon.go b/backend/internal/daemon/daemon.go
+index 4c31c1d8c..6cc75fe56 100644
+--- a/backend/internal/daemon/daemon.go
++++ b/backend/internal/daemon/daemon.go
+@@ -657,7 +657,7 @@ func Run(buildVersion string) error {
+ 		stop()
+ 		<-reportDeliveryDone
+ 	}()
+-	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, log)
++	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, agentSvc, log)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 922d6a204..768b65f84 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -1,13 +1,16 @@
+ package daemon
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"log/slog"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
++	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+@@ -18,7 +21,7 @@ import (
+ // through AO's process package (SEAM-09: no console windows on Windows), its
+ // workers are AO sessions (B15). Unreadable settings disable managed runs
+ // (logged) instead of stopping the daemon.
+-func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, log *slog.Logger) (*managedrunsvc.Service, error) {
++func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, agents *agentsvc.Service, log *slog.Logger) (*managedrunsvc.Service, error) {
+ 	mgr, ok := sessions.(managedrunsession.SessionManager)
+ 	if !ok {
+ 		return nil, errors.New("managed runs: session manager lacks spawn, semantic send or kill")
+@@ -42,6 +45,7 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		Agents:   managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git),
+ 		Notify:   notifications,
+ 		Logger:   log,
++		CLIReady: managedRunCLIReadiness(agents),
+ 		// Read on every remote request: the owner takes the grant back by
+ 		// editing the settings file, without restarting the daemon.
+ 		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) {
+@@ -50,3 +54,30 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		},
+ 	})
+ }
++
++// managedRunCLIReadiness reads AO's agent readiness for managed runs (AT17):
++// the snapshots AO already keeps, without starting a check. A harness that
++// is not installed or not signed in is not ready, with AO's reason.
++func managedRunCLIReadiness(agents *agentsvc.Service) func(context.Context) map[string]managedrunsvc.CLIReadiness {
++	if agents == nil {
++		return nil
++	}
++	return func(ctx context.Context) map[string]managedrunsvc.CLIReadiness {
++		r, err := agents.CachedReadiness(ctx)
++		if err != nil {
++			return nil
++		}
++		out := make(map[string]managedrunsvc.CLIReadiness, len(r.Agents))
++		for _, a := range r.Agents {
++			reason := a.Authentication.Reason
++			if a.Installation.State != domain.AgentInstallationInstalled {
++				reason = a.Installation.Reason
++			}
++			if a.EffectiveReadiness == domain.AgentReadinessReady {
++				reason = ""
++			}
++			out[a.ID] = managedrunsvc.CLIReadiness{State: string(a.EffectiveReadiness), Reason: reason}
++		}
++		return out
++	}
++}
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 486c5b50e..d11ab07d5 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3468,6 +3468,62 @@ paths:
+       summary: Answer the planning agent's questions
+       tags:
+       - managed-runs
++  /api/v1/managed-run-readiness:
++    get:
++      operationId: getManagedRunReadiness
++      parameters:
++      - in: query
++        name: projectId
++        required: true
++        schema:
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunReadinessResponse'
++          description: OK
++        "400":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Bad Request
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: List a project's managed run bindings and whether their CLIs can run
++        now
++      tags:
++      - managed-runs
+   /api/v1/managed-run-remote:
+     get:
+       operationId: getManagedRunRemote
+@@ -18148,6 +18204,37 @@ components:
+       - entries
+       - truncated
+       type: object
++    ManagedRunBindingReadiness:
++      properties:
++        binding:
++          type: string
++        cli:
++          description: AO harness of the binding, or custom for a configured command
++            line.
++          type: string
++        paid:
++          description: The binding bills an API; a task is never handed off to it.
++          type: boolean
++        reason:
++          type: string
++        role:
++          enum:
++          - worker
++          - reviewer
++          - planner
++          type: string
++        state:
++          enum:
++          - ready
++          - not_ready
++          - unknown
++          type: string
++      required:
++      - binding
++      - role
++      - cli
++      - state
++      type: object
+     ManagedRunChangesResponse:
+       properties:
+         changed:
+@@ -18487,6 +18574,18 @@ components:
+       - startedAt
+       - updatedAt
+       type: object
++    ManagedRunReadinessResponse:
++      properties:
++        bindings:
++          items:
++            $ref: '#/components/schemas/ManagedRunBindingReadiness'
++          type: array
++        projectId:
++          type: string
++      required:
++      - projectId
++      - bindings
++      type: object
+     ManagedRunRemoteResponse:
+       properties:
+         approve:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 437675a9f..619e22df4 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -309,6 +309,9 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunChangesQuery":                    "ManagedRunChangesQuery",
+ 	"ControllersManagedRunChangesResponse":                 "ManagedRunChangesResponse",
+ 	"ControllersManagedRunRemoteResponse":                  "ManagedRunRemoteResponse",
++	"ControllersManagedRunReadinessQuery":                  "ManagedRunReadinessQuery",
++	"ControllersManagedRunBindingReadiness":                "ManagedRunBindingReadiness",
++	"ControllersManagedRunReadinessResponse":               "ManagedRunReadinessResponse",
+ 	"ControllersManagedRunPlanDocumentResponse":            "ManagedRunPlanDocumentResponse",
+ 	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+@@ -827,6 +830,7 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/changes", id: "getManagedRunChanges", tag: "managed-runs", summary: "Tell a reconnecting client whether a managed run moved since a fact sequence, and its current state if so", pathParams: []any{controllers.ManagedRunIDParam{}, controllers.ManagedRunChangesQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunChangesResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/plan", id: "getManagedRunPlanDocument", tag: "managed-runs", summary: "Get the plan document a managed run was last proposed with", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanDocumentResponse{}}}, readErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-run-readiness", id: "getManagedRunReadiness", tag: "managed-runs", summary: "List a project's managed run bindings and whether their CLIs can run now", pathParams: []any{controllers.ManagedRunReadinessQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunReadinessResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-remote", id: "getManagedRunRemote", tag: "managed-runs", summary: "Get whether remote callers reach managed runs, and what they may do", resps: []respUnit{{http.StatusOK, controllers.ManagedRunRemoteResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-host", id: "getManagedRunHost", tag: "managed-runs", summary: "Get the host-wide capacity of managed runs: limits, use, memory and waiting work", resps: []respUnit{{http.StatusOK, controllers.ManagedRunHostResponse{}}, {http.StatusForbidden, envelope.APIError{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 07bc180d3..7087d5810 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3972,6 +3972,28 @@ type ManagedRunPlanDocumentResponse struct {
+ 	Plan       any    `json:"plan" description:"Plan document, managed run plan schema v2."`
+ }
+ 
++// ManagedRunReadinessQuery names the project whose bindings are listed.
++type ManagedRunReadinessQuery struct {
++	ProjectID string `query:"projectId" required:"true"`
++}
++
++// ManagedRunBindingReadiness is one binding of a project and whether its CLI
++// can run now, as AO's agent readiness reports it.
++type ManagedRunBindingReadiness struct {
++	Binding string `json:"binding"`
++	Role    string `json:"role" enum:"worker,reviewer,planner"`
++	CLI     string `json:"cli" description:"AO harness of the binding, or custom for a configured command line."`
++	State   string `json:"state" enum:"ready,not_ready,unknown"`
++	Reason  string `json:"reason,omitempty"`
++	Paid    bool   `json:"paid,omitempty" description:"The binding bills an API; a task is never handed off to it."`
++}
++
++// ManagedRunReadinessResponse lists the bindings of a project.
++type ManagedRunReadinessResponse struct {
++	ProjectID string                       `json:"projectId"`
++	Bindings  []ManagedRunBindingReadiness `json:"bindings"`
++}
++
+ // ManagedRunRemoteResponse is the state of remote access to managed runs.
+ type ManagedRunRemoteResponse struct {
+ 	State        string   `json:"state" enum:"disabled,ready"`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index b3e7d028f..a794d6813 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -29,6 +29,7 @@ type ManagedRunService interface {
+ 	Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error)
+ 	Plan(ctx context.Context, runID string) (managedrunsvc.PlanDocument, error)
+ 	RemoteStatus(ctx context.Context) managedrunsvc.RemoteStatus
++	Readiness(ctx context.Context, projectID string) (managedrunsvc.ProjectReadiness, error)
+ 	StartPlan(ctx context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error)
+ 	GetPlan(ctx context.Context, id string) (managedrunsvc.PlanJob, error)
+ 	ListPlans(ctx context.Context, projectID string) ([]managedrunsvc.PlanJob, error)
+@@ -48,6 +49,7 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ 	r.Post("/managed-runs/{runId}/commands", c.command)
+ 	r.Get("/managed-run-host", c.host)
+ 	r.Get("/managed-run-remote", c.remote)
++	r.Get("/managed-run-readiness", c.readiness)
+ 	r.Get("/managed-run-plans", c.listPlans)
+ 	r.Post("/managed-run-plans", c.startPlan)
+ 	r.Get("/managed-run-plans/{planId}", c.getPlan)
+@@ -174,6 +176,25 @@ func (c *ManagedRunsController) plan(w http.ResponseWriter, r *http.Request) {
+ 	envelope.WriteJSON(w, http.StatusOK, ManagedRunPlanDocumentResponse{RunID: doc.RunID, PlanDigest: doc.Digest, Plan: doc.Plan})
+ }
+ 
++// readiness lists a project's bindings and whether their CLIs can run now
++// (AT17): what the owner checks before approving a plan.
++func (c *ManagedRunsController) readiness(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-readiness")
++		return
++	}
++	pr, err := c.Svc.Readiness(callerContext(r), r.URL.Query().Get("projectId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	out := ManagedRunReadinessResponse{ProjectID: pr.ProjectID, Bindings: make([]ManagedRunBindingReadiness, 0, len(pr.Bindings))}
++	for _, b := range pr.Bindings {
++		out.Bindings = append(out.Bindings, ManagedRunBindingReadiness(b))
++	}
++	envelope.WriteJSON(w, http.StatusOK, out)
++}
++
+ // remote reports whether remote callers reach managed runs and what they
+ // may do (B11). It answers remote callers even while access is off.
+ func (c *ManagedRunsController) remote(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index d8b12c37b..beea2e5dd 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -92,6 +92,15 @@ func (f *fakeManagedRuns) Plan(_ context.Context, runID string) (managedrunsvc.P
+ 	return managedrunsvc.PlanDocument{RunID: runID, Digest: "sha256:plan", Plan: json.RawMessage(`{"schema_version":2,"tasks":[{"id":"T01"}]}`)}, nil
+ }
+ 
++func (f *fakeManagedRuns) Readiness(_ context.Context, projectID string) (managedrunsvc.ProjectReadiness, error) {
++	if projectID == "" {
++		return managedrunsvc.ProjectReadiness{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId is required", nil)
++	}
++	return managedrunsvc.ProjectReadiness{ProjectID: projectID, Bindings: []managedrunsvc.BindingReadiness{
++		{Binding: "worker-cli", Role: "worker", CLI: "codex", State: managedrunsvc.CLIReady},
++		{Binding: "review-cli", Role: "reviewer", CLI: "claude-code", State: managedrunsvc.CLINotReady, Reason: "not signed in"}}}, nil
++}
++
+ func (f *fakeManagedRuns) RemoteStatus(context.Context) managedrunsvc.RemoteStatus {
+ 	return managedrunsvc.RemoteStatus{State: "disabled", Reason: "not enabled", Projects: []string{}, Capabilities: []string{}, Approve: "unsupported", HostRef: managedrunsvc.HostRefLocal}
+ }
+@@ -315,6 +324,16 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ 		t.Fatalf("plan of an unknown run: %d", w.Code)
+ 	}
+ 
++	w = serve(h, http.MethodGet, "/api/v1/managed-run-readiness?projectId=mer", "", false)
++	var ready ManagedRunReadinessResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ready) != nil || len(ready.Bindings) != 2 || ready.Bindings[1].State != "not_ready" ||
++		ready.Bindings[1].Reason != "not signed in" || ready.Bindings[0].CLI != "codex" {
++		t.Fatalf("readiness: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-run-readiness", "", false); w.Code != http.StatusBadRequest {
++		t.Fatalf("readiness without a project: %d", w.Code)
++	}
++
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-run-remote", "", true)
+ 	var st ManagedRunRemoteResponse
+ 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &st) != nil || st.State != "disabled" || st.Approve != "unsupported" || st.Projects == nil {
+diff --git a/backend/internal/service/managedrun/readiness.go b/backend/internal/service/managedrun/readiness.go
+new file mode 100644
+index 000000000..9d8a1ee8f
+--- /dev/null
++++ b/backend/internal/service/managedrun/readiness.go
+@@ -0,0 +1,133 @@
++package managedrun
++
++import (
++	"context"
++	"sort"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++)
++
++// Readiness of the CLIs a project's managed runs use (draft 7.1, AT17). A
++// plan names bindings; each binding is a CLI that has to be installed and
++// signed in before the run can use it. The owner sees this before approving
++// a plan, and a handoff never moves a task to a binding that is not ready.
++//
++// The states are AO's agent readiness: ready, not_ready, unknown. Unknown is
++// not a refusal: AO has not checked yet, or the binding runs a custom
++// command AO knows nothing about.
++
++// CLI readiness states.
++const (
++	CLIReady    = "ready"
++	CLINotReady = "not_ready"
++	CLIUnknown  = "unknown"
++)
++
++// CLIReadiness is one CLI's state as AO's agent readiness reports it.
++type CLIReadiness struct {
++	State  string
++	Reason string
++}
++
++// BindingReadiness is one binding of a project and whether its CLI can run.
++type BindingReadiness struct {
++	Binding string `json:"binding"`
++	// Role is worker, reviewer or planner.
++	Role string `json:"role"`
++	// CLI is the AO harness of the binding, or "custom" for a configured
++	// command line.
++	CLI    string `json:"cli"`
++	State  string `json:"state"`
++	Reason string `json:"reason,omitempty"`
++	// Paid marks a worker binding that bills an API (never a handoff target).
++	Paid bool `json:"paid,omitempty"`
++}
++
++// ProjectReadiness lists the bindings of a project: workers by name, then
++// the reviewer, then the planner.
++type ProjectReadiness struct {
++	ProjectID string             `json:"projectId"`
++	Bindings  []BindingReadiness `json:"bindings"`
++}
++
++// cliOf maps a reviewer or planner kind to AO's harness ID.
++func cliOf(r ReviewerConfig) string {
++	if len(r.Argv) > 0 {
++		return "custom"
++	}
++	switch r.Kind {
++	case "claude":
++		return "claude-code"
++	case "codex":
++		return "codex"
++	}
++	return r.Kind
++}
++
++// cliStates reads AO's readiness once; without a source everything is unknown.
++func (s *Service) cliStates(ctx context.Context) map[string]CLIReadiness {
++	if s.d.CLIReady == nil {
++		return nil
++	}
++	return s.d.CLIReady(ctx)
++}
++
++func stateOf(states map[string]CLIReadiness, cli string) (string, string) {
++	if cli == "custom" {
++		return CLIUnknown, "a configured command line; AO does not check it"
++	}
++	st, ok := states[cli]
++	if !ok || st.State == "" {
++		return CLIUnknown, "not checked yet"
++	}
++	return st.State, st.Reason
++}
++
++// bindingReady is the engine's view for handoffs: only a binding AO knows
++// to be not ready is refused.
++func (s *Service) bindingReady(cfg ProjectConfig, binding string) bool {
++	state, _ := stateOf(s.cliStates(context.Background()), cfg.WorkerBindings[binding])
++	return state != CLINotReady
++}
++
++// Readiness returns the CLI readiness of a project's bindings.
++func (s *Service) Readiness(ctx context.Context, projectID string) (ProjectReadiness, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return ProjectReadiness{}, err
++	}
++	if projectID == "" {
++		return ProjectReadiness{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId is required", nil)
++	}
++	cfg, ok := s.d.Config.Projects[projectID]
++	if !ok || !acc.sees(projectID) {
++		return ProjectReadiness{}, errNotConfigured(projectID)
++	}
++	states := s.cliStates(ctx)
++	paid := map[string]bool{}
++	for _, b := range cfg.PaidBindings {
++		paid[b] = true
++	}
++	out := ProjectReadiness{ProjectID: projectID, Bindings: []BindingReadiness{}}
++	names := make([]string, 0, len(cfg.WorkerBindings))
++	for b := range cfg.WorkerBindings {
++		names = append(names, b)
++	}
++	sort.Strings(names)
++	for _, b := range names {
++		cli := cfg.WorkerBindings[b]
++		state, reason := stateOf(states, cli)
++		out.Bindings = append(out.Bindings, BindingReadiness{Binding: b, Role: "worker", CLI: cli, State: state, Reason: reason, Paid: paid[b]})
++	}
++	if r, ok := cfg.Reviewers[cfg.ReviewerBinding]; ok {
++		cli := cliOf(r)
++		state, reason := stateOf(states, cli)
++		out.Bindings = append(out.Bindings, BindingReadiness{Binding: cfg.ReviewerBinding, Role: "reviewer", CLI: cli, State: state, Reason: reason})
++	}
++	if cfg.Planner != nil {
++		cli := cliOf(cfg.Planner.ReviewerConfig)
++		state, reason := stateOf(states, cli)
++		out.Bindings = append(out.Bindings, BindingReadiness{Binding: PlannerBinding, Role: "planner", CLI: cli, State: state, Reason: reason})
++	}
++	return out, nil
++}
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 622220d68..953529942 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -377,3 +377,63 @@ func TestHandoffSettings(t *testing.T) {
+ 		t.Fatal("negative quota wait accepted")
+ 	}
+ }
++
++// AT17: the bindings of a project are listed with the readiness of their
++// CLIs, as AO's agent readiness reports it: workers by name, the reviewer,
++// the planner. A configured command line and an unchecked CLI are unknown,
++// not refused. A remote caller sees the granted projects only.
++func TestProjectReadinessListsTheBindings(t *testing.T) {
++	f, grant := remoteFixture(t)
++	ctx := context.Background()
++	cfg := f.svc.d.Config.Projects["mer"]
++	cfg.WorkerBindings = map[string]string{"worker-cli": "codex", "worker-b": "claude-code", "worker-c": "cursor"}
++	cfg.PaidBindings = []string{"worker-b"}
++	cfg.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Argv: []string{"plan.cmd"}}}
++	f.svc.d.Config.Projects["mer"] = cfg
++
++	// Without a readiness source nothing is known.
++	r, err := f.svc.Readiness(ctx, "mer")
++	if err != nil || len(r.Bindings) != 5 || r.Bindings[0].State != CLIUnknown {
++		t.Fatalf("without a source: %+v %v", r, err)
++	}
++	f.svc.d.CLIReady = func(context.Context) map[string]CLIReadiness {
++		return map[string]CLIReadiness{"codex": {State: CLIReady}, "claude-code": {State: CLINotReady, Reason: "not signed in"}}
++	}
++	r, err = f.svc.Readiness(ctx, "mer")
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := []BindingReadiness{
++		{Binding: "worker-b", Role: "worker", CLI: "claude-code", State: CLINotReady, Reason: "not signed in", Paid: true},
++		{Binding: "worker-c", Role: "worker", CLI: "cursor", State: CLIUnknown, Reason: "not checked yet"},
++		{Binding: "worker-cli", Role: "worker", CLI: "codex", State: CLIReady},
++		{Binding: "review-cli", Role: "reviewer", CLI: "claude-code", State: CLINotReady, Reason: "not signed in"},
++		{Binding: PlannerBinding, Role: "planner", CLI: "custom", State: CLIUnknown, Reason: "a configured command line; AO does not check it"},
++	}
++	if len(r.Bindings) != len(want) {
++		t.Fatalf("bindings %+v", r.Bindings)
++	}
++	for i := range want {
++		if r.Bindings[i] != want[i] {
++			t.Fatalf("binding %d: %+v, want %+v", i, r.Bindings[i], want[i])
++		}
++	}
++	// The engine's handoff sees the same: only a known "not ready" refuses.
++	if f.svc.bindingReady(cfg, "worker-b") || !f.svc.bindingReady(cfg, "worker-c") || !f.svc.bindingReady(cfg, "worker-cli") {
++		t.Fatal("binding readiness for handoffs")
++	}
++	if _, err := f.svc.Readiness(ctx, "nope"); apiCode(err) != "MANAGED_RUN_NOT_CONFIGURED" {
++		t.Fatalf("unknown project: %v", err)
++	}
++	if _, err := f.svc.Readiness(ctx, ""); apiCode(err) != "MANAGED_RUN_INVALID" {
++		t.Fatalf("no project: %v", err)
++	}
++	remote := WithRemoteCaller(ctx)
++	if _, err := f.svc.Readiness(remote, "mer"); apiCode(err) != "MANAGED_RUN_REMOTE_DISABLED" {
++		t.Fatalf("remote without a grant: %v", err)
++	}
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"oth"}}
++	if _, err := f.svc.Readiness(remote, "mer"); apiCode(err) != "MANAGED_RUN_NOT_CONFIGURED" {
++		t.Fatalf("remote read of another project: %v", err)
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 188d0eeac..170cb74a0 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -77,6 +77,9 @@ type Deps struct {
+ 	// The daemon reads the settings file again, so a grant taken back ends
+ 	// remote access at the next request. Nil: Config.Remote as loaded.
+ 	RemoteGrant func() (RemoteConfig, error)
++	// CLIReady reads AO's agent readiness, by harness ID (AT17). Nil: the
++	// readiness of every binding is unknown.
++	CLIReady func(ctx context.Context) map[string]CLIReadiness
+ }
+ 
+ // Service runs managed runs in the daemon.
+@@ -215,6 +218,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 		Planner: s.d.Planners(cfg), PlannerBinding: PlannerBinding,
+ 		PaidBindings: paid, QuotaWaitLimit: time.Duration(cfg.QuotaWaitMinutes) * time.Minute,
++		BindingReady: func(binding string) bool { return s.bindingReady(cfg, binding) },
+ 	})
+ 	if err != nil {
+ 		return nil, err
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index de6a7b13f..202fcc4e4 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1391,6 +1391,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-run-readiness": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** List a project's managed run bindings and whether their CLIs can run now */
++        get: operations["getManagedRunReadiness"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/managed-run-remote": {
+         parameters: {
+             query?: never;
+@@ -6252,6 +6269,18 @@ export interface components {
+             snapshot?: boolean;
+             truncated: boolean;
+         };
++        ManagedRunBindingReadiness: {
++            binding: string;
++            /** @description AO harness of the binding, or custom for a configured command line. */
++            cli: string;
++            /** @description The binding bills an API; a task is never handed off to it. */
++            paid?: boolean;
++            reason?: string;
++            /** @enum {string} */
++            role: "worker" | "reviewer" | "planner";
++            /** @enum {string} */
++            state: "ready" | "not_ready" | "unknown";
++        };
+         ManagedRunChangesResponse: {
+             changed: boolean;
+             detail?: components["schemas"]["ManagedRunResponse"];
+@@ -6393,6 +6422,10 @@ export interface components {
+             /** Format: date-time */
+             updatedAt: string;
+         };
++        ManagedRunReadinessResponse: {
++            bindings: components["schemas"]["ManagedRunBindingReadiness"][];
++            projectId: string;
++        };
+         ManagedRunRemoteResponse: {
+             /**
+              * @description Approvals are made on the owning desktop.
+@@ -12775,6 +12808,82 @@ export interface operations {
+             };
+         };
+     };
++    getManagedRunReadiness: {
++        parameters: {
++            query: {
++                projectId: string;
++            };
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunReadinessResponse"];
++                };
++            };
++            /** @description Bad Request */
++            400: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     getManagedRunRemote: {
+         parameters: {
+             query?: never;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index c3327e5c9..cc3170285 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
+ 	plans: [] as Array<Record<string, unknown>>,
+ 	planDocs: {} as Record<string, unknown>,
+ 	remote: null as Record<string, unknown> | null,
++	readiness: [] as Array<Record<string, unknown>>,
+ }));
+ 
+ vi.mock("../lib/api-client", () => ({
+@@ -64,6 +65,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.listError = null;
+ 		mocks.plans = [];
+ 		mocks.planDocs = {};
++		mocks.readiness = [];
+ 		mocks.remote = { state: "disabled", projects: [], capabilities: [], approve: "unsupported", hostRef: "local" };
+ 		mocks.post.mockReset();
+ 		mocks.post.mockResolvedValue({ data: { seq: 9, fact: "PlanApproved" }, error: undefined });
+@@ -75,6 +77,7 @@ describe("ManagedRunsView", () => {
+ 			if (path === "/api/v1/managed-runs/{runId}/plan") return { data: mocks.planDocs[init?.params?.path?.runId ?? ""] ?? { runId: "", planDigest: "sha256:plan", plan: { tasks: [] } }, error: undefined };
+ 			if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans }, error: undefined };
+ 			if (path === "/api/v1/managed-run-remote") return { data: mocks.remote, error: undefined };
++			if (path === "/api/v1/managed-run-readiness") return { data: { projectId: "demo", bindings: mocks.readiness }, error: undefined };
+ 			return { data: undefined, error: `unexpected ${path}` };
+ 		});
+ 	});
+@@ -386,4 +389,27 @@ describe("ManagedRunsView", () => {
+ 		await screen.findByRole("region", { name: "Plan" });
+ 		expect(screen.queryByRole("button", { name: "Ask for a new plan" })).not.toBeInTheDocument();
+ 	});
++
++	it("shows whether the project's CLIs can run before a plan is approved", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		mocks.readiness = [
++			{ binding: "worker-codex", role: "worker", cli: "codex", state: "ready" },
++			{ binding: "worker-b", role: "worker", cli: "claude-code", state: "not_ready", reason: "not signed in", paid: true },
++			{ binding: "planner", role: "planner", cli: "custom", state: "unknown", reason: "a configured command line; AO does not check it" },
++		];
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "CLI readiness" });
++		const rows = within(section).getAllByRole("listitem");
++		expect(rows).toHaveLength(3);
++		expect(rows[0]).toHaveTextContent("worker-codex");
++		expect(rows[0]).toHaveTextContent("ready");
++		expect(rows[1]).toHaveTextContent("not ready");
++		expect(rows[1]).toHaveTextContent("not signed in");
++		expect(rows[1]).toHaveTextContent("bills an API");
++		expect(rows[2]).toHaveTextContent("not checked");
++		expect(mocks.get).toHaveBeenCalledWith("/api/v1/managed-run-readiness", { params: { query: { projectId: "demo" } } });
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index c99a90b6d..0d4a112eb 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -20,6 +20,7 @@ import {
+ 	useManagedRunHost,
+ 	useManagedRunPlan,
+ 	useManagedRunPlans,
++	useManagedRunReadiness,
+ 	useManagedRunRemote,
+ 	useManagedRuns,
+ 	useStartManagedRunPlan,
+@@ -157,12 +158,12 @@ function ManagedRunRow({ item, projectName, expanded, onExpand }: { item: Manage
+ 					{item.hostWaits > 0 ? <span>{t("managedRuns.hostWaits", { n: item.hostWaits })}</span> : null}
+ 				</div>
+ 			</div>
+-			{expanded ? <div id={detailId} className="border-t border-border bg-muted/10 px-4 py-4 pl-10"><ManagedRunDetailPanel runId={item.id} /></div> : null}
++			{expanded ? <div id={detailId} className="border-t border-border bg-muted/10 px-4 py-4 pl-10"><ManagedRunDetailPanel runId={item.id} projectId={item.projectId} /></div> : null}
+ 		</article>
+ 	);
+ }
+ 
+-function ManagedRunDetailPanel({ runId }: { runId: string }) {
++function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId: string }) {
+ 	const { t } = useTranslation();
+ 	const detail = useManagedRun(runId);
+ 	const command = useManagedRunCommand();
+@@ -265,6 +266,8 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 
+ 			<PlanSection runId={runId} awaitingApproval={run.phase === "awaiting_plan_approval"} />
+ 
++			{run.phase !== "applied" && run.phase !== "cancelled" ? <ReadinessSection projectId={projectId} /> : null}
++
+ 			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} /> : null}
+ 
+ 			<ConfirmDialog
+@@ -388,6 +391,33 @@ function PlanSection({ runId, awaitingApproval }: { runId: string; awaitingAppro
+ 	);
+ }
+ 
++// The CLIs the project's runs use and whether they can run now: what the
++// owner checks before approving a plan. Only a known "not ready" is flagged;
++// "unknown" means AO has not checked, not that the CLI is missing.
++function ReadinessSection({ projectId }: { projectId: string }) {
++	const { t } = useTranslation();
++	const readiness = useManagedRunReadiness(projectId);
++	const bindings = readiness.data ?? [];
++	if (readiness.error) return <p role="alert" className="text-destructive">{readiness.error.message}</p>;
++	if (bindings.length === 0) return null;
++	return (
++		<section aria-label={t("managedRuns.readiness.title")}>
++			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.readiness.title")}</h3>
++			<ul className="list-none space-y-1 p-0">
++				{bindings.map((binding) => (
++					<li key={`${binding.role}-${binding.binding}`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
++						<span className="font-mono">{binding.binding}</span>
++						<span className="font-mono text-muted-foreground">{binding.cli}</span>
++						<span className={binding.state === "not_ready" ? "text-destructive" : "text-muted-foreground"}>{t(`managedRuns.readiness.state.${binding.state}`, { defaultValue: binding.state })}</span>
++						{binding.paid ? <span className="text-muted-foreground">{t("managedRuns.readiness.paid")}</span> : null}
++						{binding.reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{binding.reason}</span> : null}
++					</li>
++				))}
++			</ul>
++		</section>
++	);
++}
++
+ function RiskSummary({ risk }: { risk: Record<string, string[] | undefined> | undefined }) {
+ 	const { t } = useTranslation();
+ 	const flagged = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 2e7825766..bbeefe0ba 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -288,3 +288,20 @@ export function planRevisionFromJob(job: ManagedRunPlanJob | undefined, runId: s
+ 	if (!job || feedback.trim() === "") return null;
+ 	return { projectId: job.projectId, runId, feedback: feedback.trim(), request: job.request };
+ }
++
++export type ManagedRunBindingReadiness = components["schemas"]["ManagedRunBindingReadiness"];
++
++/** The project's bindings and whether their CLIs can run now. */
++export function useManagedRunReadiness(projectId: string | null) {
++	return useQuery({
++		queryKey: ["managed-runs", "readiness", projectId],
++		queryFn: async () => {
++			if (!projectId) return [];
++			const { data, error } = await apiClient.GET("/api/v1/managed-run-readiness", { params: { query: { projectId } } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data?.bindings ?? [];
++		},
++		enabled: Boolean(projectId),
++		refetchInterval: 30_000,
++	});
++}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index b3b49db2e..485f72caa 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3680,5 +3680,10 @@
+ 	"managedRuns.plan.revise.send": "Neuen Plan anfordern",
+ 	"managedRuns.plan.revise.sent": "Ein neuer Plan wurde angefordert.",
+ 	"managedRuns.remote.off": "Fernzugriff aus",
+-	"managedRuns.remote.on": "Fernzugriff an: {{capabilities}}"
++	"managedRuns.remote.on": "Fernzugriff an: {{capabilities}}",
++	"managedRuns.readiness.title": "CLI-Bereitschaft",
++	"managedRuns.readiness.state.ready": "bereit",
++	"managedRuns.readiness.state.not_ready": "nicht bereit",
++	"managedRuns.readiness.state.unknown": "nicht geprüft",
++	"managedRuns.readiness.paid": "rechnet über eine API ab"
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 57bcf6d36..f26371856 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3661,5 +3661,10 @@
+ 	"managedRuns.plan.revise.send": "Ask for a new plan",
+ 	"managedRuns.plan.revise.sent": "A new plan was requested.",
+ 	"managedRuns.remote.off": "Remote access off",
+-	"managedRuns.remote.on": "Remote access on: {{capabilities}}"
++	"managedRuns.remote.on": "Remote access on: {{capabilities}}",
++	"managedRuns.readiness.title": "CLI readiness",
++	"managedRuns.readiness.state.ready": "ready",
++	"managedRuns.readiness.state.not_ready": "not ready",
++	"managedRuns.readiness.state.unknown": "not checked",
++	"managedRuns.readiness.paid": "bills an API"
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 294d5f942..23afb3065 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3749,5 +3749,10 @@
+ 	"managedRuns.plan.revise.send": "Pedir un plan nuevo",
+ 	"managedRuns.plan.revise.sent": "Se solicitó un plan nuevo.",
+ 	"managedRuns.remote.off": "Acceso remoto desactivado",
+-	"managedRuns.remote.on": "Acceso remoto activado: {{capabilities}}"
++	"managedRuns.remote.on": "Acceso remoto activado: {{capabilities}}",
++	"managedRuns.readiness.title": "Disponibilidad de las CLI",
++	"managedRuns.readiness.state.ready": "lista",
++	"managedRuns.readiness.state.not_ready": "no lista",
++	"managedRuns.readiness.state.unknown": "sin comprobar",
++	"managedRuns.readiness.paid": "factura por API"
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 41c9f7430..a6a3b059c 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3749,5 +3749,10 @@
+ 	"managedRuns.plan.revise.send": "Demander un nouveau plan",
+ 	"managedRuns.plan.revise.sent": "Un nouveau plan a été demandé.",
+ 	"managedRuns.remote.off": "Accès distant désactivé",
+-	"managedRuns.remote.on": "Accès distant activé : {{capabilities}}"
++	"managedRuns.remote.on": "Accès distant activé : {{capabilities}}",
++	"managedRuns.readiness.title": "Disponibilité des CLI",
++	"managedRuns.readiness.state.ready": "prête",
++	"managedRuns.readiness.state.not_ready": "non prête",
++	"managedRuns.readiness.state.unknown": "non vérifiée",
++	"managedRuns.readiness.paid": "facturée via une API"
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 9bb9459dd..839134607 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3680,5 +3680,10 @@
+ 	"managedRuns.plan.revise.send": "新しい計画を依頼",
+ 	"managedRuns.plan.revise.sent": "新しい計画を依頼しました。",
+ 	"managedRuns.remote.off": "リモートアクセス オフ",
+-	"managedRuns.remote.on": "リモートアクセス オン: {{capabilities}}"
++	"managedRuns.remote.on": "リモートアクセス オン: {{capabilities}}",
++	"managedRuns.readiness.title": "CLI の準備状況",
++	"managedRuns.readiness.state.ready": "準備完了",
++	"managedRuns.readiness.state.not_ready": "未準備",
++	"managedRuns.readiness.state.unknown": "未確認",
++	"managedRuns.readiness.paid": "API 課金"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index ae4eb26b3..e7b270c87 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3680,5 +3680,10 @@
+ 	"managedRuns.plan.revise.send": "새 계획 요청",
+ 	"managedRuns.plan.revise.sent": "새 계획을 요청했습니다.",
+ 	"managedRuns.remote.off": "원격 접근 꺼짐",
+-	"managedRuns.remote.on": "원격 접근 켜짐: {{capabilities}}"
++	"managedRuns.remote.on": "원격 접근 켜짐: {{capabilities}}",
++	"managedRuns.readiness.title": "CLI 준비 상태",
++	"managedRuns.readiness.state.ready": "준비됨",
++	"managedRuns.readiness.state.not_ready": "준비 안 됨",
++	"managedRuns.readiness.state.unknown": "확인 안 됨",
++	"managedRuns.readiness.paid": "API 과금"
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index d5f52843e..3fafe7b47 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3749,5 +3749,10 @@
+ 	"managedRuns.plan.revise.send": "Pedir um novo plano",
+ 	"managedRuns.plan.revise.sent": "Um novo plano foi solicitado.",
+ 	"managedRuns.remote.off": "Acesso remoto desativado",
+-	"managedRuns.remote.on": "Acesso remoto ativado: {{capabilities}}"
++	"managedRuns.remote.on": "Acesso remoto ativado: {{capabilities}}",
++	"managedRuns.readiness.title": "Disponibilidade das CLIs",
++	"managedRuns.readiness.state.ready": "pronta",
++	"managedRuns.readiness.state.not_ready": "não pronta",
++	"managedRuns.readiness.state.unknown": "não verificada",
++	"managedRuns.readiness.paid": "cobra por API"
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index aa4529f3f..852ef8db2 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3662,5 +3662,10 @@
+ 	"managedRuns.plan.revise.send": "请求新计划",
+ 	"managedRuns.plan.revise.sent": "已请求新计划。",
+ 	"managedRuns.remote.off": "远程访问已关闭",
+-	"managedRuns.remote.on": "远程访问已开启: {{capabilities}}"
++	"managedRuns.remote.on": "远程访问已开启: {{capabilities}}",
++	"managedRuns.readiness.title": "CLI 就绪状态",
++	"managedRuns.readiness.state.ready": "已就绪",
++	"managedRuns.readiness.state.not_ready": "未就绪",
++	"managedRuns.readiness.state.unknown": "未检查",
++	"managedRuns.readiness.paid": "按 API 计费"
+ }
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index c12e6e385..943f13101 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -112,6 +112,7 @@ const ROUTE_TEMPLATES = [
+ 	"/api/v1/managed-runs/{runId}/changes",
+ 	"/api/v1/managed-runs/{runId}/plan",
+ 	"/api/v1/managed-run-remote",
++	"/api/v1/managed-run-readiness",
+ 	"/api/v1/managed-run-host",
+ 	"/api/v1/managed-run-plans",
+ 	"/api/v1/managed-run-plans/{planId}",

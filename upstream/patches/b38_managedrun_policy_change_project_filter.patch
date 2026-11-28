@@ -1,0 +1,653 @@
+diff --git a/backend/internal/httpd/managed_runs_lan_test.go b/backend/internal/httpd/managed_runs_lan_test.go
+index 020ef26cc..c1ca5c4a5 100644
+--- a/backend/internal/httpd/managed_runs_lan_test.go
++++ b/backend/internal/httpd/managed_runs_lan_test.go
+@@ -98,9 +98,10 @@ func TestManagedRunRemoteContractThroughTheRealLANListener(t *testing.T) {
+ 	}
+ 	data := t.TempDir()
+ 	grant := managedrunsvc.RemoteConfig{}
++	ledger := fact.NewMemStore(nil)
+ 	svc, err := managedrunsvc.New(managedrunsvc.Deps{
+ 		DataDir: data, Config: managedrunsvc.Config{Projects: map[string]managedrunsvc.ProjectConfig{"mer": project, "oth": project}},
+-		Facts: fact.NewMemStore(nil), Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
++		Facts: ledger, Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
+ 		Projects: lanTestProjects{path: repo}, Git: g,
+ 		Probe: &hostcap.Fixed{S: hostcap.Snapshot{AvailableMB: 32000, TotalMB: 64000, CommitLimitMB: 96000, CommitFreeMB: 64000}},
+ 		Agents: func(_, repoPath string, _ managedrunsvc.ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
+@@ -256,6 +257,22 @@ func TestManagedRunRemoteContractThroughTheRealLANListener(t *testing.T) {
+ 	if code, body := call(http.MethodPost, "/api/v1/managed-runs/"+mer+"/commands", "secret12", cancel); code != http.StatusOK || !strings.Contains(body, "CancelRequested") {
+ 		t.Fatalf("remote cancel with operate: %d %s", code, body)
+ 	}
++	fs, err := ledger.List(ctx, mer, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var cancelled, created *fact.Fact
++	for i := range fs {
++		switch fs[i].Type {
++		case fact.CancelRequested:
++			cancelled = &fs[i]
++		case fact.RunCreated:
++			created = &fs[i]
++		}
++	}
++	if cancelled == nil || created == nil || cancelled.Principal != managedrunsvc.RemotePrincipal || created.Principal == managedrunsvc.RemotePrincipal || created.Principal == "" {
++		t.Fatalf("principals in the ledger: created %+v, cancelled %+v", created, cancelled)
++	}
+ 
+ 	// The owner takes the grant back: the next request is refused.
+ 	grant = managedrunsvc.RemoteConfig{}
+diff --git a/backend/internal/service/managedrun/policy.go b/backend/internal/service/managedrun/policy.go
+new file mode 100644
+index 000000000..8370ba985
+--- /dev/null
++++ b/backend/internal/service/managedrun/policy.go
+@@ -0,0 +1,33 @@
++package managedrun
++
++import (
++	"sort"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/digest"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++)
++
++// policyRef is the owner policy of a project as this host enforces it (draft
++// 9.1, CL-96): the version the owner names for it (plan_defaults.
++// owner_policy_version; may be empty) and a digest of the settings that
++// decide what a run's agents may be and how its work is judged: the worker
++// and reviewer bindings, the validation profiles, path case, the workers'
++// permission mode and which bindings are paid. Guidance has its own
++// snapshot; the host's capacity settings and the planner are not policy.
++//
++// The settings are read when the daemon starts, so a change takes effect,
++// and is seen by open runs, at the next start.
++func policyRef(cfg ProjectConfig) engine.PolicyRef {
++	paid := append([]string{}, cfg.PaidBindings...)
++	sort.Strings(paid)
++	return engine.PolicyRef{Version: cfg.PlanDefaults.OwnerPolicyVersion, Digest: digest.MustOf(map[string]any{
++		"schema":                 "managed-run/owner-policy/v1",
++		"worker_bindings":        cfg.WorkerBindings,
++		"reviewer_binding":       cfg.ReviewerBinding,
++		"reviewers":              cfg.Reviewers,
++		"validation_profiles":    cfg.ValidationProfiles,
++		"ignore_case":            cfg.IgnoreCase,
++		"worker_permission_mode": cfg.WorkerPermissionMode,
++		"paid_bindings":          paid,
++	})}
++}
+diff --git a/backend/internal/service/managedrun/policy_test.go b/backend/internal/service/managedrun/policy_test.go
+new file mode 100644
+index 000000000..e2b79fd68
+--- /dev/null
++++ b/backend/internal/service/managedrun/policy_test.go
+@@ -0,0 +1,120 @@
++package managedrun
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++func TestPolicyRefFollowsTheEnforcedSettings(t *testing.T) {
++	base := ProjectConfig{
++		WorkerBindings: map[string]string{"worker-b": "claude-code", "worker-a": "codex"}, ReviewerBinding: "review-cli",
++		Reviewers:          map[string]ReviewerConfig{"review-cli": {Kind: "claude"}},
++		ValidationProfiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{{ID: "unit", Required: true, Argv: []string{"go", "test"}}}}},
++		PaidBindings:       []string{"worker-b", "worker-a"},
++		PlanDefaults:       PlanDefaults{OwnerPolicyVersion: "op-3"},
++	}
++	ref := policyRef(base)
++	if ref.Version != "op-3" || !ref.Digest.Valid() {
++		t.Fatalf("policy %+v", ref)
++	}
++	same := base
++	same.PaidBindings = []string{"worker-a", "worker-b"}                          // order is not policy
++	same.Memory = ProjectMemory{ReviewerMB: 900}                                  // host capacity is not policy
++	same.Guidance = []GuidanceDoc{{Path: "RULES.md"}}                             // guidance has its own snapshot
++	same.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "claude"}} // nor is the planner
++	if policyRef(same).Digest != ref.Digest {
++		t.Fatal("something that is not policy moved the digest")
++	}
++	for name, change := range map[string]func(*ProjectConfig){
++		"a check": func(p *ProjectConfig) {
++			p.ValidationProfiles = map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{{ID: "unit", Required: false, Argv: []string{"go", "test"}}}}}
++		},
++		"the reviewer":      func(p *ProjectConfig) { p.Reviewers = map[string]ReviewerConfig{"review-cli": {Kind: "codex"}} },
++		"a worker binding":  func(p *ProjectConfig) { p.WorkerBindings = map[string]string{"worker-a": "codex"} },
++		"the paid bindings": func(p *ProjectConfig) { p.PaidBindings = []string{"worker-a"} },
++		"permission mode":   func(p *ProjectConfig) { p.WorkerPermissionMode = "accept-edits" },
++		"path case":         func(p *ProjectConfig) { p.IgnoreCase = true },
++	} {
++		changed := base
++		change(&changed)
++		if policyRef(changed).Digest == ref.Digest {
++			t.Fatalf("%s: the digest did not move", name)
++		}
++	}
++}
++
++// AT56 through the service: the owner changes the project's settings and the
++// daemon starts again while a run waits for its apply approval. The run is
++// held (a decision for the owner, shown as the run's hold); resolving the
++// hold lets it go on under the new policy with a new package to approve.
++func TestOwnerPolicyChangeAfterARestartHoldsTheRun(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	ctxA, stopA := context.WithCancel(ctx)
++	doneA := f.svc.Start(ctxA)
++	stopped := false
++	t.Cleanup(func() {
++		if !stopped {
++			stopA()
++			<-doneA
++		}
++	})
++	run := f.createRun(t, "mer")
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("a-pol", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	if pr.Run.Policy == nil || !pr.Run.Policy.Digest.Valid() || pr.Run.Policy.Changed != nil {
++		t.Fatalf("policy of the approved run: %+v", pr.Run.Policy)
++	}
++	firstPolicy, firstPkg := pr.Run.Policy.Digest, pr.Run.FinalPackage.Digest
++
++	// The owner makes the unit check optional and restarts the daemon.
++	stopA()
++	<-doneA
++	stopped = true
++	deps := f.svc.d
++	cfg := deps.Config.Projects["mer"]
++	cfg.ValidationProfiles = map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
++		{ID: "unit", Required: false, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}}
++	projects := map[string]ProjectConfig{}
++	for id, p := range deps.Config.Projects {
++		projects[id] = p
++	}
++	projects["mer"] = cfg
++	deps.Config.Projects = projects
++	again, err := New(deps)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctxB, stopB := context.WithCancel(ctx)
++	doneB := again.Start(ctxB)
++	t.Cleanup(func() { stopB(); <-doneB })
++	fb := f
++	fb.svc = again
++	pr = fb.waitPhase(t, run, fact.PhaseHeld)
++	if !strings.HasPrefix(pr.Run.HoldReason, fact.HoldPolicyChanged) || pr.Run.Policy.Changed == nil || pr.Run.Policy.Digest != firstPolicy {
++		t.Fatalf("held run: %q %+v", pr.Run.HoldReason, pr.Run.Policy)
++	}
++	d, err := again.Get(ctx, run)
++	if err != nil || len(d.PendingDecisions) != 1 || d.PendingDecisions[0].Scope != "run" {
++		t.Fatalf("decisions of the held run: %+v %v", d.PendingDecisions, err)
++	}
++	// The package approved-for before the change cannot be applied while the run is held.
++	if _, err := again.Command(ctx, run, Command{CommandID: "apply-old", Type: CmdApproveApply, Payload: mustJSON(t, map[string]any{
++		"package_digest": firstPkg, "expected_target_sha": pr.Run.FinalPackage.ExpectedTargetSHA})}); err == nil {
++		t.Fatal("a held run took an apply approval")
++	}
++	if _, err := again.Command(ctx, run, Command{CommandID: "go-on", Type: CmdResolveHold, Payload: mustJSON(t, map[string]any{"decision": fact.DecisionRetry})}); err != nil {
++		t.Fatal(err)
++	}
++	pr = fb.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	if pr.Run.Policy.Digest == firstPolicy || pr.Run.Policy.Changed != nil || pr.Run.FinalPackage.Digest == firstPkg {
++		t.Fatalf("after the owner went on: policy %+v, package %s (first %s)", pr.Run.Policy, pr.Run.FinalPackage.Digest, firstPkg)
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index fdd106d8f..cfc2a7ad6 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -229,7 +229,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		guide = r.resolve
+ 	}
+ 	c, err := engine.New(engine.Deps{
+-		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery,
++		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+diff --git a/frontend/src/renderer/components/ManagedRunPlanRequests.tsx b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
+index 21aea5e0c..b5846a13d 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
+@@ -31,7 +31,7 @@ type ProjectOption = { id: string; name: string };
+  * Asks the planning agent for a plan. Nothing runs from here: the agent's
+  * plan becomes a run that waits for the owner's approval.
+  */
+-export function ManagedRunPlanRequestDialog({ open, projects, onOpenChange }: { open: boolean; projects: ProjectOption[]; onOpenChange: (open: boolean) => void }) {
++export function ManagedRunPlanRequestDialog({ open, projects, defaultProjectId, onOpenChange }: { open: boolean; projects: ProjectOption[]; defaultProjectId?: string; onOpenChange: (open: boolean) => void }) {
+ 	const { t } = useTranslation();
+ 	const start = useStartManagedRunPlan();
+ 	const [projectId, setProjectId] = useState("");
+@@ -40,7 +40,7 @@ export function ManagedRunPlanRequestDialog({ open, projects, onOpenChange }: {
+ 	const [notes, setNotes] = useState("");
+ 	const [queue, setQueue] = useState(false);
+ 	const [invalid, setInvalid] = useState(false);
+-	const onlyProject = projects.length === 1 ? projects[0].id : "";
++	const onlyProject = defaultProjectId && projects.some((p) => p.id === defaultProjectId) ? defaultProjectId : projects.length === 1 ? projects[0].id : "";
+ 
+ 	useEffect(() => {
+ 		if (!open) return;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 4e24e4bef..386f880c0 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
+ 	remote: null as Record<string, unknown> | null,
+ 	readiness: [] as Array<Record<string, unknown>>,
+ 	diffs: {} as Record<string, unknown>,
++	workspaces: [{ id: "demo", name: "Demo" }] as Array<{ id: string; name: string }>,
+ 	evidence: {} as Record<string, unknown>,
+ }));
+ 
+@@ -27,7 +28,7 @@ vi.mock("../lib/platform", async (importOriginal) => ({
+ 	...await importOriginal<typeof import("../lib/platform")>(),
+ 	hidesShellTopbar: () => true,
+ }));
+-vi.mock("../hooks/useWorkspaceQuery", () => ({ useWorkspaceQuery: () => ({ data: [{ id: "demo", name: "Demo" }] }) }));
++vi.mock("../hooks/useWorkspaceQuery", () => ({ useWorkspaceQuery: () => ({ data: mocks.workspaces }) }));
+ 
+ const host = {
+ 	maxWorkers: 2, workersInUse: 1, maxValidations: 1, validationsInUse: 0, memoryGate: true, minAvailableMb: 4096, minCommitFreeMb: 8192,
+@@ -69,6 +70,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.planDocs = {};
+ 		mocks.readiness = [];
+ 		mocks.diffs = {};
++		mocks.workspaces = [{ id: "demo", name: "Demo" }];
+ 		mocks.evidence = {};
+ 		mocks.remote = { state: "disabled", projects: [], capabilities: [], approve: "unsupported", hostRef: "local" };
+ 		mocks.post.mockReset();
+@@ -629,4 +631,69 @@ describe("ManagedRunsView", () => {
+ 		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
+ 		await waitFor(() => expect(screen.queryByRole("region", { name: "Activity outside this run" })).not.toBeInTheDocument());
+ 	});
++
++	it("shows one project's runs when asked to, and all of them again", async () => {
++		const user = userEvent.setup();
++		mocks.workspaces = [{ id: "demo", name: "Demo" }, { id: "shop", name: "Shop" }, { id: "idle", name: "Idle" }];
++		mocks.runs = [summary("run-a", "running"), summary("run-s", "awaiting_plan_approval", { projectId: "shop", pendingDecisions: 1 })];
++		const onProjectChange = vi.fn();
++		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++		const view = (projectId?: string) => <QueryClientProvider client={client}><ManagedRunsView projectId={projectId} onProjectChange={onProjectChange} /></QueryClientProvider>;
++		const { rerender } = render(view("shop"));
++		// Opened from the project: only its run, and the filter says which.
++		expect(await screen.findByRole("button", { name: "Show details of run-s" })).toBeInTheDocument();
++		expect(screen.queryByRole("button", { name: "Show details of run-a" })).not.toBeInTheDocument();
++		const filter = screen.getByRole("combobox", { name: "Project" });
++		expect(filter).toHaveTextContent("Shop");
++		// Choosing in the filter asks the route to change; the route's answer is what is shown.
++		await user.click(filter);
++		await user.click(screen.getByRole("option", { name: "All projects" }));
++		expect(onProjectChange).toHaveBeenCalledWith(undefined);
++		rerender(view(undefined));
++		expect(await screen.findByRole("button", { name: "Show details of run-a" })).toBeInTheDocument();
++		expect(screen.getByRole("button", { name: "Show details of run-s" })).toBeInTheDocument();
++		// A project without runs says so instead of the first-use empty state.
++		rerender(view("idle"));
++		expect(await screen.findByText("No managed runs in Idle.")).toBeInTheDocument();
++		expect(screen.queryByText("No managed runs yet")).not.toBeInTheDocument();
++	});
++
++	it("has no project filter with a single project and keeps its own choice without a route", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		renderView();
++		await screen.findByRole("button", { name: "Show details of run-a" });
++		expect(screen.queryByRole("combobox", { name: "Project" })).not.toBeInTheDocument();
++		// A request opened from a filtered view starts with that project.
++		mocks.workspaces = [{ id: "demo", name: "Demo" }, { id: "shop", name: "Shop" }];
++		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++		render(<QueryClientProvider client={client}><ManagedRunsView projectId="shop" /></QueryClientProvider>);
++		const filters = await screen.findAllByRole("combobox", { name: "Project" });
++		expect(filters[filters.length - 1]).toHaveTextContent("Shop");
++		await user.click(filters[filters.length - 1]);
++		await user.click(screen.getByRole("option", { name: "Demo" }));
++		await waitFor(() => expect(filters[filters.length - 1]).toHaveTextContent("Demo"));
++	});
++
++	it("lets the owner continue a held run and says when the owner policy changed", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "held", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "held", ["resolve_hold", "cancel_run"], {
++			hold_reason: "owner policy changed: approved under op-1 (aaaa), the host now enforces op-1 (bbbb)",
++			blocked_reasons: ["run held: owner policy changed: approved under op-1 (aaaa), the host now enforces op-1 (bbbb)"],
++			policy: { version: "op-1", digest: "sha256:aaaa", changed: { version: "op-1", digest: "sha256:bbbb" } } });
++		mocks.post.mockResolvedValue({ data: { seq: 31, fact: "HoldResolved" }, error: undefined });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByText(/The owner policy changed after this run was approved/)).toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Continue the run" }));
++		const dialog = await screen.findByRole("dialog");
++		expect(dialog).toHaveTextContent("validated and packaged again and needs a new apply approval");
++		await user.click(within(dialog).getByRole("button", { name: "Continue the run" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		const [path, init] = mocks.post.mock.calls[0];
++		expect(path).toBe("/api/v1/managed-runs/{runId}/commands");
++		expect(init.body.type).toBe("resolve_hold");
++		expect(init.body.payload).toEqual({ decision: "retry" });
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index f2c16092a..e95c73d8c 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
+ import { ChevronRight, ListChecks, Plus } from "lucide-react";
+ import { Badge } from "./ui/badge";
+ import { Button } from "./ui/button";
++import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+ import { ConfirmDialog } from "./ConfirmDialog";
+ import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
+ import { TopbarButton, topbarProjectLabelClass } from "./TopbarButton";
+@@ -42,11 +43,12 @@ import { hidesShellTopbar } from "../lib/platform";
+ // The run actions this screen offers, in the order of their buttons. Task
+ // decisions (a held task, a worker's question, a scope request) are made in
+ // the task's row; budget grants and reopening are not offered yet.
+-const RUN_ACTIONS: ManagedRunAction[] = ["approve_plan", "approve_apply", "cleanup_run", "cancel_run"];
++const RUN_ACTIONS: ManagedRunAction[] = ["approve_plan", "approve_apply", "resolve_hold", "cleanup_run", "cancel_run"];
+ 
+ const ACTION_KEYS = {
+ 	approve_plan: "approvePlan",
+ 	approve_apply: "approveApply",
++	resolve_hold: "resolveHold",
+ 	cancel_run: "cancel",
+ 	cleanup_run: "cleanup",
+ } as const satisfies Record<ManagedRunAction, string>;
+@@ -61,8 +63,18 @@ function phaseVariant(phase: string): "warning" | "success" | "neutral" | "outli
+ 	return "outline";
+ }
+ 
+-export function ManagedRunsView() {
++const ALL_PROJECTS = "__all__";
++
++/**
++ * The managed runs of all projects, or of one: projectId comes from the
++ * route (?project=...), so a project's own pages can link to its runs, and
++ * onProjectChange keeps the route in step with the filter.
++ */
++export function ManagedRunsView({ projectId, onProjectChange }: { projectId?: string; onProjectChange?: (projectId: string | undefined) => void } = {}) {
+ 	const { t } = useTranslation();
++	const [localProject, setLocalProject] = useState<string | undefined>(projectId);
++	const project = onProjectChange ? projectId : localProject;
++	const setProject = (next: string | undefined) => { setLocalProject(next); onProjectChange?.(next); };
+ 	const runs = useManagedRuns();
+ 	const host = useManagedRunHost();
+ 	const remote = useManagedRunRemote();
+@@ -70,7 +82,8 @@ export function ManagedRunsView() {
+ 	const showPageTitle = hidesShellTopbar();
+ 	const [expanded, setExpanded] = useState<string | null>(null);
+ 	const [requestOpen, setRequestOpen] = useState(false);
+-	const items = runs.data ?? [];
++	const all = runs.data ?? [];
++	const items = project ? all.filter((item) => item.projectId === project) : all;
+ 	const projectName = (projectId: string) => workspaces.find((workspace) => workspace.id === projectId)?.name ?? projectId;
+ 
+ 	return (
+@@ -81,6 +94,18 @@ export function ManagedRunsView() {
+ 					{!showPageTitle ? <p className="truncate text-xs text-muted-foreground">{t("managedRuns.description")}</p> : null}
+ 				</div>
+ 				<div className="workspace-topbar-actions flex shrink-0 items-center gap-3">
++					{workspaces.length > 1 || project ? (
++						<Select value={project ?? ALL_PROJECTS} onValueChange={(value) => setProject(value === ALL_PROJECTS ? undefined : value)}>
++							<SelectTrigger size="sm" className="w-44 text-control" aria-label={t("managedRuns.filter.project")}>
++								<SelectValue />
++							</SelectTrigger>
++							<SelectContent position="popper" side="bottom" align="end" sideOffset={4} className="max-h-64">
++								<SelectItem value={ALL_PROJECTS}>{t("managedRuns.filter.allProjects")}</SelectItem>
++								{workspaces.map((workspace) => <SelectItem key={workspace.id} value={workspace.id}>{workspace.name}</SelectItem>)}
++								{project && !workspaces.some((workspace) => workspace.id === project) ? <SelectItem value={project}>{project}</SelectItem> : null}
++							</SelectContent>
++						</Select>
++					) : null}
+ 					{remote.data ? <span className="shrink-0 text-[11px] text-muted-foreground" data-testid="managed-run-remote">{remote.data.state === "ready" ? t("managedRuns.remote.on", { capabilities: remote.data.capabilities.join(", ") }) : t("managedRuns.remote.off")}</span> : null}
+ 					{host.data ? <HostStatus host={host.data} /> : null}
+ 					<TopbarButton variant="primary" className="topbar-control--labeled" onClick={() => setRequestOpen(true)}><Plus className="size-icon-md" aria-hidden="true" />{t("managedRuns.requests.new")}</TopbarButton>
+@@ -93,7 +118,10 @@ export function ManagedRunsView() {
+ 							<ManagedRunPlanRequests projectName={projectName} />
+ 							{runs.isLoading ? <p role="status" className="px-3 py-8 text-center text-sm text-muted-foreground">{t("managedRuns.loading")}</p> : null}
+ 							{runs.error ? <p role="alert" className="text-sm text-destructive">{runs.error.message}</p> : null}
+-							{!runs.isLoading && !runs.error && items.length === 0 ? (
++							{!runs.isLoading && !runs.error && items.length === 0 && all.length > 0 ? (
++								<p role="status" className="px-3 py-8 text-center text-sm text-muted-foreground">{t("managedRuns.filter.none", { project: projectName(project ?? "") })}</p>
++							) : null}
++							{!runs.isLoading && !runs.error && all.length === 0 ? (
+ 								<div className="grid min-h-64 place-items-center rounded-xl border border-dashed border-border p-8 text-center">
+ 									<div>
+ 										<ListChecks className="mx-auto mb-3 size-8 text-muted-foreground" aria-hidden="true" />
+@@ -125,7 +153,7 @@ export function ManagedRunsView() {
+ 					</ScrollArea.Scrollbar>
+ 				</main>
+ 			</ScrollArea.Root>
+-			<ManagedRunPlanRequestDialog open={requestOpen} projects={workspaces.map((workspace) => ({ id: workspace.id, name: workspace.name }))} onOpenChange={setRequestOpen} />
++			<ManagedRunPlanRequestDialog open={requestOpen} projects={workspaces.map((workspace) => ({ id: workspace.id, name: workspace.name }))} defaultProjectId={project} onOpenChange={setRequestOpen} />
+ 		</div>
+ 	);
+ }
+@@ -182,7 +210,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	if (!projection) return null;
+ 
+ 	const run = projection.run;
+-	const allowed = RUN_ACTIONS.filter((action) => run.allowed_actions?.includes(action));
++	// "Continue" is the decision of a run hold; a task's hold is decided in its row.
++	const allowed = RUN_ACTIONS.filter((action) => run.allowed_actions?.includes(action) && (action !== "resolve_hold" || run.phase === "held"));
+ 	// Decisions the task rows cannot take (no control for them here yet) are
+ 	// listed on their own; the others are decided in the row.
+ 	const decidedInRow = new Set((projection.tasks ?? []).filter((task) => task.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification")).map((task) => task.id));
+@@ -233,6 +262,9 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</div>
+ 			) : null}
+ 			{cleanupResult ? <p role="status" className="text-muted-foreground">{cleanupResult}</p> : null}
++			{run.policy?.changed ? (
++				<p role="status" className="rounded-md bg-muted/40 px-3 py-2">{t("managedRuns.policy.changed")}</p>
++			) : null}
+ 			{run.unmanaged?.length ? (
+ 				<section aria-label={t("managedRuns.unmanaged.title")} className="rounded-md bg-muted/40 px-3 py-2">
+ 					<h3 className="mb-1 text-xs font-medium">{t("managedRuns.unmanaged.title")}</h3>
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index c22438a47..5d846b1cc 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -53,6 +53,8 @@ export type ManagedRunProjection = {
+ 		guidance?: ManagedRunGuidance;
+ 		/** Activity in the project that the run did not do, seen while it was open. */
+ 		unmanaged?: { kind: string; id: string; detail: string }[];
++		/** The owner policy the run was approved under, and the one the host changed to since. */
++		policy?: { version?: string; digest: string; changed?: { version?: string; digest: string } };
+ 	};
+ 	tasks?: ManagedRunTask[];
+ };
+@@ -61,7 +63,7 @@ export type ManagedRunCleanupItem = { task_id: string; attempt_id: string; path:
+ export type ManagedRunCleanupReport = { dry_run: boolean; items: ManagedRunCleanupItem[] };
+ 
+ /** What the owner can do with a run from this screen. */
+-export type ManagedRunAction = "approve_plan" | "approve_apply" | "cancel_run" | "cleanup_run";
++export type ManagedRunAction = "approve_plan" | "approve_apply" | "resolve_hold" | "cancel_run" | "cleanup_run";
+ 
+ export const managedRunsQueryKey = ["managed-runs"] as const;
+ export const managedRunHostQueryKey = ["managed-runs", "host"] as const;
+@@ -126,6 +128,9 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ 		case "approve_apply":
+ 			if (!run.final_package) return null;
+ 			return { type: "approve_apply", payload: { package_digest: run.final_package.digest, expected_target_sha: run.final_package.expected_target_sha } };
++		case "resolve_hold":
++			// A run hold has one decision besides cancelling: go on.
++			return { type: "resolve_hold", payload: { decision: "retry" } };
+ 		case "cancel_run":
+ 			return { type: "cancel", payload: {} };
+ 		case "cleanup_run":
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 16a941673..474a885f5 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3722,5 +3722,12 @@
+ 	"managedRuns.unmanaged.title": "Aktivität außerhalb dieses Laufs",
+ 	"managedRuns.unmanaged.hint": "In diesem Projekt bemerkt, während der Lauf offen war. Der Lauf verwendet diese Änderungen nicht; prüfen Sie sie, bevor Sie das Anwenden freigeben.",
+ 	"managedRuns.requests.form.queue": "Einreihen, wenn das Ziel belegt ist",
+-	"managedRuns.requests.form.queueHint": "Ohne diese Option wird die Anfrage abgelehnt, solange ein anderer Lauf des Projekts nicht beendet ist, noch bevor der Agent gefragt wird."
++	"managedRuns.requests.form.queueHint": "Ohne diese Option wird die Anfrage abgelehnt, solange ein anderer Lauf des Projekts nicht beendet ist, noch bevor der Agent gefragt wird.",
++	"managedRuns.filter.project": "Projekt",
++	"managedRuns.filter.allProjects": "Alle Projekte",
++	"managedRuns.filter.none": "Keine verwalteten Läufe in {{project}}.",
++	"managedRuns.action.resolveHold": "Lauf fortsetzen",
++	"managedRuns.confirm.resolveHold.title": "Diesen Lauf fortsetzen?",
++	"managedRuns.confirm.resolveHold.description": "Der Lauf geht dort weiter, wo er angehalten wurde. Wurde er wegen einer geänderten Eigentümerrichtlinie angehalten, läuft er unter der neuen Richtlinie weiter: Das Ergebnis wird erneut validiert und paketiert und braucht eine neue Freigabe zum Anwenden.",
++	"managedRuns.policy.changed": "Die Eigentümerrichtlinie wurde geändert, nachdem dieser Lauf freigegeben wurde. Was er bisher validiert und geprüft hat, wurde nach der alten Richtlinie beurteilt."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 9deba7c5c..e9359ed0d 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3703,5 +3703,12 @@
+ 	"managedRuns.unmanaged.title": "Activity outside this run",
+ 	"managedRuns.unmanaged.hint": "Seen in this project while the run was open. The run does not use these changes; check them before you approve the apply.",
+ 	"managedRuns.requests.form.queue": "Wait in line if the target is in use",
+-	"managedRuns.requests.form.queueHint": "Without this, a request is refused while another run of the project is not finished, before the agent is asked."
++	"managedRuns.requests.form.queueHint": "Without this, a request is refused while another run of the project is not finished, before the agent is asked.",
++	"managedRuns.filter.project": "Project",
++	"managedRuns.filter.allProjects": "All projects",
++	"managedRuns.filter.none": "No managed runs in {{project}}.",
++	"managedRuns.action.resolveHold": "Continue the run",
++	"managedRuns.confirm.resolveHold.title": "Continue this run?",
++	"managedRuns.confirm.resolveHold.description": "The run goes on from where it was held. If it was held for a changed owner policy, it goes on under the new policy: the result is validated and packaged again and needs a new apply approval.",
++	"managedRuns.policy.changed": "The owner policy changed after this run was approved. What it validated and reviewed so far was judged under the old policy."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 68066d4fd..fc409121c 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3791,5 +3791,12 @@
+ 	"managedRuns.unmanaged.title": "Actividad fuera de esta ejecución",
+ 	"managedRuns.unmanaged.hint": "Detectada en este proyecto mientras la ejecución estaba abierta. La ejecución no usa estos cambios; revísalos antes de aprobar la aplicación.",
+ 	"managedRuns.requests.form.queue": "Esperar en cola si el destino está en uso",
+-	"managedRuns.requests.form.queueHint": "Sin esto, la solicitud se rechaza mientras otra ejecución del proyecto no haya terminado, antes de consultar al agente."
++	"managedRuns.requests.form.queueHint": "Sin esto, la solicitud se rechaza mientras otra ejecución del proyecto no haya terminado, antes de consultar al agente.",
++	"managedRuns.filter.project": "Proyecto",
++	"managedRuns.filter.allProjects": "Todos los proyectos",
++	"managedRuns.filter.none": "No hay ejecuciones gestionadas en {{project}}.",
++	"managedRuns.action.resolveHold": "Continuar la ejecución",
++	"managedRuns.confirm.resolveHold.title": "¿Continuar esta ejecución?",
++	"managedRuns.confirm.resolveHold.description": "La ejecución sigue desde donde quedó en espera. Si se detuvo por un cambio en la política del propietario, sigue con la nueva política: el resultado se valida y empaqueta de nuevo y necesita una nueva aprobación de aplicación.",
++	"managedRuns.policy.changed": "La política del propietario cambió después de aprobar esta ejecución. Lo validado y revisado hasta ahora se juzgó con la política anterior."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 92647a899..523fd8210 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3791,5 +3791,12 @@
+ 	"managedRuns.unmanaged.title": "Activité hors de cette exécution",
+ 	"managedRuns.unmanaged.hint": "Observée dans ce projet pendant que l'exécution était ouverte. L'exécution n'utilise pas ces changements ; vérifiez-les avant d'approuver l'application.",
+ 	"managedRuns.requests.form.queue": "Attendre son tour si la cible est occupée",
+-	"managedRuns.requests.form.queueHint": "Sans cela, la demande est refusée tant qu'une autre exécution du projet n'est pas terminée, avant que l'agent ne soit sollicité."
++	"managedRuns.requests.form.queueHint": "Sans cela, la demande est refusée tant qu'une autre exécution du projet n'est pas terminée, avant que l'agent ne soit sollicité.",
++	"managedRuns.filter.project": "Projet",
++	"managedRuns.filter.allProjects": "Tous les projets",
++	"managedRuns.filter.none": "Aucune exécution gérée dans {{project}}.",
++	"managedRuns.action.resolveHold": "Poursuivre l'exécution",
++	"managedRuns.confirm.resolveHold.title": "Poursuivre cette exécution ?",
++	"managedRuns.confirm.resolveHold.description": "L'exécution reprend là où elle a été suspendue. Si elle l'a été pour un changement de la politique du propriétaire, elle continue sous la nouvelle politique : le résultat est validé et empaqueté à nouveau et demande une nouvelle approbation d'application.",
++	"managedRuns.policy.changed": "La politique du propriétaire a changé après l'approbation de cette exécution. Ce qu'elle a validé et revu jusqu'ici a été jugé selon l'ancienne politique."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index ac5eab43f..914cc6126 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3722,5 +3722,12 @@
+ 	"managedRuns.unmanaged.title": "この Run の外の活動",
+ 	"managedRuns.unmanaged.hint": "Run が開いている間にこのプロジェクトで検出されました。Run はこれらの変更を使いません。適用を承認する前に確認してください。",
+ 	"managedRuns.requests.form.queue": "対象が使用中なら順番を待つ",
+-	"managedRuns.requests.form.queueHint": "選択しない場合、プロジェクトの別の Run が終わっていない間は、エージェントに依頼する前に要求が拒否されます。"
++	"managedRuns.requests.form.queueHint": "選択しない場合、プロジェクトの別の Run が終わっていない間は、エージェントに依頼する前に要求が拒否されます。",
++	"managedRuns.filter.project": "プロジェクト",
++	"managedRuns.filter.allProjects": "すべてのプロジェクト",
++	"managedRuns.filter.none": "{{project}} に管理実行はありません。",
++	"managedRuns.action.resolveHold": "Run を続行",
++	"managedRuns.confirm.resolveHold.title": "この Run を続行しますか?",
++	"managedRuns.confirm.resolveHold.description": "Run は保留された場所から続行します。所有者ポリシーの変更で保留された場合は新しいポリシーで続行し、結果は再検証・再パッケージされ、新しい適用承認が必要です。",
++	"managedRuns.policy.changed": "この Run の承認後に所有者ポリシーが変更されました。これまでの検証とレビューは古いポリシーで判定されています。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index db81e0506..6b3bd1965 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3722,5 +3722,12 @@
+ 	"managedRuns.unmanaged.title": "이 Run 밖의 활동",
+ 	"managedRuns.unmanaged.hint": "Run이 열려 있는 동안 이 프로젝트에서 보였습니다. Run은 이 변경을 쓰지 않습니다. 적용을 승인하기 전에 확인하세요.",
+ 	"managedRuns.requests.form.queue": "대상이 사용 중이면 줄을 서기",
+-	"managedRuns.requests.form.queueHint": "선택하지 않으면, 이 프로젝트의 다른 Run이 끝나지 않은 동안에는 에이전트에게 묻기 전에 요청이 거부됩니다."
++	"managedRuns.requests.form.queueHint": "선택하지 않으면, 이 프로젝트의 다른 Run이 끝나지 않은 동안에는 에이전트에게 묻기 전에 요청이 거부됩니다.",
++	"managedRuns.filter.project": "프로젝트",
++	"managedRuns.filter.allProjects": "모든 프로젝트",
++	"managedRuns.filter.none": "{{project}}에는 관리 실행이 없습니다.",
++	"managedRuns.action.resolveHold": "Run 계속하기",
++	"managedRuns.confirm.resolveHold.title": "이 Run을 계속할까요?",
++	"managedRuns.confirm.resolveHold.description": "Run은 보류된 곳에서 이어 갑니다. 소유자 정책이 바뀌어 보류된 경우에는 새 정책으로 이어 가며, 결과를 다시 검증하고 패키지를 다시 만들고 적용 승인을 새로 받아야 합니다.",
++	"managedRuns.policy.changed": "이 Run을 승인한 뒤에 소유자 정책이 바뀌었습니다. 지금까지의 검증과 리뷰는 옛 정책으로 판정된 것입니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index ba071b1b7..577645212 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3791,5 +3791,12 @@
+ 	"managedRuns.unmanaged.title": "Atividade fora desta execução",
+ 	"managedRuns.unmanaged.hint": "Vista neste projeto enquanto a execução estava aberta. A execução não usa essas alterações; verifique-as antes de aprovar a aplicação.",
+ 	"managedRuns.requests.form.queue": "Aguardar na fila se o destino estiver em uso",
+-	"managedRuns.requests.form.queueHint": "Sem isto, o pedido é recusado enquanto outra execução do projeto não terminar, antes de o agente ser consultado."
++	"managedRuns.requests.form.queueHint": "Sem isto, o pedido é recusado enquanto outra execução do projeto não terminar, antes de o agente ser consultado.",
++	"managedRuns.filter.project": "Projeto",
++	"managedRuns.filter.allProjects": "Todos os projetos",
++	"managedRuns.filter.none": "Nenhuma execução gerenciada em {{project}}.",
++	"managedRuns.action.resolveHold": "Continuar a execução",
++	"managedRuns.confirm.resolveHold.title": "Continuar esta execução?",
++	"managedRuns.confirm.resolveHold.description": "A execução continua de onde ficou em espera. Se ficou em espera por mudança na política do proprietário, continua sob a nova política: o resultado é validado e empacotado de novo e precisa de nova aprovação de aplicação.",
++	"managedRuns.policy.changed": "A política do proprietário mudou depois que esta execução foi aprovada. O que ela validou e revisou até agora foi julgado pela política antiga."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 7bcd2bdee..6f6794166 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3704,5 +3704,12 @@
+ 	"managedRuns.unmanaged.title": "本次 Run 之外的活动",
+ 	"managedRuns.unmanaged.hint": "在 Run 进行期间于本项目中发现。Run 不会使用这些更改;请在批准应用前检查。",
+ 	"managedRuns.requests.form.queue": "目标被占用时排队等待",
+-	"managedRuns.requests.form.queueHint": "不勾选时,只要项目的另一个 Run 尚未结束,请求会在询问代理之前被拒绝。"
++	"managedRuns.requests.form.queueHint": "不勾选时,只要项目的另一个 Run 尚未结束,请求会在询问代理之前被拒绝。",
++	"managedRuns.filter.project": "项目",
++	"managedRuns.filter.allProjects": "所有项目",
++	"managedRuns.filter.none": "{{project}} 中没有托管运行。",
++	"managedRuns.action.resolveHold": "继续运行",
++	"managedRuns.confirm.resolveHold.title": "继续此运行?",
++	"managedRuns.confirm.resolveHold.description": "运行将从被搁置处继续。如因所有者策略变更而被搁置,将按新策略继续:结果会重新验证和打包,并需要新的应用批准。",
++	"managedRuns.policy.changed": "此运行获批后所有者策略已变更。目前已完成的验证和评审是按旧策略判定的。"
+ }
+diff --git a/frontend/src/renderer/routes/_shell.managed-runs.tsx b/frontend/src/renderer/routes/_shell.managed-runs.tsx
+index 30a20e45a..6a65ffca1 100644
+--- a/frontend/src/renderer/routes/_shell.managed-runs.tsx
++++ b/frontend/src/renderer/routes/_shell.managed-runs.tsx
+@@ -1,4 +1,16 @@
+-import { createFileRoute } from "@tanstack/react-router";
++import { createFileRoute, useNavigate } from "@tanstack/react-router";
+ import { ManagedRunsView } from "../components/ManagedRunsView";
+ 
+-export const Route = createFileRoute("/_shell/managed-runs")({ component: ManagedRunsView });
++type ManagedRunsSearch = { project?: string };
++
++// ?project=<id> shows one project's runs: the link a project's own pages use.
++export const Route = createFileRoute("/_shell/managed-runs")({
++	validateSearch: (search: Record<string, unknown>): ManagedRunsSearch => (typeof search.project === "string" && search.project !== "" ? { project: search.project } : {}),
++	component: ManagedRunsRoute,
++});
++
++function ManagedRunsRoute() {
++	const { project } = Route.useSearch();
++	const navigate = useNavigate({ from: Route.fullPath });
++	return <ManagedRunsView projectId={project} onProjectChange={(next) => void navigate({ search: next ? { project: next } : {}, replace: true })} />;
++}

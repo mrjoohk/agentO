@@ -1,0 +1,428 @@
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 768b65f84..2c541d4ec 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -46,6 +46,18 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		Notify:   notifications,
+ 		Logger:   log,
+ 		CLIReady: managedRunCLIReadiness(agents),
++		Sessions: func(ctx context.Context, projectID string) ([]managedrunsvc.ProjectSession, error) {
++			recs, err := store.ListSessions(ctx, domain.ProjectID(projectID))
++			if err != nil {
++				return nil, err
++			}
++			out := make([]managedrunsvc.ProjectSession, 0, len(recs))
++			for _, r := range recs {
++				out = append(out, managedrunsvc.ProjectSession{ID: string(r.ID), Harness: string(r.Harness), ManagedRun: r.IsManagedRun(),
++					CreatedAt: r.CreatedAt, LastActivityAt: r.Activity.LastActivityAt})
++			}
++			return out, nil
++		},
+ 		// Read on every remote request: the owner takes the grant back by
+ 		// editing the settings file, without restarting the daemon.
+ 		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) {
+diff --git a/backend/internal/service/managedrun/hostgate.go b/backend/internal/service/managedrun/hostgate.go
+index c104e702e..6ca66b5da 100644
+--- a/backend/internal/service/managedrun/hostgate.go
++++ b/backend/internal/service/managedrun/hostgate.go
+@@ -312,6 +312,11 @@ func (g *hostGate) checkPressure(ctx context.Context) {
+ 	snap := g.probe.Measure(ctx)
+ 	g.mu.Lock()
+ 	defer g.mu.Unlock()
++	g.notePressure(snap)
++}
++
++// notePressure keeps the pressure mark in step with a measurement (g.mu held).
++func (g *hostGate) notePressure(snap hostcap.Snapshot) {
+ 	g.last = snap
+ 	low := snap.Known() && snap.AvailableMB < g.lim.minAvailable/2
+ 	switch {
+@@ -352,9 +357,11 @@ type HostWaiting struct {
+ 
+ func (g *hostGate) status(ctx context.Context) HostStatus {
+ 	if g.lim.memory {
++		// The status reports the memory it measures now, so the pressure
++		// mark it reports is of that measurement too.
+ 		snap := g.probe.Measure(ctx)
+ 		g.mu.Lock()
+-		g.last = snap
++		g.notePressure(snap)
+ 		g.mu.Unlock()
+ 	}
+ 	g.mu.Lock()
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 35e99a547..fdd106d8f 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -81,6 +81,13 @@ type Deps struct {
+ 	// CLIReady reads AO's agent readiness, by harness ID (AT17). Nil: the
+ 	// readiness of every binding is unknown.
+ 	CLIReady func(ctx context.Context) map[string]CLIReadiness
++	// Sessions lists the AO sessions of a project, so that an open run can
++	// warn about sessions no managed run drives (AT49). Nil: only commits
++	// on the target ref are seen.
++	Sessions func(ctx context.Context, projectID string) ([]ProjectSession, error)
++	// UnmanagedEvery is how often an open run looks for unmanaged activity
++	// (default 10 seconds): each look is a git call on the repository.
++	UnmanagedEvery time.Duration
+ }
+ 
+ // Service runs managed runs in the daemon.
+@@ -126,6 +133,9 @@ func New(d Deps) (*Service, error) {
+ 	if d.Now == nil {
+ 		d.Now = time.Now
+ 	}
++	if d.UnmanagedEvery <= 0 {
++		d.UnmanagedEvery = 10 * time.Second
++	}
+ 	if d.Probe == nil {
+ 		d.Probe = hostcap.System{Now: d.Now}
+ 	}
+@@ -219,7 +229,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		guide = r.resolve
+ 	}
+ 	c, err := engine.New(engine.Deps{
+-		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide,
++		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery,
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 67ee16a64..57c017048 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -166,7 +166,7 @@ func newFixtureWith(t *testing.T, st stores) fixture {
+ 	probe := &hostcap.Fixed{S: roomy}
+ 	pl := &scriptPlanner{}
+ 	svc, err := New(Deps{DataDir: data, Config: cfg, Facts: st.facts, Effects: st.effects,
+-		Receipts: st.receipts, Projects: projects{path: repo}, Git: g, Notify: note, Interval: 20 * time.Millisecond,
++		Receipts: st.receipts, Projects: projects{path: repo}, Git: g, Notify: note, Interval: 20 * time.Millisecond, UnmanagedEvery: 200 * time.Millisecond,
+ 		// A roomy fixed host, so the test does not depend on this machine's memory (B17).
+ 		Probe: probe,
+ 		Planners: func(ProjectConfig) engine.Planner {
+diff --git a/backend/internal/service/managedrun/unmanaged.go b/backend/internal/service/managedrun/unmanaged.go
+new file mode 100644
+index 000000000..30bd62c71
+--- /dev/null
++++ b/backend/internal/service/managedrun/unmanaged.go
+@@ -0,0 +1,63 @@
++package managedrun
++
++import (
++	"context"
++	"fmt"
++	"sort"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++// Unmanaged sessions (draft 8.6, AT49). While a managed run is open, a
++// session of the same project that no managed run drives (a New task, an
++// orchestrator spawn, a tracker intake) can change the same code. AO does
++// not stop it; the run shows it as a warning and never adopts its result.
++
++// ProjectSession is what the service reads of an AO session.
++type ProjectSession struct {
++	ID      string
++	Harness string
++	// ManagedRun is true for a session a managed run created for an attempt.
++	ManagedRun     bool
++	CreatedAt      time.Time
++	LastActivityAt time.Time
++}
++
++// unmanagedSince lists the sessions that are not a managed run's and were
++// created or active at or after since, by ID.
++func unmanagedSince(sessions []ProjectSession, since time.Time) []engine.UnmanagedActivity {
++	out := []engine.UnmanagedActivity{}
++	for _, s := range sessions {
++		if s.ManagedRun || s.ID == "" {
++			continue
++		}
++		if s.CreatedAt.Before(since) && s.LastActivityAt.Before(since) {
++			continue
++		}
++		what := "session " + s.ID
++		if s.Harness != "" {
++			what = fmt.Sprintf("session %s (%s)", s.ID, s.Harness)
++		}
++		out = append(out, engine.UnmanagedActivity{Kind: fact.UnmanagedSession, ID: s.ID,
++			Detail: what + " worked in this project while the run was open; it is not part of the run"})
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
++	return out
++}
++
++// unmanagedOf is engine.Deps.Unmanaged for one project; nil when the
++// service cannot list sessions.
++func (s *Service) unmanagedOf(projectID string) func(context.Context, time.Time) ([]engine.UnmanagedActivity, error) {
++	if s.d.Sessions == nil {
++		return nil
++	}
++	return func(ctx context.Context, since time.Time) ([]engine.UnmanagedActivity, error) {
++		sessions, err := s.d.Sessions(ctx, projectID)
++		if err != nil {
++			return nil, err
++		}
++		return unmanagedSince(sessions, since), nil
++	}
++}
+diff --git a/backend/internal/service/managedrun/unmanaged_test.go b/backend/internal/service/managedrun/unmanaged_test.go
+new file mode 100644
+index 000000000..bd4968027
+--- /dev/null
++++ b/backend/internal/service/managedrun/unmanaged_test.go
+@@ -0,0 +1,83 @@
++package managedrun
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++func TestUnmanagedSince(t *testing.T) {
++	since := time.Date(2026, 11, 19, 10, 0, 0, 0, time.UTC)
++	before, after := since.Add(-time.Hour), since.Add(time.Minute)
++	got := unmanagedSince([]ProjectSession{
++		{ID: "mer-9", Harness: "codex", CreatedAt: after},                               // started during the run
++		{ID: "mer-2", Harness: "claude-code", CreatedAt: before, LastActivityAt: after}, // older, but worked during the run
++		{ID: "mer-3", Harness: "codex", CreatedAt: before, LastActivityAt: before},      // idle since before the run
++		{ID: "mer-4", Harness: "codex", ManagedRun: true, CreatedAt: after},             // the run's own worker
++		{ID: "mer-5", CreatedAt: since},                                                 // exactly at the approval
++		{CreatedAt: after},                                                              // no ID: nothing to name
++	}, since)
++	if len(got) != 3 || got[0].ID != "mer-2" || got[1].ID != "mer-5" || got[2].ID != "mer-9" {
++		t.Fatalf("unmanaged sessions: %+v", got)
++	}
++	if got[0].Kind != fact.UnmanagedSession || got[0].Detail != "session mer-2 (claude-code) worked in this project while the run was open; it is not part of the run" ||
++		got[1].Detail != "session mer-5 worked in this project while the run was open; it is not part of the run" {
++		t.Fatalf("details: %+v", got)
++	}
++}
++
++// AT49 through the service: while a run is open, a session of the project
++// that the run did not create is on the run as unmanaged activity. It is a
++// warning: the run goes on, there is no decision for it, and the final
++// package names it.
++func TestUnmanagedSessionIsShownOnTheOpenRun(t *testing.T) {
++	f := newFixture(t)
++	var mu sync.Mutex
++	var sessions []ProjectSession
++	f.svc.d.Sessions = func(_ context.Context, projectID string) ([]ProjectSession, error) {
++		mu.Lock()
++		defer mu.Unlock()
++		if projectID != "mer" {
++			return nil, nil
++		}
++		return append([]ProjectSession{}, sessions...), nil
++	}
++	f.start(t)
++	ctx := context.Background()
++	run := f.createRun(t, "mer")
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("a-unm", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	if len(pr.Run.Unmanaged) != 0 {
++		t.Fatalf("unmanaged activity out of nothing: %+v", pr.Run.Unmanaged)
++	}
++	mu.Lock()
++	sessions = []ProjectSession{
++		{ID: "mer-41", Harness: "codex", CreatedAt: time.Now()},
++		{ID: "mer-att", Harness: "codex", ManagedRun: true, CreatedAt: time.Now()},
++	}
++	mu.Unlock()
++	deadline := time.Now().Add(time.Minute)
++	for {
++		pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++		if len(pr.Run.Unmanaged) > 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("the unmanaged session was not noticed")
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if n := pr.Run.Unmanaged; len(n) != 1 || n[0].Kind != fact.UnmanagedSession || n[0].ID != "mer-41" {
++		t.Fatalf("unmanaged: %+v", n)
++	}
++	d, err := f.svc.Get(ctx, run)
++	if err != nil || len(d.PendingDecisions) != 1 || len(pr.Run.BlockedReasons) != 0 {
++		t.Fatalf("a warning became a decision: %+v %v %v", d.PendingDecisions, pr.Run.BlockedReasons, err)
++	}
++}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index d95f5c824..f0539cd08 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -586,4 +586,28 @@ describe("ManagedRunsView", () => {
+ 		expect(await screen.findByRole("button", { name: "Cancel run" })).toBeInTheDocument();
+ 		expect(screen.queryByRole("button", { name: "Approve plan" })).not.toBeInTheDocument();
+ 	});
++
++	it("warns about activity in the project that the run did not do", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "running")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123" },
++			unmanaged: [
++				{ kind: "target_commit", id: "def456", detail: "refs/heads/main moved from abc123 to def456 while the run was open: commits that are not this run's" },
++				{ kind: "session", id: "demo-7", detail: "session demo-7 (codex) worked in this project while the run was open; it is not part of the run" },
++			] });
++		mocks.details["run-b"] = detail("run-b", "running", ["cancel_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const warning = await screen.findByRole("region", { name: "Activity outside this run" });
++		expect(warning).toHaveTextContent("The run does not use these changes");
++		const notes = within(warning).getAllByRole("listitem");
++		expect(notes).toHaveLength(2);
++		expect(notes[0]).toHaveTextContent("refs/heads/main moved from abc123 to def456");
++		expect(notes[1]).toHaveTextContent("session demo-7 (codex)");
++		// A warning, not a gate: the owner can still decide.
++		expect(screen.getByRole("button", { name: "Approve apply" })).toBeEnabled();
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		await waitFor(() => expect(screen.queryByRole("region", { name: "Activity outside this run" })).not.toBeInTheDocument());
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index f970bc420..f2c16092a 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -233,6 +233,13 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</div>
+ 			) : null}
+ 			{cleanupResult ? <p role="status" className="text-muted-foreground">{cleanupResult}</p> : null}
++			{run.unmanaged?.length ? (
++				<section aria-label={t("managedRuns.unmanaged.title")} className="rounded-md bg-muted/40 px-3 py-2">
++					<h3 className="mb-1 text-xs font-medium">{t("managedRuns.unmanaged.title")}</h3>
++					<p className="mb-1 text-[11px] text-muted-foreground">{t("managedRuns.unmanaged.hint")}</p>
++					<ul className="list-none space-y-0.5 p-0">{run.unmanaged.map((note) => <li key={`${note.kind}-${note.id}`}>{note.detail}</li>)}</ul>
++				</section>
++			) : null}
+ 			{run.blocked_reasons?.length ? (
+ 				<div>
+ 					<h3 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.detail.blocked")}</h3>
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 15a4f4317..8cb0a1207 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -51,6 +51,8 @@ export type ManagedRunProjection = {
+ 		owner_policy_version?: string;
+ 		final_package?: ManagedRunFinalPackage;
+ 		guidance?: ManagedRunGuidance;
++		/** Activity in the project that the run did not do, seen while it was open. */
++		unmanaged?: { kind: string; id: string; detail: string }[];
+ 	};
+ 	tasks?: ManagedRunTask[];
+ };
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 29d12e106..add0c860e 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3718,5 +3718,7 @@
+ 	"managedRuns.guidance.drift": "Seitdem geändert: {{docs}}. Dieser Lauf behält seinen festgeschriebenen Text; ein neuer Lauf nutzt die Dokumente in ihrem jetzigen Stand.",
+ 	"managedRuns.guidance.driftUnknown": "Die Dokumente lassen sich gerade nicht vergleichen: {{reason}}. Dieser Lauf behält seinen festgeschriebenen Text.",
+ 	"managedRuns.evidence.baselineFailures": "Das ist der Stand vor dem Lauf. Was hier bereits fehlschlägt, wird keiner Aufgabe angelastet.",
+-	"managedRuns.phase.queued": "In Warteschlange"
++	"managedRuns.phase.queued": "In Warteschlange",
++	"managedRuns.unmanaged.title": "Aktivität außerhalb dieses Laufs",
++	"managedRuns.unmanaged.hint": "In diesem Projekt bemerkt, während der Lauf offen war. Der Lauf verwendet diese Änderungen nicht; prüfen Sie sie, bevor Sie das Anwenden freigeben."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index b57185672..585dbf7b6 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3699,5 +3699,7 @@
+ 	"managedRuns.guidance.drift": "Changed since then: {{docs}}. This run keeps its pinned text; a new run uses the documents as they are now.",
+ 	"managedRuns.guidance.driftUnknown": "The documents cannot be compared right now: {{reason}}. This run keeps its pinned text.",
+ 	"managedRuns.evidence.baselineFailures": "This is the state before the run. What fails here already is not counted against a task.",
+-	"managedRuns.phase.queued": "Queued"
++	"managedRuns.phase.queued": "Queued",
++	"managedRuns.unmanaged.title": "Activity outside this run",
++	"managedRuns.unmanaged.hint": "Seen in this project while the run was open. The run does not use these changes; check them before you approve the apply."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index f5e52371a..d6898d30c 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3787,5 +3787,7 @@
+ 	"managedRuns.guidance.drift": "Cambiaron desde entonces: {{docs}}. Esta ejecución conserva su texto fijado; una nueva usa los documentos tal como están ahora.",
+ 	"managedRuns.guidance.driftUnknown": "No se pueden comparar los documentos ahora: {{reason}}. Esta ejecución conserva su texto fijado.",
+ 	"managedRuns.evidence.baselineFailures": "Este es el estado previo a la ejecución. Lo que ya falla aquí no se atribuye a ninguna tarea.",
+-	"managedRuns.phase.queued": "En cola"
++	"managedRuns.phase.queued": "En cola",
++	"managedRuns.unmanaged.title": "Actividad fuera de esta ejecución",
++	"managedRuns.unmanaged.hint": "Detectada en este proyecto mientras la ejecución estaba abierta. La ejecución no usa estos cambios; revísalos antes de aprobar la aplicación."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 7cfe9c668..15ecc133b 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3787,5 +3787,7 @@
+ 	"managedRuns.guidance.drift": "Modifiés depuis : {{docs}}. Cette exécution garde son texte figé ; une nouvelle utilise les documents dans leur état actuel.",
+ 	"managedRuns.guidance.driftUnknown": "Les documents ne peuvent pas être comparés pour l'instant : {{reason}}. Cette exécution garde son texte figé.",
+ 	"managedRuns.evidence.baselineFailures": "C'est l'état avant l'exécution. Ce qui échoue déjà ici n'est imputé à aucune tâche.",
+-	"managedRuns.phase.queued": "En file d'attente"
++	"managedRuns.phase.queued": "En file d'attente",
++	"managedRuns.unmanaged.title": "Activité hors de cette exécution",
++	"managedRuns.unmanaged.hint": "Observée dans ce projet pendant que l'exécution était ouverte. L'exécution n'utilise pas ces changements ; vérifiez-les avant d'approuver l'application."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index bda5fa3c1..d47785c04 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3718,5 +3718,7 @@
+ 	"managedRuns.guidance.drift": "その後に変更: {{docs}}。この Run は固定した本文のまま進みます。新しい Run は現在の文書を使います。",
+ 	"managedRuns.guidance.driftUnknown": "いまは文書を比較できません: {{reason}}。この Run は固定した本文のまま進みます。",
+ 	"managedRuns.evidence.baselineFailures": "これは Run 開始前の状態です。ここで既に失敗しているものはタスクの失敗に数えません。",
+-	"managedRuns.phase.queued": "待機列"
++	"managedRuns.phase.queued": "待機列",
++	"managedRuns.unmanaged.title": "この Run の外の活動",
++	"managedRuns.unmanaged.hint": "Run が開いている間にこのプロジェクトで検出されました。Run はこれらの変更を使いません。適用を承認する前に確認してください。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index dcaa4ed36..08fe6963e 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3718,5 +3718,7 @@
+ 	"managedRuns.guidance.drift": "그 뒤에 바뀜: {{docs}}. 이 Run은 고정한 본문으로 계속합니다. 새 Run은 지금의 문서를 씁니다.",
+ 	"managedRuns.guidance.driftUnknown": "지금은 문서를 비교할 수 없습니다: {{reason}}. 이 Run은 고정한 본문으로 계속합니다.",
+ 	"managedRuns.evidence.baselineFailures": "Run을 시작하기 전의 상태입니다. 여기서 이미 실패하는 것은 태스크의 실패로 세지 않습니다.",
+-	"managedRuns.phase.queued": "대기열"
++	"managedRuns.phase.queued": "대기열",
++	"managedRuns.unmanaged.title": "이 Run 밖의 활동",
++	"managedRuns.unmanaged.hint": "Run이 열려 있는 동안 이 프로젝트에서 보였습니다. Run은 이 변경을 쓰지 않습니다. 적용을 승인하기 전에 확인하세요."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 522f9c0c5..7bb276670 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3787,5 +3787,7 @@
+ 	"managedRuns.guidance.drift": "Alterados desde então: {{docs}}. Esta execução mantém o texto fixado; uma nova usa os documentos como estão agora.",
+ 	"managedRuns.guidance.driftUnknown": "Não é possível comparar os documentos agora: {{reason}}. Esta execução mantém o texto fixado.",
+ 	"managedRuns.evidence.baselineFailures": "Este é o estado antes da execução. O que já falha aqui não é atribuído a nenhuma tarefa.",
+-	"managedRuns.phase.queued": "Na fila"
++	"managedRuns.phase.queued": "Na fila",
++	"managedRuns.unmanaged.title": "Atividade fora desta execução",
++	"managedRuns.unmanaged.hint": "Vista neste projeto enquanto a execução estava aberta. A execução não usa essas alterações; verifique-as antes de aprovar a aplicação."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index c0fc4d12b..6bba9ccae 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3700,5 +3700,7 @@
+ 	"managedRuns.guidance.drift": "此后有变更:{{docs}}。本次 Run 继续使用已固定的内容;新的 Run 会使用当前文档。",
+ 	"managedRuns.guidance.driftUnknown": "目前无法比较文档:{{reason}}。本次 Run 继续使用已固定的内容。",
+ 	"managedRuns.evidence.baselineFailures": "这是 Run 开始前的状态。此处已有的失败不计入任务。",
+-	"managedRuns.phase.queued": "排队中"
++	"managedRuns.phase.queued": "排队中",
++	"managedRuns.unmanaged.title": "本次 Run 之外的活动",
++	"managedRuns.unmanaged.hint": "在 Run 进行期间于本项目中发现。Run 不会使用这些更改;请在批准应用前检查。"
+ }

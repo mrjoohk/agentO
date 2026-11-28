@@ -1,0 +1,535 @@
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 173c55f40..7782657ee 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -190,8 +190,65 @@ describe("ManagedRunsView", () => {
+ 		const actions = await screen.findByRole("group", { name: "Run actions" });
+ 		expect(within(actions).getAllByRole("button").map((button) => button.textContent)).toEqual(["Cancel run"]);
+ 		expect(screen.getByText("T02 needs a decision (hold): the same failure twice")).toBeInTheDocument();
+-		expect(screen.getByText(/cannot be made on this screen yet/)).toBeInTheDocument();
++		expect(screen.getByText(/Budget grants and reopening a task are not available/)).toBeInTheDocument();
++		// A task the engine offers no decision for has no decision buttons.
++		expect(screen.queryByRole("group", { name: "Decide T02" })).not.toBeInTheDocument();
+ 		expect(screen.getByRole("region", { name: "Capacity waits" })).toHaveTextContent("T03 host_workers — 2 of 2 worker slots in use");
+ 		expect(screen.getByText("approve_apply: final package not ready")).toBeInTheDocument();
+ 	});
++
++	function heldRun(tasks: Array<Record<string, unknown>>) {
++		mocks.runs = [summary("run-a", "running", { pendingDecisions: 1 })];
++		const value = detail("run-a", "running", ["cancel_run"]);
++		value.projection.tasks = tasks as typeof value.projection.tasks;
++		mocks.details["run-a"] = value;
++	}
++
++	it("retries a held task at once and gives it up only after a confirmation", async () => {
++		const user = userEvent.setup();
++		heldRun([{ id: "T02", state: "held", hold_reason: "the same failure twice", attempt_n: 2, allowed_actions: ["resolve_hold"], last_seq: 41 }]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const decide = await screen.findByRole("group", { name: "Decide T02" });
++		expect(within(decide).getAllByRole("button").map((button) => button.textContent)).toEqual(["Retry", "Give up task"]);
++
++		await user.click(within(decide).getByRole("button", { name: "Retry" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "resolve_hold", payload: { task_id: "T02", expected_seq: 41, decision: "retry" } });
++
++		await user.click(within(decide).getByRole("button", { name: "Give up task" }));
++		expect(mocks.post).toHaveBeenCalledTimes(1);
++		const dialog = await screen.findByRole("dialog");
++		expect(dialog).toHaveTextContent("Give up T02?");
++		await user.click(within(dialog).getByRole("button", { name: "Give up task" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
++		expect(mocks.post.mock.calls[1][1].body).toMatchObject({ type: "resolve_hold", payload: { task_id: "T02", expected_seq: 41, decision: "abandon" } });
++		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
++	});
++
++	it("approves the paths a held task asked for, against the plan it was shown with", async () => {
++		const user = userEvent.setup();
++		heldRun([{ id: "T03", state: "held", hold_reason: "scope extension requested", allowed_actions: ["resolve_hold"], scope_extension: ["calc/__init__.py"], last_seq: 52 }]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByText("Asks to change: calc/__init__.py")).toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Approve scope" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "approve_scope_extension", payload: { task_id: "T03", expected_seq: 52, paths: ["calc/__init__.py"], plan_digest: "sha256:plan" } });
++	});
++
++	it("answers a worker's question and shows a refusal next to the tasks", async () => {
++		const user = userEvent.setup();
++		heldRun([{ id: "T02", state: "waiting_input", wait_reason: "integer or float division?", allowed_actions: ["answer_clarification"], last_seq: 33 }]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const send = await screen.findByRole("button", { name: "Send answer" });
++		expect(send).toBeDisabled();
++		await user.type(screen.getByRole("textbox", { name: "Answer for T02" }), "  float division  ");
++		expect(send).toBeEnabled();
++		mocks.post.mockResolvedValueOnce({ data: undefined, error: "the task moved on" });
++		await user.click(send);
++		expect(await screen.findByRole("alert")).toHaveTextContent("the task moved on");
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "answer_clarification", payload: { task_id: "T02", expected_seq: 33, answer: "float division" } });
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index ba69cbf0d..da9429708 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -7,7 +7,10 @@ import { Button } from "./ui/button";
+ import { ConfirmDialog } from "./ConfirmDialog";
+ import { topbarProjectLabelClass } from "./TopbarButton";
+ import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
++import { Input } from "./ui/input";
+ import {
++	commandForAction,
++	commandForTaskAction,
+ 	projectionOf,
+ 	useManagedRun,
+ 	useManagedRunCommand,
+@@ -17,12 +20,15 @@ import {
+ 	type ManagedRunHost,
+ 	type ManagedRunProjection,
+ 	type ManagedRunSummary,
++	type ManagedRunTask,
++	type ManagedRunTaskAction,
+ } from "../hooks/useManagedRuns";
+ import { cn } from "../lib/utils";
+ import { hidesShellTopbar } from "../lib/platform";
+ 
+ // The run actions this screen offers, in the order of their buttons. Task
+-// decisions (holds, questions, scope) are shown but not decided here yet.
++// decisions (a held task, a worker's question, a scope request) are made in
++// the task's row; budget grants and reopening are not offered yet.
+ const RUN_ACTIONS: ManagedRunAction[] = ["approve_plan", "approve_apply", "cleanup_run", "cancel_run"];
+ 
+ const ACTION_KEYS = {
+@@ -146,6 +152,7 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 	const command = useManagedRunCommand();
+ 	const [pending, setPending] = useState<ManagedRunAction | null>(null);
+ 	const [cleanupResult, setCleanupResult] = useState<string | null>(null);
++	const [abandon, setAbandon] = useState<ManagedRunTask | null>(null);
+ 	const projection = projectionOf(detail.data ?? undefined);
+ 
+ 	if (detail.isLoading) return <p role="status" className="text-xs text-muted-foreground">{t("managedRuns.detail.loading")}</p>;
+@@ -154,13 +161,16 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 
+ 	const run = projection.run;
+ 	const allowed = RUN_ACTIONS.filter((action) => run.allowed_actions?.includes(action));
+-	const taskDecisions = (detail.data?.pendingDecisions ?? []).filter((decision) => decision.scope === "task");
++	// Decisions the task rows cannot take (no control for them here yet) are
++	// listed on their own; the others are decided in the row.
++	const decidedInRow = new Set((projection.tasks ?? []).filter((task) => task.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification")).map((task) => task.id));
++	const taskDecisions = (detail.data?.pendingDecisions ?? []).filter((decision) => decision.scope === "task" && !decidedInRow.has(decision.taskId ?? ""));
+ 	const hostWaits = detail.data?.hostWaits ?? [];
+ 	const confirmKey = pending ? ACTION_KEYS[pending] : null;
+ 
+ 	function runAction(action: ManagedRunAction, current: ManagedRunProjection) {
+ 		setCleanupResult(null);
+-		command.mutate({ runId, action, projection: current }, {
++		command.mutate({ runId, command: commandForAction(action, current) }, {
+ 			onSuccess: (result) => {
+ 				setPending(null);
+ 				if (result.cleanup) {
+@@ -172,6 +182,17 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 		});
+ 	}
+ 
++	// Giving a task up is confirmed first; the other task decisions go at once.
++	function decideTask(action: ManagedRunTaskAction, task: ManagedRunTask, current: ManagedRunProjection, answer?: string) {
++		if (action === "abandon" && abandon?.id !== task.id) {
++			command.reset();
++			setAbandon(task);
++			return;
++		}
++		setCleanupResult(null);
++		command.mutate({ runId, command: commandForTaskAction(action, current, task, answer) }, { onSuccess: () => setAbandon(null) });
++	}
++
+ 	return (
+ 		<div className="flex flex-col gap-4 text-xs">
+ 			<div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+@@ -199,17 +220,10 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 
+ 			<section aria-label={t("managedRuns.tasks.title")}>
+ 				<h3 className="mb-2 text-xs font-medium">{t("managedRuns.tasks.title")}</h3>
++				{!pending && !abandon && command.error ? <p role="alert" className="mb-2 rounded-md bg-destructive/10 px-3 py-2 text-destructive">{command.error.message}</p> : null}
+ 				{projection.tasks?.length ? (
+ 					<div className="divide-y divide-border">
+-						{projection.tasks.map((task) => (
+-							<div key={task.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+-								<span className="font-mono font-medium">{task.id}</span>
+-								<span className="font-mono text-muted-foreground">{task.state}</span>
+-								{task.turn_open ? <span className="text-muted-foreground">{t("managedRuns.tasks.turnOpen")}</span> : null}
+-								{task.attempt_n ? <span className="tabular-nums text-muted-foreground">{t("managedRuns.tasks.attempt", { n: task.attempt_n })}</span> : null}
+-								{task.hold_reason || task.wait_reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{task.hold_reason || task.wait_reason}</span> : null}
+-							</div>
+-						))}
++						{projection.tasks.map((task) => <TaskRow key={task.id} task={task} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
+ 					</div>
+ 				) : <p className="text-muted-foreground">{t("managedRuns.tasks.empty")}</p>}
+ 			</section>
+@@ -244,9 +258,56 @@ function ManagedRunDetailPanel({ runId }: { runId: string }) {
+ 				destructive={pending === "cancel_run"}
+ 				busy={command.isPending}
+ 				error={command.error?.message ?? null}
+-				onOpenChange={(open) => { if (!open) setPending(null); }}
++				onOpenChange={(open) => { if (!open) { setPending(null); command.reset(); } }}
+ 				onConfirm={() => { if (pending) runAction(pending, projection); }}
+ 			/>
++			<ConfirmDialog
++				open={Boolean(abandon)}
++				title={t("managedRuns.confirm.abandon.title", { task: abandon?.id ?? "" })}
++				description={t("managedRuns.confirm.abandon.description")}
++				confirmLabel={t("managedRuns.task.abandon")}
++				destructive
++				busy={command.isPending}
++				error={command.error?.message ?? null}
++				onOpenChange={(open) => { if (!open) { setAbandon(null); command.reset(); } }}
++				onConfirm={() => { if (abandon) decideTask("abandon", abandon, projection); }}
++			/>
++		</div>
++	);
++}
++
++// One task and, when the engine allows it, the owner's decision about it: a
++// held task is retried or given up (or its scope request approved), a
++// worker's question is answered.
++function TaskRow({ task, busy, onDecide }: { task: ManagedRunTask; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
++	const { t } = useTranslation();
++	const [answer, setAnswer] = useState("");
++	const canResolve = task.allowed_actions?.includes("resolve_hold") ?? false;
++	const canAnswer = task.allowed_actions?.includes("answer_clarification") ?? false;
++	const scope = canResolve ? task.scope_extension ?? [] : [];
++	return (
++		<div className="py-2">
++			<div className="flex flex-wrap items-center gap-x-3 gap-y-1">
++				<span className="font-mono font-medium">{task.id}</span>
++				<span className="font-mono text-muted-foreground">{task.state}</span>
++				{task.turn_open ? <span className="text-muted-foreground">{t("managedRuns.tasks.turnOpen")}</span> : null}
++				{task.attempt_n ? <span className="tabular-nums text-muted-foreground">{t("managedRuns.tasks.attempt", { n: task.attempt_n })}</span> : null}
++				{task.hold_reason || task.wait_reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{task.hold_reason || task.wait_reason}</span> : null}
++			</div>
++			{scope.length > 0 ? <p className="mt-1 text-muted-foreground">{t("managedRuns.task.scopeRequest", { paths: scope.join(", ") })}</p> : null}
++			{canResolve ? (
++				<div className="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.task.decide", { task: task.id })}>
++					{scope.length > 0 ? <Button size="sm" disabled={busy} onClick={() => onDecide("approve_scope")}>{t("managedRuns.task.approveScope")}</Button> : null}
++					<Button size="sm" variant="outline" disabled={busy} onClick={() => onDecide("retry")}>{t("managedRuns.task.retry")}</Button>
++					<Button size="sm" variant="outline" disabled={busy} onClick={() => onDecide("abandon")}>{t("managedRuns.task.abandon")}</Button>
++				</div>
++			) : null}
++			{canAnswer ? (
++				<form className="mt-2 flex max-w-xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); onDecide("answer", answer); }}>
++					<Input aria-label={t("managedRuns.task.answer.label", { task: task.id })} placeholder={t("managedRuns.task.answer.placeholder")} value={answer} onChange={(event) => setAnswer(event.target.value)} />
++					<Button type="submit" size="sm" disabled={busy || answer.trim() === ""}>{t("managedRuns.task.answer.send")}</Button>
++				</form>
++			) : null}
+ 		</div>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index b76102683..c3e7b7992 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -18,6 +18,9 @@ export type ManagedRunTask = {
+ 	allowed_actions?: string[];
+ 	attempt_n?: number;
+ 	turn_open?: boolean;
++	/** Paths the worker asked to change beyond its write scope. */
++	scope_extension?: string[];
++	last_seq?: number;
+ };
+ 
+ export type ManagedRunFinalPackage = {
+@@ -101,7 +104,9 @@ export function useManagedRunHost() {
+  * approvals name the exact plan or final package the owner was shown, so an
+  * approval of something that changed meanwhile is refused.
+  */
+-export function commandForAction(action: ManagedRunAction, projection: ManagedRunProjection): { type: ManagedRunCommandType; payload: Record<string, unknown> } | null {
++export type ManagedRunCommand = { type: ManagedRunCommandType; payload: Record<string, unknown> };
++
++export function commandForAction(action: ManagedRunAction, projection: ManagedRunProjection): ManagedRunCommand | null {
+ 	const run = projection.run;
+ 	switch (action) {
+ 		case "approve_plan":
+@@ -117,18 +122,39 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ 	}
+ }
+ 
++/** What the owner can decide about one task from this screen. */
++export type ManagedRunTaskAction = "retry" | "abandon" | "approve_scope" | "answer";
++
++/**
++ * The command for a task decision. expected_seq is the task's last fact the
++ * owner was shown: a decision about a task that moved on meanwhile is refused.
++ */
++export function commandForTaskAction(action: ManagedRunTaskAction, projection: ManagedRunProjection, task: ManagedRunTask, answer = ""): ManagedRunCommand | null {
++	const base = { task_id: task.id, expected_seq: task.last_seq ?? 0 };
++	switch (action) {
++		case "retry":
++		case "abandon":
++			return { type: "resolve_hold", payload: { ...base, decision: action } };
++		case "approve_scope":
++			if (!task.scope_extension?.length || !projection.run.plan_digest) return null;
++			return { type: "approve_scope_extension", payload: { ...base, paths: task.scope_extension, plan_digest: projection.run.plan_digest } };
++		case "answer":
++			if (answer.trim() === "") return null;
++			return { type: "answer_clarification", payload: { ...base, answer: answer.trim() } };
++	}
++}
++
+ export function useManagedRunCommand() {
+ 	const client = useQueryClient();
+ 	return useMutation({
+-		mutationFn: async ({ runId, action, projection }: { runId: string; action: ManagedRunAction; projection: ManagedRunProjection }) => {
+-			const command = commandForAction(action, projection);
+-			if (!command) throw new Error(`${action} is not possible for this run`);
++		mutationFn: async ({ runId, command }: { runId: string; command: ManagedRunCommand | null }) => {
++			if (!command) throw new Error("This is not possible for the run as it is now");
+ 			const { data, error } = await apiClient.POST("/api/v1/managed-runs/{runId}/commands", {
+ 				params: { path: { runId } },
+ 				body: { commandId: crypto.randomUUID(), type: command.type, payload: command.payload },
+ 			});
+ 			if (error) throw new Error(apiErrorMessage(error));
+-			return { action, cleanup: (data?.cleanup as ManagedRunCleanupReport | undefined) ?? null };
++			return { cleanup: (data?.cleanup as ManagedRunCleanupReport | undefined) ?? null };
+ 		},
+ 		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
+ 	});
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 450b03b3c..badfc35b1 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3620,7 +3620,7 @@
+ 	"managedRuns.tasks.attempt": "Versuch {{n}}",
+ 	"managedRuns.taskDecisions.title": "Aufgabenentscheidungen",
+ 	"managedRuns.taskDecisions.item": "{{task}} braucht eine Entscheidung ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Aufgabenentscheidungen sind auf diesem Bildschirm noch nicht möglich. Nutze die Befehlszeile oder die API.",
++	"managedRuns.taskDecisions.hint": "Angehaltene Aufgaben und Fragen entscheidest du oben in der Aufgabenliste. Budgetfreigaben und das Wiederöffnen einer Aufgabe sind auf diesem Bildschirm noch nicht möglich.",
+ 	"managedRuns.capacity.title": "Warten auf Kapazität",
+ 	"managedRuns.risk.title": "Risikoübersicht",
+ 	"managedRuns.risk.none": "Nichts markiert.",
+@@ -3636,5 +3636,15 @@
+ 	"managedRuns.host.summary": "Worker {{workers}}/{{maxWorkers}} · Validierungen {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB frei",
+ 	"managedRuns.host.waiting": "Wartend: {{n}}",
+-	"managedRuns.host.pressure": "Speicherdruck"
++	"managedRuns.host.pressure": "Speicherdruck",
++	"managedRuns.task.decide": "{{task}} entscheiden",
++	"managedRuns.task.retry": "Erneut versuchen",
++	"managedRuns.task.abandon": "Aufgabe aufgeben",
++	"managedRuns.task.approveScope": "Umfang freigeben",
++	"managedRuns.task.scopeRequest": "Möchte ändern: {{paths}}",
++	"managedRuns.task.answer.label": "Antwort für {{task}}",
++	"managedRuns.task.answer.placeholder": "Antwort eingeben…",
++	"managedRuns.task.answer.send": "Antwort senden",
++	"managedRuns.confirm.abandon.title": "{{task}} aufgeben?",
++	"managedRuns.confirm.abandon.description": "Die Aufgabe verlässt diesen Lauf ohne ihre Änderung. Ihr Arbeitsverzeichnis bleibt, bis der Lauf aufgeräumt wird."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 37828efbc..128c361e4 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3601,7 +3601,7 @@
+ 	"managedRuns.tasks.attempt": "attempt {{n}}",
+ 	"managedRuns.taskDecisions.title": "Task decisions",
+ 	"managedRuns.taskDecisions.item": "{{task}} needs a decision ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Task decisions cannot be made on this screen yet. Use the command line or the API.",
++	"managedRuns.taskDecisions.hint": "Decide held tasks and questions in the task list above. Budget grants and reopening a task are not available on this screen yet.",
+ 	"managedRuns.capacity.title": "Capacity waits",
+ 	"managedRuns.risk.title": "Risk summary",
+ 	"managedRuns.risk.none": "Nothing flagged.",
+@@ -3617,5 +3617,15 @@
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validations {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB free",
+ 	"managedRuns.host.waiting": "Waiting: {{n}}",
+-	"managedRuns.host.pressure": "Memory pressure"
++	"managedRuns.host.pressure": "Memory pressure",
++	"managedRuns.task.decide": "Decide {{task}}",
++	"managedRuns.task.retry": "Retry",
++	"managedRuns.task.abandon": "Give up task",
++	"managedRuns.task.approveScope": "Approve scope",
++	"managedRuns.task.scopeRequest": "Asks to change: {{paths}}",
++	"managedRuns.task.answer.label": "Answer for {{task}}",
++	"managedRuns.task.answer.placeholder": "Type the answer…",
++	"managedRuns.task.answer.send": "Send answer",
++	"managedRuns.confirm.abandon.title": "Give up {{task}}?",
++	"managedRuns.confirm.abandon.description": "The task leaves this run without its change. Its work tree stays until the run is cleaned up."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 60934a259..1cfa70351 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3689,7 +3689,7 @@
+ 	"managedRuns.tasks.attempt": "intento {{n}}",
+ 	"managedRuns.taskDecisions.title": "Decisiones de tareas",
+ 	"managedRuns.taskDecisions.item": "{{task}} necesita una decisión ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Las decisiones de tareas aún no se pueden tomar en esta pantalla. Usa la línea de comandos o la API.",
++	"managedRuns.taskDecisions.hint": "Decide las tareas en pausa y las preguntas en la lista de tareas de arriba. Conceder presupuesto y reabrir una tarea aún no están disponibles en esta pantalla.",
+ 	"managedRuns.capacity.title": "Esperas de capacidad",
+ 	"managedRuns.risk.title": "Resumen de riesgos",
+ 	"managedRuns.risk.none": "Nada señalado.",
+@@ -3705,5 +3705,15 @@
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validaciones {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB libres",
+ 	"managedRuns.host.waiting": "En espera: {{n}}",
+-	"managedRuns.host.pressure": "Presión de memoria"
++	"managedRuns.host.pressure": "Presión de memoria",
++	"managedRuns.task.decide": "Decidir {{task}}",
++	"managedRuns.task.retry": "Reintentar",
++	"managedRuns.task.abandon": "Abandonar tarea",
++	"managedRuns.task.approveScope": "Aprobar alcance",
++	"managedRuns.task.scopeRequest": "Pide cambiar: {{paths}}",
++	"managedRuns.task.answer.label": "Respuesta para {{task}}",
++	"managedRuns.task.answer.placeholder": "Escribe la respuesta…",
++	"managedRuns.task.answer.send": "Enviar respuesta",
++	"managedRuns.confirm.abandon.title": "¿Abandonar {{task}}?",
++	"managedRuns.confirm.abandon.description": "La tarea sale de esta ejecución sin su cambio. Su árbol de trabajo permanece hasta que se limpie la ejecución."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 9620bafe7..8c7601e6b 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3689,7 +3689,7 @@
+ 	"managedRuns.tasks.attempt": "tentative {{n}}",
+ 	"managedRuns.taskDecisions.title": "Décisions sur les tâches",
+ 	"managedRuns.taskDecisions.item": "{{task}} attend une décision ({{kind}}) : {{reason}}",
+-	"managedRuns.taskDecisions.hint": "Les décisions sur les tâches ne sont pas encore possibles sur cet écran. Utilisez la ligne de commande ou l'API.",
++	"managedRuns.taskDecisions.hint": "Décidez des tâches en suspens et des questions dans la liste des tâches ci-dessus. L'octroi de budget et la réouverture d'une tâche ne sont pas encore disponibles sur cet écran.",
+ 	"managedRuns.capacity.title": "Attentes de capacité",
+ 	"managedRuns.risk.title": "Résumé des risques",
+ 	"managedRuns.risk.none": "Rien à signaler.",
+@@ -3705,5 +3705,15 @@
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validations {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} Mo libres",
+ 	"managedRuns.host.waiting": "En attente : {{n}}",
+-	"managedRuns.host.pressure": "Pression mémoire"
++	"managedRuns.host.pressure": "Pression mémoire",
++	"managedRuns.task.decide": "Décider pour {{task}}",
++	"managedRuns.task.retry": "Réessayer",
++	"managedRuns.task.abandon": "Abandonner la tâche",
++	"managedRuns.task.approveScope": "Approuver le périmètre",
++	"managedRuns.task.scopeRequest": "Demande à modifier : {{paths}}",
++	"managedRuns.task.answer.label": "Réponse pour {{task}}",
++	"managedRuns.task.answer.placeholder": "Saisissez la réponse…",
++	"managedRuns.task.answer.send": "Envoyer la réponse",
++	"managedRuns.confirm.abandon.title": "Abandonner {{task}} ?",
++	"managedRuns.confirm.abandon.description": "La tâche quitte cette exécution sans sa modification. Son arbre de travail reste jusqu'au nettoyage de l'exécution."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index ec844cee6..e7de7cb3b 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3620,7 +3620,7 @@
+ 	"managedRuns.tasks.attempt": "試行 {{n}}",
+ 	"managedRuns.taskDecisions.title": "タスクの決定",
+ 	"managedRuns.taskDecisions.item": "{{task}} は決定が必要です ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "タスクの決定はまだこの画面ではできません。コマンドラインまたは API を使ってください。",
++	"managedRuns.taskDecisions.hint": "保留中のタスクと質問は上のタスク一覧で決定します。予算の追加とタスクの再オープンはまだこの画面ではできません。",
+ 	"managedRuns.capacity.title": "容量待ち",
+ 	"managedRuns.risk.title": "リスクの要約",
+ 	"managedRuns.risk.none": "指摘はありません。",
+@@ -3636,5 +3636,15 @@
+ 	"managedRuns.host.summary": "ワーカー {{workers}}/{{maxWorkers}} · 検証 {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "空き {{available}} MB",
+ 	"managedRuns.host.waiting": "待機: {{n}}",
+-	"managedRuns.host.pressure": "メモリ逼迫"
++	"managedRuns.host.pressure": "メモリ逼迫",
++	"managedRuns.task.decide": "{{task}} の決定",
++	"managedRuns.task.retry": "再試行",
++	"managedRuns.task.abandon": "タスクを断念",
++	"managedRuns.task.approveScope": "範囲を承認",
++	"managedRuns.task.scopeRequest": "変更を求めているパス: {{paths}}",
++	"managedRuns.task.answer.label": "{{task}} への回答",
++	"managedRuns.task.answer.placeholder": "回答を入力…",
++	"managedRuns.task.answer.send": "回答を送信",
++	"managedRuns.confirm.abandon.title": "{{task}} を断念しますか?",
++	"managedRuns.confirm.abandon.description": "タスクは変更を含めずにこの実行から外れます。作業ツリーは実行を整理するまで残ります。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index fd6ac1268..43c8f476f 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3620,7 +3620,7 @@
+ 	"managedRuns.tasks.attempt": "시도 {{n}}",
+ 	"managedRuns.taskDecisions.title": "태스크 결정",
+ 	"managedRuns.taskDecisions.item": "{{task}}에 결정이 필요합니다 ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "태스크 결정은 아직 이 화면에서 할 수 없습니다. 명령줄이나 API를 쓰세요.",
++	"managedRuns.taskDecisions.hint": "보류된 태스크와 질문은 위 태스크 목록에서 결정합니다. 예산 추가와 태스크 재오픈은 아직 이 화면에서 할 수 없습니다.",
+ 	"managedRuns.capacity.title": "용량 대기",
+ 	"managedRuns.risk.title": "위험 요약",
+ 	"managedRuns.risk.none": "표시된 항목이 없습니다.",
+@@ -3636,5 +3636,15 @@
+ 	"managedRuns.host.summary": "worker {{workers}}/{{maxWorkers}} · 검증 {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "여유 {{available}} MB",
+ 	"managedRuns.host.waiting": "대기: {{n}}",
+-	"managedRuns.host.pressure": "메모리 압박"
++	"managedRuns.host.pressure": "메모리 압박",
++	"managedRuns.task.decide": "{{task}} 결정",
++	"managedRuns.task.retry": "다시 시도",
++	"managedRuns.task.abandon": "태스크 포기",
++	"managedRuns.task.approveScope": "범위 승인",
++	"managedRuns.task.scopeRequest": "변경을 요청한 경로: {{paths}}",
++	"managedRuns.task.answer.label": "{{task}}에 대한 답",
++	"managedRuns.task.answer.placeholder": "답을 입력…",
++	"managedRuns.task.answer.send": "답 보내기",
++	"managedRuns.confirm.abandon.title": "{{task}}을(를) 포기할까요?",
++	"managedRuns.confirm.abandon.description": "태스크는 변경 없이 이 실행에서 빠집니다. 작업 트리는 실행을 정리할 때까지 남습니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 434f17bf7..ef44d08fb 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3689,7 +3689,7 @@
+ 	"managedRuns.tasks.attempt": "tentativa {{n}}",
+ 	"managedRuns.taskDecisions.title": "Decisões de tarefas",
+ 	"managedRuns.taskDecisions.item": "{{task}} precisa de uma decisão ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "As decisões de tarefas ainda não podem ser tomadas nesta tela. Use a linha de comando ou a API.",
++	"managedRuns.taskDecisions.hint": "Decida as tarefas em espera e as perguntas na lista de tarefas acima. Conceder orçamento e reabrir uma tarefa ainda não estão disponíveis nesta tela.",
+ 	"managedRuns.capacity.title": "Esperas por capacidade",
+ 	"managedRuns.risk.title": "Resumo de riscos",
+ 	"managedRuns.risk.none": "Nada sinalizado.",
+@@ -3705,5 +3705,15 @@
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validações {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB livres",
+ 	"managedRuns.host.waiting": "Aguardando: {{n}}",
+-	"managedRuns.host.pressure": "Pressão de memória"
++	"managedRuns.host.pressure": "Pressão de memória",
++	"managedRuns.task.decide": "Decidir {{task}}",
++	"managedRuns.task.retry": "Tentar de novo",
++	"managedRuns.task.abandon": "Desistir da tarefa",
++	"managedRuns.task.approveScope": "Aprovar escopo",
++	"managedRuns.task.scopeRequest": "Pede para alterar: {{paths}}",
++	"managedRuns.task.answer.label": "Resposta para {{task}}",
++	"managedRuns.task.answer.placeholder": "Digite a resposta…",
++	"managedRuns.task.answer.send": "Enviar resposta",
++	"managedRuns.confirm.abandon.title": "Desistir de {{task}}?",
++	"managedRuns.confirm.abandon.description": "A tarefa sai desta execução sem a sua alteração. A árvore de trabalho fica até a execução ser limpa."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 261d06ffa..5af5663f1 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3602,7 +3602,7 @@
+ 	"managedRuns.tasks.attempt": "第 {{n}} 次尝试",
+ 	"managedRuns.taskDecisions.title": "任务决定",
+ 	"managedRuns.taskDecisions.item": "{{task}} 需要决定 ({{kind}}): {{reason}}",
+-	"managedRuns.taskDecisions.hint": "任务决定暂时无法在此界面完成。请使用命令行或 API。",
++	"managedRuns.taskDecisions.hint": "搁置的任务和问题请在上方任务列表中决定。追加预算和重新打开任务暂时无法在此界面完成。",
+ 	"managedRuns.capacity.title": "容量等待",
+ 	"managedRuns.risk.title": "风险摘要",
+ 	"managedRuns.risk.none": "没有标记的项目。",
+@@ -3618,5 +3618,15 @@
+ 	"managedRuns.host.summary": "工作进程 {{workers}}/{{maxWorkers}} · 验证 {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "可用 {{available}} MB",
+ 	"managedRuns.host.waiting": "等待: {{n}}",
+-	"managedRuns.host.pressure": "内存压力"
++	"managedRuns.host.pressure": "内存压力",
++	"managedRuns.task.decide": "决定 {{task}}",
++	"managedRuns.task.retry": "重试",
++	"managedRuns.task.abandon": "放弃任务",
++	"managedRuns.task.approveScope": "批准范围",
++	"managedRuns.task.scopeRequest": "请求修改: {{paths}}",
++	"managedRuns.task.answer.label": "给 {{task}} 的回答",
++	"managedRuns.task.answer.placeholder": "输入回答…",
++	"managedRuns.task.answer.send": "发送回答",
++	"managedRuns.confirm.abandon.title": "放弃 {{task}}?",
++	"managedRuns.confirm.abandon.description": "该任务将不带更改地退出此运行。其工作树会保留到运行被清理为止。"
+ }

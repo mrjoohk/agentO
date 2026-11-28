@@ -1,0 +1,261 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index b5f0a890f..7a81e26df 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -16975,6 +16975,11 @@ components:
+           description: Plan document, managed run plan schema v2.
+         projectId:
+           type: string
++        queue:
++          description: Wait in line when another run of the same project and target
++            ref is not finished (phase queued). Without it such a create is refused
++            with MANAGED_RUN_TARGET_BUSY.
++          type: boolean
+         requirements:
+           $ref: '#/components/schemas/ManagedRunRequirements'
+         runId:
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index be8f9d3f9..9aff8a40c 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3921,6 +3921,7 @@ type CreateManagedRunRequest struct {
+ 	RunID        string                 `json:"runId,omitempty" description:"Optional stable run ID; repeating it returns the same run."`
+ 	Plan         any                    `json:"plan" required:"true" description:"Plan document, managed run plan schema v2."`
+ 	Requirements ManagedRunRequirements `json:"requirements"`
++	Queue        bool                   `json:"queue,omitempty" description:"Wait in line when another run of the same project and target ref is not finished (phase queued). Without it such a create is refused with MANAGED_RUN_TARGET_BUSY."`
+ }
+ 
+ // CreateManagedRunResponse is the new run and its plan check report.
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index ef90bfb67..1ec927c80 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -106,7 +106,7 @@ func (c *ManagedRunsController) create(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	res, err := c.Svc.Create(callerContext(r), managedrunsvc.CreateInput{ProjectID: req.ProjectID, RunID: req.RunID, Plan: planJSON,
+-		Requirements: plan.Requirements{PackageID: req.Requirements.PackageID, Revision: req.Requirements.Revision, IDs: req.Requirements.IDs}})
++		Requirements: plan.Requirements{PackageID: req.Requirements.PackageID, Revision: req.Requirements.Revision, IDs: req.Requirements.IDs}, Queue: req.Queue})
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 280d0ad5e..1318eb994 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -59,6 +59,9 @@ type CreateInput struct {
+ 	RunID        string            `json:"runId,omitempty"`
+ 	Plan         json.RawMessage   `json:"plan"`
+ 	Requirements plan.Requirements `json:"requirements"`
++	// Queue lets the run wait in line when another run of its target is not
++	// finished (D22); without it such a create is MANAGED_RUN_TARGET_BUSY.
++	Queue bool `json:"queue,omitempty"`
+ }
+ 
+ // CreateResult is the new run and the plan check report. A run whose plan
+@@ -248,7 +251,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
+ 		return CreateResult{}, err
+ 	}
+ 	run, rep, err := pc.c.CreateRun(ctx, acc.principal(), engine.CreateRunInput{RunID: in.RunID, ProjectID: in.ProjectID,
+-		Plan: in.Plan, Requirements: in.Requirements})
++		Plan: in.Plan, Requirements: in.Requirements, Queue: in.Queue})
+ 	if err != nil {
+ 		return CreateResult{}, engineError(err)
+ 	}
+diff --git a/backend/internal/service/managedrun/host_projects_test.go b/backend/internal/service/managedrun/host_projects_test.go
+index 45138445d..c83467088 100644
+--- a/backend/internal/service/managedrun/host_projects_test.go
++++ b/backend/internal/service/managedrun/host_projects_test.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+ )
+ 
+ // gatedWorker holds its turn open until released, so its task keeps the
+@@ -217,3 +218,54 @@ func TestHostGateCountsOpenTurnsRightAfterARestart(t *testing.T) {
+ 		t.Fatalf("after both runs: %+v", st)
+ 	}
+ }
++
++// AT63 in the service: a second run of the same project and target is
++// refused unless it asks to wait in line. In line it is queued: nothing for
++// the owner to decide yet. When the run ahead is finished its turn comes by
++// itself, and it waits for its plan approval like a new run.
++func TestQueuedRunStartsByItselfWhenTheTargetIsFree(t *testing.T) {
++	f := newFixture(t)
++	f.start(t)
++	ctx := context.Background()
++	first := f.createRun(t, "mer")
++	in := CreateInput{ProjectID: "mer", Plan: f.plan(t), Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}}
++	if _, err := f.svc.Create(ctx, in); apiCode(err) != "MANAGED_RUN_TARGET_BUSY" {
++		t.Fatalf("a second run without the queue flag: %v", err)
++	}
++	in.Queue = true
++	created, err := f.svc.Create(ctx, in)
++	if err != nil {
++		t.Fatal(err)
++	}
++	second := created.RunID
++	pr := f.waitPhase(t, second, fact.PhaseQueued)
++	d, err := f.svc.Get(ctx, second)
++	if err != nil || pr.Run.QueuedBehind != first || len(d.PendingDecisions) != 0 {
++		t.Fatalf("queued run: behind %q, decisions %+v, %v", pr.Run.QueuedBehind, d.PendingDecisions, err)
++	}
++	list, err := f.svc.List(ctx, "mer")
++	if err != nil || len(list) != 2 {
++		t.Fatalf("list %+v %v", list, err)
++	}
++	for _, r := range list {
++		if r.ID == second && (r.Phase != fact.PhaseQueued || r.WaitReason != "queued behind "+first || r.PendingDecisions != 0) {
++			t.Fatalf("summary of the queued run: %+v", r)
++		}
++	}
++	if _, err := f.svc.Command(ctx, second, approvePlanCmd("early", pr, t)); err == nil {
++		t.Fatal("a queued run was approved")
++	}
++
++	if _, err := f.svc.Command(ctx, first, Command{CommandID: "cancel-first", Type: CmdCancel}); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, second, fact.PhaseAwaitingPlanApproval)
++	d, err = f.svc.Get(ctx, second)
++	if err != nil || pr.Run.QueuedBehind != "" || pr.Run.PlanBaseStale || len(d.PendingDecisions) != 1 {
++		t.Fatalf("the queued run at its turn: %+v, decisions %+v, %v", pr.Run, d.PendingDecisions, err)
++	}
++	if _, err := f.svc.Command(ctx, second, approvePlanCmd("now", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, second, fact.PhaseAwaitingApplyApproval)
++}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index be2721c31..de362d050 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -5823,6 +5823,8 @@ export interface components {
+             /** @description Plan document, managed run plan schema v2. */
+             plan: unknown;
+             projectId: string;
++            /** @description Wait in line when another run of the same project and target ref is not finished (phase queued). Without it such a create is refused with MANAGED_RUN_TARGET_BUSY. */
++            queue?: boolean;
+             requirements: components["schemas"]["ManagedRunRequirements"];
+             /** @description Optional stable run ID; repeating it returns the same run. */
+             runId?: string;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 4c07ea8d1..d95f5c824 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -574,4 +574,16 @@ describe("ManagedRunsView", () => {
+ 		// The decision is still the owner's.
+ 		expect(screen.getByRole("button", { name: "Approve plan" })).toBeEnabled();
+ 	});
++
++	it("shows a run that waits in line for its target, with nothing to approve yet", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running"), summary("run-b", "queued", { waitReason: "queued behind run-a" })];
++		mocks.details["run-b"] = detail("run-b", "queued", ["cancel_run"], { wait_reason: "queued behind run-a", queued_behind: "run-a", blocked_reasons: ["approve_plan: the run is queued behind run-a"] });
++		renderView();
++		expect(await screen.findByText("Queued")).toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		expect(await screen.findByText(/queued behind run-a/, { selector: "span" })).toBeInTheDocument();
++		expect(await screen.findByRole("button", { name: "Cancel run" })).toBeInTheDocument();
++		expect(screen.queryByRole("button", { name: "Approve plan" })).not.toBeInTheDocument();
++	});
+ });
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index fa2e80c3b..29d12e106 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3717,5 +3717,6 @@
+ 	"managedRuns.guidance.leftOut": "ausgelassen: über der Größengrenze",
+ 	"managedRuns.guidance.drift": "Seitdem geändert: {{docs}}. Dieser Lauf behält seinen festgeschriebenen Text; ein neuer Lauf nutzt die Dokumente in ihrem jetzigen Stand.",
+ 	"managedRuns.guidance.driftUnknown": "Die Dokumente lassen sich gerade nicht vergleichen: {{reason}}. Dieser Lauf behält seinen festgeschriebenen Text.",
+-	"managedRuns.evidence.baselineFailures": "Das ist der Stand vor dem Lauf. Was hier bereits fehlschlägt, wird keiner Aufgabe angelastet."
++	"managedRuns.evidence.baselineFailures": "Das ist der Stand vor dem Lauf. Was hier bereits fehlschlägt, wird keiner Aufgabe angelastet.",
++	"managedRuns.phase.queued": "In Warteschlange"
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 46eb53bc1..b57185672 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3698,5 +3698,6 @@
+ 	"managedRuns.guidance.leftOut": "left out: over the size limit",
+ 	"managedRuns.guidance.drift": "Changed since then: {{docs}}. This run keeps its pinned text; a new run uses the documents as they are now.",
+ 	"managedRuns.guidance.driftUnknown": "The documents cannot be compared right now: {{reason}}. This run keeps its pinned text.",
+-	"managedRuns.evidence.baselineFailures": "This is the state before the run. What fails here already is not counted against a task."
++	"managedRuns.evidence.baselineFailures": "This is the state before the run. What fails here already is not counted against a task.",
++	"managedRuns.phase.queued": "Queued"
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index dd6362908..f5e52371a 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3786,5 +3786,6 @@
+ 	"managedRuns.guidance.leftOut": "omitido: supera el límite de tamaño",
+ 	"managedRuns.guidance.drift": "Cambiaron desde entonces: {{docs}}. Esta ejecución conserva su texto fijado; una nueva usa los documentos tal como están ahora.",
+ 	"managedRuns.guidance.driftUnknown": "No se pueden comparar los documentos ahora: {{reason}}. Esta ejecución conserva su texto fijado.",
+-	"managedRuns.evidence.baselineFailures": "Este es el estado previo a la ejecución. Lo que ya falla aquí no se atribuye a ninguna tarea."
++	"managedRuns.evidence.baselineFailures": "Este es el estado previo a la ejecución. Lo que ya falla aquí no se atribuye a ninguna tarea.",
++	"managedRuns.phase.queued": "En cola"
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index c5036b70a..7cfe9c668 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3786,5 +3786,6 @@
+ 	"managedRuns.guidance.leftOut": "omis : au-delà de la limite de taille",
+ 	"managedRuns.guidance.drift": "Modifiés depuis : {{docs}}. Cette exécution garde son texte figé ; une nouvelle utilise les documents dans leur état actuel.",
+ 	"managedRuns.guidance.driftUnknown": "Les documents ne peuvent pas être comparés pour l'instant : {{reason}}. Cette exécution garde son texte figé.",
+-	"managedRuns.evidence.baselineFailures": "C'est l'état avant l'exécution. Ce qui échoue déjà ici n'est imputé à aucune tâche."
++	"managedRuns.evidence.baselineFailures": "C'est l'état avant l'exécution. Ce qui échoue déjà ici n'est imputé à aucune tâche.",
++	"managedRuns.phase.queued": "En file d'attente"
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 014a635e7..bda5fa3c1 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3717,5 +3717,6 @@
+ 	"managedRuns.guidance.leftOut": "サイズ上限のため除外",
+ 	"managedRuns.guidance.drift": "その後に変更: {{docs}}。この Run は固定した本文のまま進みます。新しい Run は現在の文書を使います。",
+ 	"managedRuns.guidance.driftUnknown": "いまは文書を比較できません: {{reason}}。この Run は固定した本文のまま進みます。",
+-	"managedRuns.evidence.baselineFailures": "これは Run 開始前の状態です。ここで既に失敗しているものはタスクの失敗に数えません。"
++	"managedRuns.evidence.baselineFailures": "これは Run 開始前の状態です。ここで既に失敗しているものはタスクの失敗に数えません。",
++	"managedRuns.phase.queued": "待機列"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 38e5e5b2d..dcaa4ed36 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3717,5 +3717,6 @@
+ 	"managedRuns.guidance.leftOut": "길이 상한을 넘어 빠짐",
+ 	"managedRuns.guidance.drift": "그 뒤에 바뀜: {{docs}}. 이 Run은 고정한 본문으로 계속합니다. 새 Run은 지금의 문서를 씁니다.",
+ 	"managedRuns.guidance.driftUnknown": "지금은 문서를 비교할 수 없습니다: {{reason}}. 이 Run은 고정한 본문으로 계속합니다.",
+-	"managedRuns.evidence.baselineFailures": "Run을 시작하기 전의 상태입니다. 여기서 이미 실패하는 것은 태스크의 실패로 세지 않습니다."
++	"managedRuns.evidence.baselineFailures": "Run을 시작하기 전의 상태입니다. 여기서 이미 실패하는 것은 태스크의 실패로 세지 않습니다.",
++	"managedRuns.phase.queued": "대기열"
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 78eb5bc63..522f9c0c5 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3786,5 +3786,6 @@
+ 	"managedRuns.guidance.leftOut": "omitido: acima do limite de tamanho",
+ 	"managedRuns.guidance.drift": "Alterados desde então: {{docs}}. Esta execução mantém o texto fixado; uma nova usa os documentos como estão agora.",
+ 	"managedRuns.guidance.driftUnknown": "Não é possível comparar os documentos agora: {{reason}}. Esta execução mantém o texto fixado.",
+-	"managedRuns.evidence.baselineFailures": "Este é o estado antes da execução. O que já falha aqui não é atribuído a nenhuma tarefa."
++	"managedRuns.evidence.baselineFailures": "Este é o estado antes da execução. O que já falha aqui não é atribuído a nenhuma tarefa.",
++	"managedRuns.phase.queued": "Na fila"
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 784cf9662..c0fc4d12b 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3699,5 +3699,6 @@
+ 	"managedRuns.guidance.leftOut": "超出大小上限,未包含",
+ 	"managedRuns.guidance.drift": "此后有变更:{{docs}}。本次 Run 继续使用已固定的内容;新的 Run 会使用当前文档。",
+ 	"managedRuns.guidance.driftUnknown": "目前无法比较文档:{{reason}}。本次 Run 继续使用已固定的内容。",
+-	"managedRuns.evidence.baselineFailures": "这是 Run 开始前的状态。此处已有的失败不计入任务。"
++	"managedRuns.evidence.baselineFailures": "这是 Run 开始前的状态。此处已有的失败不计入任务。",
++	"managedRuns.phase.queued": "排队中"
+ }

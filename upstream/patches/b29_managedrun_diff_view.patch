@@ -1,0 +1,861 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index d11ab07d5..0f6466139 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3833,6 +3833,57 @@ paths:
+       summary: Send a command (approval, decision, cancel) to a managed run
+       tags:
+       - managed-runs
++  /api/v1/managed-runs/{runId}/diff:
++    get:
++      operationId: getManagedRunDiff
++      parameters:
++      - description: Managed run identifier.
++        in: path
++        name: runId
++        required: true
++        schema:
++          description: Managed run identifier.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunDiffResponse'
++          description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Get what a managed run changes relative to its base
++      tags:
++      - managed-runs
+   /api/v1/managed-runs/{runId}/plan:
+     get:
+       operationId: getManagedRunPlanDocument
+@@ -18320,6 +18371,52 @@ components:
+       - kind
+       - allowedActions
+       type: object
++    ManagedRunDiffFile:
++      properties:
++        added:
++          description: Added lines; -1 for a binary file.
++          type: integer
++        deleted:
++          description: Deleted lines; -1 for a binary file.
++          type: integer
++        path:
++          type: string
++      required:
++      - path
++      - added
++      - deleted
++      type: object
++    ManagedRunDiffResponse:
++      properties:
++        base:
++          type: string
++        files:
++          items:
++            $ref: '#/components/schemas/ManagedRunDiffFile'
++          type: array
++        final:
++          description: 'The tip is the final package''s: the exact change an apply
++            approval approves.'
++          type: boolean
++        patch:
++          type: string
++        runId:
++          type: string
++        tip:
++          description: The commit compared with the base; empty while nothing is integrated.
++          type: string
++        truncated:
++          description: The patch text was cut; the file list is complete.
++          type: boolean
++      required:
++      - runId
++      - base
++      - tip
++      - final
++      - files
++      - patch
++      - truncated
++      type: object
+     ManagedRunHostMemory:
+       properties:
+         availableMb:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 619e22df4..5f0b286c8 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -309,6 +309,8 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunChangesQuery":                    "ManagedRunChangesQuery",
+ 	"ControllersManagedRunChangesResponse":                 "ManagedRunChangesResponse",
+ 	"ControllersManagedRunRemoteResponse":                  "ManagedRunRemoteResponse",
++	"ControllersManagedRunDiffFile":                        "ManagedRunDiffFile",
++	"ControllersManagedRunDiffResponse":                    "ManagedRunDiffResponse",
+ 	"ControllersManagedRunReadinessQuery":                  "ManagedRunReadinessQuery",
+ 	"ControllersManagedRunBindingReadiness":                "ManagedRunBindingReadiness",
+ 	"ControllersManagedRunReadinessResponse":               "ManagedRunReadinessResponse",
+@@ -830,6 +832,7 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/changes", id: "getManagedRunChanges", tag: "managed-runs", summary: "Tell a reconnecting client whether a managed run moved since a fact sequence, and its current state if so", pathParams: []any{controllers.ManagedRunIDParam{}, controllers.ManagedRunChangesQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunChangesResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/plan", id: "getManagedRunPlanDocument", tag: "managed-runs", summary: "Get the plan document a managed run was last proposed with", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanDocumentResponse{}}}, readErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/diff", id: "getManagedRunDiff", tag: "managed-runs", summary: "Get what a managed run changes relative to its base", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunDiffResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-readiness", id: "getManagedRunReadiness", tag: "managed-runs", summary: "List a project's managed run bindings and whether their CLIs can run now", pathParams: []any{controllers.ManagedRunReadinessQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunReadinessResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-remote", id: "getManagedRunRemote", tag: "managed-runs", summary: "Get whether remote callers reach managed runs, and what they may do", resps: []respUnit{{http.StatusOK, controllers.ManagedRunRemoteResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 7087d5810..cf466e7bb 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3972,6 +3972,24 @@ type ManagedRunPlanDocumentResponse struct {
+ 	Plan       any    `json:"plan" description:"Plan document, managed run plan schema v2."`
+ }
+ 
++// ManagedRunDiffFile is one path a managed run changes.
++type ManagedRunDiffFile struct {
++	Path    string `json:"path"`
++	Added   int    `json:"added" description:"Added lines; -1 for a binary file."`
++	Deleted int    `json:"deleted" description:"Deleted lines; -1 for a binary file."`
++}
++
++// ManagedRunDiffResponse is what a managed run changes relative to its base.
++type ManagedRunDiffResponse struct {
++	RunID     string               `json:"runId"`
++	Base      string               `json:"base"`
++	Tip       string               `json:"tip" description:"The commit compared with the base; empty while nothing is integrated."`
++	Final     bool                 `json:"final" description:"The tip is the final package's: the exact change an apply approval approves."`
++	Files     []ManagedRunDiffFile `json:"files"`
++	Patch     string               `json:"patch"`
++	Truncated bool                 `json:"truncated" description:"The patch text was cut; the file list is complete."`
++}
++
+ // ManagedRunReadinessQuery names the project whose bindings are listed.
+ type ManagedRunReadinessQuery struct {
+ 	ProjectID string `query:"projectId" required:"true"`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index a794d6813..6ad26037b 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -28,6 +28,7 @@ type ManagedRunService interface {
+ 	HostStatus(ctx context.Context) (managedrunsvc.HostStatus, error)
+ 	Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error)
+ 	Plan(ctx context.Context, runID string) (managedrunsvc.PlanDocument, error)
++	Diff(ctx context.Context, runID string) (managedrunsvc.RunDiff, error)
+ 	RemoteStatus(ctx context.Context) managedrunsvc.RemoteStatus
+ 	Readiness(ctx context.Context, projectID string) (managedrunsvc.ProjectReadiness, error)
+ 	StartPlan(ctx context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error)
+@@ -46,6 +47,7 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ 	r.Get("/managed-runs/{runId}", c.get)
+ 	r.Get("/managed-runs/{runId}/changes", c.changes)
+ 	r.Get("/managed-runs/{runId}/plan", c.plan)
++	r.Get("/managed-runs/{runId}/diff", c.diff)
+ 	r.Post("/managed-runs/{runId}/commands", c.command)
+ 	r.Get("/managed-run-host", c.host)
+ 	r.Get("/managed-run-remote", c.remote)
+@@ -176,6 +178,26 @@ func (c *ManagedRunsController) plan(w http.ResponseWriter, r *http.Request) {
+ 	envelope.WriteJSON(w, http.StatusOK, ManagedRunPlanDocumentResponse{RunID: doc.RunID, PlanDigest: doc.Digest, Plan: doc.Plan})
+ }
+ 
++// diff returns what the run changes relative to its base: the final
++// package's change once it exists (what an apply approval approves).
++func (c *ManagedRunsController) diff(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs/{runId}/diff")
++		return
++	}
++	d, err := c.Svc.Diff(callerContext(r), chi.URLParam(r, "runId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	out := ManagedRunDiffResponse{RunID: d.RunID, Base: d.Base, Tip: d.Tip, Final: d.Final, Patch: d.Patch, Truncated: d.Truncated,
++		Files: make([]ManagedRunDiffFile, 0, len(d.Files))}
++	for _, f := range d.Files {
++		out.Files = append(out.Files, ManagedRunDiffFile(f))
++	}
++	envelope.WriteJSON(w, http.StatusOK, out)
++}
++
+ // readiness lists a project's bindings and whether their CLIs can run now
+ // (AT17): what the owner checks before approving a plan.
+ func (c *ManagedRunsController) readiness(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index beea2e5dd..19b5f0e4d 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -92,6 +92,14 @@ func (f *fakeManagedRuns) Plan(_ context.Context, runID string) (managedrunsvc.P
+ 	return managedrunsvc.PlanDocument{RunID: runID, Digest: "sha256:plan", Plan: json.RawMessage(`{"schema_version":2,"tasks":[{"id":"T01"}]}`)}, nil
+ }
+ 
++func (f *fakeManagedRuns) Diff(_ context.Context, runID string) (managedrunsvc.RunDiff, error) {
++	if runID != "run-1" {
++		return managedrunsvc.RunDiff{}, apierr.NotFound("MANAGED_RUN_NOT_FOUND", "no")
++	}
++	return managedrunsvc.RunDiff{RunID: runID, Base: "aaa", Tip: "bbb", Final: true, Patch: "diff --git a/x b/x\n",
++		Files: []managedrunsvc.DiffFile{{Path: "x", Added: 3, Deleted: 1}, {Path: "logo.png", Added: -1, Deleted: -1}}}, nil
++}
++
+ func (f *fakeManagedRuns) Readiness(_ context.Context, projectID string) (managedrunsvc.ProjectReadiness, error) {
+ 	if projectID == "" {
+ 		return managedrunsvc.ProjectReadiness{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId is required", nil)
+@@ -324,6 +332,16 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ 		t.Fatalf("plan of an unknown run: %d", w.Code)
+ 	}
+ 
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/diff", "", false)
++	var df ManagedRunDiffResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &df) != nil || !df.Final || len(df.Files) != 2 || df.Files[0].Added != 3 ||
++		df.Files[1].Added != -1 || !strings.HasPrefix(df.Patch, "diff --git") {
++		t.Fatalf("diff: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-9/diff", "", false); w.Code != http.StatusNotFound {
++		t.Fatalf("diff of an unknown run: %d", w.Code)
++	}
++
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-run-readiness?projectId=mer", "", false)
+ 	var ready ManagedRunReadinessResponse
+ 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ready) != nil || len(ready.Bindings) != 2 || ready.Bindings[1].State != "not_ready" ||
+diff --git a/backend/internal/service/managedrun/diff.go b/backend/internal/service/managedrun/diff.go
+new file mode 100644
+index 000000000..539f32ad4
+--- /dev/null
++++ b/backend/internal/service/managedrun/diff.go
+@@ -0,0 +1,99 @@
++package managedrun
++
++import (
++	"context"
++	"strconv"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// The change a run would apply (draft 16: what the owner approves). It is
++// read from the run's own commits: from the base the plan named to the
++// final package's tip, or, before a final package exists, to the tip of the
++// integration so far. Nothing is read from a work tree.
++
++// MaxDiffPatchBytes bounds the patch text of one response; the file list is
++// always complete.
++const MaxDiffPatchBytes = 400 << 10
++
++// DiffFile is one changed path. Added and Deleted are line counts; both are
++// -1 for a binary file.
++type DiffFile struct {
++	Path    string `json:"path"`
++	Added   int    `json:"added"`
++	Deleted int    `json:"deleted"`
++}
++
++// RunDiff is what a run changes relative to its base.
++type RunDiff struct {
++	RunID string `json:"runId"`
++	Base  string `json:"base"`
++	// Tip is the commit compared with the base; empty while nothing is
++	// integrated.
++	Tip string `json:"tip"`
++	// Final is true when Tip is the final package's tip: the exact change an
++	// apply approval approves.
++	Final     bool       `json:"final"`
++	Files     []DiffFile `json:"files"`
++	Patch     string     `json:"patch"`
++	Truncated bool       `json:"truncated"`
++}
++
++// Diff returns the change of a run.
++func (s *Service) Diff(ctx context.Context, runID string) (RunDiff, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return RunDiff{}, err
++	}
++	pc, pr, err := s.projectionWith(ctx, runID)
++	if err != nil {
++		return RunDiff{}, err
++	}
++	if !acc.sees(pr.Run.ProjectID) {
++		return RunDiff{}, errRunNotFound(runID)
++	}
++	out := RunDiff{RunID: runID, Base: pr.Run.BaseSHA, Files: []DiffFile{}}
++	switch {
++	case pr.Run.FinalPackage != nil:
++		out.Tip, out.Final = pr.Run.FinalPackage.Tip, true
++	default:
++		out.Tip = pr.Run.Manifest.Tip
++	}
++	if out.Base == "" || out.Tip == "" || out.Tip == out.Base {
++		out.Tip = ""
++		return out, nil
++	}
++	stat, err := gitx.Out(ctx, s.d.Git, pc.repo, "diff", "--numstat", "--no-renames", out.Base, out.Tip)
++	if err != nil {
++		return RunDiff{}, err
++	}
++	for _, line := range strings.Split(strings.TrimSpace(stat), "\n") {
++		parts := strings.SplitN(line, "\t", 3)
++		if len(parts) != 3 {
++			continue
++		}
++		f := DiffFile{Path: parts[2], Added: -1, Deleted: -1}
++		if a, err := strconv.Atoi(parts[0]); err == nil {
++			f.Added = a
++		}
++		if d, err := strconv.Atoi(parts[1]); err == nil {
++			f.Deleted = d
++		}
++		out.Files = append(out.Files, f)
++	}
++	patch, err := gitx.Out(ctx, s.d.Git, pc.repo, "diff", "--no-renames", "--no-color", out.Base, out.Tip)
++	if err != nil {
++		return RunDiff{}, err
++	}
++	if len(patch) > MaxDiffPatchBytes {
++		// Cut at a line end so the text stays readable.
++		cut := strings.LastIndexByte(patch[:MaxDiffPatchBytes], '\n')
++		if cut < 0 {
++			cut = MaxDiffPatchBytes
++		}
++		patch, out.Truncated = patch[:cut+1], true
++	}
++	out.Patch = patch
++	return out, nil
++}
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 953529942..041137bf9 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -150,6 +150,12 @@ func TestRemoteCallerSeesOnlyGrantedProjects(t *testing.T) {
+ 	if err != nil || doc.Digest != string(pr.Run.PlanDigest) || !strings.Contains(string(doc.Plan), `"add the 2+2 case"`) {
+ 		t.Fatalf("plan document: %+v %v", doc, err)
+ 	}
++	if _, err := f.svc.Diff(remote, oth); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++		t.Fatalf("diff of another project's run: %v", err)
++	}
++	if _, err := f.svc.Diff(remote, mer); err != nil {
++		t.Fatal(err)
++	}
+ 	if _, err := f.svc.Plan(remote, oth); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
+ 		t.Fatalf("plan document of another project's run: %v", err)
+ 	}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 170cb74a0..e575ac8f1 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -99,6 +99,8 @@ type Service struct {
+ type projectController struct {
+ 	c      *engine.Controller
+ 	worker engine.Worker
++	// repo is the project's repository (the run's commits are read there).
++	repo string
+ }
+ 
+ type notice struct {
+@@ -223,7 +225,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	pc := &projectController{c: c, worker: worker}
++	pc := &projectController{c: c, worker: worker, repo: rec.Path}
+ 	s.controllers[projectID] = pc
+ 	return pc, nil
+ }
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index ebb21fdd5..729ecbc89 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -266,6 +266,10 @@ func runToApplied(t *testing.T, f fixture) {
+ 		t.Fatal(err)
+ 	}
+ 	pr := f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	// Nothing is integrated yet: the run changes nothing.
++	if df, err := f.svc.Diff(ctx, created.RunID); err != nil || df.Tip != "" || df.Final || len(df.Files) != 0 || df.Patch != "" || df.Base != f.base {
++		t.Fatalf("diff before any work: %+v %v", df, err)
++	}
+ 	d, _ := f.svc.Get(ctx, created.RunID)
+ 	if len(d.PendingDecisions) != 1 || d.PendingDecisions[0].Kind != "plan_approval" {
+ 		t.Fatalf("decisions %+v", d.PendingDecisions)
+@@ -295,6 +299,12 @@ func runToApplied(t *testing.T, f fixture) {
+ 	}
+ 
+ 	pr = f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
++	// The change the apply approval approves: the final package against the base.
++	df, err := f.svc.Diff(ctx, created.RunID)
++	if err != nil || !df.Final || df.Tip != pr.Run.FinalPackage.Tip || df.Base != f.base || df.Truncated || len(df.Files) != 1 ||
++		df.Files[0] != (DiffFile{Path: "src/t01.txt", Added: 1, Deleted: 0}) || !strings.Contains(df.Patch, "+2+2=4") {
++		t.Fatalf("diff of the final package: %+v %v", df, err)
++	}
+ 	// A run that is not finished keeps its work trees.
+ 	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean-early", Type: CmdCleanupRun}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
+ 		t.Fatalf("cleanup before the run finished: %v", err)
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 202fcc4e4..6dca64234 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1494,6 +1494,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-runs/{runId}/diff": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Get what a managed run changes relative to its base */
++        get: operations["getManagedRunDiff"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/managed-runs/{runId}/plan": {
+         parameters: {
+             query?: never;
+@@ -6314,6 +6331,25 @@ export interface components {
+             scope: "run" | "task";
+             taskId?: string;
+         };
++        ManagedRunDiffFile: {
++            /** @description Added lines; -1 for a binary file. */
++            added: number;
++            /** @description Deleted lines; -1 for a binary file. */
++            deleted: number;
++            path: string;
++        };
++        ManagedRunDiffResponse: {
++            base: string;
++            files: components["schemas"]["ManagedRunDiffFile"][];
++            /** @description The tip is the final package's: the exact change an apply approval approves. */
++            final: boolean;
++            patch: string;
++            runId: string;
++            /** @description The commit compared with the base; empty while nothing is integrated. */
++            tip: string;
++            /** @description The patch text was cut; the file list is complete. */
++            truncated: boolean;
++        };
+         ManagedRunHostMemory: {
+             /** Format: int64 */
+             availableMb: number;
+@@ -13297,6 +13333,74 @@ export interface operations {
+             };
+         };
+     };
++    getManagedRunDiff: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Managed run identifier. */
++                runId: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunDiffResponse"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     getManagedRunPlanDocument: {
+         parameters: {
+             query?: never;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index cc3170285..5e6d946ca 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
+ 	planDocs: {} as Record<string, unknown>,
+ 	remote: null as Record<string, unknown> | null,
+ 	readiness: [] as Array<Record<string, unknown>>,
++	diffs: {} as Record<string, unknown>,
+ }));
+ 
+ vi.mock("../lib/api-client", () => ({
+@@ -66,6 +67,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.plans = [];
+ 		mocks.planDocs = {};
+ 		mocks.readiness = [];
++		mocks.diffs = {};
+ 		mocks.remote = { state: "disabled", projects: [], capabilities: [], approve: "unsupported", hostRef: "local" };
+ 		mocks.post.mockReset();
+ 		mocks.post.mockResolvedValue({ data: { seq: 9, fact: "PlanApproved" }, error: undefined });
+@@ -75,6 +77,7 @@ describe("ManagedRunsView", () => {
+ 			if (path === "/api/v1/managed-run-host") return { data: mocks.host, error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}") return { data: mocks.details[init?.params?.path?.runId ?? ""], error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}/plan") return { data: mocks.planDocs[init?.params?.path?.runId ?? ""] ?? { runId: "", planDigest: "sha256:plan", plan: { tasks: [] } }, error: undefined };
++			if (path === "/api/v1/managed-runs/{runId}/diff") return { data: mocks.diffs[init?.params?.path?.runId ?? ""] ?? { runId: "", base: "aaa", tip: "", final: false, files: [], patch: "", truncated: false }, error: undefined };
+ 			if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans }, error: undefined };
+ 			if (path === "/api/v1/managed-run-remote") return { data: mocks.remote, error: undefined };
+ 			if (path === "/api/v1/managed-run-readiness") return { data: { projectId: "demo", bindings: mocks.readiness }, error: undefined };
+@@ -412,4 +415,36 @@ describe("ManagedRunsView", () => {
+ 		expect(rows[2]).toHaveTextContent("not checked");
+ 		expect(mocks.get).toHaveBeenCalledWith("/api/v1/managed-run-readiness", { params: { query: { projectId: "demo" } } });
+ 	});
++
++	it("shows the files the apply would change and the patch on request", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], { final_package: { digest: "sha256:pkg", expected_target_sha: "abc123" } });
++		mocks.diffs["run-a"] = { runId: "run-a", base: "aaa", tip: "bbb", final: true, truncated: true, patch: "diff --git a/calc/mul.py b/calc/mul.py\n+def mul(a, b):\n",
++			files: [{ path: "calc/mul.py", added: 3, deleted: 0 }, { path: "logo.png", added: -1, deleted: -1 }] };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const changes = await screen.findByRole("region", { name: "Changes" });
++		expect(changes).toHaveTextContent("this is what approving the apply applies");
++		const rows = within(changes).getAllByRole("listitem");
++		expect(rows[0]).toHaveTextContent("calc/mul.py");
++		expect(rows[0]).toHaveTextContent("+3 −0");
++		expect(rows[1]).toHaveTextContent("binary");
++		expect(within(changes).queryByText(/def mul/)).not.toBeInTheDocument();
++		await user.click(within(changes).getByRole("button", { name: "Show the patch" }));
++		expect(within(changes).getByText(/def mul\(a, b\):/)).toBeInTheDocument();
++		expect(within(changes).getByText(/was cut/)).toBeInTheDocument();
++		await user.click(within(changes).getByRole("button", { name: "Hide the patch" }));
++		expect(within(changes).queryByText(/def mul/)).not.toBeInTheDocument();
++	});
++
++	it("shows no changes section while the run has changed nothing", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await screen.findByRole("region", { name: "Plan" });
++		expect(screen.queryByRole("region", { name: "Changes" })).not.toBeInTheDocument();
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 0d4a112eb..bc3383319 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -17,6 +17,7 @@ import {
+ 	projectionOf,
+ 	useManagedRun,
+ 	useManagedRunCommand,
++	useManagedRunDiff,
+ 	useManagedRunHost,
+ 	useManagedRunPlan,
+ 	useManagedRunPlans,
+@@ -268,6 +269,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 
+ 			{run.phase !== "applied" && run.phase !== "cancelled" ? <ReadinessSection projectId={projectId} /> : null}
+ 
++			<ChangesSection runId={runId} seq={detail.data?.lastSeq ?? 0} />
++
+ 			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} /> : null}
+ 
+ 			<ConfirmDialog
+@@ -418,6 +421,42 @@ function ReadinessSection({ projectId }: { projectId: string }) {
+ 	);
+ }
+ 
++// What the run changes relative to its base: the files with their line
++// counts, and the patch on request. With a final package this is exactly
++// what "Approve apply" applies.
++function ChangesSection({ runId, seq }: { runId: string; seq: number }) {
++	const { t } = useTranslation();
++	const diff = useManagedRunDiff(runId, seq);
++	const [open, setOpen] = useState(false);
++	if (diff.error) return <p role="alert" className="text-destructive">{diff.error.message}</p>;
++	const data = diff.data;
++	if (!data || data.files.length === 0) return null;
++	const patchId = `managed-run-patch-${runId}`;
++	return (
++		<section aria-label={t("managedRuns.changes.title")}>
++			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.changes.title")}</h3>
++			<p className="mb-2 text-[11px] text-muted-foreground">{t(data.final ? "managedRuns.changes.final" : "managedRuns.changes.soFar")}</p>
++			<ul className="list-none space-y-0.5 p-0">
++				{data.files.map((file) => (
++					<li key={file.path} className="flex items-baseline gap-3">
++						<span className="min-w-0 truncate font-mono">{file.path}</span>
++						<span className="shrink-0 tabular-nums text-muted-foreground">{file.added < 0 ? t("managedRuns.changes.binary") : `+${file.added} −${file.deleted}`}</span>
++					</li>
++				))}
++			</ul>
++			<div className="mt-2">
++				<Button size="sm" variant="ghost" className="text-muted-foreground" aria-expanded={open} aria-controls={patchId} onClick={() => setOpen(!open)}>{t(open ? "managedRuns.changes.hidePatch" : "managedRuns.changes.showPatch")}</Button>
++			</div>
++			{open ? (
++				<div id={patchId} className="mt-2">
++					{data.truncated ? <p className="mb-1 text-[11px] text-muted-foreground">{t("managedRuns.changes.truncated")}</p> : null}
++					<pre className="max-h-96 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-[11px] leading-4" tabIndex={0}>{data.patch}</pre>
++				</div>
++			) : null}
++		</section>
++	);
++}
++
+ function RiskSummary({ risk }: { risk: Record<string, string[] | undefined> | undefined }) {
+ 	const { t } = useTranslation();
+ 	const flagged = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index bbeefe0ba..47d50f652 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -305,3 +305,22 @@ export function useManagedRunReadiness(projectId: string | null) {
+ 		refetchInterval: 30_000,
+ 	});
+ }
++
++export type ManagedRunDiff = components["schemas"]["ManagedRunDiffResponse"];
++
++/**
++ * What the run changes relative to its base: the final package's change once
++ * it exists. seq re-reads it when the run moved.
++ */
++export function useManagedRunDiff(runId: string | null, seq: number) {
++	return useQuery({
++		queryKey: ["managed-runs", "run", runId, "diff", seq],
++		queryFn: async () => {
++			if (!runId) return null;
++			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/diff", { params: { path: { runId } } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ?? null;
++		},
++		enabled: Boolean(runId),
++	});
++}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 485f72caa..56eb625d2 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3685,5 +3685,12 @@
+ 	"managedRuns.readiness.state.ready": "bereit",
+ 	"managedRuns.readiness.state.not_ready": "nicht bereit",
+ 	"managedRuns.readiness.state.unknown": "nicht geprüft",
+-	"managedRuns.readiness.paid": "rechnet über eine API ab"
++	"managedRuns.readiness.paid": "rechnet über eine API ab",
++	"managedRuns.changes.title": "Änderungen",
++	"managedRuns.changes.final": "Das finale Paket gegenüber der Basis: Genau das wird beim Freigeben angewendet.",
++	"managedRuns.changes.soFar": "Bisher integriert, gegenüber der Basis. Das finale Paket kann noch abweichen.",
++	"managedRuns.changes.binary": "binär",
++	"managedRuns.changes.showPatch": "Patch anzeigen",
++	"managedRuns.changes.hidePatch": "Patch ausblenden",
++	"managedRuns.changes.truncated": "Der Patch ist lang und wurde gekürzt. Die Dateiliste oben ist vollständig."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index f26371856..0dc761713 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3666,5 +3666,12 @@
+ 	"managedRuns.readiness.state.ready": "ready",
+ 	"managedRuns.readiness.state.not_ready": "not ready",
+ 	"managedRuns.readiness.state.unknown": "not checked",
+-	"managedRuns.readiness.paid": "bills an API"
++	"managedRuns.readiness.paid": "bills an API",
++	"managedRuns.changes.title": "Changes",
++	"managedRuns.changes.final": "The final package against the base: this is what approving the apply applies.",
++	"managedRuns.changes.soFar": "Integrated so far, against the base. The final package may still differ.",
++	"managedRuns.changes.binary": "binary",
++	"managedRuns.changes.showPatch": "Show the patch",
++	"managedRuns.changes.hidePatch": "Hide the patch",
++	"managedRuns.changes.truncated": "The patch is long and was cut. The file list above is complete."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 23afb3065..e518920be 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3754,5 +3754,12 @@
+ 	"managedRuns.readiness.state.ready": "lista",
+ 	"managedRuns.readiness.state.not_ready": "no lista",
+ 	"managedRuns.readiness.state.unknown": "sin comprobar",
+-	"managedRuns.readiness.paid": "factura por API"
++	"managedRuns.readiness.paid": "factura por API",
++	"managedRuns.changes.title": "Cambios",
++	"managedRuns.changes.final": "El paquete final frente a la base: esto es lo que se aplica al aprobar.",
++	"managedRuns.changes.soFar": "Integrado hasta ahora, frente a la base. El paquete final aún puede diferir.",
++	"managedRuns.changes.binary": "binario",
++	"managedRuns.changes.showPatch": "Mostrar el parche",
++	"managedRuns.changes.hidePatch": "Ocultar el parche",
++	"managedRuns.changes.truncated": "El parche es largo y se cortó. La lista de archivos de arriba está completa."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index a6a3b059c..919d15d0e 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3754,5 +3754,12 @@
+ 	"managedRuns.readiness.state.ready": "prête",
+ 	"managedRuns.readiness.state.not_ready": "non prête",
+ 	"managedRuns.readiness.state.unknown": "non vérifiée",
+-	"managedRuns.readiness.paid": "facturée via une API"
++	"managedRuns.readiness.paid": "facturée via une API",
++	"managedRuns.changes.title": "Modifications",
++	"managedRuns.changes.final": "Le paquet final par rapport à la base : c'est ce qu'applique l'approbation.",
++	"managedRuns.changes.soFar": "Intégré jusqu'ici, par rapport à la base. Le paquet final peut encore différer.",
++	"managedRuns.changes.binary": "binaire",
++	"managedRuns.changes.showPatch": "Afficher le correctif",
++	"managedRuns.changes.hidePatch": "Masquer le correctif",
++	"managedRuns.changes.truncated": "Le correctif est long et a été tronqué. La liste des fichiers ci-dessus est complète."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 839134607..5a24f6e65 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3685,5 +3685,12 @@
+ 	"managedRuns.readiness.state.ready": "準備完了",
+ 	"managedRuns.readiness.state.not_ready": "未準備",
+ 	"managedRuns.readiness.state.unknown": "未確認",
+-	"managedRuns.readiness.paid": "API 課金"
++	"managedRuns.readiness.paid": "API 課金",
++	"managedRuns.changes.title": "変更",
++	"managedRuns.changes.final": "ベースに対する最終パッケージです。適用を承認するとこの内容が適用されます。",
++	"managedRuns.changes.soFar": "これまでに統合された内容です。最終パッケージは変わる可能性があります。",
++	"managedRuns.changes.binary": "バイナリ",
++	"managedRuns.changes.showPatch": "パッチを表示",
++	"managedRuns.changes.hidePatch": "パッチを隠す",
++	"managedRuns.changes.truncated": "パッチが長いため途中で切りました。上のファイル一覧は完全です。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index e7b270c87..64f9c25bc 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3685,5 +3685,12 @@
+ 	"managedRuns.readiness.state.ready": "준비됨",
+ 	"managedRuns.readiness.state.not_ready": "준비 안 됨",
+ 	"managedRuns.readiness.state.unknown": "확인 안 됨",
+-	"managedRuns.readiness.paid": "API 과금"
++	"managedRuns.readiness.paid": "API 과금",
++	"managedRuns.changes.title": "변경",
++	"managedRuns.changes.final": "기준 대비 최종 패키지입니다. 적용을 승인하면 이 내용이 적용됩니다.",
++	"managedRuns.changes.soFar": "지금까지 통합된 내용입니다. 최종 패키지는 달라질 수 있습니다.",
++	"managedRuns.changes.binary": "바이너리",
++	"managedRuns.changes.showPatch": "패치 보기",
++	"managedRuns.changes.hidePatch": "패치 숨기기",
++	"managedRuns.changes.truncated": "패치가 길어 잘랐습니다. 위의 파일 목록은 전부입니다."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 3fafe7b47..092ea21e4 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3754,5 +3754,12 @@
+ 	"managedRuns.readiness.state.ready": "pronta",
+ 	"managedRuns.readiness.state.not_ready": "não pronta",
+ 	"managedRuns.readiness.state.unknown": "não verificada",
+-	"managedRuns.readiness.paid": "cobra por API"
++	"managedRuns.readiness.paid": "cobra por API",
++	"managedRuns.changes.title": "Alterações",
++	"managedRuns.changes.final": "O pacote final em relação à base: é isto que a aprovação aplica.",
++	"managedRuns.changes.soFar": "Integrado até agora, em relação à base. O pacote final ainda pode mudar.",
++	"managedRuns.changes.binary": "binário",
++	"managedRuns.changes.showPatch": "Mostrar o patch",
++	"managedRuns.changes.hidePatch": "Ocultar o patch",
++	"managedRuns.changes.truncated": "O patch é longo e foi cortado. A lista de arquivos acima está completa."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 852ef8db2..833665b25 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3667,5 +3667,12 @@
+ 	"managedRuns.readiness.state.ready": "已就绪",
+ 	"managedRuns.readiness.state.not_ready": "未就绪",
+ 	"managedRuns.readiness.state.unknown": "未检查",
+-	"managedRuns.readiness.paid": "按 API 计费"
++	"managedRuns.readiness.paid": "按 API 计费",
++	"managedRuns.changes.title": "更改",
++	"managedRuns.changes.final": "最终包相对于基线的更改:批准应用后将应用这些内容。",
++	"managedRuns.changes.soFar": "目前已集成的内容(相对于基线)。最终包仍可能不同。",
++	"managedRuns.changes.binary": "二进制",
++	"managedRuns.changes.showPatch": "显示补丁",
++	"managedRuns.changes.hidePatch": "隐藏补丁",
++	"managedRuns.changes.truncated": "补丁较长,已被截断。上面的文件列表是完整的。"
+ }
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index 943f13101..0bb287a41 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -111,6 +111,7 @@ const ROUTE_TEMPLATES = [
+ 	"/api/v1/managed-runs/{runId}/commands",
+ 	"/api/v1/managed-runs/{runId}/changes",
+ 	"/api/v1/managed-runs/{runId}/plan",
++	"/api/v1/managed-runs/{runId}/diff",
+ 	"/api/v1/managed-run-remote",
+ 	"/api/v1/managed-run-readiness",
+ 	"/api/v1/managed-run-host",

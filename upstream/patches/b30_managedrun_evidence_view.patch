@@ -1,0 +1,1519 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 0f6466139..b5f0a890f 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3884,6 +3884,57 @@ paths:
+       summary: Get what a managed run changes relative to its base
+       tags:
+       - managed-runs
++  /api/v1/managed-runs/{runId}/evidence:
++    get:
++      operationId: getManagedRunEvidence
++      parameters:
++      - description: Managed run identifier.
++        in: path
++        name: runId
++        required: true
++        schema:
++          description: Managed run identifier.
++          type: string
++      responses:
++        "200":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/ManagedRunEvidenceResponse'
++          description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "404":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Found
++        "409":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Conflict
++        "500":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Internal Server Error
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: List the validations and reviews recorded for a managed run
++      tags:
++      - managed-runs
+   /api/v1/managed-runs/{runId}/plan:
+     get:
+       operationId: getManagedRunPlanDocument
+@@ -18417,6 +18468,196 @@ components:
+       - patch
+       - truncated
+       type: object
++    ManagedRunEvidenceCheck:
++      properties:
++        durationMs:
++          format: int64
++          type: integer
++        exitCode:
++          type: integer
++        failed:
++          description: Failing test names, at most 50.
++          items:
++            type: string
++          type: array
++        failedCount:
++          type: integer
++        flaky:
++          type: boolean
++        id:
++          type: string
++        logTail:
++          description: End of the output of a check that did not pass. Not sent to
++            a remote caller.
++          type: string
++        notes:
++          items:
++            type: string
++          type: array
++        required:
++          type: boolean
++        status:
++          description: PASS, FAIL, TIMEOUT or ERROR.
++          type: string
++        tests:
++          description: Test cases the check reported.
++          type: integer
++      required:
++      - id
++      - required
++      - status
++      - exitCode
++      - durationMs
++      - tests
++      - failed
++      - failedCount
++      - flaky
++      - notes
++      type: object
++    ManagedRunEvidenceFinding:
++      properties:
++        claim:
++          type: string
++        id:
++          type: string
++        line:
++          type: integer
++        path:
++          type: string
++        reason:
++          type: string
++        severity:
++          description: blocker, major, minor or nit.
++          type: string
++        state:
++          description: 'Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED,
++            UNRESOLVED or RESOLVED.'
++          type: string
++      required:
++      - id
++      - severity
++      - claim
++      - state
++      type: object
++    ManagedRunEvidenceResponse:
++      properties:
++        lastSeq:
++          format: int64
++          type: integer
++        reviews:
++          items:
++            $ref: '#/components/schemas/ManagedRunEvidenceReview'
++          type: array
++        runId:
++          type: string
++        validations:
++          items:
++            $ref: '#/components/schemas/ManagedRunEvidenceValidation'
++          type: array
++      required:
++      - runId
++      - validations
++      - reviews
++      - lastSeq
++      type: object
++    ManagedRunEvidenceReview:
++      properties:
++        at:
++          format: date-time
++          type: string
++        blocking:
++          type: boolean
++        findings:
++          items:
++            $ref: '#/components/schemas/ManagedRunEvidenceFinding'
++          type: array
++        id:
++          type: string
++        mode:
++          description: full, delta, integration or dispute.
++          type: string
++        seq:
++          format: int64
++          type: integer
++        taskId:
++          type: string
++        valid:
++          description: False when the review could not be used.
++          type: boolean
++        verdict:
++          type: string
++      required:
++      - id
++      - mode
++      - valid
++      - blocking
++      - verdict
++      - findings
++      - seq
++      - at
++      type: object
++    ManagedRunEvidenceValidation:
++      properties:
++        at:
++          format: date-time
++          type: string
++        checks:
++          items:
++            $ref: '#/components/schemas/ManagedRunEvidenceCheck'
++          type: array
++        commit:
++          type: string
++        durationMs:
++          format: int64
++          type: integer
++        id:
++          type: string
++        kind:
++          enum:
++          - baseline
++          - candidate
++          - integration
++          - final
++          type: string
++        manifestVersion:
++          type: integer
++        newFailures:
++          description: Tests failing here and not in the baseline.
++          items:
++            type: string
++          type: array
++        outcome:
++          type: string
++        reason:
++          type: string
++        reusedFrom:
++          description: The validation whose result was reused for the same tree and
++            profile.
++          type: string
++        seq:
++          format: int64
++          type: integer
++        taskId:
++          type: string
++        testCount:
++          type: integer
++        warnings:
++          items:
++            type: string
++          type: array
++      required:
++      - id
++      - kind
++      - commit
++      - outcome
++      - durationMs
++      - testCount
++      - newFailures
++      - checks
++      - warnings
++      - seq
++      - at
++      type: object
+     ManagedRunHostMemory:
+       properties:
+         availableMb:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 5f0b286c8..283c40fcd 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -311,6 +311,11 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunRemoteResponse":                  "ManagedRunRemoteResponse",
+ 	"ControllersManagedRunDiffFile":                        "ManagedRunDiffFile",
+ 	"ControllersManagedRunDiffResponse":                    "ManagedRunDiffResponse",
++	"ControllersManagedRunEvidenceCheck":                   "ManagedRunEvidenceCheck",
++	"ControllersManagedRunEvidenceFinding":                 "ManagedRunEvidenceFinding",
++	"ControllersManagedRunEvidenceResponse":                "ManagedRunEvidenceResponse",
++	"ControllersManagedRunEvidenceReview":                  "ManagedRunEvidenceReview",
++	"ControllersManagedRunEvidenceValidation":              "ManagedRunEvidenceValidation",
+ 	"ControllersManagedRunReadinessQuery":                  "ManagedRunReadinessQuery",
+ 	"ControllersManagedRunBindingReadiness":                "ManagedRunBindingReadiness",
+ 	"ControllersManagedRunReadinessResponse":               "ManagedRunReadinessResponse",
+@@ -832,6 +837,7 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/changes", id: "getManagedRunChanges", tag: "managed-runs", summary: "Tell a reconnecting client whether a managed run moved since a fact sequence, and its current state if so", pathParams: []any{controllers.ManagedRunIDParam{}, controllers.ManagedRunChangesQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunChangesResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/plan", id: "getManagedRunPlanDocument", tag: "managed-runs", summary: "Get the plan document a managed run was last proposed with", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanDocumentResponse{}}}, readErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/evidence", id: "getManagedRunEvidence", tag: "managed-runs", summary: "List the validations and reviews recorded for a managed run", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunEvidenceResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/diff", id: "getManagedRunDiff", tag: "managed-runs", summary: "Get what a managed run changes relative to its base", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunDiffResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-readiness", id: "getManagedRunReadiness", tag: "managed-runs", summary: "List a project's managed run bindings and whether their CLIs can run now", pathParams: []any{controllers.ManagedRunReadinessQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunReadinessResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-remote", id: "getManagedRunRemote", tag: "managed-runs", summary: "Get whether remote callers reach managed runs, and what they may do", resps: []respUnit{{http.StatusOK, controllers.ManagedRunRemoteResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index cf466e7bb..be8f9d3f9 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3990,6 +3990,73 @@ type ManagedRunDiffResponse struct {
+ 	Truncated bool                 `json:"truncated" description:"The patch text was cut; the file list is complete."`
+ }
+ 
++// ManagedRunEvidenceCheck is one check of a recorded validation.
++type ManagedRunEvidenceCheck struct {
++	ID          string   `json:"id"`
++	Required    bool     `json:"required"`
++	Status      string   `json:"status" description:"PASS, FAIL, TIMEOUT or ERROR."`
++	ExitCode    int      `json:"exitCode"`
++	DurationMS  int64    `json:"durationMs"`
++	Tests       int      `json:"tests" description:"Test cases the check reported."`
++	Failed      []string `json:"failed" description:"Failing test names, at most 50."`
++	FailedCount int      `json:"failedCount"`
++	Flaky       bool     `json:"flaky"`
++	Notes       []string `json:"notes"`
++	LogTail     string   `json:"logTail,omitempty" description:"End of the output of a check that did not pass. Not sent to a remote caller."`
++}
++
++// ManagedRunEvidenceValidation is one validation in a managed run's ledger.
++type ManagedRunEvidenceValidation struct {
++	ID              string                    `json:"id"`
++	Kind            string                    `json:"kind" enum:"baseline,candidate,integration,final"`
++	TaskID          string                    `json:"taskId,omitempty"`
++	Commit          string                    `json:"commit"`
++	Outcome         string                    `json:"outcome"`
++	Reason          string                    `json:"reason,omitempty"`
++	ReusedFrom      string                    `json:"reusedFrom,omitempty" description:"The validation whose result was reused for the same tree and profile."`
++	ManifestVersion int                       `json:"manifestVersion,omitempty"`
++	DurationMS      int64                     `json:"durationMs"`
++	TestCount       int                       `json:"testCount"`
++	NewFailures     []string                  `json:"newFailures" description:"Tests failing here and not in the baseline."`
++	Checks          []ManagedRunEvidenceCheck `json:"checks"`
++	Warnings        []string                  `json:"warnings"`
++	Seq             int64                     `json:"seq"`
++	At              time.Time                 `json:"at"`
++}
++
++// ManagedRunEvidenceFinding is one review finding with its triage state.
++type ManagedRunEvidenceFinding struct {
++	ID       string `json:"id"`
++	Severity string `json:"severity" description:"blocker, major, minor or nit."`
++	Path     string `json:"path,omitempty"`
++	Line     int    `json:"line,omitempty"`
++	Claim    string `json:"claim"`
++	State    string `json:"state" description:"Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED, UNRESOLVED or RESOLVED."`
++	Reason   string `json:"reason,omitempty"`
++}
++
++// ManagedRunEvidenceReview is one review in a managed run's ledger.
++type ManagedRunEvidenceReview struct {
++	ID       string                      `json:"id"`
++	TaskID   string                      `json:"taskId,omitempty"`
++	Mode     string                      `json:"mode" description:"full, delta, integration or dispute."`
++	Valid    bool                        `json:"valid" description:"False when the review could not be used."`
++	Blocking bool                        `json:"blocking"`
++	Verdict  string                      `json:"verdict"`
++	Findings []ManagedRunEvidenceFinding `json:"findings"`
++	Seq      int64                       `json:"seq"`
++	At       time.Time                   `json:"at"`
++}
++
++// ManagedRunEvidenceResponse lists a managed run's validations and reviews
++// in ledger order.
++type ManagedRunEvidenceResponse struct {
++	RunID       string                         `json:"runId"`
++	Validations []ManagedRunEvidenceValidation `json:"validations"`
++	Reviews     []ManagedRunEvidenceReview     `json:"reviews"`
++	LastSeq     int64                          `json:"lastSeq"`
++}
++
+ // ManagedRunReadinessQuery names the project whose bindings are listed.
+ type ManagedRunReadinessQuery struct {
+ 	ProjectID string `query:"projectId" required:"true"`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 6ad26037b..ef90bfb67 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -29,6 +29,7 @@ type ManagedRunService interface {
+ 	Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error)
+ 	Plan(ctx context.Context, runID string) (managedrunsvc.PlanDocument, error)
+ 	Diff(ctx context.Context, runID string) (managedrunsvc.RunDiff, error)
++	Evidence(ctx context.Context, runID string) (managedrunsvc.RunEvidence, error)
+ 	RemoteStatus(ctx context.Context) managedrunsvc.RemoteStatus
+ 	Readiness(ctx context.Context, projectID string) (managedrunsvc.ProjectReadiness, error)
+ 	StartPlan(ctx context.Context, in managedrunsvc.PlanInput) (managedrunsvc.PlanJob, error)
+@@ -48,6 +49,7 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ 	r.Get("/managed-runs/{runId}/changes", c.changes)
+ 	r.Get("/managed-runs/{runId}/plan", c.plan)
+ 	r.Get("/managed-runs/{runId}/diff", c.diff)
++	r.Get("/managed-runs/{runId}/evidence", c.evidence)
+ 	r.Post("/managed-runs/{runId}/commands", c.command)
+ 	r.Get("/managed-run-host", c.host)
+ 	r.Get("/managed-run-remote", c.remote)
+@@ -178,6 +180,40 @@ func (c *ManagedRunsController) plan(w http.ResponseWriter, r *http.Request) {
+ 	envelope.WriteJSON(w, http.StatusOK, ManagedRunPlanDocumentResponse{RunID: doc.RunID, PlanDigest: doc.Digest, Plan: doc.Plan})
+ }
+ 
++// evidence returns the validations and reviews recorded for the run: what
++// the final package's risk summary and the apply approval rest on.
++func (c *ManagedRunsController) evidence(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs/{runId}/evidence")
++		return
++	}
++	ev, err := c.Svc.Evidence(callerContext(r), chi.URLParam(r, "runId"))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	out := ManagedRunEvidenceResponse{RunID: ev.RunID, LastSeq: ev.LastSeq,
++		Validations: make([]ManagedRunEvidenceValidation, 0, len(ev.Validations)), Reviews: make([]ManagedRunEvidenceReview, 0, len(ev.Reviews))}
++	for _, v := range ev.Validations {
++		ov := ManagedRunEvidenceValidation{ID: v.ID, Kind: v.Kind, TaskID: v.TaskID, Commit: v.Commit, Outcome: v.Outcome, Reason: v.Reason,
++			ReusedFrom: v.ReusedFrom, ManifestVersion: v.ManifestVersion, DurationMS: v.DurationMS, TestCount: v.TestCount,
++			NewFailures: v.NewFailures, Warnings: v.Warnings, Seq: v.Seq, At: v.At, Checks: make([]ManagedRunEvidenceCheck, 0, len(v.Checks))}
++		for _, ch := range v.Checks {
++			ov.Checks = append(ov.Checks, ManagedRunEvidenceCheck(ch))
++		}
++		out.Validations = append(out.Validations, ov)
++	}
++	for _, rv := range ev.Reviews {
++		or := ManagedRunEvidenceReview{ID: rv.ID, TaskID: rv.TaskID, Mode: rv.Mode, Valid: rv.Valid, Blocking: rv.Blocking, Verdict: rv.Verdict,
++			Seq: rv.Seq, At: rv.At, Findings: make([]ManagedRunEvidenceFinding, 0, len(rv.Findings))}
++		for _, fd := range rv.Findings {
++			or.Findings = append(or.Findings, ManagedRunEvidenceFinding(fd))
++		}
++		out.Reviews = append(out.Reviews, or)
++	}
++	envelope.WriteJSON(w, http.StatusOK, out)
++}
++
+ // diff returns what the run changes relative to its base: the final
+ // package's change once it exists (what an apply approval approves).
+ func (c *ManagedRunsController) diff(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 19b5f0e4d..ce716d873 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -92,6 +92,17 @@ func (f *fakeManagedRuns) Plan(_ context.Context, runID string) (managedrunsvc.P
+ 	return managedrunsvc.PlanDocument{RunID: runID, Digest: "sha256:plan", Plan: json.RawMessage(`{"schema_version":2,"tasks":[{"id":"T01"}]}`)}, nil
+ }
+ 
++func (f *fakeManagedRuns) Evidence(_ context.Context, runID string) (managedrunsvc.RunEvidence, error) {
++	if runID != "run-1" {
++		return managedrunsvc.RunEvidence{}, apierr.NotFound("MANAGED_RUN_NOT_FOUND", "no")
++	}
++	return managedrunsvc.RunEvidence{RunID: runID, LastSeq: 9,
++		Validations: []managedrunsvc.EvidenceValidation{{ID: "val-1", Kind: "candidate", TaskID: "T01", Outcome: "fail", TestCount: 4, NewFailures: []string{"t::a"}, Warnings: []string{},
++			Checks: []managedrunsvc.EvidenceCheck{{ID: "unit", Required: true, Status: "FAIL", ExitCode: 1, Tests: 4, Failed: []string{"t::a"}, FailedCount: 1, Notes: []string{}, LogTail: "assert 1 == 2"}}}},
++		Reviews: []managedrunsvc.EvidenceReview{{ID: "rev-1", TaskID: "T01", Mode: "full", Valid: true, Blocking: true, Verdict: "changes",
++			Findings: []managedrunsvc.EvidenceFinding{{ID: "F1", Severity: "major", Path: "a.go", Line: 3, Claim: "wrong sum", State: "ACCEPTED"}}}}}, nil
++}
++
+ func (f *fakeManagedRuns) Diff(_ context.Context, runID string) (managedrunsvc.RunDiff, error) {
+ 	if runID != "run-1" {
+ 		return managedrunsvc.RunDiff{}, apierr.NotFound("MANAGED_RUN_NOT_FOUND", "no")
+@@ -332,6 +343,17 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ 		t.Fatalf("plan of an unknown run: %d", w.Code)
+ 	}
+ 
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/evidence", "", false)
++	var ev ManagedRunEvidenceResponse
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &ev) != nil || ev.LastSeq != 9 || len(ev.Validations) != 1 || len(ev.Reviews) != 1 ||
++		ev.Validations[0].Checks[0].LogTail != "assert 1 == 2" || ev.Validations[0].Checks[0].FailedCount != 1 || ev.Validations[0].TaskID != "T01" ||
++		ev.Reviews[0].Findings[0].State != "ACCEPTED" || !ev.Reviews[0].Blocking {
++		t.Fatalf("evidence: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-9/evidence", "", false); w.Code != http.StatusNotFound {
++		t.Fatalf("evidence of an unknown run: %d", w.Code)
++	}
++
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/diff", "", false)
+ 	var df ManagedRunDiffResponse
+ 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &df) != nil || !df.Final || len(df.Files) != 2 || df.Files[0].Added != 3 ||
+diff --git a/backend/internal/service/managedrun/evidence.go b/backend/internal/service/managedrun/evidence.go
+new file mode 100644
+index 000000000..2d69d1c03
+--- /dev/null
++++ b/backend/internal/service/managedrun/evidence.go
+@@ -0,0 +1,186 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/review"
++	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// The evidence behind a run (draft 16: what the owner approves rests on the
++// validations and reviews, not on a worker's word). It is read from the
++// ledger as recorded: every validation (baseline, per task, integration,
++// final) with its checks, and every review with its triaged findings. The
++// final package names the validation and review of each task by ID; those
++// IDs are the ones listed here.
++
++// MaxEvidenceFailedTests bounds the failing test names listed per check.
++const MaxEvidenceFailedTests = 50
++
++// EvidenceCheck is one check of a validation.
++type EvidenceCheck struct {
++	ID         string `json:"id"`
++	Required   bool   `json:"required"`
++	Status     string `json:"status"`
++	ExitCode   int    `json:"exitCode"`
++	DurationMS int64  `json:"durationMs"`
++	// Tests is the number of test cases the check reported; Failed names
++	// the failing ones (at most MaxEvidenceFailedTests), FailedCount counts
++	// all of them.
++	Tests       int      `json:"tests"`
++	Failed      []string `json:"failed"`
++	FailedCount int      `json:"failedCount"`
++	Flaky       bool     `json:"flaky"`
++	Notes       []string `json:"notes"`
++	// LogTail is the end of the output of a check that did not pass. A
++	// remote caller does not get it (CL-85).
++	LogTail string `json:"logTail,omitempty"`
++}
++
++// EvidenceValidation is one recorded validation.
++type EvidenceValidation struct {
++	ID string `json:"id"`
++	// Kind is baseline, candidate, integration or final.
++	Kind string `json:"kind"`
++	// TaskID is set for a task's validation.
++	TaskID          string          `json:"taskId,omitempty"`
++	Commit          string          `json:"commit"`
++	Outcome         string          `json:"outcome"`
++	Reason          string          `json:"reason,omitempty"`
++	ReusedFrom      string          `json:"reusedFrom,omitempty"`
++	ManifestVersion int             `json:"manifestVersion,omitempty"`
++	DurationMS      int64           `json:"durationMs"`
++	TestCount       int             `json:"testCount"`
++	NewFailures     []string        `json:"newFailures"`
++	Checks          []EvidenceCheck `json:"checks"`
++	Warnings        []string        `json:"warnings"`
++	Seq             int64           `json:"seq"`
++	At              time.Time       `json:"at"`
++}
++
++// EvidenceFinding is one review finding with its triage state.
++type EvidenceFinding struct {
++	ID       string `json:"id"`
++	Severity string `json:"severity"`
++	Path     string `json:"path,omitempty"`
++	Line     int    `json:"line,omitempty"`
++	Claim    string `json:"claim"`
++	// State is the triage state (ACCEPTED, REJECTED_MISQUOTE, ...).
++	State  string `json:"state"`
++	Reason string `json:"reason,omitempty"`
++}
++
++// EvidenceReview is one recorded review.
++type EvidenceReview struct {
++	ID     string `json:"id"`
++	TaskID string `json:"taskId,omitempty"`
++	// Mode is full, delta, integration or dispute.
++	Mode string `json:"mode"`
++	// Valid is false when the review could not be used (not structured,
++	// integrity check failed).
++	Valid    bool              `json:"valid"`
++	Blocking bool              `json:"blocking"`
++	Verdict  string            `json:"verdict"`
++	Findings []EvidenceFinding `json:"findings"`
++	Seq      int64             `json:"seq"`
++	At       time.Time         `json:"at"`
++}
++
++// RunEvidence lists a run's validations and reviews in ledger order.
++type RunEvidence struct {
++	RunID       string               `json:"runId"`
++	Validations []EvidenceValidation `json:"validations"`
++	Reviews     []EvidenceReview     `json:"reviews"`
++	LastSeq     int64                `json:"lastSeq"`
++}
++
++// Evidence returns the validations and reviews recorded for a run.
++func (s *Service) Evidence(ctx context.Context, runID string) (RunEvidence, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return RunEvidence{}, err
++	}
++	pr, err := s.projection(ctx, runID)
++	if err != nil {
++		return RunEvidence{}, err
++	}
++	if !acc.sees(pr.Run.ProjectID) {
++		return RunEvidence{}, errRunNotFound(runID)
++	}
++	fs, err := s.d.Facts.List(ctx, runID, 0)
++	if err != nil {
++		return RunEvidence{}, err
++	}
++	out := RunEvidence{RunID: runID, Validations: []EvidenceValidation{}, Reviews: []EvidenceReview{}}
++	for _, f := range fs {
++		out.LastSeq = f.Seq
++		switch f.Type {
++		case fact.BaselineCompleted, fact.ValidationCompleted, fact.IntegrationValidated:
++			pl, err := fact.Decode[fact.ValidationPayload](f)
++			if err != nil {
++				return RunEvidence{}, err
++			}
++			out.Validations = append(out.Validations, evidenceValidation(f, pl, !acc.remote))
++		case fact.ReviewCompleted:
++			pl, err := fact.Decode[fact.ReviewCompletedPayload](f)
++			if err != nil {
++				return RunEvidence{}, err
++			}
++			out.Reviews = append(out.Reviews, evidenceReview(f, pl))
++		}
++	}
++	return out, nil
++}
++
++func evidenceValidation(f fact.Fact, pl fact.ValidationPayload, logs bool) EvidenceValidation {
++	v := EvidenceValidation{ID: pl.ValidationID, Kind: pl.Kind, TaskID: f.TaskID, Commit: pl.Commit, Outcome: pl.Outcome,
++		Reason: pl.Reason, ReusedFrom: pl.ReusedFrom, ManifestVersion: pl.Version, DurationMS: pl.DurationMS,
++		NewFailures: append([]string{}, pl.NewFailures...), Checks: []EvidenceCheck{}, Warnings: []string{}, Seq: f.Seq, At: f.At}
++	if pl.Final {
++		v.Kind = validate.KindFinal
++	}
++	// The payload keeps the runner's whole result; a fact written without
++	// one (or with one this build cannot read) still lists its outcome.
++	var res validate.Result
++	if len(pl.Result) == 0 || json.Unmarshal(pl.Result, &res) != nil {
++		return v
++	}
++	v.TestCount = res.TestCount
++	v.Warnings = append(v.Warnings, res.Warnings...)
++	for _, c := range res.Checks {
++		ec := EvidenceCheck{ID: c.ID, Required: c.Required, Status: c.Status, ExitCode: c.ExitCode, DurationMS: c.DurationMS,
++			Tests: len(c.Tests), Failed: []string{}, Flaky: c.Flaky, Notes: append([]string{}, c.Notes...)}
++		for _, tc := range c.Tests {
++			if tc.Status != testresult.Failed {
++				continue
++			}
++			ec.FailedCount++
++			if len(ec.Failed) < MaxEvidenceFailedTests {
++				ec.Failed = append(ec.Failed, tc.ID)
++			}
++		}
++		if logs && c.Status != validate.StatusPass {
++			ec.LogTail = c.LogTail
++		}
++		v.Checks = append(v.Checks, ec)
++	}
++	return v
++}
++
++func evidenceReview(f fact.Fact, pl fact.ReviewCompletedPayload) EvidenceReview {
++	r := EvidenceReview{ID: pl.ReviewID, TaskID: f.TaskID, Mode: pl.Mode, Valid: pl.Valid, Blocking: pl.Blocking,
++		Verdict: pl.Verdict, Findings: []EvidenceFinding{}, Seq: f.Seq, At: f.At}
++	var tr review.Triaged
++	if len(pl.Triaged) == 0 || json.Unmarshal(pl.Triaged, &tr) != nil {
++		return r
++	}
++	for _, d := range tr.Dispositions {
++		r.Findings = append(r.Findings, EvidenceFinding{ID: d.Finding.ID, Severity: d.Finding.Severity, Path: d.Finding.Path,
++			Line: d.Finding.Line, Claim: d.Finding.Claim, State: d.State, Reason: d.Reason})
++	}
++	return r
++}
+diff --git a/backend/internal/service/managedrun/evidence_test.go b/backend/internal/service/managedrun/evidence_test.go
+new file mode 100644
+index 000000000..f0f3dddb0
+--- /dev/null
++++ b/backend/internal/service/managedrun/evidence_test.go
+@@ -0,0 +1,79 @@
++package managedrun
++
++import (
++	"encoding/json"
++	"fmt"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/review"
++	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// A failed validation lists what failed: the check, the failing tests (the
++// names capped, the count whole) and the end of the output. The output goes
++// to the owner on this PC only (CL-85).
++func TestEvidenceOfAFailedValidation(t *testing.T) {
++	cases := []testresult.Case{{ID: "t::ok", Status: testresult.Passed}}
++	for i := 0; i < MaxEvidenceFailedTests+5; i++ {
++		cases = append(cases, testresult.Case{ID: fmt.Sprintf("t::bad%02d", i), Status: testresult.Failed})
++	}
++	res := validate.Result{ID: "val-1", Kind: validate.KindCandidate, Outcome: "fail", TestCount: len(cases), Warnings: []string{"slow"},
++		Checks: []validate.CheckResult{
++			{ID: "lint", Required: false, Status: validate.StatusPass, LogTail: "clean"},
++			{ID: "unit", Required: true, Status: validate.StatusFail, ExitCode: 1, Tests: cases, LogTail: "assert 1 == 2", Notes: []string{"left a process"}},
++		}}
++	raw, err := json.Marshal(res)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f := fact.Fact{Seq: 12, TaskID: "T01"}
++	pl := fact.ValidationPayload{ValidationID: "val-1", Kind: validate.KindCandidate, Outcome: "fail", NewFailures: []string{"t::bad00"}, Result: raw}
++
++	v := evidenceValidation(f, pl, true)
++	if v.ID != "val-1" || v.TaskID != "T01" || v.Seq != 12 || v.TestCount != len(cases) || len(v.NewFailures) != 1 || len(v.Warnings) != 1 || len(v.Checks) != 2 {
++		t.Fatalf("validation %+v", v)
++	}
++	lint, unit := v.Checks[0], v.Checks[1]
++	if lint.LogTail != "" || lint.FailedCount != 0 || len(lint.Failed) != 0 {
++		t.Fatalf("a passing check carries no output: %+v", lint)
++	}
++	if unit.LogTail != "assert 1 == 2" || unit.Tests != len(cases) || unit.FailedCount != MaxEvidenceFailedTests+5 ||
++		len(unit.Failed) != MaxEvidenceFailedTests || unit.Failed[0] != "t::bad00" || len(unit.Notes) != 1 || !unit.Required {
++		t.Fatalf("failed check %+v", unit)
++	}
++	if remote := evidenceValidation(f, pl, false); remote.Checks[1].LogTail != "" || remote.Checks[1].FailedCount != unit.FailedCount {
++		t.Fatalf("a remote caller got the output: %+v", remote.Checks[1])
++	}
++
++	// The final validation is recorded as an integration validation with the
++	// final mark; a payload without a result still lists its outcome.
++	final := evidenceValidation(fact.Fact{Seq: 20}, fact.ValidationPayload{ValidationID: "val-2", Kind: validate.KindIntegration, Final: true, Outcome: "pass", Result: json.RawMessage(`{"checks":`)}, true)
++	if final.Kind != validate.KindFinal || final.Outcome != "pass" || len(final.Checks) != 0 || final.NewFailures == nil {
++		t.Fatalf("final validation %+v", final)
++	}
++}
++
++// A review lists its findings with the triage state each one got.
++func TestEvidenceOfAReview(t *testing.T) {
++	tr := review.Triaged{Verdict: review.VerdictChanges, Blocking: true, Dispositions: []review.Disposition{
++		{Finding: review.Finding{ID: "F1", Severity: review.SevMajor, Path: "calc/div.py", Line: 3, Claim: "divides by zero"}, State: review.StateAccepted},
++		{Finding: review.Finding{ID: "F2", Severity: review.SevMinor, Claim: "quote not in the file"}, State: review.StateRejectedMisquote, Reason: "quote not found"},
++	}}
++	raw, err := json.Marshal(tr)
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := evidenceReview(fact.Fact{Seq: 14, TaskID: "T02"}, fact.ReviewCompletedPayload{ReviewID: "rev-1", Mode: review.ModeFull, Valid: true, Blocking: true, Verdict: review.VerdictChanges, Triaged: raw})
++	if r.ID != "rev-1" || r.TaskID != "T02" || r.Seq != 14 || !r.Blocking || len(r.Findings) != 2 {
++		t.Fatalf("review %+v", r)
++	}
++	if a, b := r.Findings[0], r.Findings[1]; a.State != review.StateAccepted || a.Path != "calc/div.py" || a.Line != 3 || a.Severity != review.SevMajor ||
++		b.State != review.StateRejectedMisquote || b.Reason != "quote not found" {
++		t.Fatalf("findings %+v", r.Findings)
++	}
++	if r := evidenceReview(fact.Fact{}, fact.ReviewCompletedPayload{ReviewID: "rev-2", Valid: false}); r.Valid || r.Findings == nil || len(r.Findings) != 0 {
++		t.Fatalf("an unusable review %+v", r)
++	}
++}
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 041137bf9..dbaf86fa6 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -156,6 +156,12 @@ func TestRemoteCallerSeesOnlyGrantedProjects(t *testing.T) {
+ 	if _, err := f.svc.Diff(remote, mer); err != nil {
+ 		t.Fatal(err)
+ 	}
++	if _, err := f.svc.Evidence(remote, oth); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++		t.Fatalf("evidence of another project's run: %v", err)
++	}
++	if _, err := f.svc.Evidence(remote, mer); err != nil {
++		t.Fatal(err)
++	}
+ 	if _, err := f.svc.Plan(remote, oth); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
+ 		t.Fatalf("plan document of another project's run: %v", err)
+ 	}
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 729ecbc89..67ee16a64 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/effect"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+@@ -305,6 +306,41 @@ func runToApplied(t *testing.T, f fixture) {
+ 		df.Files[0] != (DiffFile{Path: "src/t01.txt", Added: 1, Deleted: 0}) || !strings.Contains(df.Patch, "+2+2=4") {
+ 		t.Fatalf("diff of the final package: %+v %v", df, err)
+ 	}
++	// The evidence the package rests on, as recorded: the baseline, the
++	// task's validation and review (the IDs the package names), the final
++	// validation.
++	ev, err := f.svc.Evidence(ctx, created.RunID)
++	if err != nil || ev.LastSeq != pr.Run.LastSeq || len(ev.Reviews) == 0 {
++		t.Fatalf("evidence: %+v %v", ev, err)
++	}
++	kinds, byID := map[string]int{}, map[string]EvidenceValidation{}
++	for _, v := range ev.Validations {
++		kinds[v.Kind]++
++		byID[v.ID] = v
++		if v.Outcome != "pass" || len(v.Checks) != 1 || v.Checks[0].ID != "unit" || v.Checks[0].Status != validate.StatusPass || v.Checks[0].LogTail != "" {
++			t.Fatalf("validation %+v", v)
++		}
++	}
++	if kinds[validate.KindBaseline] != 1 || kinds[validate.KindCandidate] == 0 || kinds[validate.KindFinal] != 1 {
++		t.Fatalf("validation kinds %v", kinds)
++	}
++	var pkg finalpkg.Package
++	if err := json.Unmarshal(pr.Run.FinalPackage.Package, &pkg); err != nil {
++		t.Fatal(err)
++	}
++	pkgEv := pkg.Evidence
++	if len(pkgEv) != 1 || byID[pkgEv[0].ValidationID].TaskID != "T01" || byID[pkg.FinalValidationID].Kind != validate.KindFinal {
++		t.Fatalf("package evidence %+v is not in %+v", pkgEv, ev.Validations)
++	}
++	var rv *EvidenceReview
++	for i := range ev.Reviews {
++		if ev.Reviews[i].ID == pkgEv[0].ReviewID {
++			rv = &ev.Reviews[i]
++		}
++	}
++	if rv == nil || rv.TaskID != "T01" || !rv.Valid || rv.Blocking || rv.Verdict != review.VerdictApprove || len(rv.Findings) != 0 {
++		t.Fatalf("review of the package: %+v in %+v", rv, ev.Reviews)
++	}
+ 	// A run that is not finished keeps its work trees.
+ 	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean-early", Type: CmdCleanupRun}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
+ 		t.Fatalf("cleanup before the run finished: %v", err)
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 6dca64234..be2721c31 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1511,6 +1511,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-runs/{runId}/evidence": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** List the validations and reviews recorded for a managed run */
++        get: operations["getManagedRunEvidence"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/managed-runs/{runId}/plan": {
+         parameters: {
+             query?: never;
+@@ -6350,6 +6367,80 @@ export interface components {
+             /** @description The patch text was cut; the file list is complete. */
+             truncated: boolean;
+         };
++        ManagedRunEvidenceCheck: {
++            /** Format: int64 */
++            durationMs: number;
++            exitCode: number;
++            /** @description Failing test names, at most 50. */
++            failed: string[];
++            failedCount: number;
++            flaky: boolean;
++            id: string;
++            /** @description End of the output of a check that did not pass. Not sent to a remote caller. */
++            logTail?: string;
++            notes: string[];
++            required: boolean;
++            /** @description PASS, FAIL, TIMEOUT or ERROR. */
++            status: string;
++            /** @description Test cases the check reported. */
++            tests: number;
++        };
++        ManagedRunEvidenceFinding: {
++            claim: string;
++            id: string;
++            line?: number;
++            path?: string;
++            reason?: string;
++            /** @description blocker, major, minor or nit. */
++            severity: string;
++            /** @description Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED, UNRESOLVED or RESOLVED. */
++            state: string;
++        };
++        ManagedRunEvidenceResponse: {
++            /** Format: int64 */
++            lastSeq: number;
++            reviews: components["schemas"]["ManagedRunEvidenceReview"][];
++            runId: string;
++            validations: components["schemas"]["ManagedRunEvidenceValidation"][];
++        };
++        ManagedRunEvidenceReview: {
++            /** Format: date-time */
++            at: string;
++            blocking: boolean;
++            findings: components["schemas"]["ManagedRunEvidenceFinding"][];
++            id: string;
++            /** @description full, delta, integration or dispute. */
++            mode: string;
++            /** Format: int64 */
++            seq: number;
++            taskId?: string;
++            /** @description False when the review could not be used. */
++            valid: boolean;
++            verdict: string;
++        };
++        ManagedRunEvidenceValidation: {
++            /** Format: date-time */
++            at: string;
++            checks: components["schemas"]["ManagedRunEvidenceCheck"][];
++            commit: string;
++            /** Format: int64 */
++            durationMs: number;
++            id: string;
++            /** @enum {string} */
++            kind: "baseline" | "candidate" | "integration" | "final";
++            manifestVersion?: number;
++            /** @description Tests failing here and not in the baseline. */
++            newFailures: string[];
++            outcome: string;
++            reason?: string;
++            /** @description The validation whose result was reused for the same tree and profile. */
++            reusedFrom?: string;
++            /** Format: int64 */
++            seq: number;
++            taskId?: string;
++            testCount: number;
++            warnings: string[];
++        };
+         ManagedRunHostMemory: {
+             /** Format: int64 */
+             availableMb: number;
+@@ -13401,6 +13492,74 @@ export interface operations {
+             };
+         };
+     };
++    getManagedRunEvidence: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path: {
++                /** @description Managed run identifier. */
++                runId: string;
++            };
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["ManagedRunEvidenceResponse"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Found */
++            404: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Conflict */
++            409: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Internal Server Error */
++            500: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     getManagedRunPlanDocument: {
+         parameters: {
+             query?: never;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 5e6d946ca..228cfb7f5 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
+ 	remote: null as Record<string, unknown> | null,
+ 	readiness: [] as Array<Record<string, unknown>>,
+ 	diffs: {} as Record<string, unknown>,
++	evidence: {} as Record<string, unknown>,
+ }));
+ 
+ vi.mock("../lib/api-client", () => ({
+@@ -68,6 +69,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.planDocs = {};
+ 		mocks.readiness = [];
+ 		mocks.diffs = {};
++		mocks.evidence = {};
+ 		mocks.remote = { state: "disabled", projects: [], capabilities: [], approve: "unsupported", hostRef: "local" };
+ 		mocks.post.mockReset();
+ 		mocks.post.mockResolvedValue({ data: { seq: 9, fact: "PlanApproved" }, error: undefined });
+@@ -77,6 +79,7 @@ describe("ManagedRunsView", () => {
+ 			if (path === "/api/v1/managed-run-host") return { data: mocks.host, error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}") return { data: mocks.details[init?.params?.path?.runId ?? ""], error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}/plan") return { data: mocks.planDocs[init?.params?.path?.runId ?? ""] ?? { runId: "", planDigest: "sha256:plan", plan: { tasks: [] } }, error: undefined };
++			if (path === "/api/v1/managed-runs/{runId}/evidence") return { data: mocks.evidence[init?.params?.path?.runId ?? ""] ?? { runId: "", validations: [], reviews: [], lastSeq: 0 }, error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}/diff") return { data: mocks.diffs[init?.params?.path?.runId ?? ""] ?? { runId: "", base: "aaa", tip: "", final: false, files: [], patch: "", truncated: false }, error: undefined };
+ 			if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans }, error: undefined };
+ 			if (path === "/api/v1/managed-run-remote") return { data: mocks.remote, error: undefined };
+@@ -447,4 +450,72 @@ describe("ManagedRunsView", () => {
+ 		await screen.findByRole("region", { name: "Plan" });
+ 		expect(screen.queryByRole("region", { name: "Changes" })).not.toBeInTheDocument();
+ 	});
++
++	it("shows the validations and reviews the run rests on", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"]);
++		const at = "2026-11-19T00:00:00Z";
++		mocks.evidence["run-a"] = { runId: "run-a", lastSeq: 20,
++			validations: [
++				{ id: "val-base", kind: "baseline", commit: "aaa", outcome: "pass", durationMs: 1500, testCount: 4, newFailures: [], warnings: [], seq: 7, at,
++					checks: [{ id: "unit", required: true, status: "PASS", exitCode: 0, durationMs: 1500, tests: 4, failed: [], failedCount: 0, flaky: false, notes: [] }] },
++				{ id: "val-t1", kind: "candidate", taskId: "T01", commit: "bbb", outcome: "fail", reason: "required check failed", durationMs: 2300, testCount: 5, newFailures: ["tests/test_div.py::test_zero"], warnings: [], seq: 12, at,
++					checks: [
++						{ id: "lint", required: false, status: "PASS", exitCode: 0, durationMs: 100, tests: 0, failed: [], failedCount: 0, flaky: false, notes: [] },
++						{ id: "unit", required: true, status: "FAIL", exitCode: 1, durationMs: 2200, tests: 5, failed: ["tests/test_div.py::test_zero"], failedCount: 1, flaky: false, notes: [], logTail: "ZeroDivisionError: division by zero" },
++					] },
++			],
++			reviews: [
++				{ id: "rev-t1", taskId: "T01", mode: "full", valid: true, blocking: true, verdict: "changes", seq: 14, at,
++					findings: [{ id: "F1", severity: "major", path: "calc/div.py", line: 3, claim: "Division by zero is not handled.", state: "ACCEPTED" }] },
++				{ id: "rev-t2", taskId: "T02", mode: "full", valid: true, blocking: false, verdict: "approve", seq: 16, at, findings: [] },
++				{ id: "rev-t3", taskId: "T03", mode: "full", valid: false, blocking: false, verdict: "", seq: 18, at, findings: [] },
++			] };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "Evidence" });
++		const [validations, reviews] = within(section).getAllByRole("list").filter((list) => list.parentElement === section);
++		const [baseline, task] = within(validations).getAllByRole("listitem").filter((item) => item.parentElement === validations);
++		expect(baseline).toHaveTextContent("Baseline");
++		expect(baseline).toHaveTextContent("pass");
++		expect(baseline).toHaveTextContent("Tests: 4");
++		expect(baseline).toHaveTextContent("1.5s");
++		// A passing check adds nothing to the outcome.
++		expect(within(baseline).queryByRole("list")).not.toBeInTheDocument();
++		expect(task).toHaveTextContent("Task T01");
++		expect(task).toHaveTextContent("required check failed");
++		expect(task).toHaveTextContent("New failures: tests/test_div.py::test_zero");
++		const failed = within(task).getAllByRole("listitem");
++		expect(failed).toHaveLength(1);
++		expect(failed[0]).toHaveTextContent("unit");
++		expect(failed[0]).toHaveTextContent("FAIL");
++		expect(failed[0]).toHaveTextContent("exit 1");
++		expect(failed[0]).toHaveTextContent("Failing tests (1)");
++		expect(within(task).queryByText(/ZeroDivisionError/)).not.toBeInTheDocument();
++		await user.click(within(task).getByRole("button", { name: "Show the output" }));
++		expect(within(task).getByText(/ZeroDivisionError: division by zero/)).toBeInTheDocument();
++
++		const [changes, approved, unusable] = within(reviews).getAllByRole("listitem").filter((item) => item.parentElement === reviews);
++		expect(changes).toHaveTextContent("Task T01");
++		expect(changes).toHaveTextContent("changes");
++		expect(changes).toHaveTextContent("blocking");
++		expect(changes).toHaveTextContent("calc/div.py:3");
++		expect(changes).toHaveTextContent("Division by zero is not handled.");
++		expect(changes).toHaveTextContent("ACCEPTED");
++		expect(approved).toHaveTextContent("approve");
++		expect(approved).toHaveTextContent("No findings.");
++		expect(unusable).toHaveTextContent("not usable");
++		expect(unusable).not.toHaveTextContent("No findings.");
++	});
++
++	it("shows no evidence section before anything was validated or reviewed", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await screen.findByRole("region", { name: "Plan" });
++		expect(screen.queryByRole("region", { name: "Evidence" })).not.toBeInTheDocument();
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index bc3383319..1d13c55d3 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -18,6 +18,9 @@ import {
+ 	useManagedRun,
+ 	useManagedRunCommand,
+ 	useManagedRunDiff,
++	useManagedRunEvidence,
++	type ManagedRunEvidenceReview,
++	type ManagedRunEvidenceValidation,
+ 	useManagedRunHost,
+ 	useManagedRunPlan,
+ 	useManagedRunPlans,
+@@ -271,6 +274,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 
+ 			<ChangesSection runId={runId} seq={detail.data?.lastSeq ?? 0} />
+ 
++			<EvidenceSection runId={runId} seq={detail.data?.lastSeq ?? 0} />
++
+ 			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} /> : null}
+ 
+ 			<ConfirmDialog
+@@ -457,6 +462,127 @@ function ChangesSection({ runId, seq }: { runId: string; seq: number }) {
+ 	);
+ }
+ 
++// The validations and reviews in the run's ledger, as recorded. Outcomes,
++// statuses and triage states are the engine's own values, shown as they are.
++function EvidenceSection({ runId, seq }: { runId: string; seq: number }) {
++	const { t } = useTranslation();
++	const evidence = useManagedRunEvidence(runId, seq);
++	if (evidence.error) return <p role="alert" className="text-destructive">{evidence.error.message}</p>;
++	const data = evidence.data;
++	if (!data || (data.validations.length === 0 && data.reviews.length === 0)) return null;
++	return (
++		<section aria-label={t("managedRuns.evidence.title")}>
++			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.evidence.title")}</h3>
++			{data.validations.length > 0 ? (
++				<>
++					<h4 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.evidence.validations")}</h4>
++					<ul className="mb-3 list-none space-y-2 p-0">
++						{data.validations.map((validation) => <ValidationRow key={`${validation.id}-${validation.seq}`} validation={validation} />)}
++					</ul>
++				</>
++			) : null}
++			{data.reviews.length > 0 ? (
++				<>
++					<h4 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.evidence.reviews")}</h4>
++					<ul className="list-none space-y-2 p-0">
++						{data.reviews.map((review) => <ReviewRow key={`${review.id}-${review.seq}`} review={review} />)}
++					</ul>
++				</>
++			) : null}
++		</section>
++	);
++}
++
++function seconds(ms: number): string {
++	return `${(ms / 1000).toFixed(1)}s`;
++}
++
++function ValidationRow({ validation }: { validation: ManagedRunEvidenceValidation }) {
++	const { t } = useTranslation();
++	const label = validation.kind === "candidate" && validation.taskId
++		? t("managedRuns.evidence.task", { task: validation.taskId })
++		: t(`managedRuns.evidence.kind.${validation.kind}`, { defaultValue: validation.kind });
++	const passed = validation.outcome === "pass";
++	// A check that passed says nothing more than the outcome; the others are
++	// why the validation did not pass.
++	const notPassed = validation.checks.filter((check) => check.status !== "PASS");
++	return (
++		<li>
++			<div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
++				<span className="font-medium">{label}</span>
++				<span className={cn("font-mono", passed ? "text-muted-foreground" : "text-destructive")}>{validation.outcome}</span>
++				<span className="tabular-nums text-muted-foreground">{t("managedRuns.evidence.tests", { n: validation.testCount })}</span>
++				<span className="tabular-nums text-muted-foreground">{seconds(validation.durationMs)}</span>
++				{validation.reusedFrom ? <span className="text-muted-foreground">{t("managedRuns.evidence.reused", { id: validation.reusedFrom })}</span> : null}
++				<span className="font-mono text-[11px] text-muted-foreground">{validation.id}</span>
++			</div>
++			{validation.reason ? <p className="text-muted-foreground">{validation.reason}</p> : null}
++			{validation.newFailures.length > 0 ? <p><span className="text-muted-foreground">{t("managedRuns.evidence.newFailures")}: </span><span className="font-mono">{validation.newFailures.join(", ")}</span></p> : null}
++			{validation.warnings.length > 0 ? <p className="text-muted-foreground">{validation.warnings.join(" · ")}</p> : null}
++			{notPassed.length > 0 ? (
++				<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
++					{notPassed.map((check) => (
++						<li key={check.id}>
++							<div className="flex flex-wrap items-baseline gap-x-3">
++								<span className="font-mono">{check.id}</span>
++								<span className="font-mono text-destructive">{check.status}</span>
++								{check.required ? null : <span className="text-muted-foreground">{t("managedRuns.evidence.optional")}</span>}
++								<span className="tabular-nums text-muted-foreground">{t("managedRuns.evidence.exit", { code: check.exitCode })}</span>
++							</div>
++							{check.failedCount > 0 ? <p><span className="text-muted-foreground">{t("managedRuns.evidence.failedTests", { n: check.failedCount })}: </span><span className="font-mono">{check.failed.join(", ")}</span></p> : null}
++							{check.notes.length > 0 ? <p className="text-muted-foreground">{check.notes.join(" · ")}</p> : null}
++							{check.logTail ? <CheckOutput id={`${validation.id}-${check.id}`} text={check.logTail} /> : null}
++						</li>
++					))}
++				</ul>
++			) : null}
++		</li>
++	);
++}
++
++function CheckOutput({ id, text }: { id: string; text: string }) {
++	const { t } = useTranslation();
++	const [open, setOpen] = useState(false);
++	const outputId = `managed-run-output-${id}`;
++	return (
++		<div>
++			<Button size="sm" variant="ghost" className="text-muted-foreground" aria-expanded={open} aria-controls={outputId} onClick={() => setOpen(!open)}>{t(open ? "managedRuns.evidence.hideOutput" : "managedRuns.evidence.showOutput")}</Button>
++			{open ? <pre id={outputId} className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-[11px] leading-4" tabIndex={0}>{text}</pre> : null}
++		</div>
++	);
++}
++
++function ReviewRow({ review }: { review: ManagedRunEvidenceReview }) {
++	const { t } = useTranslation();
++	const label = review.taskId ? t("managedRuns.evidence.task", { task: review.taskId }) : t("managedRuns.evidence.kind.integration");
++	return (
++		<li>
++			<div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
++				<span className="font-medium">{label}</span>
++				<span className={cn("font-mono", review.blocking || !review.valid ? "text-destructive" : "text-muted-foreground")}>{review.valid ? review.verdict : t("managedRuns.evidence.unusable")}</span>
++				<span className="font-mono text-muted-foreground">{review.mode}</span>
++				{review.blocking ? <span className="text-destructive">{t("managedRuns.evidence.blocking")}</span> : null}
++				<span className="font-mono text-[11px] text-muted-foreground">{review.id}</span>
++			</div>
++			{review.findings.length === 0 ? (review.valid ? <p className="text-muted-foreground">{t("managedRuns.evidence.noFindings")}</p> : null) : (
++				<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
++					{review.findings.map((finding) => (
++						<li key={finding.id}>
++							<div className="flex flex-wrap items-baseline gap-x-3">
++								<span className="font-mono">{finding.severity}</span>
++								<span className="font-mono text-muted-foreground">{finding.state}</span>
++								{finding.path ? <span className="min-w-0 truncate font-mono text-muted-foreground">{finding.line ? `${finding.path}:${finding.line}` : finding.path}</span> : null}
++							</div>
++							<p>{finding.claim}</p>
++							{finding.reason ? <p className="text-muted-foreground">{finding.reason}</p> : null}
++						</li>
++					))}
++				</ul>
++			)}
++		</li>
++	);
++}
++
+ function RiskSummary({ risk }: { risk: Record<string, string[] | undefined> | undefined }) {
+ 	const { t } = useTranslation();
+ 	const flagged = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 47d50f652..1ea836d97 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -324,3 +324,24 @@ export function useManagedRunDiff(runId: string | null, seq: number) {
+ 		enabled: Boolean(runId),
+ 	});
+ }
++
++export type ManagedRunEvidence = components["schemas"]["ManagedRunEvidenceResponse"];
++export type ManagedRunEvidenceValidation = components["schemas"]["ManagedRunEvidenceValidation"];
++export type ManagedRunEvidenceReview = components["schemas"]["ManagedRunEvidenceReview"];
++
++/**
++ * The validations and reviews recorded for the run: what the risk summary
++ * and the apply approval rest on. seq re-reads it when the run moved.
++ */
++export function useManagedRunEvidence(runId: string | null, seq: number) {
++	return useQuery({
++		queryKey: ["managed-runs", "run", runId, "evidence", seq],
++		queryFn: async () => {
++			if (!runId) return null;
++			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/evidence", { params: { path: { runId } } });
++			if (error) throw new Error(apiErrorMessage(error));
++			return data ?? null;
++		},
++		enabled: Boolean(runId),
++	});
++}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 56eb625d2..a7f19c874 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3692,5 +3692,23 @@
+ 	"managedRuns.changes.binary": "binär",
+ 	"managedRuns.changes.showPatch": "Patch anzeigen",
+ 	"managedRuns.changes.hidePatch": "Patch ausblenden",
+-	"managedRuns.changes.truncated": "Der Patch ist lang und wurde gekürzt. Die Dateiliste oben ist vollständig."
++	"managedRuns.changes.truncated": "Der Patch ist lang und wurde gekürzt. Die Dateiliste oben ist vollständig.",
++	"managedRuns.evidence.title": "Nachweise",
++	"managedRuns.evidence.validations": "Validierungen",
++	"managedRuns.evidence.reviews": "Reviews",
++	"managedRuns.evidence.task": "Aufgabe {{task}}",
++	"managedRuns.evidence.kind.baseline": "Ausgangsstand",
++	"managedRuns.evidence.kind.integration": "Integration",
++	"managedRuns.evidence.kind.final": "Abschluss",
++	"managedRuns.evidence.tests": "Tests: {{n}}",
++	"managedRuns.evidence.reused": "übernommen von {{id}}",
++	"managedRuns.evidence.newFailures": "Neue Fehlschläge",
++	"managedRuns.evidence.failedTests": "Fehlgeschlagene Tests ({{n}})",
++	"managedRuns.evidence.optional": "optional",
++	"managedRuns.evidence.exit": "Exit {{code}}",
++	"managedRuns.evidence.showOutput": "Ausgabe anzeigen",
++	"managedRuns.evidence.hideOutput": "Ausgabe ausblenden",
++	"managedRuns.evidence.unusable": "nicht verwertbar",
++	"managedRuns.evidence.blocking": "blockierend",
++	"managedRuns.evidence.noFindings": "Keine Befunde."
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 0dc761713..8f328bcf9 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3673,5 +3673,23 @@
+ 	"managedRuns.changes.binary": "binary",
+ 	"managedRuns.changes.showPatch": "Show the patch",
+ 	"managedRuns.changes.hidePatch": "Hide the patch",
+-	"managedRuns.changes.truncated": "The patch is long and was cut. The file list above is complete."
++	"managedRuns.changes.truncated": "The patch is long and was cut. The file list above is complete.",
++	"managedRuns.evidence.title": "Evidence",
++	"managedRuns.evidence.validations": "Validations",
++	"managedRuns.evidence.reviews": "Reviews",
++	"managedRuns.evidence.task": "Task {{task}}",
++	"managedRuns.evidence.kind.baseline": "Baseline",
++	"managedRuns.evidence.kind.integration": "Integration",
++	"managedRuns.evidence.kind.final": "Final",
++	"managedRuns.evidence.tests": "Tests: {{n}}",
++	"managedRuns.evidence.reused": "reused from {{id}}",
++	"managedRuns.evidence.newFailures": "New failures",
++	"managedRuns.evidence.failedTests": "Failing tests ({{n}})",
++	"managedRuns.evidence.optional": "optional",
++	"managedRuns.evidence.exit": "exit {{code}}",
++	"managedRuns.evidence.showOutput": "Show the output",
++	"managedRuns.evidence.hideOutput": "Hide the output",
++	"managedRuns.evidence.unusable": "not usable",
++	"managedRuns.evidence.blocking": "blocking",
++	"managedRuns.evidence.noFindings": "No findings."
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index e518920be..d431e6b8f 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3761,5 +3761,23 @@
+ 	"managedRuns.changes.binary": "binario",
+ 	"managedRuns.changes.showPatch": "Mostrar el parche",
+ 	"managedRuns.changes.hidePatch": "Ocultar el parche",
+-	"managedRuns.changes.truncated": "El parche es largo y se cortó. La lista de archivos de arriba está completa."
++	"managedRuns.changes.truncated": "El parche es largo y se cortó. La lista de archivos de arriba está completa.",
++	"managedRuns.evidence.title": "Evidencia",
++	"managedRuns.evidence.validations": "Validaciones",
++	"managedRuns.evidence.reviews": "Revisiones",
++	"managedRuns.evidence.task": "Tarea {{task}}",
++	"managedRuns.evidence.kind.baseline": "Línea base",
++	"managedRuns.evidence.kind.integration": "Integración",
++	"managedRuns.evidence.kind.final": "Final",
++	"managedRuns.evidence.tests": "Pruebas: {{n}}",
++	"managedRuns.evidence.reused": "reutilizada de {{id}}",
++	"managedRuns.evidence.newFailures": "Fallos nuevos",
++	"managedRuns.evidence.failedTests": "Pruebas fallidas ({{n}})",
++	"managedRuns.evidence.optional": "opcional",
++	"managedRuns.evidence.exit": "salida {{code}}",
++	"managedRuns.evidence.showOutput": "Mostrar la salida",
++	"managedRuns.evidence.hideOutput": "Ocultar la salida",
++	"managedRuns.evidence.unusable": "no utilizable",
++	"managedRuns.evidence.blocking": "bloqueante",
++	"managedRuns.evidence.noFindings": "Sin hallazgos."
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 919d15d0e..6ec6b057a 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3761,5 +3761,23 @@
+ 	"managedRuns.changes.binary": "binaire",
+ 	"managedRuns.changes.showPatch": "Afficher le correctif",
+ 	"managedRuns.changes.hidePatch": "Masquer le correctif",
+-	"managedRuns.changes.truncated": "Le correctif est long et a été tronqué. La liste des fichiers ci-dessus est complète."
++	"managedRuns.changes.truncated": "Le correctif est long et a été tronqué. La liste des fichiers ci-dessus est complète.",
++	"managedRuns.evidence.title": "Preuves",
++	"managedRuns.evidence.validations": "Validations",
++	"managedRuns.evidence.reviews": "Revues",
++	"managedRuns.evidence.task": "Tâche {{task}}",
++	"managedRuns.evidence.kind.baseline": "Référence",
++	"managedRuns.evidence.kind.integration": "Intégration",
++	"managedRuns.evidence.kind.final": "Finale",
++	"managedRuns.evidence.tests": "Tests : {{n}}",
++	"managedRuns.evidence.reused": "reprise de {{id}}",
++	"managedRuns.evidence.newFailures": "Nouveaux échecs",
++	"managedRuns.evidence.failedTests": "Tests en échec ({{n}})",
++	"managedRuns.evidence.optional": "facultatif",
++	"managedRuns.evidence.exit": "code {{code}}",
++	"managedRuns.evidence.showOutput": "Afficher la sortie",
++	"managedRuns.evidence.hideOutput": "Masquer la sortie",
++	"managedRuns.evidence.unusable": "inutilisable",
++	"managedRuns.evidence.blocking": "bloquant",
++	"managedRuns.evidence.noFindings": "Aucune remarque."
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 5a24f6e65..d1338f0a2 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3692,5 +3692,23 @@
+ 	"managedRuns.changes.binary": "バイナリ",
+ 	"managedRuns.changes.showPatch": "パッチを表示",
+ 	"managedRuns.changes.hidePatch": "パッチを隠す",
+-	"managedRuns.changes.truncated": "パッチが長いため途中で切りました。上のファイル一覧は完全です。"
++	"managedRuns.changes.truncated": "パッチが長いため途中で切りました。上のファイル一覧は完全です。",
++	"managedRuns.evidence.title": "根拠",
++	"managedRuns.evidence.validations": "検証",
++	"managedRuns.evidence.reviews": "レビュー",
++	"managedRuns.evidence.task": "タスク {{task}}",
++	"managedRuns.evidence.kind.baseline": "ベースライン",
++	"managedRuns.evidence.kind.integration": "統合",
++	"managedRuns.evidence.kind.final": "最終",
++	"managedRuns.evidence.tests": "テスト: {{n}}",
++	"managedRuns.evidence.reused": "{{id}} の結果を再利用",
++	"managedRuns.evidence.newFailures": "新しい失敗",
++	"managedRuns.evidence.failedTests": "失敗したテスト ({{n}})",
++	"managedRuns.evidence.optional": "任意",
++	"managedRuns.evidence.exit": "終了コード {{code}}",
++	"managedRuns.evidence.showOutput": "出力を表示",
++	"managedRuns.evidence.hideOutput": "出力を隠す",
++	"managedRuns.evidence.unusable": "使用不可",
++	"managedRuns.evidence.blocking": "ブロック中",
++	"managedRuns.evidence.noFindings": "指摘なし。"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 64f9c25bc..76f74ac10 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3692,5 +3692,23 @@
+ 	"managedRuns.changes.binary": "바이너리",
+ 	"managedRuns.changes.showPatch": "패치 보기",
+ 	"managedRuns.changes.hidePatch": "패치 숨기기",
+-	"managedRuns.changes.truncated": "패치가 길어 잘랐습니다. 위의 파일 목록은 전부입니다."
++	"managedRuns.changes.truncated": "패치가 길어 잘랐습니다. 위의 파일 목록은 전부입니다.",
++	"managedRuns.evidence.title": "근거",
++	"managedRuns.evidence.validations": "검증",
++	"managedRuns.evidence.reviews": "리뷰",
++	"managedRuns.evidence.task": "태스크 {{task}}",
++	"managedRuns.evidence.kind.baseline": "기준선",
++	"managedRuns.evidence.kind.integration": "통합",
++	"managedRuns.evidence.kind.final": "최종",
++	"managedRuns.evidence.tests": "시험: {{n}}",
++	"managedRuns.evidence.reused": "{{id}}의 결과 재사용",
++	"managedRuns.evidence.newFailures": "새 실패",
++	"managedRuns.evidence.failedTests": "실패한 시험 ({{n}})",
++	"managedRuns.evidence.optional": "선택",
++	"managedRuns.evidence.exit": "종료 코드 {{code}}",
++	"managedRuns.evidence.showOutput": "출력 보기",
++	"managedRuns.evidence.hideOutput": "출력 숨기기",
++	"managedRuns.evidence.unusable": "사용 불가",
++	"managedRuns.evidence.blocking": "차단",
++	"managedRuns.evidence.noFindings": "지적 없음."
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 092ea21e4..789758907 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3761,5 +3761,23 @@
+ 	"managedRuns.changes.binary": "binário",
+ 	"managedRuns.changes.showPatch": "Mostrar o patch",
+ 	"managedRuns.changes.hidePatch": "Ocultar o patch",
+-	"managedRuns.changes.truncated": "O patch é longo e foi cortado. A lista de arquivos acima está completa."
++	"managedRuns.changes.truncated": "O patch é longo e foi cortado. A lista de arquivos acima está completa.",
++	"managedRuns.evidence.title": "Evidências",
++	"managedRuns.evidence.validations": "Validações",
++	"managedRuns.evidence.reviews": "Revisões",
++	"managedRuns.evidence.task": "Tarefa {{task}}",
++	"managedRuns.evidence.kind.baseline": "Linha de base",
++	"managedRuns.evidence.kind.integration": "Integração",
++	"managedRuns.evidence.kind.final": "Final",
++	"managedRuns.evidence.tests": "Testes: {{n}}",
++	"managedRuns.evidence.reused": "reutilizada de {{id}}",
++	"managedRuns.evidence.newFailures": "Novas falhas",
++	"managedRuns.evidence.failedTests": "Testes com falha ({{n}})",
++	"managedRuns.evidence.optional": "opcional",
++	"managedRuns.evidence.exit": "saída {{code}}",
++	"managedRuns.evidence.showOutput": "Mostrar a saída",
++	"managedRuns.evidence.hideOutput": "Ocultar a saída",
++	"managedRuns.evidence.unusable": "não utilizável",
++	"managedRuns.evidence.blocking": "bloqueante",
++	"managedRuns.evidence.noFindings": "Sem apontamentos."
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 833665b25..55c1bbd56 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3674,5 +3674,23 @@
+ 	"managedRuns.changes.binary": "二进制",
+ 	"managedRuns.changes.showPatch": "显示补丁",
+ 	"managedRuns.changes.hidePatch": "隐藏补丁",
+-	"managedRuns.changes.truncated": "补丁较长,已被截断。上面的文件列表是完整的。"
++	"managedRuns.changes.truncated": "补丁较长,已被截断。上面的文件列表是完整的。",
++	"managedRuns.evidence.title": "依据",
++	"managedRuns.evidence.validations": "验证",
++	"managedRuns.evidence.reviews": "评审",
++	"managedRuns.evidence.task": "任务 {{task}}",
++	"managedRuns.evidence.kind.baseline": "基线",
++	"managedRuns.evidence.kind.integration": "集成",
++	"managedRuns.evidence.kind.final": "最终",
++	"managedRuns.evidence.tests": "测试:{{n}}",
++	"managedRuns.evidence.reused": "复用自 {{id}}",
++	"managedRuns.evidence.newFailures": "新增失败",
++	"managedRuns.evidence.failedTests": "失败的测试({{n}})",
++	"managedRuns.evidence.optional": "可选",
++	"managedRuns.evidence.exit": "退出码 {{code}}",
++	"managedRuns.evidence.showOutput": "显示输出",
++	"managedRuns.evidence.hideOutput": "隐藏输出",
++	"managedRuns.evidence.unusable": "不可用",
++	"managedRuns.evidence.blocking": "阻塞",
++	"managedRuns.evidence.noFindings": "无问题。"
+ }
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index 0bb287a41..d47cf77b9 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -112,6 +112,7 @@ const ROUTE_TEMPLATES = [
+ 	"/api/v1/managed-runs/{runId}/changes",
+ 	"/api/v1/managed-runs/{runId}/plan",
+ 	"/api/v1/managed-runs/{runId}/diff",
++	"/api/v1/managed-runs/{runId}/evidence",
+ 	"/api/v1/managed-run-remote",
+ 	"/api/v1/managed-run-readiness",
+ 	"/api/v1/managed-run-host",

@@ -1,0 +1,91 @@
+{
+  "plan": {
+    "schema_version": "managed-run/v2-proposal",
+    "project_id": "{{PROJECT_ID}}",
+    "request": {
+      "package_id": "b12-calc",
+      "revision": 1
+    },
+    "policy": {
+      "owner_policy_version": "b12-op-1"
+    },
+    "base": {
+      "target_ref": "refs/heads/main",
+      "expected_target_sha": "{{BASE_SHA}}"
+    },
+    "publication": {
+      "allow_push": false,
+      "allow_deploy": false
+    },
+    "providers": {
+      "allowed_bindings": [
+        "{{WORKER_BINDING}}",
+        "review-claude"
+      ],
+      "allow_paid_api_fallback": false
+    },
+    "limits": {
+      "max_parallel_workers": 2,
+      "max_tasks": 4,
+      "run_agent_minutes": 120,
+      "run_validation_minutes": 60,
+      "max_integration_rounds": 3,
+      "max_planning_rounds": 3
+    },
+    "integration": {
+      "queue": "serial",
+      "integration_profile_id": "pytest",
+      "final_profile_id": "pytest",
+      "final_workspace_class": "clean"
+    },
+    "apply": {
+      "mode": "auto"
+    },
+    "tasks": [
+      {
+        "id": "T01",
+        "requirement_ids": [
+          "REQ-01"
+        ],
+        "goal": "calc/sub.py에 sub(a, b) -> a - b 를 만들고 tests/test_sub.py에 시험을 더한다",
+        "completion_criteria": [
+          {
+            "id": "T01-C1",
+            "text": "pytest passes, including the new tests",
+            "verify": {
+              "kind": "auto",
+              "check": "unit"
+            }
+          }
+        ],
+        "depends_on": [],
+        "write_scope": [
+          "calc/sub.py",
+          "tests/test_sub.py"
+        ],
+        "role": {
+          "worker": "implementer",
+          "allowed_bindings": [
+            "{{WORKER_BINDING}}"
+          ]
+        },
+        "validation_profile_id": "pytest",
+        "review": {
+          "policy": "independent_session"
+        },
+        "risk": "low",
+        "limits": {
+          "repair_rounds": 2,
+          "agent_minutes": 30
+        }
+      }
+    ]
+  },
+  "requirements": {
+    "package_id": "b12-calc",
+    "revision": 1,
+    "ids": [
+      "REQ-01"
+    ]
+  }
+}

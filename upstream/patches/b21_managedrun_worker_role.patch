@@ -1,0 +1,325 @@
+diff --git a/backend/internal/service/report/service.go b/backend/internal/service/report/service.go
+index 4c2797f20..8247e906b 100644
+--- a/backend/internal/service/report/service.go
++++ b/backend/internal/service/report/service.go
+@@ -113,6 +113,13 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
+ 	if session.Kind != domain.KindWorker {
+ 		return domain.ReportRecord{}, apierr.Invalid("REPORT_WORKER_REQUIRED", "Reports can only be created by worker sessions", nil)
+ 	}
++	// A managed run reads its worker's result from the turn's final message
++	// and decides completion by its own validation and review. A report here
++	// would be a second, unverified completion claim (B12 F13).
++	if session.IsManagedRun() {
++		return domain.ReportRecord{}, apierr.Conflict("MANAGED_RUN_SESSION",
++			"This session belongs to a managed run; report in the final message of the turn, not with ao report", nil)
++	}
+ 
+ 	now := s.now().UTC()
+ 	var availableAt time.Time
+diff --git a/backend/internal/service/report/service_test.go b/backend/internal/service/report/service_test.go
+index 0323e3f3b..924c36e3e 100644
+--- a/backend/internal/service/report/service_test.go
++++ b/backend/internal/service/report/service_test.go
+@@ -2,10 +2,12 @@ package report
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+ )
+ 
+ type fakeStore struct {
+@@ -134,3 +136,19 @@ func TestCreateShowsEachReportedArtifactAfterTheReportIsStored(t *testing.T) {
+ 		t.Fatalf("unknown session: err = %v, recorded %q", err, calls)
+ 	}
+ }
++
++// A managed run reads its worker's result from the turn's final message; a
++// report from such a session is refused and nothing is stored (B12 F13).
++func TestCreateRefusesManagedRunSessions(t *testing.T) {
++	st := &fakeStore{ok: true, session: domain.SessionRecord{ID: "ao-7", ProjectID: "ao", Kind: domain.KindWorker,
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:att-1"}}
++	s := New(Deps{Store: st})
++	_, err := s.Create(context.Background(), CreateInput{SessionID: "ao-7", State: domain.ReportDone, Note: "finished"})
++	var api *apierr.Error
++	if !errors.As(err, &api) || api.Code != "MANAGED_RUN_SESSION" || api.Kind != apierr.KindConflict {
++		t.Fatalf("report from a managed run session: %v", err)
++	}
++	if st.created.ID != "" {
++		t.Fatalf("a refused report was stored: %+v", st.created)
++	}
++}
+diff --git a/backend/internal/session_manager/chat_spawn.go b/backend/internal/session_manager/chat_spawn.go
+index 001919074..c9f20fb37 100644
+--- a/backend/internal/session_manager/chat_spawn.go
++++ b/backend/internal/session_manager/chat_spawn.go
+@@ -493,7 +493,7 @@ func (m *Manager) resumeChatController(
+ 
+ 	// Recomputed rather than persisted, matching the terminal path: a restored
+ 	// session keeps its standing instructions across the relaunch.
+-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, true)
++	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, true, rec.IsManagedRun())
+ 	if err != nil {
+ 		return RestoreResult{}, relaunchFailed("system prompt", fmt.Errorf("%s %s: system prompt: %w", operation, rec.ID, err))
+ 	}
+diff --git a/backend/internal/session_manager/chat_spawn_async.go b/backend/internal/session_manager/chat_spawn_async.go
+index 3c593090b..b5386857d 100644
+--- a/backend/internal/session_manager/chat_spawn_async.go
++++ b/backend/internal/session_manager/chat_spawn_async.go
+@@ -469,7 +469,7 @@ func (m *Manager) retryFailedChatSpawn(ctx context.Context, rec domain.SessionRe
+ 	if err != nil {
+ 		return RestoreResult{}, false, err
+ 	}
+-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, true)
++	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, true, rec.IsManagedRun())
+ 	if err != nil {
+ 		return RestoreResult{}, false, err
+ 	}
+diff --git a/backend/internal/session_manager/interface_transition.go b/backend/internal/session_manager/interface_transition.go
+index 3ac867349..d5c3e777d 100644
+--- a/backend/internal/session_manager/interface_transition.go
++++ b/backend/internal/session_manager/interface_transition.go
+@@ -945,7 +945,7 @@ func (m *Manager) preflightTerminalLaunch(
+ 	project domain.ProjectRecord,
+ 	nativeConversationID string,
+ ) error {
+-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, false)
++	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, false, rec.IsManagedRun())
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/backend/internal/session_manager/manager.go b/backend/internal/session_manager/manager.go
+index 5a80d9a9e..37376c9f4 100644
+--- a/backend/internal/session_manager/manager.go
++++ b/backend/internal/session_manager/manager.go
+@@ -3561,7 +3561,7 @@ func (m *Manager) relaunchSessionWithPolicyAndGeneration(ctx context.Context, op
+ 	if !ok {
+ 		return RestoreResult{}, relaunchFailed("agent adapter", fmt.Errorf("%s %s: no agent adapter for harness %q", operation, rec.ID, rec.Harness))
+ 	}
+-	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, false)
++	systemPrompt, err := m.buildSystemPrompt(ctx, rec.Kind, rec.ProjectID, rec.ID, rec.RequestedOutput, false, rec.IsManagedRun())
+ 	if err != nil {
+ 		return RestoreResult{}, relaunchFailed("system prompt", fmt.Errorf("%s %s: system prompt: %w", operation, rec.ID, err))
+ 	}
+@@ -5954,7 +5954,8 @@ func appendAttachmentReferences(prompt string, refs []string) string {
+ // empty input box rather than receiving an auto-generated kickoff turn.
+ func (m *Manager) buildSpawnTexts(ctx context.Context, cfg ports.SpawnConfig, sessionID domain.SessionID) (prompt, systemPrompt string, err error) {
+ 	prompt = buildPrompt(cfg)
+-	systemPrompt, err = m.buildSystemPrompt(ctx, cfg.Kind, cfg.ProjectID, sessionID, cfg.RequestedOutput, domain.NormalizeSessionMode(cfg.RequestedMode) == domain.SessionModeChat)
++	systemPrompt, err = m.buildSystemPrompt(ctx, cfg.Kind, cfg.ProjectID, sessionID, cfg.RequestedOutput, domain.NormalizeSessionMode(cfg.RequestedMode) == domain.SessionModeChat,
++		strings.HasPrefix(cfg.ClientRequestID, domain.ManagedRunRequestPrefix))
+ 	if err != nil {
+ 		return "", "", err
+ 	}
+@@ -5967,23 +5968,28 @@ func (m *Manager) buildSpawnTexts(ctx context.Context, cfg ports.SpawnConfig, se
+ // that is active now, not the one from its original spawn.
+ // buildSystemPrompt assembles the standing instructions. chat says whether the
+ // agent runs as a chat session, the only mode with the html tools and ao render.
+-// requestedOutput is the deliverable requested at spawn.
+-func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind, projectID domain.ProjectID, sessionID domain.SessionID, requestedOutput domain.RequestedOutput, chat bool) (string, error) {
++// requestedOutput is the deliverable requested at spawn. managed says the
++// session belongs to a managed run (SessionRecord.IsManagedRun): its worker
++// gets the managed run role and none of AO's own command guides, which would
++// tell it to report, publish or coordinate outside the run (B12 F13).
++func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind, projectID domain.ProjectID, sessionID domain.SessionID, requestedOutput domain.RequestedOutput, chat, managed bool) (string, error) {
+ 	project, err := m.loadProject(ctx, projectID)
+ 	if err != nil {
+ 		return "", err
+ 	}
++	managed = managed && kind == domain.KindWorker
+ 	cfg := systemPromptConfig{
+ 		Role:       promptRoleForKind(kind),
+ 		Standalone: projectID == "",
+ 		Project:    promptProjectContext(projectID, project),
++		ManagedRun: managed,
+ 	}
+ 
+ 	switch kind {
+ 	case domain.KindOrchestrator:
+ 		cfg.OrchestratorRules = project.Config.OrchestratorRules
+ 	case domain.KindWorker:
+-		if projectID != "" {
++		if projectID != "" && !managed {
+ 			orchestratorID, ok, err := m.activeOrchestratorSessionID(ctx, projectID)
+ 			if err != nil {
+ 				return "", err
+@@ -6014,6 +6020,9 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
+ 			cfg.AdditionalSections = append(cfg.AdditionalSections, workspacePrompt)
+ 		}
+ 	}
++	if managed {
++		return buildSystemPromptText(cfg), nil
++	}
+ 	if pointer := strings.TrimSpace(m.aoSkillPointer(chat)); pointer != "" {
+ 		cfg.AdditionalSections = append(cfg.AdditionalSections, pointer)
+ 	}
+diff --git a/backend/internal/session_manager/manager_test.go b/backend/internal/session_manager/manager_test.go
+index 0294f6dfd..34346fb6b 100644
+--- a/backend/internal/session_manager/manager_test.go
++++ b/backend/internal/session_manager/manager_test.go
+@@ -6453,7 +6453,7 @@ func TestSystemPrompt_AppendsConfidentialityGuard(t *testing.T) {
+ 			lookPath := func(string) (string, error) { return "/bin/true", nil }
+ 			m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
+ 
+-			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-1", "", false)
++			sp, err := m.buildSystemPrompt(ctx, tc.kind, "mer", "mer-1", "", false, false)
+ 			if err != nil {
+ 				t.Fatalf("buildSystemPrompt: %v", err)
+ 			}
+@@ -6505,7 +6505,7 @@ func TestSystemPrompt_AppendsArtifactGuidance(t *testing.T) {
+ 		LookPath:  lookPath,
+ 	})
+ 
+-	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", false)
++	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", false, false)
+ 	if err != nil {
+ 		t.Fatalf("buildSystemPrompt: %v", err)
+ 	}
+@@ -6535,7 +6535,7 @@ func TestSystemPrompt_AppendsArtifactGuidance(t *testing.T) {
+ 	if strings.Contains(sp, "html_render") {
+ 		t.Fatalf("terminal session prompt names html_render:\n%s", sp)
+ 	}
+-	chatPrompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", true)
++	chatPrompt, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", true, false)
+ 	if err != nil {
+ 		t.Fatalf("buildSystemPrompt chat: %v", err)
+ 	}
+@@ -6564,7 +6564,7 @@ func TestSystemPrompt_ArtifactRequestedOutput(t *testing.T) {
+ 	}
+ 	for _, tc := range cases {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			sp, err := m.buildSystemPrompt(ctx, tc.kind, tc.projectID, "mer-7", tc.requestedOutput, true)
++			sp, err := m.buildSystemPrompt(ctx, tc.kind, tc.projectID, "mer-7", tc.requestedOutput, true, false)
+ 			if err != nil {
+ 				t.Fatalf("buildSystemPrompt: %v", err)
+ 			}
+@@ -6585,7 +6585,7 @@ func TestSystemPrompt_ArtifactRequestedOutputWithoutArtifactDir(t *testing.T) {
+ 	// No DataDir: artifactPrompt has no directory to name.
+ 	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{}, Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, LookPath: lookPath})
+ 
+-	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", domain.RequestedOutputArtifact, false)
++	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", domain.RequestedOutputArtifact, false, false)
+ 	if err != nil {
+ 		t.Fatalf("buildSystemPrompt: %v", err)
+ 	}
+@@ -12151,3 +12151,51 @@ func TestResumeAgent_RuntimeFailureNamesRelaunchStep(t *testing.T) {
+ 		t.Fatalf("resume error = %v, want RelaunchError step runtime", err)
+ 	}
+ }
++
++// A managed run worker gets the managed run role: no report, PR, review or
++// orchestrator workflow and no AO command guide, which would contradict the
++// engine's instructions (B12 F13: a managed worker ran "ao report --done").
++// The project's own rules stay.
++func TestBuildSystemPromptForManagedRunWorkers(t *testing.T) {
++	ctx := context.Background()
++	st := newFakeStore()
++	cfg := testRoleAgents()
++	cfg.AgentRules = "Inline rule."
++	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: t.TempDir(), Config: cfg}
++	m := New(Deps{
++		Runtime:   &fakeRuntime{},
++		Agents:    singleAgent{agent: &recordingAgent{}},
++		Workspace: &fakeWorkspace{},
++		Store:     st,
++		Messenger: &fakeMessenger{},
++		Lifecycle: &fakeLCM{store: st},
++		DataDir:   t.TempDir(),
++		LookPath:  func(string) (string, error) { return "/bin/true", nil },
++	})
++	for _, chat := range []bool{true, false} {
++		sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", chat, true)
++		if err != nil {
++			t.Fatalf("buildSystemPrompt: %v", err)
++		}
++		for _, want := range []string{"## AO Managed Run Worker", "Do not run `ao` commands, including `ao report`", "final message of the turn", "## Project Rules", "Inline rule."} {
++			if !strings.Contains(sp, want) {
++				t.Fatalf("managed run prompt (chat %v) misses %q:\n%s", chat, want, sp)
++			}
++		}
++		for _, not := range []string{"## AO Worker Role", "## Worker Reports", "ao report --done", "ao session claim-pr", "ao review trigger", "## Session Artifacts", "SKILL.md", "## Publishing Scope"} {
++			if strings.Contains(sp, not) {
++				t.Fatalf("managed run prompt (chat %v) holds %q:\n%s", chat, not, sp)
++			}
++		}
++	}
++	// Any other worker of the project keeps AO's worker role.
++	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-8", "", true, false)
++	if err != nil || !strings.Contains(sp, "## Worker Reports") || strings.Contains(sp, "## AO Managed Run Worker") {
++		t.Fatalf("ordinary worker prompt changed: %v\n%s", err, sp)
++	}
++	// The flag means nothing for an orchestrator.
++	op, err := m.buildSystemPrompt(ctx, domain.KindOrchestrator, "mer", "mer-9", "", true, true)
++	if err != nil || strings.Contains(op, "## AO Managed Run Worker") {
++		t.Fatalf("orchestrator prompt: %v\n%s", err, op)
++	}
++}
+diff --git a/backend/internal/session_manager/prompt.go b/backend/internal/session_manager/prompt.go
+index 24b874585..a9ec96f58 100644
+--- a/backend/internal/session_manager/prompt.go
++++ b/backend/internal/session_manager/prompt.go
+@@ -40,6 +40,9 @@ type systemPromptConfig struct {
+ 	ProjectRules          string
+ 	OrchestratorRules     string
+ 	AdditionalSections    []string
++	// ManagedRun marks a worker session a managed run engine drives: it gets
++	// the managed run role instead of the PR/report workflow of an AO worker.
++	ManagedRun bool
+ }
+ 
+ type projectRulesConfig struct {
+@@ -80,6 +83,23 @@ func buildSystemPromptText(cfg systemPromptConfig) string {
+ 			sections = append(sections, "## Project-Specific Orchestrator Rules\n"+rules)
+ 		}
+ 	case sessionPromptRoleWorker:
++		if cfg.ManagedRun {
++			// No orchestrator, PR, review or report workflow: the engine's
++			// instructions carry the task, and nothing here may contradict
++			// them (B12 F13: the worker role told a managed worker to run
++			// "ao report --done").
++			sections = append(sections, managedRunWorkerSystemPrompt(cfg.Project))
++			if rules := strings.TrimSpace(cfg.ProjectRules); rules != "" {
++				sections = append(sections, "## Project Rules\n"+rules)
++			}
++			sections = append(sections, userOrientationPrompt(), systemPromptGuard())
++			for _, section := range cfg.AdditionalSections {
++				if section := strings.TrimSpace(section); section != "" {
++					sections = append(sections, section)
++				}
++			}
++			return strings.Join(sections, "\n\n")
++		}
+ 		if cfg.Standalone {
+ 			sections = append(sections, standaloneWorkerSystemPrompt(), workerContainerLabelPrompt())
+ 			break
+@@ -277,6 +297,26 @@ Your job is to coordinate work, not to perform implementation. Keep the project
+ %s`, projectName(project), project.ID, project.ID, project.ID, projectContextSection(project))
+ }
+ 
++// managedRunWorkerSystemPrompt is the standing role of a worker session that a
++// managed run engine drives. The engine sends each instruction as a message
++// and reads the worker's result from the final message of the turn; it
++// validates, reviews and applies the change itself. So this role names no
++// AO command, no PR or review workflow and no report command.
++func managedRunWorkerSystemPrompt(project promptProject) string {
++	return fmt.Sprintf(`## AO Managed Run Worker
++
++You are a worker inside an AO managed run. The run's engine, not a person, sends you each instruction as a message and reads your answer.
++
++- Do what the latest instruction asks, in this workspace only, and change only the files it allows.
++- Report the way the instruction says, in the final message of the turn. That message is the only report the run reads.
++- Do not run `+"`ao`"+` commands, including `+"`ao report`"+`, `+"`ao send`"+`, `+"`ao spawn`"+`, `+"`ao session`"+` and `+"`ao review`"+`. They belong to other AO workflows.
++- Do not push, open or update a PR/MR, deploy, or change remotes or git configuration. The run takes your changes from the working tree and validates, reviews and applies them itself.
++- Do not use the agent runtime's built-in subagent or task-delegation tools.
++- If you cannot proceed without a decision, say so in your report instead of guessing.
++
++%s`, projectContextSection(project))
++}
++
+ func workerSystemPrompt(project promptProject, hasOrchestrator bool) string {
+ 	taskSourceRules := `## Task Source and PR/MR Behavior
+ 

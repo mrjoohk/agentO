@@ -1,0 +1,19 @@
+{
+  "packageId": "b12-calc-mul",
+  "title": "곱셈과 나눗셈",
+  "requirements": [
+    {
+      "id": "REQ-01",
+      "text": "calc/mul.py에 mul(a, b)를 만든다. a * b를 돌려준다.",
+      "acceptance": ["tests/test_mul.py의 시험이 pytest로 통과한다"],
+      "risk": "low"
+    },
+    {
+      "id": "REQ-02",
+      "text": "calc/div.py에 div(a, b)를 만든다. a / b를 돌려주고, b가 0이면 ValueError를 낸다.",
+      "acceptance": ["tests/test_div.py의 시험이 0으로 나누는 경우를 포함해 pytest로 통과한다"],
+      "risk": "low"
+    }
+  ],
+  "notes": "기존 calc/add.py와 같은 형식으로 쓴다. calc/__init__.py는 바꾸지 않는다."
+}

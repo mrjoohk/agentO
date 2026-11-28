@@ -1,0 +1,24 @@
+# Build outputs
+*.exe
+b12/bin/
+
+# Run and verification logs (local evidence; may hold machine paths or session output)
+*.log
+b12/logs/
+
+# Third-party AO checkout (own git repo) and vendored Go modules.
+# AO changes are kept as patches in upstream/patches/.
+upstream/agent-orchestrator/
+upstream/ao-vendor/
+
+# Local agent settings and secrets
+.claude/settings.local.json
+.env
+.env.*
+*.pem
+*.key
+
+# OS / editor
+Thumbs.db
+.DS_Store
+b12/sample/

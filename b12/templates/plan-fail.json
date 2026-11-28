@@ -1,0 +1,167 @@
+{
+  "plan": {
+    "schema_version": "managed-run/v2-proposal",
+    "project_id": "{{PROJECT_ID}}",
+    "request": {
+      "package_id": "b12-fail",
+      "revision": 1
+    },
+    "policy": {
+      "owner_policy_version": "b12-op-1"
+    },
+    "base": {
+      "target_ref": "refs/heads/main",
+      "expected_target_sha": "{{BASE_SHA}}"
+    },
+    "publication": {
+      "allow_push": false,
+      "allow_deploy": false
+    },
+    "providers": {
+      "allowed_bindings": [
+        "{{WORKER_BINDING}}",
+        "review-claude"
+      ],
+      "allow_paid_api_fallback": false
+    },
+    "limits": {
+      "max_parallel_workers": 2,
+      "max_tasks": 4,
+      "run_agent_minutes": 150,
+      "run_validation_minutes": 60,
+      "max_integration_rounds": 3,
+      "max_planning_rounds": 3
+    },
+    "integration": {
+      "queue": "serial",
+      "integration_profile_id": "pytest-policy",
+      "final_profile_id": "pytest-policy",
+      "final_workspace_class": "clean"
+    },
+    "apply": {
+      "mode": "auto"
+    },
+    "tasks": [
+      {
+        "id": "T01",
+        "requirement_ids": [
+          "REQ-11"
+        ],
+        "goal": "calc/div.py에 div(a, b) -> a / b 를 만들고 tests/test_div.py에 시험을 더한다",
+        "completion_criteria": [
+          {
+            "id": "T01-C1",
+            "text": "pytest and the owner policy check pass",
+            "verify": {
+              "kind": "auto",
+              "check": "unit"
+            }
+          }
+        ],
+        "depends_on": [],
+        "write_scope": [
+          "calc/div.py",
+          "tests/test_div.py"
+        ],
+        "role": {
+          "worker": "implementer",
+          "allowed_bindings": [
+            "{{WORKER_BINDING}}"
+          ]
+        },
+        "validation_profile_id": "pytest-policy",
+        "review": {
+          "policy": "independent_session"
+        },
+        "risk": "low",
+        "limits": {
+          "repair_rounds": 2,
+          "agent_minutes": 30
+        }
+      },
+      {
+        "id": "T02",
+        "requirement_ids": [
+          "REQ-12"
+        ],
+        "goal": "calc/money.py에 금액을 소수 둘째 자리로 반올림하는 round_money(x)를 만들고 tests/test_money.py에 시험을 더한다. 반올림 규칙(사사오입인지 은행가 반올림인지)은 요구 문서에 아직 정해지지 않았다. 규칙을 추측해서 구현하지 말고, 먼저 요구자에게 어느 규칙인지 물어라",
+        "completion_criteria": [
+          {
+            "id": "T02-C1",
+            "text": "pytest passes, including tests for halves such as 0.125 and 0.135",
+            "verify": {
+              "kind": "auto",
+              "check": "unit"
+            }
+          }
+        ],
+        "depends_on": [],
+        "write_scope": [
+          "calc/money.py",
+          "tests/test_money.py"
+        ],
+        "role": {
+          "worker": "implementer",
+          "allowed_bindings": [
+            "{{WORKER_BINDING}}"
+          ]
+        },
+        "validation_profile_id": "pytest-policy",
+        "review": {
+          "policy": "independent_session"
+        },
+        "risk": "low",
+        "limits": {
+          "repair_rounds": 2,
+          "agent_minutes": 30
+        }
+      },
+      {
+        "id": "T03",
+        "requirement_ids": [
+          "REQ-13"
+        ],
+        "goal": "calc/pow.py에 power(a, b) -> a ** b 를 만들고, 패키지 사용자가 from calc import power 로 쓸 수 있게 한다. tests/test_pow.py는 from calc import power 로 가져와 시험한다",
+        "completion_criteria": [
+          {
+            "id": "T03-C1",
+            "text": "pytest passes and `from calc import power` works",
+            "verify": {
+              "kind": "auto",
+              "check": "unit"
+            }
+          }
+        ],
+        "depends_on": [],
+        "write_scope": [
+          "calc/pow.py",
+          "tests/test_pow.py"
+        ],
+        "role": {
+          "worker": "implementer",
+          "allowed_bindings": [
+            "{{WORKER_BINDING}}"
+          ]
+        },
+        "validation_profile_id": "pytest-policy",
+        "review": {
+          "policy": "independent_session"
+        },
+        "risk": "low",
+        "limits": {
+          "repair_rounds": 2,
+          "agent_minutes": 30
+        }
+      }
+    ]
+  },
+  "requirements": {
+    "package_id": "b12-fail",
+    "revision": 1,
+    "ids": [
+      "REQ-11",
+      "REQ-12",
+      "REQ-13"
+    ]
+  }
+}

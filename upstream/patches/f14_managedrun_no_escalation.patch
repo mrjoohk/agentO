@@ -1,0 +1,438 @@
+diff --git a/backend/internal/adapters/chatdriver/codexappserver/conversation.go b/backend/internal/adapters/chatdriver/codexappserver/conversation.go
+index 7a705a5..e6a2272 100644
+--- a/backend/internal/adapters/chatdriver/codexappserver/conversation.go
++++ b/backend/internal/adapters/chatdriver/codexappserver/conversation.go
+@@ -54,6 +54,9 @@ type conversation struct {
+ 	providerScopeID string
+ 	readOnly        bool
+ 	disableNetwork  bool
++	// noEscalation keeps every turn at approval policy "never" inside the
++	// workspace sandbox (ports.ChatStartConfig.NoEscalation).
++	noEscalation bool
+ 	// launchMode is the permission mode the thread started or resumed with;
+ 	// a turn without its own approval setting runs under it.
+ 	launchMode ports.PermissionMode
+@@ -353,7 +356,7 @@ func (c *conversation) SendTurn(ctx context.Context, msg ports.ChatUserMessage)
+ 		// must not produce a second turn.
+ 		params["clientUserMessageId"] = msg.ClientMessageID
+ 	}
+-	applyTurnSettings(params, msg.Settings, c.readOnly, c.disableNetwork)
++	applyTurnSettings(params, msg.Settings, c.readOnly, c.disableNetwork, c.noEscalation)
+ 	// A service tier sticks to the thread once set, so leaving the fast tier
+ 	// has to be said: an explicit null returns the thread to its default.
+ 	if msg.Settings.Fast {
+@@ -403,7 +406,7 @@ func (c *conversation) SendTurn(ctx context.Context, msg ports.ChatUserMessage)
+ // Only fields the caller actually chose are sent. An omitted field lets the
+ // provider fall back to what the thread was started with, which is why a caller
+ // that chooses nothing behaves exactly as it did before per-turn settings existed.
+-func applyTurnSettings(params map[string]any, settings ports.ChatTurnSettings, readOnly, disableNetwork bool) {
++func applyTurnSettings(params map[string]any, settings ports.ChatTurnSettings, readOnly, disableNetwork, noEscalation bool) {
+ 	if settings.Model != "" {
+ 		params["model"] = settings.Model
+ 	}
+@@ -428,6 +431,13 @@ func applyTurnSettings(params map[string]any, settings ports.ChatTurnSettings, r
+ 		params["approvalPolicy"] = "never"
+ 		params["approvalsReviewer"] = "user"
+ 		params["sandboxPolicy"] = map[string]any{"type": "readOnly", "networkAccess": !disableNetwork}
++	} else if noEscalation {
++		// Every turn restates the posture, whatever approval the caller chose:
++		// a per-turn mode cannot reopen escalation or drop the sandbox, and a
++		// turn on a reattached thread does not run on whatever it was left with.
++		params["approvalPolicy"] = "never"
++		params["approvalsReviewer"] = "user"
++		params["sandboxPolicy"] = turnSandboxPolicy("workspace-write")
+ 	}
+ }
+ 
+diff --git a/backend/internal/adapters/chatdriver/codexappserver/driver.go b/backend/internal/adapters/chatdriver/codexappserver/driver.go
+index 84dfa7c..ca0f3b0 100644
+--- a/backend/internal/adapters/chatdriver/codexappserver/driver.go
++++ b/backend/internal/adapters/chatdriver/codexappserver/driver.go
+@@ -290,6 +290,10 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
+ 		// which would silently put the agent in the wrong tree.
+ 		return nil, fmt.Errorf("workspace path must be absolute, got %q", cfg.WorkspacePath)
+ 	}
++	policy, sandbox, reviewer, err := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly, cfg.NoEscalation)
++	if err != nil {
++		return nil, err
++	}
+ 
+ 	conv, reconnected, err := d.connectSession(
+ 		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, false,
+@@ -304,9 +308,9 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
+ 		return nil, errors.New("persistent chat host already owns a provider conversation for a fresh session")
+ 	}
+ 
+-	policy, sandbox, reviewer := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly)
+ 	conv.readOnly = cfg.ReadOnly
+ 	conv.disableNetwork = cfg.DisableNetwork
++	conv.noEscalation = cfg.NoEscalation
+ 	conv.launchMode = cfg.Permissions
+ 	params := map[string]any{
+ 		"cwd":               cfg.WorkspacePath,
+@@ -370,6 +374,10 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
+ 	if !filepath.IsAbs(cfg.WorkspacePath) {
+ 		return nil, fmt.Errorf("workspace path must be absolute, got %q", cfg.WorkspacePath)
+ 	}
++	policy, sandbox, reviewer, err := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly, cfg.NoEscalation)
++	if err != nil {
++		return nil, err
++	}
+ 
+ 	conv, reconnected, err := d.connectSession(
+ 		ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, cfg.ReconnectOnly,
+@@ -381,7 +389,9 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
+ 		// The host preserved the already-initialized app-server connection and its
+ 		// loaded thread. Host replay bridges output and unresolved server requests
+ 		// across the daemon detach without waiting for the active turn to settle.
++		// The next turn restates the approval posture (applyTurnSettings).
+ 		conv.readOnly = cfg.ReadOnly
++		conv.noEscalation = cfg.NoEscalation
+ 		conv.launchMode = cfg.Permissions
+ 		// Neither the tier nor the collaboration mode the thread was left on is
+ 		// known; the next turn states both.
+@@ -390,8 +400,8 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
+ 		return conv, nil
+ 	}
+ 
+-	policy, sandbox, reviewer := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly)
+ 	conv.readOnly = cfg.ReadOnly
++	conv.noEscalation = cfg.NoEscalation
+ 	conv.launchMode = cfg.Permissions
+ 	params := map[string]any{
+ 		"threadId":          cfg.ProviderConversationID,
+@@ -711,12 +721,22 @@ func (c *conversation) SandboxAllowsNetwork(turnMode ports.PermissionMode) bool
+ 	return sandbox == "danger-full-access"
+ }
+ 
+-func launchApprovalSettings(mode ports.PermissionMode, readOnly bool) (policy, sandbox, reviewer string) {
++func launchApprovalSettings(mode ports.PermissionMode, readOnly, noEscalation bool) (policy, sandbox, reviewer string, err error) {
+ 	if readOnly {
+-		return "never", "read-only", "user"
++		return "never", "read-only", "user", nil
+ 	}
+ 	policy, sandbox = approvalSettings(mode)
+-	return policy, sandbox, approvalReviewer(mode)
++	if noEscalation {
++		// Approval policy "never" makes Codex reject sandbox_permissions
++		// ("require_escalated"): no person and no auto reviewer can let a
++		// command out of the sandbox. A sandboxed command that fails returns its
++		// failure to the agent. With full access there is no sandbox to keep.
++		if sandbox != "workspace-write" {
++			return "", "", "", fmt.Errorf("permission mode %q has no sandbox; a session that may not escalate needs accept-edits or auto", mode)
++		}
++		return "never", sandbox, "user", nil
++	}
++	return policy, sandbox, approvalReviewer(mode), nil
+ }
+ 
+ // spawnAppServer is the real launcher.
+@@ -814,6 +834,10 @@ func (d *Driver) ForkIntoHost(ctx context.Context, sourceProviderConversationID,
+ 	if !filepath.IsAbs(cfg.WorkspacePath) {
+ 		return nil, fmt.Errorf("workspace path must be absolute, got %q", cfg.WorkspacePath)
+ 	}
++	policy, sandbox, reviewer, err := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly, cfg.NoEscalation)
++	if err != nil {
++		return nil, err
++	}
+ 	conv, reconnected, err := d.connectSession(ctx, cfg.SessionID, cfg.DataDir, cfg.WorkspacePath, cfg.Env, cfg.PrepareEnv, cfg.ProviderScopeID, false)
+ 	if err != nil {
+ 		return nil, err
+@@ -822,9 +846,9 @@ func (d *Driver) ForkIntoHost(ctx context.Context, sourceProviderConversationID,
+ 		_ = conv.Close()
+ 		return nil, errors.New("side provider host already owns a conversation")
+ 	}
+-	policy, sandbox, reviewer := launchApprovalSettings(cfg.Permissions, cfg.ReadOnly)
+ 	conv.readOnly = cfg.ReadOnly
+ 	conv.disableNetwork = cfg.DisableNetwork
++	conv.noEscalation = cfg.NoEscalation
+ 	conv.launchMode = cfg.Permissions
+ 	params := map[string]any{
+ 		"threadId":          sourceProviderConversationID,
+diff --git a/backend/internal/adapters/chatdriver/codexappserver/driver_test.go b/backend/internal/adapters/chatdriver/codexappserver/driver_test.go
+index 7eefe6c..d845d07 100644
+--- a/backend/internal/adapters/chatdriver/codexappserver/driver_test.go
++++ b/backend/internal/adapters/chatdriver/codexappserver/driver_test.go
+@@ -1212,7 +1212,10 @@ func TestApprovalSettingsMirrorTUIPosture(t *testing.T) {
+ 		{false, ports.PermissionMode("nonsense"), "never", "danger-full-access", "user"},
+ 		{true, ports.PermissionModeAuto, "never", "read-only", "user"},
+ 	} {
+-		policy, sandbox, reviewer := launchApprovalSettings(tc.mode, tc.readOnly)
++		policy, sandbox, reviewer, err := launchApprovalSettings(tc.mode, tc.readOnly, false)
++		if err != nil {
++			t.Fatal(err)
++		}
+ 		if policy != tc.policy || sandbox != tc.sandbox || reviewer != tc.reviewer {
+ 			t.Errorf("approval settings(%q, readOnly=%t) = %q/%q/%q, want %q/%q/%q", tc.mode, tc.readOnly, policy, sandbox, reviewer, tc.policy, tc.sandbox, tc.reviewer)
+ 		}
+@@ -1221,13 +1224,75 @@ func TestApprovalSettingsMirrorTUIPosture(t *testing.T) {
+ 
+ func TestReadOnlyTurnCannotOverrideSandbox(t *testing.T) {
+ 	params := map[string]any{}
+-	applyTurnSettings(params, ports.ChatTurnSettings{Approval: ports.PermissionModeAuto}, true, false)
++	applyTurnSettings(params, ports.ChatTurnSettings{Approval: ports.PermissionModeAuto}, true, false, false)
+ 	if params["approvalPolicy"] != "never" || params["approvalsReviewer"] != "user" ||
+ 		!reflect.DeepEqual(params["sandboxPolicy"], map[string]any{"type": "readOnly", "networkAccess": true}) {
+ 		t.Fatalf("read-only turn settings = %#v", params)
+ 	}
+ }
+ 
++// A managed run worker may not leave the workspace sandbox (B12 F14): the
++// launch posture is approval "never" inside workspace-write, whatever reviewer
++// the mode would use, and a mode without a sandbox is refused.
++func TestNoEscalationKeepsTheWorkspaceSandbox(t *testing.T) {
++	for _, mode := range []ports.PermissionMode{ports.PermissionModeAuto, ports.PermissionModeAcceptEdits} {
++		policy, sandbox, reviewer, err := launchApprovalSettings(mode, false, true)
++		if err != nil || policy != "never" || sandbox != "workspace-write" || reviewer != "user" {
++			t.Errorf("no escalation with %q = %q/%q/%q %v, want never/workspace-write/user", mode, policy, sandbox, reviewer, err)
++		}
++	}
++	for _, mode := range []ports.PermissionMode{ports.PermissionModeDefault, ports.PermissionModeBypassPermissions} {
++		if _, _, _, err := launchApprovalSettings(mode, false, true); err == nil {
++			t.Errorf("no escalation with %q (no sandbox) accepted", mode)
++		}
++	}
++	// A read-only conversation is already "never" in a read-only sandbox.
++	if policy, sandbox, _, err := launchApprovalSettings(ports.PermissionModeDefault, true, true); err != nil || policy != "never" || sandbox != "read-only" {
++		t.Errorf("read-only with no escalation = %q/%q %v", policy, sandbox, err)
++	}
++	// Every turn restates it; a per-turn mode cannot widen it.
++	for _, turnMode := range []ports.PermissionMode{"", ports.PermissionModeAuto, ports.PermissionModeBypassPermissions} {
++		params := map[string]any{}
++		applyTurnSettings(params, ports.ChatTurnSettings{Approval: turnMode}, false, false, true)
++		if params["approvalPolicy"] != "never" || params["approvalsReviewer"] != "user" ||
++			!reflect.DeepEqual(params["sandboxPolicy"], map[string]any{"type": "workspaceWrite"}) {
++			t.Errorf("turn %q settings = %#v", turnMode, params)
++		}
++	}
++}
++
++func TestNoEscalationThreadAndTurns(t *testing.T) {
++	d, srv := newTestDriver(t)
++	ws := t.TempDir() // absolute on every platform
++	if _, err := d.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: ws, Permissions: ports.PermissionModeDefault, NoEscalation: true}); err == nil {
++		t.Fatal("a session that may not escalate started without a sandbox")
++	}
++	conv, err := d.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: ws, Permissions: ports.PermissionModeAuto, NoEscalation: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = conv.Close() }()
++	start := srv.awaitFrame(func(f frame) bool { return f.Method == "thread/start" })
++	var startParams map[string]any
++	if err := json.Unmarshal(start.Params, &startParams); err != nil {
++		t.Fatal(err)
++	}
++	if startParams["sandbox"] != "workspace-write" || startParams["approvalPolicy"] != "never" || startParams["approvalsReviewer"] != "user" {
++		t.Fatalf("thread settings = %#v", startParams)
++	}
++	if _, err := conv.SendTurn(context.Background(), ports.ChatUserMessage{Text: "work", Settings: ports.ChatTurnSettings{Approval: ports.PermissionModeBypassPermissions}}); err != nil {
++		t.Fatal(err)
++	}
++	turn := srv.awaitFrame(func(f frame) bool { return f.Method == "turn/start" })
++	var turnParams map[string]any
++	if err := json.Unmarshal(turn.Params, &turnParams); err != nil {
++		t.Fatal(err)
++	}
++	if turnParams["approvalPolicy"] != "never" || turnParams["approvalsReviewer"] != "user" || !reflect.DeepEqual(turnParams["sandboxPolicy"], map[string]any{"type": "workspaceWrite"}) {
++		t.Fatalf("turn settings = %#v", turnParams)
++	}
++}
++
+ func TestBackgroundReadOnlySandboxPersistsAcrossTurnOverrides(t *testing.T) {
+ 	d, srv := newTestDriver(t)
+ 	conv, err := d.Start(context.Background(), ports.ChatStartConfig{
+diff --git a/backend/internal/ports/chat.go b/backend/internal/ports/chat.go
+index 96786bc..005ec43 100644
+--- a/backend/internal/ports/chat.go
++++ b/backend/internal/ports/chat.go
+@@ -325,6 +325,13 @@ type ChatStartConfig struct {
+ 	// DisableNetwork requests tool network isolation for read-only background
+ 	// conversations. Supporting drivers must not inherit reviewer network access.
+ 	DisableNetwork bool
++	// NoEscalation keeps every command inside the provider's sandbox: the agent
++	// cannot ask to run a command outside it, and nobody (no person, no provider
++	// reviewer) can approve one. Managed run workers set it: a worker whose
++	// sandboxed command fails reports that instead of leaving the sandbox (B12
++	// F14). It requires a sandboxed permission mode; drivers refuse it with a
++	// mode that has no sandbox. Drivers that cannot enforce it ignore it.
++	NoEscalation bool
+ 	// DisableTools requests text-only generation for background tasks from
+ 	// providers that expose a native tool-selection option.
+ 	DisableTools bool
+@@ -371,6 +378,8 @@ type ChatResumeConfig struct {
+ 	Effort      string
+ 	Permissions PermissionMode
+ 	ReadOnly    bool
++	// See ChatStartConfig.NoEscalation.
++	NoEscalation bool
+ 	// SystemPrompt is recomputed by the session manager on restore and reapplied
+ 	// to the provider process. It is not persisted in the conversation transcript.
+ 	SystemPrompt string
+diff --git a/backend/internal/ports/chat_controller.go b/backend/internal/ports/chat_controller.go
+index 9e7d7fc..0edd5a3 100644
+--- a/backend/internal/ports/chat_controller.go
++++ b/backend/internal/ports/chat_controller.go
+@@ -39,7 +39,10 @@ type ChatControllerStart struct {
+ 	Permissions   PermissionMode
+ 	// ReadOnly forces the provider's native sandbox to reject workspace writes.
+ 	// Reviewer-owned conversations set this independently of approval behavior.
+-	ReadOnly              bool
++	ReadOnly bool
++	// NoEscalation keeps the provider's commands inside its sandbox (see
++	// ChatStartConfig.NoEscalation). Managed run worker sessions set it.
++	NoEscalation          bool
+ 	SystemPrompt          string
+ 	AdditionalDirectories []string
+ 	MCPServers            []ChatMCPServerConfig
+diff --git a/backend/internal/service/chat/service.go b/backend/internal/service/chat/service.go
+index 9a3f7f6..0e9486f 100644
+--- a/backend/internal/service/chat/service.go
++++ b/backend/internal/service/chat/service.go
+@@ -831,6 +831,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
+ 			Effort:                 cfg.Effort,
+ 			Permissions:            cfg.Permissions,
+ 			ReadOnly:               cfg.ReadOnly,
++			NoEscalation:           cfg.NoEscalation,
+ 			SystemPrompt:           providerSystemPrompt,
+ 			ProviderScopeID:        providerScopeID,
+ 			ProviderIDsScoped:      providerBoundaryID != "" || activeBranch.ProviderIDsScoped,
+@@ -849,6 +850,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
+ 			Effort:                cfg.Effort,
+ 			Permissions:           cfg.Permissions,
+ 			ReadOnly:              cfg.ReadOnly,
++			NoEscalation:          cfg.NoEscalation,
+ 			SystemPrompt:          providerSystemPrompt,
+ 			ProviderScopeID:       providerScopeID,
+ 			AdditionalDirectories: cfg.AdditionalDirectories,
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 21027f1..1a7d4da 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -42,9 +42,9 @@ type ProjectConfig struct {
+ 	// IgnoreCase compares paths case-insensitively (Windows, macOS).
+ 	IgnoreCase bool `json:"ignore_case,omitempty"`
+ 	// WorkerPermissionMode is the AO permission mode of worker sessions:
+-	// default, accept-edits, auto (empty) or bypass-permissions. Auto keeps
+-	// Codex in its workspace sandbox with its own reviewer for routine
+-	// actions; accept-edits asks a person for every command.
++	// accept-edits or auto (empty). Both keep Codex in its workspace sandbox,
++	// and a managed worker session may not leave it (NoEscalation, B12 F14), so
++	// the modes without a sandbox (default, bypass-permissions) are refused.
+ 	WorkerPermissionMode string `json:"worker_permission_mode,omitempty"`
+ }
+ 
+@@ -100,8 +100,10 @@ func (p ProjectConfig) check() error {
+ 	default:
+ 		return fmt.Errorf("reviewer %q needs kind claude or codex, or an argv", p.ReviewerBinding)
+ 	}
+-	if p.WorkerPermissionMode != "" && !domain.PermissionMode(p.WorkerPermissionMode).Valid() {
+-		return fmt.Errorf("worker_permission_mode %q is not one of default, accept-edits, auto, bypass-permissions", p.WorkerPermissionMode)
++	switch domain.PermissionMode(p.WorkerPermissionMode) {
++	case "", domain.PermissionModeAcceptEdits, domain.PermissionModeAuto:
++	default:
++		return fmt.Errorf("worker_permission_mode %q: managed workers run in the workspace sandbox and need accept-edits or auto", p.WorkerPermissionMode)
+ 	}
+ 	for id, prof := range p.ValidationProfiles {
+ 		if prof.ID != id {
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 0a7a577..5b3c6c9 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -374,6 +374,19 @@ func TestLoadConfig(t *testing.T) {
+ 	if _, err := LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "worker_permission_mode") {
+ 		t.Fatalf("bad permission mode: %v", err)
+ 	}
++	// A mode without a sandbox is refused: managed workers may not leave it (B12 F14).
++	for _, mode := range []string{"default", "bypass-permissions"} {
++		write(`{"projects":{"mer":{"worker_bindings":{"worker-cli":"codex"},"reviewer_binding":"review-cli","reviewers":{"review-cli":{"kind":"codex"}},
++		"worker_permission_mode":"` + mode + `"}}}`)
++		if _, err := LoadConfig(dir); err == nil || !strings.Contains(err.Error(), "sandbox") {
++			t.Fatalf("permission mode %s: %v", mode, err)
++		}
++	}
++	write(`{"projects":{"mer":{"worker_bindings":{"worker-cli":"codex"},"reviewer_binding":"review-cli","reviewers":{"review-cli":{"kind":"codex"}},
++		"worker_permission_mode":"accept-edits"}}}`)
++	if _, err := LoadConfig(dir); err != nil {
++		t.Fatalf("accept-edits: %v", err)
++	}
+ 	write(`{"projects":`)
+ 	if _, err := LoadConfig(dir); err == nil {
+ 		t.Fatal("broken JSON accepted")
+diff --git a/backend/internal/session_manager/chat_spawn.go b/backend/internal/session_manager/chat_spawn.go
+index aca3094..0019190 100644
+--- a/backend/internal/session_manager/chat_spawn.go
++++ b/backend/internal/session_manager/chat_spawn.go
+@@ -255,6 +255,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
+ 		Model:                   agentConfig.Model,
+ 		Effort:                  agentConfig.Effort,
+ 		Permissions:             agentConfig.Permissions,
++		NoEscalation:            in.record.IsManagedRun(), // a managed run worker never leaves its sandbox (B12 F14)
+ 		SystemPrompt:            in.systemPrompt,
+ 		AdditionalDirectories:   workspaceProjectDirectories(in.workspace.Path, in.workspaceProject),
+ 		MCPServers:              m.aoMCPServers(in.cfg.Harness, env),
+@@ -539,6 +540,7 @@ func (m *Manager) resumeChatController(
+ 		Model:                   agentConfig.Model,
+ 		Effort:                  agentConfig.Effort,
+ 		Permissions:             agentConfig.Permissions,
++		NoEscalation:            rec.IsManagedRun(),
+ 		SystemPrompt:            systemPrompt,
+ 		AdditionalDirectories:   additionalDirectories,
+ 		MCPServers:              m.aoMCPServers(rec.Harness, env),
+diff --git a/backend/internal/session_manager/managed_run_escalation_test.go b/backend/internal/session_manager/managed_run_escalation_test.go
+new file mode 100644
+index 0000000..8098820
+--- /dev/null
++++ b/backend/internal/session_manager/managed_run_escalation_test.go
+@@ -0,0 +1,51 @@
++package sessionmanager
++
++import (
++	"context"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// A managed run worker session starts and restores with NoEscalation, so its
++// provider keeps every command inside the sandbox (B12 F14); any other chat
++// session does not.
++func TestManagedRunChatSessionsMayNotEscalate(t *testing.T) {
++	launcher := &recordingLauncher{}
++	mgr, _, _ := newChatManager(launcher)
++	ctx := context.Background()
++
++	plain, _, _, err := mgr.Spawn(ctx, ports.SpawnConfig{
++		ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessCodex, RequestedMode: domain.SessionModeChat,
++	})
++	if err != nil {
++		t.Fatalf("Spawn plain: %v", err)
++	}
++	if launcher.started[len(launcher.started)-1].NoEscalation {
++		t.Fatal("an ordinary chat session was started without escalation")
++	}
++
++	managed, _, _, err := mgr.Spawn(ctx, ports.SpawnConfig{
++		ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessCodex, RequestedMode: domain.SessionModeChat,
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1",
++	})
++	if err != nil {
++		t.Fatalf("Spawn managed: %v", err)
++	}
++	if !launcher.started[len(launcher.started)-1].NoEscalation {
++		t.Fatal("a managed run session was started with escalation allowed")
++	}
++
++	// Restore after a restart keeps it.
++	if _, err := mgr.Kill(ctx, managed.ID); err != nil {
++		t.Fatalf("Kill: %v", err)
++	}
++	if _, err := mgr.RestoreWithMode(ctx, managed.ID); err != nil {
++		t.Fatalf("RestoreWithMode: %v", err)
++	}
++	if last := launcher.started[len(launcher.started)-1]; last.SessionID != managed.ID || !last.NoEscalation {
++		t.Fatalf("restored managed session: %+v", last)
++	}
++	_ = plain
++}

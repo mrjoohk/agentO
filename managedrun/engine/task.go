@@ -1,0 +1,729 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/budget"
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+	"github.com/aoagents/agent-orchestrator/managedrun/effect"
+	"github.com/aoagents/agent-orchestrator/managedrun/envguard"
+	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+	"github.com/aoagents/agent-orchestrator/managedrun/gate"
+	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
+	"github.com/aoagents/agent-orchestrator/managedrun/manifest"
+	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+	"github.com/aoagents/agent-orchestrator/managedrun/review"
+	"github.com/aoagents/agent-orchestrator/managedrun/router"
+	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+)
+
+func treeOf(ctx context.Context, c *Controller, commit string) (string, error) {
+	return gitx.TreeOf(ctx, c.d.Git, c.d.Repo, commit)
+}
+
+// advance performs the next transition of one task, if it has one.
+func (c *Controller) advance(ctx context.Context, st *runState, task string) (bool, error) {
+	pt, tv := st.task(task)
+	if pt == nil || tv == nil {
+		return false, nil
+	}
+	switch tv.State {
+	case fact.StateReserved:
+		return c.start(ctx, st, pt, tv)
+	case fact.StateImplementing:
+		switch {
+		case tv.TurnOpen:
+			return c.waitTurn(ctx, st, tv)
+		case tv.RepairPending && tv.WaitCapacity:
+			// A resume waits for a free worker slot (B12 F11).
+			return false, nil
+		case tv.RepairPending:
+			if tv.Resuming {
+				// A resume takes a host worker slot again (B17, CL-63).
+				if d := c.admit(ctx, st, HostRequest{TaskID: tv.ID, Kind: WorkResume, Binding: tv.Binding, Run: runCount(st.proj, 0)}); !d.OK {
+					return false, errHostWait
+				}
+			}
+			return c.sendRepair(ctx, st, pt, tv)
+		case tv.ReadyToFreeze:
+			return c.freeze(ctx, st, pt, tv)
+		}
+	case fact.StateValidating:
+		return c.validateCandidate(ctx, st, pt, tv)
+	case fact.StateReviewing:
+		if !tv.ReviewOK {
+			return c.review(ctx, st, pt, tv)
+		}
+		return c.adopt(ctx, st, pt, tv)
+	}
+	return false, nil
+}
+
+// start creates the attempt work tree and starts the worker (IF-05).
+func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	spec := WorkspaceSpec{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, BaseSHA: tv.BaseSHA, Branch: tv.Branch, Binding: tv.Binding}
+	// A session adapter (AO) learns the path only when it creates the work
+	// tree: Path is then "" before Create, and the path Create returns (or,
+	// after a crash, a later Path lookup) is used.
+	path := c.d.Workspaces.Path(spec)
+	var created string
+	rec, err := c.runEffect(ctx, effect.Record{Kind: effect.KindWorkspaceCreate, IdemKey: "ws:" + tv.Attempt, RunID: st.runID,
+		TaskID: pt.ID, Repo: c.d.Repo, Target: path, New: tv.BaseSHA}, func() error {
+		info, err := c.d.Workspaces.Create(ctx, spec)
+		created = info.Path
+		return err
+	})
+	if err == nil {
+		switch {
+		case created != "":
+			path = created
+		case path == "":
+			path = c.d.Workspaces.Path(spec)
+		}
+		if path == "" {
+			err = fmt.Errorf("work tree of attempt %s has no path", tv.Attempt)
+		}
+	}
+	if err != nil {
+		if stopping(ctx) {
+			return false, ctx.Err()
+		}
+		if unk, uerr := c.effectUnknown(ctx, st, rec, err); unk || uerr != nil {
+			return true, uerr
+		}
+		_, herr := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
+			Reason: "work tree could not be created", Detail: err.Error(), Class: string(router.FInfra)})
+		return true, herr
+	}
+	// A start that happened before a crash, with its fact lost: the worker
+	// runs with the environment of that start, whose baseline the effect
+	// kept. Record it; the after-turn check compares with it.
+	if done, ok, err := c.doneEffect(ctx, st.runID, "start:"+tv.Attempt); err != nil {
+		return false, err
+	} else if ok {
+		var guard fact.PushGuard
+		_ = json.Unmarshal([]byte(done.Meta["push_guard"]), &guard)
+		_, err := c.record(ctx, st.runID, fact.AttemptStarted, pt.ID, tv.Attempt, "", fact.AttemptStartedPayload{AttemptID: tv.Attempt,
+			Workspace: path, PushGuard: &guard})
+		return true, err
+	}
+	env, pf, held, err := c.sessionEnv(ctx, st, pt.ID, tv.Attempt, path, c.d.WorkerEnv)
+	if held || err != nil {
+		return held, err
+	}
+	guard := guardRecord(pf)
+	instr := c.startInstruction(st, pt, tv)
+	rec, err = c.runEffect(ctx, effect.Record{Kind: effect.KindWorkerStart, IdemKey: "start:" + tv.Attempt, RunID: st.runID,
+		TaskID: pt.ID, Target: tv.Attempt, Meta: map[string]string{"push_guard": string(mustJSON(guard))}}, func() error {
+		return c.d.Worker.Send(ctx, WorkerRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: path,
+			Binding: tv.Binding, Env: env, Kind: SendStart, Round: 0, RequestID: "start:" + tv.Attempt, Instruction: instr})
+	})
+	if err != nil {
+		if stopping(ctx) {
+			return false, ctx.Err()
+		}
+		if unk, uerr := c.effectUnknown(ctx, st, rec, err); unk || uerr != nil {
+			return true, uerr
+		}
+		_, herr := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
+			Reason: "worker could not be started", Detail: err.Error(), Class: string(router.FInfra)})
+		return true, herr
+	}
+	// A start repeated after a crash did not send again: the worker has the
+	// block of the first send, whose record the effect keeps.
+	if raw := rec.Meta["push_guard"]; raw != "" {
+		var sent fact.PushGuard
+		if json.Unmarshal([]byte(raw), &sent) == nil {
+			guard = sent
+		}
+	}
+	_, err = c.record(ctx, st.runID, fact.AttemptStarted, pt.ID, tv.Attempt, "", fact.AttemptStartedPayload{AttemptID: tv.Attempt,
+		Workspace: path, PushGuard: &guard})
+	return true, err
+}
+
+// doneEffect finds the done effect with the idempotency key.
+func (c *Controller) doneEffect(ctx context.Context, runID, key string) (effect.Record, bool, error) {
+	recs, err := c.d.Effects.List(ctx, runID)
+	if err != nil {
+		return effect.Record{}, false, fmt.Errorf("%w: %w", errStore, err)
+	}
+	for _, r := range recs {
+		if r.IdemKey == key && r.Status == effect.Done {
+			return r, true, nil
+		}
+	}
+	return effect.Record{}, false, nil
+}
+
+// sessionGuard is the baseline of the attempt's current session: recorded
+// when the attempt started or when an instruction started a new session.
+func sessionGuard(st *runState, attempt string) (fact.PushGuard, bool) {
+	for i := len(st.facts) - 1; i >= 0; i-- {
+		f := st.facts[i]
+		if f.AttemptID != attempt {
+			continue
+		}
+		var g *fact.PushGuard
+		switch f.Type {
+		case fact.AttemptStarted:
+			pl, _ := fact.Decode[fact.AttemptStartedPayload](f)
+			g = pl.PushGuard
+		case fact.RepairSent:
+			pl, _ := fact.Decode[fact.RepairSentPayload](f)
+			g = pl.PushGuard
+		default:
+			continue
+		}
+		if g != nil {
+			return *g, true
+		}
+		if f.Type == fact.AttemptStarted {
+			return fact.PushGuard{}, false
+		}
+	}
+	return fact.PushGuard{}, false
+}
+
+// startsSession are the send kinds after which the adapter runs a new
+// session (with the request's environment).
+var startsSession = map[string]bool{SendRotate: true, SendHandoff: true}
+
+// waitTurn waits for the worker's turn and records the completion report.
+func (c *Controller) waitTurn(ctx context.Context, st *runState, tv *fact.TaskView) (bool, error) {
+	var out WorkerOutcome
+	var err error
+	if tp, ok := c.d.Worker.(TurnPoller); ok && tv.TurnRequest != "" {
+		var done bool
+		if out, done, err = tp.PollRequest(ctx, tv.Attempt, tv.TurnRequest); err != nil {
+			return false, err
+		}
+		if !done {
+			return false, nil
+		}
+	} else if rw, ok := c.d.Worker.(RequestWorker); ok && tv.TurnRequest != "" {
+		out, err = rw.WaitRequest(ctx, tv.Attempt, tv.TurnRequest)
+	} else {
+		out, err = c.d.Worker.Wait(ctx, tv.Attempt)
+	}
+	if err != nil {
+		return false, err
+	}
+	status := out.Status
+	if status == "" {
+		status = fact.ReportNone
+	}
+	resetAt := out.ResetAt
+	if resetAt != nil && !resetAt.After(c.now()) {
+		// A reset time that is not in the future cannot be waited for; the
+		// owner resumes the task instead.
+		resetAt = nil
+	}
+	// One fact: the report and, for a quota signal, the account breaker.
+	_, err = c.record(ctx, st.runID, fact.CompletionReported, tv.ID, tv.Attempt, "", fact.CompletionReportedPayload{
+		AttemptID: tv.Attempt, Status: status, Summary: out.Summary, ScopeExtension: out.ScopeExtension,
+		RulesDigest: out.RulesDigest, DurationMS: out.DurationMS, Signal: out.Signal, ResetAt: resetAt, Report: out.Report})
+	return true, err
+}
+
+var sendKinds = map[string]string{
+	fact.ActRepair:        SendRepair,
+	fact.ActRequestReport: SendReportRequest,
+	fact.ActRotate:        SendRotate,
+	fact.ActHandoff:       SendHandoff,
+}
+
+// sendRepair sends the repair brief, unless the session waits for input
+// (REQ-030): then it records RepairDeferred once and waits.
+func (c *Controller) sendRepair(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	state, err := c.d.Worker.State(ctx, tv.Attempt)
+	if err != nil {
+		return false, err
+	}
+	if state == SessionBlocked {
+		if tv.DeferredRepair {
+			return false, nil
+		}
+		_, err := c.record(ctx, st.runID, fact.RepairDeferred, tv.ID, tv.Attempt, "", fact.RepairDeferredPayload{
+			AttemptID: tv.Attempt, Reason: "session is waiting for input"})
+		return true, err
+	}
+	if st.led.Remaining(tv.ID, budget.AgentMinutes) <= 0 {
+		return c.taskBudgetHold(ctx, st, tv, budget.AgentMinutes)
+	}
+	kind := sendKinds[tv.RepairAction]
+	if kind == "" {
+		kind = SendRepair
+	}
+	brief := c.repairBrief(st, pt, tv)
+	req := WorkerRequest{RunID: st.runID, TaskID: tv.ID, AttemptID: tv.Attempt, Workspace: tv.Workspace,
+		Binding: tv.Binding, Kind: kind, Round: repairRounds(tv), RequestID: fmt.Sprintf("%s:%d", tv.Attempt, tv.LastSeq),
+		Instruction: brief.Text}
+	pl := fact.RepairSentPayload{AttemptID: tv.Attempt, BriefDigest: brief.Digest, Round: repairRounds(tv), RequestID: req.RequestID}
+	if startsSession[kind] {
+		rotated := false
+		if rot, ok := c.d.Worker.(SessionRotator); ok {
+			// The new session has its own work tree; the checks below and
+			// everything after this turn use it.
+			info, err := rot.Rotate(ctx, req)
+			if err != nil {
+				return false, err
+			}
+			if info.Path == "" {
+				return false, fmt.Errorf("engine: rotation of %s returned no work tree", tv.Attempt)
+			}
+			req.Workspace, pl.Workspace, rotated = info.Path, info.Path, true
+		}
+		// A new session gets a new environment, checked like a start,
+		// and a new baseline for the after-turn check.
+		env, pf, held, err := c.sessionEnv(ctx, st, tv.ID, tv.Attempt, req.Workspace, c.d.WorkerEnv)
+		if err != nil && rotated && ctx.Err() == nil && !errors.Is(err, errStore) {
+			// The old work tree is gone and the new one is not recorded
+			// yet: hold as a push guard hold, whose retry rotates again
+			// (from the new session), never a repair in the old path.
+			_, rerr := c.record(ctx, st.runID, fact.HoldRaised, tv.ID, tv.Attempt, "", fact.HoldRaisedPayload{
+				Reason: holdGuardRotated, Detail: err.Error(), Class: string(router.FInfra)})
+			return true, rerr
+		}
+		if held || err != nil {
+			return held, err
+		}
+		g := guardRecord(pf)
+		req.Env, pl.PushGuard = env, &g
+	}
+	// The request ID names the fact that asked for this instruction, so a
+	// send repeated after a crash carries the same ID and the session
+	// adapter can drop the duplicate.
+	if err := c.d.Worker.Send(ctx, req); err != nil {
+		return false, err
+	}
+	_, err = c.record(ctx, st.runID, fact.RepairSent, tv.ID, tv.Attempt, "", pl)
+	return true, err
+}
+
+func repairRounds(tv *fact.TaskView) int {
+	n := 0
+	for _, r := range tv.Routes {
+		if r.Action == fact.ActRepair {
+			n++
+		}
+	}
+	return n
+}
+
+// gatePolicy is the owner policy plus the contract artifacts of other
+// tasks, which a task must not change.
+func (c *Controller) gatePolicy(p *plan.Plan, task string) gate.Policy {
+	pol := c.gate
+	pol.Protected = append([]string{}, pol.Protected...)
+	for _, a := range p.Artifacts {
+		if a.Producer != task {
+			pol.Protected = append(pol.Protected, a.Paths...)
+		}
+	}
+	return pol
+}
+
+// writeScope is the plan's write scope plus the extensions the owner
+// approved for the task (D11).
+func writeScope(pt *plan.Task, tv *fact.TaskView) []string {
+	return append(append([]string{}, pt.WriteScope...), tv.ApprovedScope...)
+}
+
+func toGate(cs []gitx.Change) []gate.Change {
+	out := make([]gate.Change, 0, len(cs))
+	for _, c := range cs {
+		out = append(out, gate.Change{Path: c.Path, Status: c.Status, IsSymlink: c.IsSymlink, IsDir: c.IsDir, Size: c.Size, Old: c.Old, New: c.New})
+	}
+	return out
+}
+
+// freeze captures the candidate and runs the gate (IF-06). First it checks
+// the git configuration the work tree shares with the repository against
+// the session's baseline: a remote, rewrite rule, filter or driver the
+// worker added could push past the block or run in the orchestrator's own
+// git (the freeze's diff and hashing run clean filters). Any added line
+// holds the task before any git command touches the work tree.
+func (c *Controller) freeze(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	cur, err := envguard.RunPreflight(ctx, c.d.Git, tv.Workspace)
+	if err != nil {
+		return false, err
+	}
+	hold := func(reason, detail string) (bool, error) {
+		_, err := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
+			Reason: reason, Detail: detail, Class: string(router.FIntegrity)})
+		return true, err
+	}
+	g, ok := sessionGuard(st, tv.Attempt)
+	if !ok {
+		return hold(holdGuardMissing, "")
+	}
+	if held, err := c.checkAdded(ctx, st, pt.ID, tv.Attempt, tv.Workspace, g, cur, holdGuardChanged); held || err != nil {
+		return held, err
+	}
+	// Unchanged (or only removed): the worker's environment was built from
+	// this configuration, so this is the block it has.
+	env := guardedEnv(c.d.WorkerEnv, cur)
+	if held, err := c.checkPushBlock(ctx, st, pt.ID, tv.Attempt, tv.Workspace, env, holdGuardIneffective); held || err != nil {
+		return held, err
+	}
+	n := tv.FreezeN + 1
+	tmp, err := c.dir("tmp")
+	if err != nil {
+		return false, err
+	}
+	pol := c.gatePolicy(st.plan, pt.ID)
+	scope := gate.Scope{WriteScope: writeScope(pt, tv), ProtectedAllowed: pt.ProtectedPathsAllowed, Fold: c.d.IgnoreCase}
+	var gres gate.Result
+	msg := fmt.Sprintf("candidate %s #%d\n\nAO-Run: %s\nAO-Task: %s\nAO-Attempt: %s\n", pt.ID, n, st.runID, pt.ID, tv.Attempt)
+	// The commit time is the time of the report that closed the turn, so
+	// freezing the same work tree again (after a crash) makes the same
+	// commit.
+	when := c.now()
+	if f, ok := st.last(fact.CompletionReported, func(f fact.Fact) bool { return f.AttemptID == tv.Attempt }); ok {
+		when = f.At
+	}
+	fr, err := gitx.FreezeCandidate(ctx, c.d.Git, gitx.FreezeInput{
+		Workspace: tv.Workspace, Base: tv.BaseSHA, Message: msg, TempDir: tmp, Env: env,
+		Author: gitx.Ident{Name: "AO managed run", Email: "managed-run@ao.local", When: when},
+		Evaluate: func(cs []gitx.Change) gitx.Decision {
+			gres = gate.Evaluate(toGate(cs), pol, scope)
+			return gitx.Decision{Include: gres.Included, Blocked: gres.Outcome == gate.OutcomeBlockedSecret}
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	pl := fact.CandidateFrozenPayload{AttemptID: tv.Attempt, N: n, Base: tv.BaseSHA, Outcome: gres.Outcome, Gate: mustJSON(gres)}
+	for _, ch := range fr.Changes {
+		pl.Changed = append(pl.Changed, ch.Path)
+	}
+	if !fr.Blocked {
+		ref := snapshotRef(st.runID, pt.ID, tv.Attempt, n)
+		rec, err := c.runEffect(ctx, effect.Record{Kind: effect.KindRefUpdate, IdemKey: "ref:" + ref, RunID: st.runID, TaskID: pt.ID,
+			Repo: c.d.Repo, Target: ref, New: fr.Commit}, func() error {
+			return gitx.UpdateRef(ctx, c.d.Git, c.d.Repo, ref, fr.Commit, "")
+		})
+		if err != nil {
+			if unk, uerr := c.effectUnknown(ctx, st, rec, err); unk || uerr != nil {
+				return true, uerr
+			}
+			return false, err
+		}
+		if rec.New != "" && rec.New != fr.Commit {
+			// The ref was written by an earlier freeze of this candidate
+			// whose fact was lost. Keep that commit when the content is the
+			// same; otherwise the work tree changed after the turn closed.
+			tree, err := treeOf(ctx, c, rec.New)
+			if err != nil {
+				return false, err
+			}
+			if tree != fr.Tree {
+				_, err := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
+					Reason: "snapshot ref holds different content", Detail: ref + " = " + rec.New, Class: string(router.FIntegrity)})
+				return true, err
+			}
+			fr.Commit = rec.New
+		}
+		pl.Commit, pl.Tree, pl.Ref = fr.Commit, fr.Tree, ref
+	}
+	_, err = c.record(ctx, st.runID, fact.CandidateFrozen, pt.ID, tv.Attempt, "", pl)
+	return true, err
+}
+
+func (c *Controller) baselineResult(st *runState, profileID string) *validate.Result {
+	f, ok := st.last(fact.BaselineCompleted, func(f fact.Fact) bool {
+		pl, _ := fact.Decode[fact.ValidationPayload](f)
+		return pl.ProfileID == profileID && pl.Commit == st.base()
+	})
+	if !ok {
+		return nil
+	}
+	return decodeResult(f)
+}
+
+func decodeResult(f fact.Fact) *validate.Result {
+	pl, err := fact.Decode[fact.ValidationPayload](f)
+	if err != nil {
+		return nil
+	}
+	var r validate.Result
+	if json.Unmarshal(pl.Result, &r) != nil {
+		return nil
+	}
+	return &r
+}
+
+// priorPasses are earlier passing results that can be reused.
+func priorPasses(st *runState) []validate.Result {
+	var out []validate.Result
+	for _, f := range st.facts {
+		switch f.Type {
+		case fact.ValidationCompleted, fact.IntegrationValidated:
+			if r := decodeResult(f); r != nil && r.Outcome == validate.Pass && r.ReusedFrom == "" {
+				out = append(out, *r)
+			}
+		}
+	}
+	return out
+}
+
+// validateCandidate validates the frozen candidate against the baseline.
+func (c *Controller) validateCandidate(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	profile, ok := c.d.Profiles[pt.ValidationProfileID]
+	if !ok {
+		_, err := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{Reason: "validation profile missing: " + pt.ValidationProfileID})
+		return true, err
+	}
+	if st.led.RunRemaining(budget.ValidationMinutes) <= 0 {
+		return c.runBudgetHold(ctx, st, budget.ValidationMinutes)
+	}
+	release, err := c.admitValidation(ctx, st, pt.ID, pt.ValidationProfileID)
+	if err != nil {
+		return false, err
+	}
+	res, err := c.runChecks(ctx, validate.Request{ID: c.d.NewID("val"), Kind: validate.KindCandidate, RunID: st.runID,
+		Commit: tv.Snapshot, Tree: tv.SnapshotTree, Profile: profile, WorkspaceClass: validate.ClassPooled,
+		Baseline: c.baselineResult(st, pt.ValidationProfileID), Quarantine: st.plan.Validation.QuarantinedTests,
+		Prior: priorPasses(st)})
+	release()
+	if err != nil {
+		return false, err
+	}
+	_, err = c.record(ctx, st.runID, fact.ValidationCompleted, pt.ID, tv.Attempt, "", validationPayload(res, pt.ValidationProfileID, 0, false))
+	return true, err
+}
+
+// review runs an independent review in its own snapshot work tree (IF-08).
+func (c *Controller) review(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	if d := c.admit(ctx, st, HostRequest{TaskID: pt.ID, Kind: WorkReview, Binding: c.d.ReviewerBinding, Run: runCount(st.proj, 0)}); !d.OK {
+		return false, errHostWait
+	}
+	id := c.d.NewID("rev")
+	root, err := c.dir("review")
+	if err != nil {
+		return false, err
+	}
+	ws := filepath.Join(root, id)
+	if err := gitx.WorktreeAdd(ctx, c.d.Git, c.d.Repo, ws, tv.Snapshot, ""); err != nil {
+		return false, err
+	}
+	defer func() { _ = gitx.WorktreeRemove(context.Background(), c.d.Git, c.d.Repo, ws) }()
+	mode := review.ModeFull
+	prior := []review.Disposition{}
+	// A review that could not be used is not a prior review: the next one
+	// starts where that one did.
+	if f, ok := st.last(fact.ReviewCompleted, func(f fact.Fact) bool {
+		pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
+		return f.TaskID == pt.ID && pl.Valid
+	}); ok {
+		mode = review.ModeDelta
+		pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
+		var tri review.Triaged
+		if json.Unmarshal(pl.Triaged, &tri) == nil {
+			prior = tri.Dispositions
+		}
+	}
+	// A route to re-review comes from a worker's dispute: the same candidate
+	// is reviewed once more, on the disputed findings only (REQ-026).
+	if rf, ok := st.lastRouteFact(tv); ok {
+		rp, _ := fact.Decode[fact.RouteDecidedPayload](rf)
+		if cause, ok := st.factBySeq(rf.Cause); ok && rp.Action == fact.ActReReview && cause.Type == fact.CompletionReported {
+			cp, _ := fact.Decode[fact.CompletionReportedPayload](cause)
+			if disputed, ok := disputesOf(st, tv, cp.Report); ok {
+				mode, prior = review.ModeDispute, disputed
+			}
+		}
+	}
+	brief := c.reviewBrief(st, pt, tv, mode, prior)
+	// The reviewer is an agent session too: the worker's overlay, checked
+	// before, and the git configuration compared after.
+	env, pf, held, err := c.sessionEnv(ctx, st, pt.ID, tv.Attempt, ws, c.d.WorkerEnv)
+	if held || err != nil {
+		return held, err
+	}
+	res, rerr := c.d.Reviewer.Review(ctx, ReviewRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: ws,
+		Binding: c.d.ReviewerBinding, Brief: brief, Env: env})
+	if rerr != nil && stopping(ctx) {
+		// The stop cut the reviewer off: that is not a review of any kind.
+		return false, ctx.Err()
+	}
+	after, err := envguard.RunPreflight(ctx, c.d.Git, ws)
+	if err != nil {
+		return false, err
+	}
+	// A change voids the review, and the worker's session needs a new
+	// environment before it runs again (retry rotates it).
+	if held, err := c.checkAdded(ctx, st, pt.ID, tv.Attempt, ws, guardRecord(pf), after, holdGuardReview); held || err != nil {
+		return held, err
+	}
+	pl := fact.ReviewCompletedPayload{AttemptID: tv.Attempt, Snapshot: tv.Snapshot, ReviewID: id, Mode: mode, Valid: rerr == nil}
+	if rerr != nil {
+		pl.Verdict = "error: " + rerr.Error()
+	} else {
+		var tri review.Triaged
+		if mode == review.ModeDispute {
+			// Upheld findings stay as UNRESOLVED disagreements (shown in the
+			// final package, not repaired again); the others are dropped.
+			tri = review.SettleDisputes(prior, res)
+		} else if tri, err = review.Triage(ctx, c.d.Git, c.d.Repo, tv.Snapshot, res); err != nil {
+			return false, err
+		} else {
+			review.CarrySettled(settledDisputes(st, pt.ID), &tri)
+		}
+		if ierr := review.CheckIntegrity(ctx, c.d.Git, ws, tv.Snapshot); ierr != nil {
+			pl.Valid = false
+			pl.Verdict = ierr.Error()
+		} else {
+			pl.Verdict = res.Verdict
+		}
+		pl.Blocking, pl.Triaged = tri.Blocking, mustJSON(tri)
+	}
+	_, err = c.record(ctx, st.runID, fact.ReviewCompleted, pt.ID, tv.Attempt, "", pl)
+	return true, err
+}
+
+// stopping says the caller is going away (the daemon stops, the request was
+// cancelled). What an effect returns then says nothing about the task: git
+// and the session start were cut off. No hold is recorded; the effect record
+// stays, and the next Step, in the next life of the daemon, finds out what
+// was done and goes on from there.
+func stopping(ctx context.Context) bool { return ctx.Err() != nil }
+
+// settledDisputes lists the findings of the task that a dispute re-review
+// judged (UNRESOLVED or RESOLVED), in ledger order.
+func settledDisputes(st *runState, taskID string) []review.Disposition {
+	var out []review.Disposition
+	for _, f := range st.facts {
+		if f.Type != fact.ReviewCompleted || f.TaskID != taskID {
+			continue
+		}
+		pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
+		var tri review.Triaged
+		if !pl.Valid || json.Unmarshal(pl.Triaged, &tri) != nil {
+			continue
+		}
+		for _, d := range tri.Dispositions {
+			if d.State == review.StateUnresolved || d.State == review.StateResolved {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+// adopt records the adoption decision for a validated and reviewed
+// candidate (IF-09).
+func (c *Controller) adopt(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	var reasons []string
+	adoptOK := true
+	rules := c.rulesDigest(st)
+	if rules != "" {
+		rep, ok := st.last(fact.CompletionReported, func(f fact.Fact) bool { return f.AttemptID == tv.Attempt })
+		pl, _ := fact.Decode[fact.CompletionReportedPayload](rep)
+		if !ok || pl.RulesDigest != rules {
+			adoptOK = false
+			reasons = append(reasons, "worker did not echo the guidance digest (rules not confirmed)")
+		}
+	}
+	patch, err := gitx.PatchID(ctx, c.d.Git, c.d.Repo, tv.SnapshotBase, tv.Snapshot)
+	if err != nil {
+		return false, err
+	}
+	contracts := map[string]digest.Digest{}
+	for _, a := range st.plan.Artifacts {
+		if a.Producer != pt.ID {
+			continue
+		}
+		d, err := manifest.ContractDigest(ctx, c.d.Git, c.d.Repo, tv.Snapshot, a.Paths, c.d.IgnoreCase)
+		if err != nil {
+			return false, err
+		}
+		contracts[a.ID] = d
+	}
+	if adoptOK {
+		reasons = append(reasons, "gate pass", "validation pass", "review pass")
+	}
+	inputs := digest.MustOf(map[string]any{"snapshot": tv.Snapshot, "tree": tv.SnapshotTree, "validation": tv.ValidationID,
+		"review": tv.ReviewID, "plan": string(st.proj.Run.PlanDigest), "rules": rules, "rule_version": RuleVersion})
+	_, err = c.record(ctx, st.runID, fact.AdoptionDecided, pt.ID, tv.Attempt, "", fact.AdoptionDecidedPayload{
+		AttemptID: tv.Attempt, Snapshot: tv.Snapshot, SnapshotBase: tv.SnapshotBase, Tree: tv.SnapshotTree, PatchID: patch,
+		Adopt: adoptOK, RuleVersion: RuleVersion, InputsDigest: inputs, Reasons: reasons, ContractDigests: contracts})
+	return true, err
+}
+
+// DefaultQuotaWaitLimit is how long a task waits for an announced
+// subscription reset rather than move to another binding.
+const DefaultQuotaWaitLimit = 30 * time.Minute
+
+// handoff decides whether a task that hit its subscription limit moves to
+// another CLI binding (draft 11.3). The candidates are the task's other
+// allowed bindings, in plan order; one whose own account is limited, one
+// that bills an API, and the reviewer's binding (when the review must come
+// from another provider) are not taken. One handoff per task by default
+// (budget). The decision and its reasons go into the route fact.
+func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) router.HandoffDecision {
+	allowed := pt.Role.AllowedBindings
+	if len(allowed) == 0 {
+		allowed = st.plan.Providers.AllowedBindings
+	}
+	var alts []router.Binding
+	for _, b := range allowed {
+		if b == tv.Binding {
+			continue
+		}
+		ready := st.proj.Run.Breakers[b] != fact.BreakerLimited && (c.d.BindingReady == nil || c.d.BindingReady(b))
+		alts = append(alts, router.Binding{Name: b, Ready: ready, Paid: c.d.PaidBindings[b]})
+	}
+	in := router.HandoffInput{Class: router.FQuota, Current: tv.Binding, Now: c.now(), WaitLimit: c.d.QuotaWaitLimit,
+		HandoffRemaining: st.led.Remaining(tv.ID, budget.Handoff), Alternatives: alts,
+		Reviewer: c.d.ReviewerBinding, RequireDifferentReviewer: pt.Review.ProviderMustDiffer}
+	if at, ok := st.proj.Run.BreakerResetAt[tv.Binding]; ok {
+		in.ResetAt = &at
+	}
+	return router.DecideHandoff(in)
+}
+
+// route asks the failure router what to do with a task in routing.
+func (c *Controller) route(ctx context.Context, st *runState, task string) (bool, error) {
+	pt, tv := st.task(task)
+	cause, ok := st.factBySeq(tv.RoutingCause)
+	if !ok {
+		return false, fmt.Errorf("engine: routing cause %d of %s not found", tv.RoutingCause, task)
+	}
+	sig := c.signal(st, pt, tv, cause)
+	cls := router.Classify(sig)
+	dec := router.Decide(sig, cls, st.led, tv.Routes)
+	target := ""
+	if dec.Action == fact.ActWaitQuota {
+		// The task would wait for its subscription: hand it to another
+		// allowed binding instead when the wait is long or unknown.
+		if h := c.handoff(st, pt, tv); h.Action == fact.ActHandoff {
+			dec.Action, dec.Bucket, target = fact.ActHandoff, budget.Handoff, h.Target
+			dec.Reason = "subscription limit reached on " + tv.Binding + ": " + strings.Join(h.Reasons, "; ")
+		}
+	}
+	f, err := fact.New(st.runID, fact.RouteDecided, fact.RouteDecidedPayload{AttemptID: tv.Attempt, Class: string(dec.Class),
+		Action: dec.Action, Bucket: dec.Bucket, Signature: dec.Signature, Escalate: dec.Escalate, Reason: dec.Reason, Producer: dec.Producer, Target: target})
+	if err != nil {
+		return false, err
+	}
+	f.TaskID, f.AttemptID, f.Cause = task, tv.Attempt, cause.Seq
+	if _, err := c.appendFact(ctx, f); err != nil {
+		return true, err
+	}
+	// The quota breaker opened with the completion report. A producer is
+	// reopened only while it is integrated; one already in rework brings the
+	// consumer back when it is integrated again (afterProducerChange).
+	if p := st.proj.Task(dec.Producer); dec.Action == fact.ActReopenProducer && p != nil && p.State == fact.StateIntegrated {
+		_, err = c.record(ctx, st.runID, fact.TaskReopened, dec.Producer, "", "", fact.TaskReopenedPayload{
+			Reason: "contract defect reported by " + task, Class: string(dec.Class), Bucket: budget.Reopen})
+	}
+	return true, err
+}
