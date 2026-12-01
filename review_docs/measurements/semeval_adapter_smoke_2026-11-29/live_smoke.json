@@ -1,0 +1,332 @@
+{
+ "policy": {
+  "enabled": true,
+  "provider": "ollama_systemone",
+  "base_url": "http://127.0.0.1:11434",
+  "model_tag": "nimble:9b-q4_K_M",
+  "approved_model_digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+  "approved_server_version": "0.40.19",
+  "cloud_disabled_confirmed": true,
+  "allow_model_pull": false,
+  "paid_remote_fallback": false,
+  "allowed_question_types": [
+   "choice",
+   "noul"
+  ],
+  "max_questions_per_request": 4,
+  "max_state_utf8_bytes": 4096,
+  "max_request_utf8_bytes": 65536,
+  "preferred_prompt_tokens": 2048,
+  "model_prompt_token_limit": 8192,
+  "allow_silent_truncation": false,
+  "first_call_timeout_seconds": 180,
+  "loaded_call_timeout_seconds": 10,
+  "logical_request_deadline_seconds": 200,
+  "max_http_attempts_per_logical_request": 2,
+  "backoff_initial_ms": 500,
+  "concurrent_requests": 1,
+  "confidence_definition_ids": {
+   "choice": "pmax-margin-v1",
+   "score": "argmax-distance-v1"
+  },
+  "probability_sum_tolerance": 0.000001,
+  "derived_value_tolerance": 0.000001,
+  "translation": {
+   "source": null,
+   "local_model_tag": null,
+   "approved_local_model_digest": null,
+   "on_failure": "skip"
+  }
+ },
+ "recorded_at": "2026-11-29T20:46:36+09:00",
+ "runs": [
+  {
+   "name": "first",
+   "evaluation": {
+    "evaluation_id": "live-smoke",
+    "decision_revision": "",
+    "binding_digest": "",
+    "backend": "local_decision",
+    "provider": "ollama_systemone",
+    "provider_profile_version": "ollama-systemone-nimble-v1",
+    "parser_version": "ollama-systemone-parser-v1",
+    "server_version": "0.40.19",
+    "model_tag": "nimble:9b-q4_K_M",
+    "model_digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+    "loaded_context_length": 8194,
+    "loaded_size_vram": 6319285207,
+    "requested_model": "nimble:9b-q4_K_M",
+    "returned_model": "nimble:9b-q4_K_M",
+    "same_provider_as_author": false,
+    "question_catalog_version": "evidence-questions-v1",
+    "request_digest": "sha256:d15c6b6a91d9ec026888f82238a10951536cf3d1edbca1c9d90bfac70d1b106f",
+    "raw_response_digest": "sha256:2c1151a2e42be27b4c050d72ce88b5b0e26355383a4bd240daf9c2fde02fb4b9",
+    "raw_response_artifact_ref": null,
+    "execution_status": "COMPLETED",
+    "availability": "AVAILABLE",
+    "distribution_source": "native",
+    "usage_input_tokens": 833,
+    "mean_prompt_tokens": 416.5,
+    "over_preferred_prompt_tokens": false,
+    "input_language_path": "original",
+    "http_attempts": 1,
+    "model_loaded_before_call": false,
+    "elapsed_ms": 10168,
+    "answers": [
+     {
+      "question_id": "relation_01",
+      "claim_ref": "claim-1@1",
+      "evidence_refs": [
+       "E-1"
+      ],
+      "type": "choice",
+      "choice_raw": "insufficient",
+      "probabilities_raw": {
+       "contradicts": 0.013108965541798393,
+       "insufficient": 0.9868581623819326,
+       "supports": 0.000032872076268958407
+      },
+      "confidence_raw": 0.9802872435728989,
+      "confidence_definition_id": "pmax-margin-v1",
+      "calibration_status": "UNCALIBRATED",
+      "calibration_ref": null,
+      "usable_for": [
+       "SHADOW_ANALYSIS"
+      ],
+      "fixture_kind": "synthetic"
+     },
+     {
+      "question_id": "missing_premise_01",
+      "type": "noul",
+      "noul_label": null,
+      "noul_raw": 0.9999679970472651,
+      "confidence_raw": null,
+      "confidence_definition_id": null,
+      "calibration_status": "UNCALIBRATED",
+      "calibration_ref": null,
+      "usable_for": [
+       "SHADOW_ANALYSIS"
+      ],
+      "fixture_kind": "synthetic"
+     }
+    ],
+    "error_class": null
+   },
+   "raw_response": {
+    "model": "nimble:9b-q4_K_M",
+    "answers": {
+     "relation_01": {
+      "type": "choice",
+      "choice": "insufficient",
+      "probabilities": {
+       "supports": 3.2872076268958407e-05,
+       "contradicts": 0.013108965541798393,
+       "insufficient": 0.9868581623819326
+      },
+      "confidence": 0.9802872435728989
+     },
+     "missing_premise_01": {
+      "type": "noul",
+      "noul": 0.9999679970472651
+     }
+    },
+    "usage": {
+     "input_tokens": 833,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "name": "second",
+   "evaluation": {
+    "evaluation_id": "live-smoke",
+    "decision_revision": "",
+    "binding_digest": "",
+    "backend": "local_decision",
+    "provider": "ollama_systemone",
+    "provider_profile_version": "ollama-systemone-nimble-v1",
+    "parser_version": "ollama-systemone-parser-v1",
+    "server_version": "0.40.19",
+    "model_tag": "nimble:9b-q4_K_M",
+    "model_digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+    "loaded_context_length": 8194,
+    "loaded_size_vram": 6319285207,
+    "requested_model": "nimble:9b-q4_K_M",
+    "returned_model": "nimble:9b-q4_K_M",
+    "same_provider_as_author": false,
+    "question_catalog_version": "evidence-questions-v1",
+    "request_digest": "sha256:d15c6b6a91d9ec026888f82238a10951536cf3d1edbca1c9d90bfac70d1b106f",
+    "raw_response_digest": "sha256:2c1151a2e42be27b4c050d72ce88b5b0e26355383a4bd240daf9c2fde02fb4b9",
+    "raw_response_artifact_ref": null,
+    "execution_status": "COMPLETED",
+    "availability": "AVAILABLE",
+    "distribution_source": "native",
+    "usage_input_tokens": 833,
+    "mean_prompt_tokens": 416.5,
+    "over_preferred_prompt_tokens": false,
+    "input_language_path": "original",
+    "http_attempts": 1,
+    "model_loaded_before_call": true,
+    "elapsed_ms": 116,
+    "answers": [
+     {
+      "question_id": "relation_01",
+      "claim_ref": "claim-1@1",
+      "evidence_refs": [
+       "E-1"
+      ],
+      "type": "choice",
+      "choice_raw": "insufficient",
+      "probabilities_raw": {
+       "contradicts": 0.013108965541798393,
+       "insufficient": 0.9868581623819326,
+       "supports": 0.000032872076268958407
+      },
+      "confidence_raw": 0.9802872435728989,
+      "confidence_definition_id": "pmax-margin-v1",
+      "calibration_status": "UNCALIBRATED",
+      "calibration_ref": null,
+      "usable_for": [
+       "SHADOW_ANALYSIS"
+      ],
+      "fixture_kind": "synthetic"
+     },
+     {
+      "question_id": "missing_premise_01",
+      "type": "noul",
+      "noul_label": null,
+      "noul_raw": 0.9999679970472651,
+      "confidence_raw": null,
+      "confidence_definition_id": null,
+      "calibration_status": "UNCALIBRATED",
+      "calibration_ref": null,
+      "usable_for": [
+       "SHADOW_ANALYSIS"
+      ],
+      "fixture_kind": "synthetic"
+     }
+    ],
+    "error_class": null
+   },
+   "raw_response": {
+    "model": "nimble:9b-q4_K_M",
+    "answers": {
+     "relation_01": {
+      "type": "choice",
+      "choice": "insufficient",
+      "probabilities": {
+       "supports": 3.2872076268958407e-05,
+       "contradicts": 0.013108965541798393,
+       "insufficient": 0.9868581623819326
+      },
+      "confidence": 0.9802872435728989
+     },
+     "missing_premise_01": {
+      "type": "noul",
+      "noul": 0.9999679970472651
+     }
+    },
+    "usage": {
+     "input_tokens": 833,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "name": "third",
+   "evaluation": {
+    "evaluation_id": "live-smoke",
+    "decision_revision": "",
+    "binding_digest": "",
+    "backend": "local_decision",
+    "provider": "ollama_systemone",
+    "provider_profile_version": "ollama-systemone-nimble-v1",
+    "parser_version": "ollama-systemone-parser-v1",
+    "server_version": "0.40.19",
+    "model_tag": "nimble:9b-q4_K_M",
+    "model_digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+    "loaded_context_length": 8194,
+    "loaded_size_vram": 6319285207,
+    "requested_model": "nimble:9b-q4_K_M",
+    "returned_model": "nimble:9b-q4_K_M",
+    "same_provider_as_author": false,
+    "question_catalog_version": "evidence-questions-v1",
+    "request_digest": "sha256:d15c6b6a91d9ec026888f82238a10951536cf3d1edbca1c9d90bfac70d1b106f",
+    "raw_response_digest": "sha256:2c1151a2e42be27b4c050d72ce88b5b0e26355383a4bd240daf9c2fde02fb4b9",
+    "raw_response_artifact_ref": null,
+    "execution_status": "COMPLETED",
+    "availability": "AVAILABLE",
+    "distribution_source": "native",
+    "usage_input_tokens": 833,
+    "mean_prompt_tokens": 416.5,
+    "over_preferred_prompt_tokens": false,
+    "input_language_path": "original",
+    "http_attempts": 1,
+    "model_loaded_before_call": true,
+    "elapsed_ms": 118,
+    "answers": [
+     {
+      "question_id": "relation_01",
+      "claim_ref": "claim-1@1",
+      "evidence_refs": [
+       "E-1"
+      ],
+      "type": "choice",
+      "choice_raw": "insufficient",
+      "probabilities_raw": {
+       "contradicts": 0.013108965541798393,
+       "insufficient": 0.9868581623819326,
+       "supports": 0.000032872076268958407
+      },
+      "confidence_raw": 0.9802872435728989,
+      "confidence_definition_id": "pmax-margin-v1",
+      "calibration_status": "UNCALIBRATED",
+      "calibration_ref": null,
+      "usable_for": [
+       "SHADOW_ANALYSIS"
+      ],
+      "fixture_kind": "synthetic"
+     },
+     {
+      "question_id": "missing_premise_01",
+      "type": "noul",
+      "noul_label": null,
+      "noul_raw": 0.9999679970472651,
+      "confidence_raw": null,
+      "confidence_definition_id": null,
+      "calibration_status": "UNCALIBRATED",
+      "calibration_ref": null,
+      "usable_for": [
+       "SHADOW_ANALYSIS"
+      ],
+      "fixture_kind": "synthetic"
+     }
+    ],
+    "error_class": null
+   },
+   "raw_response": {
+    "model": "nimble:9b-q4_K_M",
+    "answers": {
+     "relation_01": {
+      "type": "choice",
+      "choice": "insufficient",
+      "probabilities": {
+       "supports": 3.2872076268958407e-05,
+       "contradicts": 0.013108965541798393,
+       "insufficient": 0.9868581623819326
+      },
+      "confidence": 0.9802872435728989
+     },
+     "missing_premise_01": {
+      "type": "noul",
+      "noul": 0.9999679970472651
+     }
+    },
+    "usage": {
+     "input_tokens": 833,
+     "output_tokens": 0
+    }
+   }
+  }
+ ]
+}

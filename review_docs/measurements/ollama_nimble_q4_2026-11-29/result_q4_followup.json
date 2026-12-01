@@ -1,0 +1,216 @@
+{
+ "choice_conf": {
+  "n": 24,
+  "max_d_entropy": 0.22644894585231812,
+  "max_d_pmax": 0.0,
+  "max_sum_err": 2.220446049250313e-16
+ },
+ "score_rows": [
+  {
+   "p": [
+    0.001623,
+    0.000901,
+    0.003785,
+    0.99369
+   ],
+   "score": 2.989542498902768,
+   "confidence": 0.9895424989027682,
+   "d_score_wm": 0.0,
+   "cand_entropy": 0.9681554336862763,
+   "cand_pmax": 0.9915867414427436,
+   "cand_1_minus_dist_argmax": 0.9895424989027681,
+   "cand_1_minus_dist_round": 0.9895424989027681,
+   "cand_1_minus_mad": 0.9792169702964271,
+   "cand_1_minus_std_norm": 0.901366235564258,
+   "cand_1_minus_var_norm": 0.9902713805132346
+  },
+  {
+   "p": [
+    0.007373,
+    0.031942,
+    0.763525,
+    0.19716
+   ],
+   "score": 2.15047312454191,
+   "confidence": 0.7561526182408156,
+   "d_score_wm": 4.440892098500626e-16,
+   "cand_entropy": 0.5150059217160463,
+   "cand_pmax": 0.6847005267407771,
+   "cand_1_minus_dist_argmax": 0.84952687545809,
+   "cand_1_minus_dist_round": 0.84952687545809,
+   "cand_1_minus_mad": 0.6650141323529793,
+   "cand_1_minus_std_norm": 0.6761682369711677,
+   "cand_1_minus_var_norm": 0.8951329892536382
+  },
+  {
+   "p": [
+    0.374791,
+    0.254609,
+    0.237911,
+    0.132689
+   ],
+   "score": 1.1284989390404547,
+   "confidence": 0.0,
+   "d_score_wm": 2.220446049250313e-16,
+   "cand_entropy": 0.04368670594509594,
+   "cand_pmax": 0.1663877516479789,
+   "cand_1_minus_dist_argmax": -0.12849893904045473,
+   "cand_1_minus_dist_round": 0.8715010609595453,
+   "cand_1_minus_mad": 0.0886640569296121,
+   "cand_1_minus_std_norm": 0.29228162028067295,
+   "cand_1_minus_var_norm": 0.49913469500745045
+  },
+  {
+   "p": [
+    0.000332,
+    0.99501,
+    0.0028,
+    0.001859
+   ],
+   "score": 1.006185959364208,
+   "confidence": 0.9931505162272314,
+   "d_score_wm": 0.0,
+   "cand_entropy": 0.9741890434930738,
+   "cand_pmax": 0.9933461416815897,
+   "cand_1_minus_dist_argmax": 0.993814040635792,
+   "cand_1_minus_dist_round": 0.993814040635792,
+   "cand_1_minus_mad": 0.9870221930737542,
+   "cand_1_minus_std_norm": 0.9315914308569947,
+   "cand_1_minus_var_norm": 0.9953202676678067
+  },
+  {
+   "p": [
+    0.004519,
+    0.00043,
+    0.99293,
+    0.002121
+   ],
+   "score": 1.992653103380809,
+   "confidence": 0.9884115736015191,
+   "d_score_wm": 0.0,
+   "cand_entropy": 0.9654965361852877,
+   "cand_pmax": 0.9905739583346841,
+   "cand_1_minus_dist_argmax": 0.992653103380809,
+   "cand_1_minus_dist_round": 0.992653103380809,
+   "cand_1_minus_mad": 0.9811373931319973,
+   "cand_1_minus_std_norm": 0.9043798259139934,
+   "cand_1_minus_var_norm": 0.9908567823077618
+  },
+  {
+   "p": [
+    0.02024,
+    0.026927,
+    0.864824,
+    0.08801
+   ],
+   "score": 2.020603501581858,
+   "confidence": 0.8445836785462655,
+   "d_score_wm": 0.0,
+   "cand_entropy": 0.6279602514289434,
+   "cand_pmax": 0.8197648286867025,
+   "cand_1_minus_dist_argmax": 0.9793964984181418,
+   "cand_1_minus_dist_round": 0.9793964984181418,
+   "cand_1_minus_mad": 0.8276068016667595,
+   "cand_1_minus_std_norm": 0.705252120457105,
+   "cand_1_minus_var_norm": 0.9131236875049671
+  }
+ ],
+ "token_accounting": [
+  {
+   "n_questions": 1,
+   "status": 200,
+   "input_tokens": 232,
+   "elapsed_s": 0.048,
+   "request_bytes": 403,
+   "same_answers": true
+  },
+  {
+   "n_questions": 2,
+   "status": 200,
+   "input_tokens": 652,
+   "elapsed_s": 0.069,
+   "request_bytes": 627,
+   "same_answers": false
+  },
+  {
+   "n_questions": 4,
+   "status": 200,
+   "input_tokens": 2056,
+   "elapsed_s": 0.095,
+   "request_bytes": 1075,
+   "same_answers": false
+  },
+  {
+   "n_questions": 8,
+   "status": 200,
+   "input_tokens": 7120,
+   "elapsed_s": 0.166,
+   "request_bytes": 1971,
+   "same_answers": false
+  },
+  {
+   "n_questions": 16,
+   "status": 200,
+   "input_tokens": 26374,
+   "elapsed_s": 0.315,
+   "request_bytes": 3769,
+   "same_answers": false
+  }
+ ],
+ "big_state_multi_q": [
+  {
+   "n_questions": 1,
+   "status": 200,
+   "input_tokens": 6409,
+   "error": null,
+   "elapsed_s": 0.852,
+   "request_bytes": 18092
+  },
+  {
+   "n_questions": 2,
+   "status": 200,
+   "input_tokens": 13006,
+   "error": null,
+   "elapsed_s": 0.844,
+   "request_bytes": 18316
+  },
+  {
+   "n_questions": 4,
+   "status": 200,
+   "input_tokens": 26764,
+   "error": null,
+   "elapsed_s": 0.884,
+   "request_bytes": 18764
+  }
+ ],
+ "context_threshold": {
+  "largest_accepted_lines": 198,
+  "largest_accepted_input_tokens": 8423,
+  "smallest_rejected_lines": 199,
+  "smallest_rejected_error": "request (8465 tokens) exceeds the available context size (8448 tokens), try increasing it"
+ },
+ "warm_8q_each": [
+  0.152,
+  0.15,
+  0.149,
+  0.152,
+  0.151,
+  0.177,
+  0.147,
+  0.171,
+  0.174,
+  0.17
+ ],
+ "warm_1q_each_after_8q": [
+  0.048,
+  0.047,
+  0.066,
+  0.063,
+  0.062,
+  0.061,
+  0.043,
+  0.046,
+  0.044,
+  0.068
+ ]
+}

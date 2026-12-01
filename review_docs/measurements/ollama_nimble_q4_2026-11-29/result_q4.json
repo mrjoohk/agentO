@@ -1,0 +1,897 @@
+{
+ "model_tag": "nimble:9b-q4_K_M",
+ "started": "2026-11-29T00:43:05+0900",
+ "version": {
+  "version": "0.40.19"
+ },
+ "tags_entry": {
+  "name": "nimble:9b-q4_K_M",
+  "model": "nimble:9b-q4_K_M",
+  "modified_at": "2026-11-29T00:41:50.4292836+09:00",
+  "size": 5629111625,
+  "digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+  "details": {
+   "parent_model": "nimble:9b-q4_K_M",
+   "format": "gguf",
+   "family": "qwen35",
+   "families": [
+    "qwen35"
+   ],
+   "parameter_size": "9.0B",
+   "quantization_level": "Q4_K_M",
+   "context_length": 262144,
+   "embedding_length": 4096,
+   "runner": "llamacpp"
+  },
+  "capabilities": [
+   "decision"
+  ]
+ },
+ "show": {
+  "parameters": "num_ctx                        8194",
+  "details": {
+   "parent_model": "nimble:9b-q4_K_M",
+   "format": "gguf",
+   "family": "qwen35",
+   "families": [
+    "qwen35"
+   ],
+   "parameter_size": "9.0B",
+   "quantization_level": "Q4_K_M",
+   "runner": "llamacpp"
+  },
+  "capabilities": [
+   "decision"
+  ],
+  "modified_at": "2026-11-29T00:41:50.4292836+09:00",
+  "license_head": "\n\nApache License 2.0\nThis model fuses two artifacts, both released under Apache-",
+  "model_info_subset": {
+   "general.architecture": "qwen35",
+   "general.base_model.0.name": "Qwen3.5 9B",
+   "general.base_model.0.organization": "Qwen",
+   "general.base_model.0.repo_url": "https://huggingface.co/Qwen/Qwen3.5-9B",
+   "general.base_model.count": 1,
+   "general.basename": "nimble",
+   "general.file_type": 15,
+   "general.parameter_count": 8953803264,
+   "general.quantization_version": 2,
+   "general.version": "v1",
+   "qwen35.context_length": 262144
+  }
+ },
+ "ps_before": [],
+ "cold_first": {
+  "elapsed_s": 60.97283179999795,
+  "status": 200,
+  "json": {
+   "model": "nimble:9b-q4_K_M",
+   "answers": {
+    "relation": {
+     "type": "choice",
+     "choice": "contradicts",
+     "probabilities": {
+      "supports": 2.484976024172466e-05,
+      "contradicts": 0.9987853899558186,
+      "insufficient": 0.0011897602839397654
+     },
+     "confidence": 0.9981780849337278
+    }
+   },
+   "usage": {
+    "input_tokens": 323,
+    "output_tokens": 0
+   }
+  },
+  "error": null
+ },
+ "vram_mib": {
+  "before_load": 2737,
+  "after_load": 9072,
+  "delta": 6335,
+  "end": 9078
+ },
+ "ps_loaded": [
+  {
+   "name": "nimble:9b-q4_K_M",
+   "model": "nimble:9b-q4_K_M",
+   "size": 6319285207,
+   "digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+   "details": {
+    "parent_model": "",
+    "format": "gguf",
+    "family": "qwen35",
+    "families": [
+     "qwen35"
+    ],
+    "parameter_size": "9.0B",
+    "quantization_level": "Q4_K_M"
+   },
+   "expires_at": "2026-11-29T00:49:06.4057509+09:00",
+   "size_vram": 6319285207,
+   "context_length": 8194,
+   "runner": "llamacpp"
+  }
+ ],
+ "unload_call_status": 200,
+ "unloaded_ok": true,
+ "cold_second_os_cache": {
+  "elapsed_s": 2.7301249999945867,
+  "status": 200
+ },
+ "warm_1q": {
+  "n": 20,
+  "p50": 0.07320595000055619,
+  "p95": 0.07823719499465369,
+  "max": 0.07840430000214837,
+  "min": 0.052095200000621844
+ },
+ "deterministic_20": true,
+ "warm_usage": {
+  "input_tokens": 323,
+  "output_tokens": 0
+ },
+ "response_model_field": "nimble:9b-q4_K_M",
+ "warm_8q": {
+  "n": 5,
+  "p50": 0.22665409999899566,
+  "max": 2.8038112000067485,
+  "status": 200,
+  "usage": {
+   "input_tokens": 11240,
+   "output_tokens": 0
+  },
+  "answers_returned": 8
+ },
+ "choice_example": {
+  "model": "nimble:9b-q4_K_M",
+  "answers": {
+   "relation": {
+    "type": "choice",
+    "choice": "contradicts",
+    "probabilities": {
+     "supports": 2.484976024172466e-05,
+     "contradicts": 0.9987853899558186,
+     "insufficient": 0.0011897602839397654
+    },
+    "confidence": 0.9981780849337278
+   }
+  },
+  "usage": {
+   "input_tokens": 323,
+   "output_tokens": 0
+  }
+ },
+ "choice_check": {
+  "sum": 1.0,
+  "n": 3,
+  "argmax": "contradicts",
+  "choice": "contradicts",
+  "argmax_matches": true,
+  "confidence": 0.9981780849337278,
+  "entropy_conc": 0.9913625619681339,
+  "entropy_conc_normalized": 0.9913625619681339,
+  "conf_diff": 0.006815522965593956,
+  "decimals": 19
+ },
+ "noul_example": {
+  "model": "nimble:9b-q4_K_M",
+  "answers": {
+   "has_fail": {
+    "type": "noul",
+    "noul": 0.9995289154414893
+   },
+   "has_fail_crit": {
+    "type": "noul",
+    "noul": 0.9998677287940101
+   },
+   "all_ok": {
+    "type": "noul",
+    "noul": 0.01921793047706881
+   }
+  },
+  "usage": {
+   "input_tokens": 1012,
+   "output_tokens": 0
+  }
+ },
+ "score_example": {
+  "model": "nimble:9b-q4_K_M",
+  "answers": {
+   "fit": {
+    "type": "score",
+    "score": 0.006645690911977228,
+    "legend": {
+     "0": "Contradicts the claim",
+     "1": "Unrelated or too weak",
+     "2": "Partly supports",
+     "3": "Fully supports"
+    },
+    "probabilities": {
+     "0": 0.9966962800065019,
+     "1": 0.00014590292396351852,
+     "2": 0.002973663220590367,
+     "3": 0.0001841538489443253
+    },
+    "confidence": 0.9933543090880228
+   }
+  },
+  "usage": {
+   "input_tokens": 277,
+   "output_tokens": 0
+  }
+ },
+ "score_check": {
+  "sum": 1.0,
+  "weighted_mean": 0.006645690911977228,
+  "score": 0.006645690911977228,
+  "diff": 0.0,
+  "confidence": 0.9933543090880228
+ },
+ "size_rows": [
+  {
+   "lang": "en",
+   "evidence_kib": 1,
+   "request_bytes": 1590,
+   "status": 200,
+   "elapsed_s": 0.095,
+   "input_tokens": 596,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 2,
+   "request_bytes": 2650,
+   "status": 200,
+   "elapsed_s": 0.139,
+   "input_tokens": 963,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 4,
+   "request_bytes": 4774,
+   "status": 200,
+   "elapsed_s": 0.232,
+   "input_tokens": 1701,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 6,
+   "request_bytes": 6780,
+   "status": 200,
+   "elapsed_s": 0.314,
+   "input_tokens": 2398,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 8,
+   "request_bytes": 8904,
+   "status": 200,
+   "elapsed_s": 0.411,
+   "input_tokens": 3136,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 12,
+   "request_bytes": 13039,
+   "status": 200,
+   "elapsed_s": 0.586,
+   "input_tokens": 4576,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 16,
+   "request_bytes": 17085,
+   "status": 200,
+   "elapsed_s": 0.766,
+   "input_tokens": 6004,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 20,
+   "request_bytes": 21250,
+   "status": 200,
+   "elapsed_s": 0.957,
+   "input_tokens": 7474,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 24,
+   "request_bytes": 25415,
+   "status": 400,
+   "elapsed_s": 0.05,
+   "input_tokens": null,
+   "error": "request (8944 tokens) exceeds the available context size (8448 tokens), try increasing it",
+   "choice": null
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 28,
+   "request_bytes": 29461,
+   "status": 400,
+   "elapsed_s": 0.047,
+   "input_tokens": null,
+   "error": "request (10372 tokens) exceeds the available context size (8448 tokens), try increasing it",
+   "choice": null
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 32,
+   "request_bytes": 33626,
+   "status": 400,
+   "elapsed_s": 0.033,
+   "input_tokens": null,
+   "error": "request (11842 tokens) exceeds the available context size (8448 tokens), try increasing it",
+   "choice": null
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 40,
+   "request_bytes": 41956,
+   "status": 400,
+   "elapsed_s": 0.015,
+   "input_tokens": null,
+   "error": "request (14782 tokens) exceeds the available context size (8448 tokens), try increasing it",
+   "choice": null
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 48,
+   "request_bytes": 50167,
+   "status": 400,
+   "elapsed_s": 0.035,
+   "input_tokens": null,
+   "error": "request (17680 tokens) exceeds the available context size (8448 tokens), try increasing it",
+   "choice": null
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 60,
+   "request_bytes": 62543,
+   "status": 400,
+   "elapsed_s": 0.022,
+   "input_tokens": null,
+   "error": "request (22048 tokens) exceeds the available context size (8448 tokens), try increasing it",
+   "choice": null
+  },
+  {
+   "lang": "en",
+   "evidence_kib": 66,
+   "request_bytes": 68731,
+   "status": 413,
+   "elapsed_s": 0.01,
+   "input_tokens": null,
+   "error": "text and schema must not exceed 64 KiB",
+   "choice": null
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 1,
+   "request_bytes": 1544,
+   "status": 200,
+   "elapsed_s": 0.098,
+   "input_tokens": 471,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 2,
+   "request_bytes": 2612,
+   "status": 200,
+   "elapsed_s": 0.108,
+   "input_tokens": 705,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 4,
+   "request_bytes": 4748,
+   "status": 200,
+   "elapsed_s": 0.166,
+   "input_tokens": 1173,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 6,
+   "request_bytes": 6706,
+   "status": 200,
+   "elapsed_s": 0.221,
+   "input_tokens": 1602,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 8,
+   "request_bytes": 8842,
+   "status": 200,
+   "elapsed_s": 0.278,
+   "input_tokens": 2070,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 12,
+   "request_bytes": 12936,
+   "status": 200,
+   "elapsed_s": 0.391,
+   "input_tokens": 2967,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 16,
+   "request_bytes": 17030,
+   "status": 200,
+   "elapsed_s": 0.517,
+   "input_tokens": 3864,
+   "error": null,
+   "choice": "supports"
+  },
+  {
+   "lang": "ko",
+   "evidence_kib": 24,
+   "request_bytes": 25218,
+   "status": 200,
+   "elapsed_s": 0.747,
+   "input_tokens": 5658,
+   "error": null,
+   "choice": "supports"
+  }
+ ],
+ "ps_after_size": [
+  {
+   "name": "nimble:9b-q4_K_M",
+   "model": "nimble:9b-q4_K_M",
+   "size": 6319285207,
+   "digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+   "details": {
+    "parent_model": "",
+    "format": "gguf",
+    "family": "qwen35",
+    "families": [
+     "qwen35"
+    ],
+    "parameter_size": "9.0B",
+    "quantization_level": "Q4_K_M"
+   },
+   "expires_at": "2026-11-29T00:49:21.9153072+09:00",
+   "size_vram": 6319285207,
+   "context_length": 8194,
+   "runner": "llamacpp"
+  }
+ ],
+ "errors": {
+  "missing_model": {
+   "status": 404,
+   "body": {
+    "error": "model 'no-such-model:latest' not found"
+   },
+   "elapsed_s": 0.0029755000068689696
+  },
+  "cloud_tag_clef:cloud": {
+   "status": 403,
+   "body": {
+    "error": "ollama cloud is disabled: remote model is unavailable"
+   },
+   "elapsed_s": 0.001299499999731779
+  },
+  "cloud_tag_nimble:cloud": {
+   "status": 403,
+   "body": {
+    "error": "ollama cloud is disabled: remote model is unavailable"
+   },
+   "elapsed_s": 0.0008462999976472929
+  },
+  "one_option": {
+   "status": 200,
+   "body": {
+    "model": "nimble:9b-q4_K_M",
+    "answers": {
+     "q": {
+      "type": "choice",
+      "choice": "only",
+      "probabilities": {
+       "only": 1.0
+      },
+      "confidence": 1.0
+     }
+    },
+    "usage": {
+     "input_tokens": 206,
+     "output_tokens": 0
+    }
+   }
+  },
+  "noul_bad_key": {
+   "status": 200,
+   "body": {
+    "model": "nimble:9b-q4_K_M",
+    "answers": {
+     "q": {
+      "type": "noul",
+      "noul": 0.0014963383882551252
+     }
+    },
+    "usage": {
+     "input_tokens": 209,
+     "output_tokens": 0
+    }
+   }
+  },
+  "empty_state": {
+   "status": 400,
+   "body": {
+    "error": "state must not be empty"
+   }
+  },
+  "65_questions": {
+   "status": 400,
+   "body": {
+    "error": "questions must contain 1–64 fields"
+   }
+  }
+ },
+ "smoke": [
+  {
+   "i": 0,
+   "expected": "contradicts",
+   "en": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 2.484976024172466e-05,
+     "contradicts": 0.9987853899558186,
+     "insufficient": 0.0011897602839397654
+    },
+    "conf": 0.9981780849337278,
+    "ok": true,
+    "elapsed_s": 0.056
+   },
+   "ko": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 1.8486297598905546e-05,
+     "contradicts": 0.9989997409380559,
+     "insufficient": 0.0009817727643453645
+    },
+    "conf": 0.9984996114070837,
+    "ok": true,
+    "elapsed_s": 0.059
+   }
+  },
+  {
+   "i": 1,
+   "expected": "supports",
+   "en": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.9848553392531982,
+     "contradicts": 0.0035070814483453604,
+     "insufficient": 0.011637579298456355
+    },
+    "conf": 0.9772830088797974,
+    "ok": true,
+    "elapsed_s": 0.055
+   },
+   "ko": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.9618095693824704,
+     "contradicts": 0.00840929307938803,
+     "insufficient": 0.029781137538141635
+    },
+    "conf": 0.9427143540737056,
+    "ok": true,
+    "elapsed_s": 0.065
+   }
+  },
+  {
+   "i": 2,
+   "expected": "insufficient",
+   "en": {
+    "choice": "insufficient",
+    "p": {
+     "supports": 0.03206611586902162,
+     "contradicts": 0.019163189732705737,
+     "insufficient": 0.9487706943982726
+    },
+    "conf": 0.9231560415974088,
+    "ok": true,
+    "elapsed_s": 0.055
+   },
+   "ko": {
+    "choice": "insufficient",
+    "p": {
+     "supports": 0.005529430417832367,
+     "contradicts": 0.01918122056774681,
+     "insufficient": 0.9752893490144209
+    },
+    "conf": 0.9629340235216312,
+    "ok": true,
+    "elapsed_s": 0.057
+   }
+  },
+  {
+   "i": 3,
+   "expected": "supports",
+   "en": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.996769370694992,
+     "contradicts": 0.0013876230326244252,
+     "insufficient": 0.0018430062723835056
+    },
+    "conf": 0.9951540560424881,
+    "ok": true,
+    "elapsed_s": 0.059
+   },
+   "ko": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.9889179766480607,
+     "contradicts": 0.00728132346776308,
+     "insufficient": 0.0038006998841760677
+    },
+    "conf": 0.983376964972091,
+    "ok": true,
+    "elapsed_s": 0.058
+   }
+  },
+  {
+   "i": 4,
+   "expected": "contradicts",
+   "en": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 0.002671308476414009,
+     "contradicts": 0.9815782556402097,
+     "insufficient": 0.015750435883376237
+    },
+    "conf": 0.9723673834603146,
+    "ok": true,
+    "elapsed_s": 0.056
+   },
+   "ko": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 0.007410271020832982,
+     "contradicts": 0.9639033418848139,
+     "insufficient": 0.028686387094353227
+    },
+    "conf": 0.9458550128272206,
+    "ok": true,
+    "elapsed_s": 0.072
+   }
+  },
+  {
+   "i": 5,
+   "expected": "insufficient",
+   "en": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.998833535344945,
+     "contradicts": 0.00036205532286428014,
+     "insufficient": 0.0008044093321905903
+    },
+    "conf": 0.9982503030174174,
+    "ok": false,
+    "elapsed_s": 0.075
+   },
+   "ko": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.9967770133651056,
+     "contradicts": 0.001088614733430323,
+     "insufficient": 0.0021343719014639845
+    },
+    "conf": 0.9951655200476582,
+    "ok": false,
+    "elapsed_s": 0.059
+   }
+  },
+  {
+   "i": 6,
+   "expected": "supports",
+   "en": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.9947324374431585,
+     "contradicts": 0.0010100420766250868,
+     "insufficient": 0.004257520480216574
+    },
+    "conf": 0.9920986561647378,
+    "ok": true,
+    "elapsed_s": 0.055
+   },
+   "ko": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.9950084024660739,
+     "contradicts": 0.0010129551553421858,
+     "insufficient": 0.003978642378584012
+    },
+    "conf": 0.9925126036991109,
+    "ok": true,
+    "elapsed_s": 0.077
+   }
+  },
+  {
+   "i": 7,
+   "expected": "contradicts",
+   "en": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 1.1669061600530237e-05,
+     "contradicts": 0.9996687489260128,
+     "insufficient": 0.00031958201238663675
+    },
+    "conf": 0.9995031233890191,
+    "ok": true,
+    "elapsed_s": 0.059
+   },
+   "ko": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 1.2879539516979305e-05,
+     "contradicts": 0.9997052975298435,
+     "insufficient": 0.00028182293063937436
+    },
+    "conf": 0.9995579462947652,
+    "ok": true,
+    "elapsed_s": 0.078
+   }
+  },
+  {
+   "i": 8,
+   "expected": "insufficient",
+   "en": {
+    "choice": "insufficient",
+    "p": {
+     "supports": 0.008241285999434828,
+     "contradicts": 0.009287832379569051,
+     "insufficient": 0.9824708816209962
+    },
+    "conf": 0.9737063224314942,
+    "ok": true,
+    "elapsed_s": 0.059
+   },
+   "ko": {
+    "choice": "insufficient",
+    "p": {
+     "supports": 0.28765638762083756,
+     "contradicts": 0.011874129437655544,
+     "insufficient": 0.7004694829415069
+    },
+    "conf": 0.5507042244122603,
+    "ok": true,
+    "elapsed_s": 0.057
+   }
+  },
+  {
+   "i": 9,
+   "expected": "contradicts",
+   "en": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 0.018681828003502463,
+     "contradicts": 0.9467138128120787,
+     "insufficient": 0.034604359184418974
+    },
+    "conf": 0.920070719218118,
+    "ok": true,
+    "elapsed_s": 0.055
+   },
+   "ko": {
+    "choice": "contradicts",
+    "p": {
+     "supports": 3.502305626377902e-05,
+     "contradicts": 0.9970654452802012,
+     "insufficient": 0.002899531663534785
+    },
+    "conf": 0.9955981679203019,
+    "ok": true,
+    "elapsed_s": 0.058
+   }
+  },
+  {
+   "i": 10,
+   "expected": "supports",
+   "en": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.9760678586424668,
+     "contradicts": 0.02140090550265204,
+     "insufficient": 0.002531235854881045
+    },
+    "conf": 0.9641017879637,
+    "ok": true,
+    "elapsed_s": 0.057
+   },
+   "ko": {
+    "choice": "supports",
+    "p": {
+     "supports": 0.7173506371769992,
+     "contradicts": 0.2404556662327313,
+     "insufficient": 0.042193696590269454
+    },
+    "conf": 0.5760259557654988,
+    "ok": true,
+    "elapsed_s": 0.056
+   }
+  },
+  {
+   "i": 11,
+   "expected": "insufficient",
+   "en": {
+    "choice": "insufficient",
+    "p": {
+     "supports": 0.0005796124343755762,
+     "contradicts": 0.009505933356076206,
+     "insufficient": 0.9899144542095483
+    },
+    "conf": 0.9848716813143222,
+    "ok": true,
+    "elapsed_s": 0.052
+   },
+   "ko": {
+    "choice": "insufficient",
+    "p": {
+     "supports": 0.0038876537016734438,
+     "contradicts": 0.012056909968297187,
+     "insufficient": 0.9840554363300293
+    },
+    "conf": 0.976083154495044,
+    "ok": true,
+    "elapsed_s": 0.055
+   }
+  }
+ ],
+ "smoke_summary": {
+  "en": 11,
+  "ko": 11
+ },
+ "smoke_n": 12,
+ "ps_end": [
+  {
+   "name": "nimble:9b-q4_K_M",
+   "model": "nimble:9b-q4_K_M",
+   "size": 6319285207,
+   "digest": "d99f22c363cea449151cc473887de081b98ca98e8a29b1a8710e09da916f2c79",
+   "details": {
+    "parent_model": "",
+    "format": "gguf",
+    "family": "qwen35",
+    "families": [
+     "qwen35"
+    ],
+    "parameter_size": "9.0B",
+    "quantization_level": "Q4_K_M"
+   },
+   "expires_at": "2026-11-29T00:49:23.4913975+09:00",
+   "size_vram": 6319285207,
+   "context_length": 8194,
+   "runner": "llamacpp"
+  }
+ ],
+ "finished": "2026-11-29T00:44:23+0900"
+}

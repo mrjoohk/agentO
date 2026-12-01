@@ -1,0 +1,85 @@
+{
+ "evaluation": {
+  "evaluation_id": "live-cli-smoke",
+  "decision_revision": "",
+  "binding_digest": "",
+  "backend": "cli",
+  "provider": "claude",
+  "provider_profile_version": "claude-cli-typed-v1",
+  "parser_version": "claude-cli-parser-v1",
+  "cli_version": "2.1.138",
+  "tools_disabled": true,
+  "subscription_login": true,
+  "process_attempts": 1,
+  "requested_model": "claude-haiku-4-5-20251001",
+  "returned_model": "claude-haiku-4-5-20251001",
+  "same_provider_as_author": false,
+  "question_catalog_version": "evidence-questions-v1",
+  "request_digest": "sha256:2a27dc56607ebcf7543f450f72a95cd29f11e335d0f32428337f9b882d24898f",
+  "raw_response_digest": "sha256:8c44b06918ad3c6627765f926ba1995d9b6555ca0cfc1dfe426e1effffd66b5f",
+  "raw_response_artifact_ref": null,
+  "execution_status": "COMPLETED",
+  "availability": "AVAILABLE",
+  "distribution_source": "none",
+  "usage_input_tokens": 4221,
+  "usage_output_tokens": 1229,
+  "mean_prompt_tokens": null,
+  "over_preferred_prompt_tokens": null,
+  "input_language_path": "original",
+  "http_attempts": 0,
+  "model_loaded_before_call": null,
+  "elapsed_ms": 14310,
+  "answers": [
+   {
+    "question_id": "relation_01",
+    "claim_ref": "claim-1@1",
+    "evidence_refs": [
+     "E-1"
+    ],
+    "type": "choice",
+    "choice_raw": "insufficient",
+    "probabilities_raw": null,
+    "confidence_raw": null,
+    "confidence_definition_id": null,
+    "calibration_status": "UNCALIBRATED",
+    "calibration_ref": null,
+    "usable_for": [
+     "SHADOW_ANALYSIS"
+    ],
+    "fixture_kind": "synthetic"
+   },
+   {
+    "question_id": "missing_premise_01",
+    "type": "noul",
+    "noul_label": "yes",
+    "noul_raw": null,
+    "confidence_raw": null,
+    "confidence_definition_id": null,
+    "calibration_status": "UNCALIBRATED",
+    "calibration_ref": null,
+    "usable_for": [
+     "SHADOW_ANALYSIS"
+    ],
+    "fixture_kind": "synthetic"
+   }
+  ],
+  "error_class": null
+ },
+ "policy": {
+  "enabled": true,
+  "provider": "claude",
+  "model": "claude-haiku-4-5-20251001",
+  "approved_cli_version": "2.1.138",
+  "executable": "claude",
+  "allow_alias_in_operational_evaluation": false,
+  "require_tools_disabled": true,
+  "max_questions_per_request": 8,
+  "max_state_utf8_bytes": 24576,
+  "max_request_utf8_bytes": 65536,
+  "attempt_timeout_seconds": 120,
+  "logical_request_deadline_seconds": 300,
+  "max_attempts_per_logical_request": 2,
+  "concurrent_requests": 1
+ },
+ "recorded_at": "2026-11-30T16:58:18+09:00"
+}
