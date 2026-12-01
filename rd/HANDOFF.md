@@ -1,16 +1,16 @@
 # AgentO 인계 문서 (새 세션은 이것부터 읽는다)
 
-기준: 2026-12-01 갱신. 마지막 작업은 2026-12-01 화면 나머지(b47: 새 버전의 태스크 정의와 정리에서 남긴 작업 트리의 이유, CL-114, 6.55, 시험 근거만). 그 앞은 같은 날 커밋·push(11-28 뒤의 것을 `4cdae12`까지, b47은 그 다음 commit. 커밋·push는 사용자가 말할 때 한다: 공개 저장소라 push 전에 비밀값 검사), F23 고침(b46: 화면의 계획 조회를 계획 digest에 묶음, CL-113, 6.53)과 그 실제 daemon 확인(승인 전 재계획의 경우, 6.54). 그 앞은 같은 날 11차 실측(화면 승인, 6.52, runbook 21절)과 그 준비인 b45(화면의 계획 새 버전 미리보기, CL-112, 6.51). 그 앞은 2026-11-28 b44(계획 이행 AT45), 9차 실측, F19·F20 고침(CL-103, 6.45), 통합 충돌 해결 worker(CL-104, 6.46), 10차 실측(6.47), 그리고 P0 밖의 의미 평가기 트랙(11-28 ~ 11-30).
+기준: 2026-12-01 갱신. 마지막 작업은 2026-12-01 12차 실측(화면: b46의 이행 뒤 경우와 b47의 두 가지를 실제 daemon에서 확인, 6.56, runbook 22절). 그 앞은 같은 날 화면 나머지(b47: 새 버전의 태스크 정의와 정리에서 남긴 작업 트리의 이유, CL-114, 6.55, 시험 근거만). 그 앞은 같은 날 커밋·push(11-28 뒤의 것을 `4cdae12`까지, b47은 그 다음 commit. 커밋·push는 사용자가 말할 때 한다: 공개 저장소라 push 전에 비밀값 검사), F23 고침(b46: 화면의 계획 조회를 계획 digest에 묶음, CL-113, 6.53)과 그 실제 daemon 확인(승인 전 재계획의 경우, 6.54). 그 앞은 같은 날 11차 실측(화면 승인, 6.52, runbook 21절)과 그 준비인 b45(화면의 계획 새 버전 미리보기, CL-112, 6.51). 그 앞은 2026-11-28 b44(계획 이행 AT45), 9차 실측, F19·F20 고침(CL-103, 6.45), 통합 충돌 해결 worker(CL-104, 6.46), 10차 실측(6.47), 그리고 P0 밖의 의미 평가기 트랙(11-28 ~ 11-30).
 보고는 한국어. 개발 보고 끝에는 `PROJECT_RULES.md`의 진척 블록(20칸 막대)을 붙인다.
 
 ## 0. 30초 요약
 
 - 무엇: AO(Agent Orchestrator) v0.14.7 위에 "관리 실행(managed run)"을 얹는다. 승인된 계획 → worker(Codex)에게 태스크 분배 → 실제 검증 + 독립 리뷰(`claude -p`) → 사용자 승인 뒤 로컬 대상 브랜치에 적용.
-- 진척: P0 **92.66%** (Σ 2965/3200, 가중 32), 수용 시험 **84%** (통과 72 · 부분 18 · 후속 4 · AO 2). 정본 `rd/progress.md`.
+- 진척: P0 **92.75%** (Σ 2968/3200, 가중 32), 수용 시험 **84%** (통과 72 · 부분 18 · 후속 4 · AO 2). 정본 `rd/progress.md`.
 - 사용자 목표(11-19): P0 90% → 달성. 다음 목표는 아직 사용자가 정하지 않았다. 11-28에 사용자가 "AT45 시작"을 골라 계획 이행을 넣고(b44), 9차 실측으로 확인했다.
-- 실측(B12 real run) 11회 완료. 마지막 11차 = run-2eaad30ee01c(화면 승인, 계획 `nine` → `nine-v2`), 적용 main=81795b8(adc82b5 위 4개), 6.52. 10차 = run-3437896ecb2a(통합 충돌 해결, 계획 `ten`), 적용 main=89ab12a(adc82b5 위 3개). 11차 데이터는 `C:\Users\user\.ao-e2e.run11`, 10차는 `.ao-e2e.run10`, 9차는 `.ao-e2e.run9`, 7·8차는 `.ao-e2e.run7-8`.
+- 실측(B12 real run) 12회 완료. 마지막 12차 = run-5d960acc4bb8(화면 승인, 계획 `nine` → `nine-v2`, 11차 뒤에 고친 화면 세 가지 확인), 적용 main=11fef1d(adc82b5 위 4개), 6.56. 11차 = run-2eaad30ee01c(화면 승인, 계획 `nine` → `nine-v2`), 적용 main=81795b8(adc82b5 위 4개), 6.52. 10차 = run-3437896ecb2a(통합 충돌 해결, 계획 `ten`), 적용 main=89ab12a(adc82b5 위 3개). 11차 데이터는 `C:\Users\user\.ao-e2e.run11`, 10차는 `.ao-e2e.run10`, 9차는 `.ao-e2e.run9`, 7·8차는 `.ao-e2e.run7-8`.
 - **11차 실측은 끝났다**(12-01, 6.52): Run `run-2eaad30ee01c`(계획 `nine` → `nine-v2`)을 화면의 버튼(계획 승인, 새 버전 승인, 적용 승인, 정리)으로 적용까지 보냈다. 제안 중 멈춤·거두기·열린 turn을 기다리는 대기를 모두 봤다. 승인은 사용자 결정을 받아 Claude가 Browser 창에서 눌렀다. origin은 기본으로 되돌렸다. 찾은 것 **F23**: 이행 뒤 화면의 "Plan" 구역이 이전 계획을 보인다(`useManagedRunPlan`이 한 번만 읽고 조회 키에 계획 digest가 없다). 같은 날 고쳤다(b46, CL-113, 6.53: 조회 키에 Run의 계획 digest를 넣음, 화면 시험 2건. 승인 전 재계획 뒤의 같은 어긋남도 함께 고쳐짐). 실제 daemon에서는 **승인 전 재계획의 경우만 봤다**(6.54: 계획 승인 대기 Run `run-dc52310a03e2`에 드라이버로 새 계획을 제안하자 화면의 Plan 구역이 다시 읽지 않고 약 3초 뒤 바뀜, 구독 사용 없음). **이행 뒤의 경우는 아직 안 봤다**(계획 승인과 새 버전 승인이 필요). 다시 화면 실측을 하려면 origin 허용을 다시 묻는다(12-01의 두 번의 허용은 각각 11차와 이 확인 동안만).
-- 시험 daemon: **켜져 있다**(12-01, pid 35296, port 3911, 기본 origin(F23 확인 뒤 되돌림, `http://localhost:5199`는 403 확인), 이 세션의 PowerShell에서 띄움 → 세션이 끝나면 함께 죽을 수 있다. 11-28의 daemon은 세션이 끝난 뒤에도 살아 있었다). 계획 승인 대기 Run `run-dc52310a03e2`(계획 `nine-v2`, 계획 라운드 2/3 사용, 작업 트리 없음)가 남아 있다: F23 확인용이고 승인하지 않았다. `ao.exe`는 12-01 12:41에 다시 빌드했다(b47까지: b47이 백엔드에 `/plan?digest=`를 더했다. 실제 daemon에서 그 query를 확인, 6.55).
+- 시험 daemon: **켜져 있다**(12-01, pid 39352, port 3911, 기본 origin(12차 뒤 되돌림, `http://localhost:5199`는 403 확인), 이 세션의 PowerShell에서 띄움 → 세션이 끝나면 함께 죽을 수 있다. 11-28의 daemon은 세션이 끝난 뒤에도 살아 있었다). **12차 실측은 끝났다**(12-01, 6.56): Run `run-5d960acc4bb8`은 적용·정리까지 끝났다(남긴 작업 트리 2개). 찾은 것: 가려진 Browser 창에서 화면 갱신이 늦고(11차에 이어 다시), 닫힌 대화상자 뒤 첫 클릭이 먹지 않았다(원인 미확인). 다시 화면 실측을 하려면 origin 허용을 다시 묻는다. `ao.exe`는 12-01 12:41에 다시 빌드했다(b47까지: b47이 백엔드에 `/plan?digest=`를 더했다. 실제 daemon에서 그 query를 확인, 6.55).
 
 ## 1. 어디에 무엇이 있나
 
@@ -23,14 +23,14 @@
 | patch 작업용 임시 worktree | `%TEMP%\ao-b18-base-005645` | commit 이력 baseline, b18 … b47 (HEAD `1ec13734e`). git은 `-c safe.directory=*` 필요. **TEMP 정리 시 사라질 수 있음** → 사라지면 `package_check.sh`로 재구성. 12-01에는 폴더는 남고 파일 6,059개만 지워져 있었다: `git -c core.autocrlf=false restore .`로 되살렸다 |
 | 재빌드 검증 | `managedrun/scripts/package_check.sh` | 깨끗한 e16e6f002 + patch 37개 + 모듈 사본 → 임시 worktree와 같은 트리 해시, ao.exe 빌드. 임시 폴더 빌드는 `-buildvcs=false` |
 | 실측 드라이버 | `b12/b12.ps1`, 빌드 `b12/bin/ao.exe`(12-01 12:41, b47까지) | 명령: setup(-Guidance, -MaxWorkers), start(-AllowOrigin: 화면 승인 실측용, 쓸 때마다 사용자에게 묻는다), stop, status, watch, plan-request/plan-status/plan-answer, create(-Plan smoke/three/fail/nine, -Queue), approve-plan, plan-export, propose-migration -File/-Plan nine-v2, approve-migration, withdraw-migration, approve-apply(-ApplyMode A1/A2/A3), resolve-hold, clarify, approve-scope, cleanup, host, host-summary, isolation-check, reports |
-| 실측 데이터 | `C:\Users\user\.ao-e2e` (포트 3911) | F23 확인용 데이터(계획 승인 대기 Run `run-dc52310a03e2` 하나)가 여기 있음 → **다음 실측 전 `Rename-Item`으로 보관**(.ao-e2e.f23-check). run1/3/4/5/6, run7-8, run9, run10, run11(남긴 작업 트리 2개 포함)은 보관됨 |
+| 실측 데이터 | `C:\Users\user\.ao-e2e` (포트 3911) | 12차 데이터(적용·정리까지 끝난 Run `run-5d960acc4bb8`, 남긴 작업 트리 2개)가 여기 있음 → **다음 실측 전 `Rename-Item`으로 보관**(.ao-e2e.run12). run1/3/4/5/6, run7-8, run9, run10, run11(남긴 작업 트리 2개 포함), f23-check(승인하지 않은 Run `run-dc52310a03e2`)는 보관됨 |
 | 샘플 대상 repo | `C:\Users\user\.ao-e2e\repo\sample` | 11차 결과. main=81795b8 (10차 결과는 `.ao-e2e.run10` 안의 clone) |
 | 회귀 스크립트 | `managedrun/scripts/b36_verify_windows.cmd`(최신), 약 45분 | `Start-Process`로 분리 실행, 로그는 옆 `.log` |
 
 ## 2. 문서 지도 (`rd/`)
 
 - `progress.md` — 진척 정본(항목별 %, 남은 것, 우선순위, 변경 이력). 진척 바뀌면 먼저 이걸 고친다.
-- `evaluation_plan.md` — AT 대응표(4절), 집계(5절), 실기·실측 기록(6.x; 최신 6.40 8차, 6.41 F18 안내, 6.42 재구성, 6.43 계획 이행, 6.44 9차, 6.45 F19·F20, 6.46 통합 충돌 해결, 6.47 10차, 6.48 의미 평가기 로컬 어댑터, 6.49 `cli` 어댑터, 6.50 평가 세트 개발 분할, 6.51 화면의 새 버전 미리보기와 11차 준비, 6.52 11차 실측, 6.53 F23 고침, 6.54 F23 고침의 실제 daemon 확인, 6.55 화면의 새 버전 정의와 남긴 작업 트리). 다음은 6.56.
+- `evaluation_plan.md` — AT 대응표(4절), 집계(5절), 실기·실측 기록(6.x; 최신 6.40 8차, 6.41 F18 안내, 6.42 재구성, 6.43 계획 이행, 6.44 9차, 6.45 F19·F20, 6.46 통합 충돌 해결, 6.47 10차, 6.48 의미 평가기 로컬 어댑터, 6.49 `cli` 어댑터, 6.50 평가 세트 개발 분할, 6.51 화면의 새 버전 미리보기와 11차 준비, 6.52 11차 실측, 6.53 F23 고침, 6.54 F23 고침의 실제 daemon 확인, 6.55 화면의 새 버전 정의와 남긴 작업 트리, 6.56 12차 실측). 다음은 6.57.
 - `b12_runbook.md` — 실측 절차. 8절 결함 F1~F18, 17절 운영 절차, 18절 8차 실측, 19절 9차(F19~F22), 20절 10차, 21절 11차(화면 승인, 끝남).
 - `clarification_log.md` — 결정 CL-01..CL-114, 미결 OQ. 새 결정은 CL-115부터. CL-113은 F23 고침(계획 조회를 계획 digest에 묶음), CL-114는 새 버전을 승인이 이름 대는 digest의 문서로 보이는 것(b47). CL-111은 IDE 형태 GUI의 착수 시점 검토 의견이고, 사용자가 12-01에 "11차 실측 준비"를 골랐다(CL-112). CL-112~CL-114의 사용자 결정 칸(1절)은 문서 끝이 아니라 2절 앞이다: 새 결정도 거기에 넣는다.
 - `../review_docs/AO_Evidence_Verification_Typed_Evaluator_Detailed_Design_v1_1.md` — 근거 기반 결정·검증 확장 설계(P0 밖의 별도 트랙. 구현된 것은 평가기 어댑터 `managedrun/semeval`과 평가 세트 `managedrun/semeval/evalset`뿐이다). 부록 F가 `managedrun` 대응표다. v1.0(Jev 기준 원본)은 같은 폴더에 그대로 둔다. Jev는 유료 API라서 뺐고(CL-105), 의미 평가기는 구독 CLI(기본) + 이 PC의 Ollama가 돌리는 Nimble 9B(선택, 확률 분포)다(CL-106). 2026-11-29에 이 PC에 Ollama 0.40.19와 `nimble:9b-q4_K_M`을 설치해 실측했다(설계 1.1.2, 지금 설계는 1.1.4)(CL-107: confidence 식이 문서와 다름, 토큰 계산, 시간 한도). 원시 결과는 `../review_docs/measurements/ollama_nimble_q4_2026-11-29/`. 같은 날 로컬 backend 어댑터를 `managedrun/semeval`에 만들었다(CL-108, 설계 1.1.3, 6.48): 가짜 서버 시험 통과, 이 PC의 실제 호출 확인(`go test ./semeval/`, 실제 호출은 `AO_SEMEVAL_LIVE=1`). 엔진·AO와는 연결하지 않았고 AO 사본에 복사하지 않았다(다음 `robocopy /MIR` 때 함께 간다). 2026-11-30에 `cli` backend(Claude Code CLI, 구독 로그인, 도구 꺼짐, 출력 schema 강제)를 같은 패키지에 만들었다(CL-109, 설계 1.1.4, 6.49): 가짜 프로세스 시험 통과, 실제 호출은 `AO_SEMEVAL_LIVE_CLI=1`(구독 사용량을 씀). 승인한 CLI 버전은 2.1.138이며 CLI가 바뀌면 격리 확인(설계 10.10)을 다시 하고 `approved_cli_version`을 고친다. 평가 세트 v0 64건과 채점 도구는 `managedrun/semeval/evalset`에 있다(CL-110, 6.50): 개발 분할 32건에서 로컬 28/32, `cli` 32/32. 라벨은 작성자가 정했고 사용자 검토가 없다. 로컬 모델은 근거 안의 유도 문구를 4건 중 3건 따랐다. 세트 실행은 `AO_SEMEVAL_EVALSET=local|cli`. 번역·캐시·예산·기록 저장·Codex는 없다. Ollama 앱은 이 세션의 셸에서 직접 띄우면 서버가 안 올라온다: 탐색기로 시작 바로가기를 열거나 `ollama serve`를 쓴다. 근거 조사는 같은 폴더의 `AO_Jev_Free_Alternatives_Research_2026-11-28.md`.
@@ -53,7 +53,7 @@
 | B07 리뷰 | 2 | 95 | 실제 리뷰어 오류에서 재리뷰, 통합 리뷰 실측 |
 | B08 적용 | 2 | 97 | 적용 도중 daemon 정지 실측, 화면의 A3 승인 길 |
 | B09 라우터·복구·정리 | 3 | 96 | 계획 에이전트의 이행안, 승인할 수 없는 새 버전·승인 거부의 실측, worker 작업 중 daemon 재시작 실측, 실제 한도 인계, AT75, 남은 충돌 표시 수리의 실측, 검증용 worktree·attempt 브랜치 정리 |
-| B10 UI | 3 | 95 | Electron 앱 실행, F23 고침(b46)의 이행 뒤 경우와 b47(새 버전의 정의, 남긴 작업 트리의 이유)을 실제 daemon에서 보기(F23의 승인 전 재계획 경우는 6.54에서 봄), 새 버전의 제안·거두기 화면, 정리 결과를 다시 읽은 뒤에도 보이기, 실패 검증·지적 있는 Run 표시. 화면 승인으로 Run을 끝까지 보내는 실측은 11차에서 끝남 |
+| B10 UI | 3 | 96 | Electron 앱 실행, 새 버전의 제안·거두기 화면, 가려진 창의 갱신 지연과 닫힌 대화상자 뒤의 첫 클릭(12차에서 봄, 원인 미확인), 정리 결과를 다시 읽은 뒤에도 보이기, 실패 검증·지적 있는 Run 표시. 화면 승인으로 Run을 끝까지 보내는 실측은 11차에서 끝남 |
 | B11 원격 계약 | 2 | 86 | 다른 기기 실접속, AO 기존 원격 경로의 관리 세션 범위 검사, artifact 원격 다운로드 |
 | B12 수용·패키징 | 2 | 73 | **실패 0 전체 회귀**(V3 차단), Claude worker(ACP), 한도·회전 실측, host 대기·계획 질문 실측, Electron 포장, updater·데이터 분리(AT35) |
 | B15 실행 경계 | 2 | 91 | 관리 밖 세션 실경고, 다른 provider 상승 차단, F15(위험 요약에 sandbox 밖 명령), 사용자 프로필 자격 증명 파일 격리 |
@@ -67,7 +67,7 @@
 ### A. 사용자 결정이 먼저 필요한 것 (세션 시작 시 물어볼 것)
 1. **다음 목표 설정** (95%? 특정 마감?).
 2. **V3 백신 결정**: AhnLab V3가 AO 사본 빌드의 `engine.test.exe`를 막는다("Access is denied", 경로 해시가 다른 바이너리만). 실패 0 전체 회귀(B12, AT36)가 이것 때문에 없다. 선택지: Go 빌드 temp 폴더 예외 등록 / V3 탐지 로그 확인. **AV 설정은 절대 직접 바꾸지 않는다.**
-3. **12차 실측(화면)**: 11차 뒤에 고친 화면 세 가지를 실제 daemon에서 본다(b46의 이행 뒤 경우, b47의 새 버전 정의, b47의 남긴 작업 트리 이유: 11차처럼 `nine` → `nine-v2` 이행과 정리까지 가면 셋 다 나온다). 화면 나머지(새 버전의 정의 보기, 정리에서 남긴 작업 트리의 이유)는 b47에서 만들었다(6.55). F23은 고쳤다(b46, 6.53)고 승인 전 재계획의 경우는 실제 daemon에서 봤다(6.54): 다음 화면 실측에서 이행 뒤 Plan 구역이 다시 읽지 않아도 바뀌는지 본다. 11차 실측은 끝났다(6.52). 다음 실측의 후보는 아래다(9~11차에서 안 본 것 포함). 화면 실측이면 origin 허용 → 화면의 승인마다 사용자에게 묻는다:
+3. ~~12차 실측(화면)~~: 끝남(12-01, 6.56, runbook 22절). 11차 뒤에 고친 화면 세 가지를 실제 daemon에서 봤다(b46의 이행 뒤 경우, b47의 새 버전 정의, b47의 남긴 작업 트리 이유: 11차처럼 `nine` → `nine-v2` 이행과 정리까지 가면 셋 다 나온다). 화면 나머지(새 버전의 정의 보기, 정리에서 남긴 작업 트리의 이유)는 b47에서 만들었다(6.55). F23(b46, 6.53)은 승인 전 재계획(6.54)과 이행 뒤(6.56) 두 경우 모두 실제 daemon에서 봤다. 11차 실측은 끝났다(6.52). 다음 실측의 후보는 아래다(9~11차에서 안 본 것 포함). 화면 실측이면 origin 허용 → 화면의 승인마다 사용자에게 묻는다:
    - 대상 이동 뒤 재구성(b43)을 실제 daemon에서: 계획 승인 → 적용 대기 중 sample main에 소유자 commit → approve-apply 거부 → 자동 재구성 → 새 패키지 → 재승인 적용.
    - 화면(UI)에서 승인 버튼으로 Run 진행 (개발 서버 origin을 시험 daemon에 허용해야 함 → **매번 사용자 승인**, 11-19 승인은 1회용이었음).
    - 관리 밖 세션 경고(AT49 나머지), F13 재발 여부(`ao report` 없음), host 대기.
@@ -92,7 +92,7 @@
 3. AO 쪽 변경은 `upstream\agent-orchestrator`에서 하고, 바뀐 파일을 **명시적 목록으로** 임시 worktree에 복사 → commit `b47: ...` → 직전 commit 대비 diff를 `git diff HEAD~1 HEAD --output=upstream/patches/b47_managedrun_<이름>.patch`로 저장(PowerShell 5.1 `Set-Content`에는 utf8NoBOM이 없다). 다음 번호는 b48. **줄바꿈**: AO 체크아웃의 번역 파일(`frontend/src/renderer/i18n/*.json`)은 CRLF이고 임시 worktree는 LF다. 그대로 복사하면 파일 전체가 바뀐 것으로 나오므로 worktree HEAD의 줄바꿈에 맞춰 복사한다(b47에서 겪음, `git diff --stat`으로 확인). API를 바꾸면 AO 루트의 `npm run api:spec` 뒤 `npm --prefix frontend run api:ts`(루트의 `api:ts`는 이 PC에서 실행 파일을 못 찾는다). (`git status`는 untracked `service/managedrun` 디렉터리를 한 줄로 보여 주므로 status 기반 루프는 파일을 놓친다.)
 4. `package_check.sh e16e6f002 <worktree HEAD>`로 patch 38개 재구성 해시 일치 확인(Git Bash, 백그라운드로, 12-01에 약 10분).
 5. ao.exe 재빌드: AO `backend`에서 `GOTOOLCHAIN=auto go build -o K:\01.workspace\AI_workspace\agentO\b12\bin\ao.exe ./cmd/ao`. 프런트는 `frontend`에서 typecheck + 해당 vitest.
-6. 결정은 `clarification_log.md`(CL-115~), 시험·실측은 `evaluation_plan.md` 6.56~, 진척 바뀌면 `progress.md` 표·합계·마일스톤·이력.
+6. 결정은 `clarification_log.md`(CL-115~), 시험·실측은 `evaluation_plan.md` 6.57~, 진척 바뀌면 `progress.md` 표·합계·마일스톤·이력.
 
 ## 6. 함정 모음 (반드시 지킬 것)
 
@@ -121,8 +121,8 @@
 
 ```text
 진척 (설계 P0 대비, rd/progress.md 2026-12-01)
-P0 전체   [███████████████████░]  93%  (+0, 92.56 → 92.66%)
+P0 전체   [███████████████████░]  93%  (+0, 92.66 → 92.75%)
 수용 시험 [█████████████████░░░]  84%  통과 72 · 부분 18 · 후속 4 · AO 2
-이번 변경: 화면 나머지(b47: 새 버전의 태스크 정의, 정리에서 남긴 작업 트리의 이유) — B10 94 → 95
-다음 우선: 12차 실측(화면: b46·b47 실제 확인) → 목표 재설정·V3 결정 → F15·AT08
+이번 변경: 12차 실측(화면: b46의 이행 뒤 경우와 b47 두 가지를 실제 daemon에서 확인) — B10 95 → 96
+다음 우선: 목표 재설정·V3 결정 → F15·AT08 → UI 나머지(제안·거두기 화면, 가려진 창의 갱신 지연)
 ```

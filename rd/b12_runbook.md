@@ -433,3 +433,42 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 - 결과 표는 `evaluation_plan.md` 6.52. 남은 것: 새 버전의 정의를 화면에서 보기, 정리에서 남긴 작업 트리의 이유 표시. F23은 같은 날 고쳤다(b46, 6.53): 다음 화면 실측에서 이행 뒤 "Plan" 구역이 페이지를 다시 읽지 않아도 새 계획으로 바뀌는지 본다.
 - F23 고침의 실제 daemon 확인(12-01, `evaluation_plan.md` 6.54, 구독 사용 없음): 11차 데이터를 `.ao-e2e.run11`로 보관하고 새로 준비한 뒤(`setup` → `isolation-check` → `start -AllowOrigin` → `register` → `create -Plan nine` = `run-dc52310a03e2`), 계획 승인 대기 Run에 `propose-migration -Plan nine-v2`를 보냈다(승인 전에는 새 `PlanProposed`, 계획 라운드 2/3). 화면의 "Plan" 구역이 다시 읽지 않고 약 3초 뒤 v2로 바뀌었다. 이행 뒤의 경우는 보지 않았다(구독 사용). origin은 기본으로 되돌렸다(pid 13592). 이 Run은 계획 승인 대기로 남아 있다: 다음 실측은 새로 준비한다(`.ao-e2e`를 `.ao-e2e.f23-check`로 보관).
 - b47(12-01, `evaluation_plan.md` 6.55) 뒤 다음 화면 실측에서 볼 것: (1) 제안 뒤 미리보기 구역 아래에 새 버전의 T01(changed)과 T05(new)의 정의가 나오는지, (2) 이행 뒤 "Plan" 구역이 다시 읽지 않아도 v2로 바뀌는지(b46), (3) 정리 뒤 남긴 작업 트리가 이유·경로와 함께 나오는지(11차에서는 이행으로 끝난 attempt 2개가 남았다). `ao.exe`가 b47 뒤 빌드여야 (1)이 나온다: 옛 daemon이면 구역에 digest가 다르다는 오류가 나온다.
+
+## 22. 12차 실측(화면: 11차 뒤에 고친 세 가지의 실제 확인) — 준비 2026-12-01
+
+목적: 11차 뒤에 고친 화면 세 가지가 시험 근거만 있다. 같은 계획으로 한 번 더 돌려 실제 daemon에서 본다. 결과 표는 `evaluation_plan.md` 6.56절에 적는다.
+
+1. **b47 새 버전의 정의**: 새 버전이 제안되면 미리보기 구역 아래 "Tasks as the new version defines them"에 T01(changed)과 T05(new)가 v2의 문구·변경 범위·완료 조건으로 나온다. T02·T03·T04의 정의는 거기 나오지 않는다.
+2. **b46 이행 뒤의 Plan 구역**: 이행(`PlanMigrated`) 뒤 페이지를 다시 읽지 않아도 "Plan" 구역이 v2로 바뀐다(T04 없음, T05 있음, T01 새 문구). 승인 전 재계획의 경우는 6.54에서 봤다.
+3. **b47 남긴 작업 트리**: 정리 뒤 "Removed n, kept m." 아래에 남긴 작업 트리마다 태스크·attempt·이유·경로가 나온다. 11차에서는 이행으로 끝난 attempt 2개(T03 attempt 1, T04)가 "changes that no snapshot of the run holds"로 남았다. 남긴 것이 없으면 "보지 못함"으로 적는다.
+
+계획: 11차와 같은 `templates/plan-nine.json`(v1) → `templates/plan-nine-v2.json`(v2). 화면과 origin 허용 방식은 21절과 같다. 11차에서 본 것(제안 중 멈춤, 거두기)은 되풀이하지 않는다: 제안은 한 번이다.
+
+준비(2026-12-01 끝남): `stop`(pid 35296) → F23 확인용 데이터를 `C:\Users\user\.ao-e2e.f23-check`로 보관 → `setup -MaxWorkers 2` → `isolation-check`(5/5 통과) → `start`(pid 14600, port 3911, 기본 origin: `http://localhost:5199` 403, `app://renderer` 200) → `register` → `create -Plan nine` = **`run-5d960acc4bb8`**, 기준 `adc82b5`, 계획 digest `sha256:9bc54c84…`. 계획 승인 대기. `ao.exe`는 12-01 12:41 빌드(b47까지: `/plan?digest=`가 있다).
+
+절차(굵은 단계는 매번 사용자에게 묻는다: origin 허용, 구독 사용, 대상 브랜치 변경):
+1. **origin 허용**: `stop` → `start -AllowOrigin http://localhost:5199` → 그 origin 200, 다른 origin 403 확인 → 개발 서버(`ao-renderer-web-daemon`) → `http://localhost:5199/#/managed-runs`에서 Run 상세 열기. **Browser 창을 보이게 둔다**(가려지면 5초 조회가 멈춘다).
+2. `watch -Seconds 3`(백그라운드) → **화면의 "Approve plan"** → T01·T02 시작.
+3. 제안: T01이 통합된 뒤 T03의 첫 turn이 열렸을 때(T04의 turn도 열려 있으면 더 좋다) `propose-migration -Plan nine-v2`. 이 시점이어야 이행으로 끝나는 attempt에 스냅숏에 없는 변경이 남아 3번을 볼 수 있다. 볼 것(1번): 정의 구역의 T01·T05, 요청 기록의 `GET …/plan?digest=sha256:26712ad1…` 1회, "Plan" 구역은 아직 v1.
+4. **화면의 "Approve plan version"**(구독 사용이 늘어난다) → 열린 turn이 끝난 뒤 이행. 볼 것(2번): 다시 읽지 않은 채 "Plan" 구역이 v2로 바뀌는 시각(이행 fact 시각과의 차이), 그때 `/plan` 요청 1회. 미리 페이지에 표식을 심어 같은 적재임을 확인한다(6.54의 방법).
+5. 최종 패키지 → 화면에서 변경 내용·근거·위험 요약 확인 → **화면의 "Approve apply"** → `applied`(C:의 시험 저장소 `main`만 바뀐다).
+6. 화면의 "Clean up work trees". 볼 것(3번): 남긴 작업 트리 목록. `cleanup -DryRun`의 결과와 대조. 기록 파일에 `.run12-ui`를 붙여 복사.
+7. 되돌리기: 개발 서버 종료 → `stop` → `start`(기본) → `http://localhost:5199` 403 확인.
+
+알아 둘 것:
+- 계획 라운드는 3이다: 처음 1 + 제안 1 = 2. 승인이 거부되면 한 번 더 제안할 수 있다.
+- 제안 시점에 영향 태스크의 turn이 열려 있지 않으면 이행이 곧바로 일어난다: 1번은 승인 전에 본다(제안 뒤, 승인 전).
+- 옛 `ao.exe`로 띄우면 정의 구역에 digest가 다르다는 오류가 나온다(화면이 다른 문서를 보이지 않는다).
+
+예상 비용: 11차와 비슷하다(worker turn 약 7~9회, 리뷰 약 7회). Run 한도 agent 120분, 검증 60분.
+
+진행(2026-12-01):
+- 1단계. 사용자가 origin 허용을 승인("허용하고 화면 열기"). `stop`(pid 14600) → `start -AllowOrigin http://localhost:5199`(pid 40532), origin별 응답 확인. 개발 서버 화면에 Run이 계획 승인 대기로 보임. 이 세션은 열린 창이 없어 Browser 창을 앞으로 꺼내지 못했다(가려진 채로 진행).
+- 2단계(14:15:52). 사용자 결정 "Claude가 누르기". 화면의 "Approve plan" → `PlanApproved` seq 5.
+- 3단계(14:17:43). T03의 turn이 열리기를 기다리는 스크립트가 `propose-migration -Plan nine-v2`를 보냄. 4.7초 뒤 화면에 정의 구역(T01 changed, T05 new): 볼 것 1 통과.
+- 4단계(14:20:42). 사용자 결정 "새 버전 승인". 화면의 "Approve plan version" → 열린 turn이 없어 0.5초 뒤 이행. 4.7초 뒤 "Plan" 구역이 다시 읽지 않고 v2: 볼 것 2 통과.
+- 5단계(14:40:02). 최종 패키지는 14:23:39에 나왔다. 사용자 결정 "적용 승인". 화면의 "Approve apply" → `main` `adc82b5` → `11fef1d`, pytest 18건 통과.
+- 6단계(14:41:21). 화면의 "Clean up work trees" → "Removed 5, kept 2."와 남긴 작업 트리 2개(T03 attempt 1, T04: "changes that no snapshot of the run holds")의 경로: 볼 것 3 통과. `cleanup -DryRun`과 같다.
+- 7단계. 개발 서버 종료 → `stop`(pid 40532) → `start`(pid 39352, 기본 origin) → `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200.
+- 결과 표는 `evaluation_plan.md` 6.56. 찾은 것: 가려진 창의 갱신 지연(다시 봄), 닫힌 대화상자 뒤 첫 클릭이 먹지 않음(원인 미확인), 정리 22초 동안 진행 표시 없음.
+- 알게 된 것: 원장의 명령 ID 열 이름은 `command`다(`managedrun_facts`: seq, run_id, type, module, task_id, attempt_id, principal, command, cause, at, payload). Browser 도구의 요청 기록 앞 숫자는 시각이 아니라 요청 번호다: 순서만 믿는다. `host.csv`는 지우지 않으면 지난 실측의 표본이 이어진다.
