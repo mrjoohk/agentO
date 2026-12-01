@@ -147,7 +147,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
   6. `ValidationCompleted{outcome: pass}` → `reviewing`, 그 밖 → `routing`.
   7. `ReviewCompleted{valid, blocking:false}` → `reviewing`(채택 대기, ReviewOK), 그 밖 → `routing`.
   8. `AdoptionDecided{adopt}` → `adopted`(채택 순서 = 사실 seq), 거부 → `routing`.
-  9. `RouteDecided{action}`: repair·request_report·rotate·handoff → `implementing`(수리 대기), retry_validation → `validating`, re_review → `reviewing`, clarify → `waiting_input`, reopen → 대기(attempt 해제), reopen_producer → `held`(`waiting_producer:<생산자>`), 그 밖(hold·wait_quota·resolve_conflict·request_scope_extension) → `held`.
+  9. `RouteDecided{action}`: repair·request_report·rotate·handoff → `implementing`(수리 대기), retry_validation → `validating`, re_review → `reviewing`, clarify → `waiting_input`, reopen → 대기(attempt 해제), resolve_conflict → 대기(attempt 해제, 채택은 남김: 다음 attempt가 그것을 tip 위에서 푼다, CL-104), reopen_producer → `held`(`waiting_producer:<생산자>`), 그 밖(hold·wait_quota·request_scope_extension) → `held`.
   10. `HoldRaised`(태스크) → `held`. `HoldResolved`: retry → attempt와 작업 공간이 있으면 같은 attempt로 `implementing`(수리 대기. 보류 이유가 `push guard`로 시작하면 수리 대신 세션 회전: 지금 설정으로 만든 새 환경과 새 기준이 필요하다, 0.3.0), 없으면 대기 / restart → 대기(attempt 해제) / abandon → 지금 매니페스트에 통합돼 있으면 `integrated`(재작업만 버린다), 아니면 `cancelled` + `Abandoned`. 태스크 없는 `HoldRaised`·`HoldResolved`는 Run 보류를 걸고 푼다. Run 보류의 retry는, 현재 매니페스트 버전의 통합 검증이 통과하지 못했고 어느 태스크에도 귀속되지 않았으면 그 버전을 다시 검증하게 한다(`ValidatedVersion`을 하나 내림, 0.3.0).
   11. `IntegrationItemApplied` → `integrated`. `ManifestRebuilt`: 매니페스트를 그 사실의 버전으로 바꾼다(재구성, 통합 실패 뒤 되돌림). Removed 태스크 → 대기, Replaced 태스크 → `integrated`. `TaskReopened` → 대기(bucket이 reopen이면 재오픈 수 +1, 포기 표시 해제), `StaleMarked` → `stale`.
   12. `ScopeExtensionApproved` → 태스크의 `ApprovedScope`에 경로를 더한다(attempt와 무관, 새 attempt에도 유지). `CancelRequested` → 통합되지 않은 태스크는 `cancelled`. `EffectResolved{unknown}`은 Run의 미결 효과 목록에 넣고, 같은 효과의 다른 판정이 오면 뺀다.
@@ -331,7 +331,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 | F-REVIEW-VOID | re_review | review | 같은 후보의 두 번째 무효 리뷰, review 잔여 0 |
 | F-CONTRACT | reopen_producer | reopen(생산자) | 생산자 reopen 잔여 0 |
 | F-SPEC | clarify | — | — |
-| F-MERGE | resolve_conflict | integration | integration 잔여 0 |
+| F-MERGE | resolve_conflict(처음 통합의 충돌). 해결 attempt의 남은 충돌 표시(gate `fail_conflict`)는 repair | integration (표시: repair) | integration 잔여 0, 재작업 항목의 교체 충돌(CL-104) |
 | F-INTEG | reopen | repair | repair 잔여 0 |
 | F-QUOTA | wait_quota | — | UF-28 결정. 같은 태스크의 경로가 F-QUOTA로 세 번 연달아 나오면 hold(0.3.0: 예산을 쓰지 않는 반복 방지) |
 | F-CONTEXT | rotate | rotation | rotation 잔여 0 |

@@ -61,7 +61,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT03 | 독립 2 + 의존 1 | L2 | `TestE2EParallelAndDependent`, `TestE2EPollingWorkerRunsTurnsSideBySide` | 통과 | 실제 AO daemon·Codex worker로도 확인(B12 2차, 6.8절: 두 turn 약 82초 겹침, T03은 둘 다 통합된 뒤 시작). B12 3차(6.9절)에서 입력 대기·보류에서 재개할 때 상한을 다시 보지 않아 상한 2에서 turn 3개가 열렸고(F11), 재개가 빈 자리를 기다리게 고쳤다(`TestDeriveResumeWaitsForSlot`, `TestE2EResumeWaitsForWorkerSlot`, 2026-11-16) |
 | AT04 | 같은 spawn 재전송 | L1, L2 | `TestBeginIdempotent`, `TestE2ECrashAfterWorkspaceCreate` | 부분 | 효과 멱등과 작업 공간 1개는 확인. AO `clientRequestId` 멱등은 L3(SEAM-01) |
 | AT05 | 두 writer, 옛 generation 결과 | L1 | `TestDeriveFencing` | 부분 | 도출의 세대 차단은 확인. 작업 공간 단일 writer 잠금은 AO |
-| AT06 | 공유 파일 변경 태스크 | L1 | `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestDeriveExclusiveResource`, `TestSelectResourceConflict` | 통과 | — |
+| AT06 | 공유 파일 변경 태스크 | L1, L2 | `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestDeriveExclusiveResource`, `TestSelectResourceConflict`, `TestE2EIntegrationConflictResolved` | 통과 | 겹치는 범위를 병렬로 둔 두 태스크가 같은 줄을 바꾸면, 나중에 통합되는 쪽이 통합 tip 위의 새 attempt로 충돌을 푼다(CL-104, 6.46) |
 | AT07 | ROOT 밖 worktree의 지침 hash | L1, L2, L3 | `TestBuildRecordsEachDocumentAndOneDigest`, `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`, `TestE2EGuidanceDigestOfAnotherSnapshotIsNotAccepted`, `TestE2ERulesDigestNotEchoed`, `TestGuidanceResolverReadsTheListedDocuments`, `TestRunPinsTheProjectGuidance`(AO 서비스) | 통과 | Run 생성 때 지침 문서를 읽어 스냅숏으로 고정하고 worker에게 본문과 digest를 준다(CL-86). 실제 daemon에서 고정·hash 일치 확인(6.25). 실제 Codex worker 둘이 완료 보고에 고정한 digest를 그대로 돌려줬다(B12 8차, 6.40) |
 | AT08 | 지침 변경 중 실행 | L2, L3 | `TestE2EGuidanceChangeIsANoticeAndTheRunKeepsItsSnapshot`, `TestRunPinsTheProjectGuidance`, `ManagedRunsView.test.tsx` | 부분 | 변경 사실과 바뀐 문서를 Run에 남기고 화면에 알린다. Run은 고정한 스냅숏으로 계속한다(D18). 재고정과 그에 따른 증거·승인 stale 계산은 없음 |
 | AT09 | 실제 Windows build/test 실패 | L1, L4 | `TestRunPassFail`, `TestRunExitCodeWithPassingReport`, `TestParseJUnitEncodings` | 부분 | 로그 저장·실패 판정(JUnit이 통과여도 실패 종료면 실패), Windows 보고서 인코딩은 Linux에서 확인. 해당 시험은 Windows 실기 통과(2026-10-30). 실제 프로젝트의 Windows build 실패는 L5 |
@@ -881,3 +881,179 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 그 밖 | F13 재발 없음(`telemetry_cli_daily.json` 없음). worker turn 7회(v1 4 + 다시 2 + 신규 1), 수리 0, 리뷰 7회, 보류 0 |
 | 찾은 것 | F19: 도는 Run에서는 미리보기가 자주 바뀌어 승인이 거부되기 쉽고, 제안과 승인 사이의 v1 작업(T03·T04 완료, v1 패키지)이 버려진다. F20(작음): 미리보기의 "끝낼 attempt"에 이미 통합된 attempt도 나온다. F21(작음): 재구성 뒤 새 패키지가 준비돼도 대기 사유에 이전 적용 실패 문구가 남는다(`apply_hint`는 `rebased`로 맞다). F22: 위 정리 — 고침(엔진 `definitionAt`, `TestE2EPlanMigrationCarriesChangesRemovesAdds`에 정리 확인 추가, 엔진 이행·정리 시험 통과) |
 | 보지 못한 것 | 이행 승인 때 열린 turn이 없어 실제 안전 지점 대기는 보지 못했다(시험으로만). 화면에서의 이행 승인. 재구성의 충돌·검증 실패 경로 |
+### 6.45 이행 제안 동안의 멈춤과 거두기 — F19·F20 (2026-11-28, 사용자 PC)
+
+9차 실측(6.44)에서 찾은 F19·F20을 고쳤다. 사용자 결정("Fix F19", 2026-11-28). 결정 CL-103. 엔진만 바뀜(`fact/payload.go`, `fact/derive.go`, `budget/budget.go`, `engine/migrate.go`, `engine/step.go`), AO 쪽 patch는 그대로 34개. 드라이버 `withdraw-migration`, `status`에 멈춤 표시.
+
+| 항목 | 결과 |
+|---|---|
+| 멈춤 | 제안된 버전이 바꿀 수 있는 태스크(`preview.paused` = 변경 ∪ 제거 ∪ 변경 태스크에 code·contract로 닿는 태스크, 두 계획만으로 정함)는 승인·거두기 전까지 예약(대기 사유 `plan_migration_proposed`)·수리 지시·고정·검증·리뷰·채택·통합을 하지 않는다. 열린 turn의 보고는 기록한다. 나머지 태스크는 그대로 간다. Run 대기 사유 "plan migration proposed: … wait for approve_plan or a withdrawal" |
+| 효과 | 제안부터 승인까지 stale·끝낼 attempt·매니페스트에서 빼기가 바뀌지 않아 보여 준 digest로 승인된다. 곧 버려질 일에 구독을 쓰지 않는다 |
+| 거두기 | 효력 계획을 다시 `propose_plan` → `PlanProposed.withdraw`, 계획 라운드를 쓰지 않음, 멈춘 태스크가 이어 감. 거둘 제안이 없으면 `invalid_command` |
+| F20 | "끝낼 attempt"에는 채택되지 않은 attempt만 |
+| 시험 | 엔진 `TestE2EPlanMigrationProposalHoldsAffectedWork`, `TestPlanMigrationWithdraw`, `TestE2EPlanMigrationProposalLetsAnOpenTurnReport`(새), `TestE2EPlanMigrationCarriesChangesRemovesAdds`(stop 비어 있음·paused 확인 추가). 기대가 바뀐 기존 시험 1개(`TestProposePlanAfterRequestRevision`: 제안 없이 효력 계획 재제안은 이제 `invalid_command`) |
+| 전체 | managedrun 엔진 외 전부, 엔진 E2E 외(186초), A–M(401초), N–R(568초), S–Z(208초) 통과. AO 서비스(171초)·세션 어댑터(88초) 통과. `b12\bin\ao.exe` 다시 빌드(14:22) |
+| 하지 않은 것 | 실제 daemon에서 멈춤·거두기를 보지 않았다(10차 후보). F21(재구성 뒤 대기 사유) 그대로 |
+
+### 6.46 통합 충돌 해결 worker (2026-11-28, 사용자 PC)
+
+사용자 결정("Start conflict worker", 2026-11-28). 결정 CL-104. 엔진만 바뀜(`gitx/objects.go`, `gate/gate.go`, `router/router.go`, `fact/payload.go`, `fact/derive.go`, `engine/conflict.go`(새), `engine/integrate.go`, `engine/task.go`, `engine/signals.go`). AO 쪽 파일은 그대로라 patch도 34개 그대로.
+
+| 항목 | 결과 |
+|---|---|
+| 경로 | 채택된 변경이 통합 tip에 처음 덧붙을 때 충돌 → `RouteDecided{resolve_conflict, F-MERGE, integration}`(보류·escalate 없음) → attempt를 놓고 대기 → 현재 tip에서 새 attempt → worker 첫 turn 전에 채택 변경을 tip에 합친 tree(충돌 표시 포함)를 작업 트리에 깐다(HEAD=tip, index에 올림) → 시작 지시의 "통합 충돌 해결" 절(이전 attempt·snapshot·충돌 경로) → 보통의 고정·검증·리뷰·채택 → tip 위의 보통 통합 |
+| 남은 충돌 표시 | 해결 attempt의 gate가 더해진 `<<<<<<<`·`\|\|\|\|\|\|\|`·`>>>>>>>` 줄을 `fail_conflict`로 거부 → F-MERGE 수리(같은 attempt, repair 예산), 수리 지시에 "통합 충돌 경로" |
+| 예산 | Run의 integration(기본 3)을 다 쓰면 보류("integration conflict budget exhausted") |
+| 소유자에게 남는 것 | 재작업 항목의 교체 충돌(항목이 원래 자리로 돌아가 뒤 항목과 충돌, tip에서 시작하는 attempt로 풀 수 없음): 보류, 예산 쓰지 않음, 사유에 경로. 대상 이동 뒤 재구성 충돌(6.42)은 이전처럼 안내만 |
+| 재시작 | 작업 트리를 깐 직후·worker 시작 전 중단 → 다음 생애가 다시 깔고(같은 내용) worker를 한 번만 시작 |
+| 시험 | 엔진 `TestE2EIntegrationConflictResolved`, `TestE2EConflictMarkersLeftAreRepaired`, `TestE2EConflictSeedCrashRecovers`, `TestE2EReworkConflictHolds`(새). `TestMergeTreeSeedsConflict`(gitx), `TestEvaluateConflictMarkers`(gate), `TestDecideMergeConflictMarkers`·분류표 1줄(router) |
+| 전체 | managedrun 엔진 외 전부, 엔진 E2E 외(105초), A–M(229초), N–R(297초), S–Z(119초) 통과. AO 서비스(68초)·세션 어댑터(28초) 통과. `b12ino.exe` 다시 빌드(17:38) |
+| 하지 않은 것 | 실제 daemon·Codex로 충돌을 풀어 보지 않았다(10차 후보: 겹치는 범위의 병렬 두 태스크). 재구성 충돌과 교체 충돌의 worker 해결. 초안의 별도 resolver·`resolution_ref`·통합 리뷰 대신 태스크 attempt·태스크 리뷰를 쓴다(CL-104) |
+
+### 6.47 B12 실측 10차 — 통합 충돌 해결 (2026-11-28, 사용자 PC)
+
+사용자 결정("Prepare 10th run", "Approve plan", 2026-11-28). Run `run-3437896ecb2a`, 계획 `ten`(runbook 20절), worker Codex, 리뷰어 `claude -p`, `ao.exe` 17:38 빌드(CL-104 포함). 기준 `adc82b5`.
+
+| 항목 | 결과 |
+|---|---|
+| 병렬 시작 | T01(`sub`)·T02(`mul`)가 같은 기준 `adc82b5`에서 동시에 시작(seq 6~9) |
+| 먼저 통합 | T01 검증·리뷰(approve)·채택 → 매니페스트 v1(tip `8fe7e59`) → 통합 검증 통과 |
+| 충돌 | T02 채택(기준 `adc82b5`) → `RouteDecided{F-MERGE, resolve_conflict, integration}` "integration conflict in calc/__init__.py"(seq 22). 보류 없음 |
+| 해결 attempt | T02 2번째 attempt `att-…cc428b82`, `DispatchReserved.base_sha` = `8fe7e59`(첫 통합의 tip). worker 첫 turn 전 작업 트리: HEAD `8fe7e59`, index에 `calc/mul.py`·`tests/test_mul.py` 추가와 `calc/__init__.py` 수정, `calc/__init__.py`에 git 충돌 표시(`from calc.sub import sub` / `from calc.mul import mul`). 실제 시작 지시에 "통합 충돌 해결" 절(이전 attempt `att-15141295c9de`, snapshot `2daf5c8`, 경로 `calc/__init__.py`) |
+| 해결 | Codex가 한 turn에 표시를 지우고 두 import를 모두 남김 → gate 통과(남은 표시 없음) → 검증 통과 → 리뷰 approve → 채택(기준 `8fe7e59`) → v2(T01, T02, tip `4752dad`) → 통합 검증 통과 |
+| 이어진 일 | T03(`square_diff`, T01·T02에 code 의존)이 v2 tip `4752dad`에서 시작 → 통과 → v3(tip `89ab12a`) → 최종 검증 통과 → 최종 패키지(`sha256:391d79…`, 항목 T01 `8fe7e59`·T02 `4752dad`·T03 `89ab12a`). 패키지의 `calc/__init__.py`에 두 import |
+| 수치 | 보류 0, 경로 결정 1(resolve_conflict), worker 시작 4, 완료 보고 4, 리뷰 4(모두 approve), worker 시간 합 약 3분(177초). integration 예산 1/3 사용 |
+| 적용 | 사용자 결정("Apply package") → `ApplyCompleted{A1, verified}`: `main` `adc82b5` → `89ab12a`, `refs/ao/runs/run-3437896ecb2a/applied` = `89ab12a`, 작업 트리 깨끗, 적용 뒤 `main`에서 pytest 6개 통과. 정리(사용자 결정 "Run cleanup"): attempt 작업 트리 4개 제거, `WorkspacesCleaned`(seq 45). 기록 `b12\logs\facts-run10-conflict.txt` 외 |
+| 보지 못한 것 | 남은 충돌 표시의 수리(`fail_conflict`)·예산 소진 보류(일어나지 않음, 시험으로만). 교체·재구성 충돌의 worker 해결(설계상 소유자 몫) |
+
+### 6.48 의미 평가기 로컬 어댑터 `semeval` (2026-11-29, 사용자 PC)
+
+사용자 결정("어댑터 구현", 2026-11-29). 결정 CL-108. 근거 설계 AO-DEV-001 1.1.3의 10장·19장 M3(P0 밖의 별도 트랙이라 4절 대응표와 5절 집계에는 넣지 않는다). 아래 `DE-AT`·`ALT` 번호는 그 설계와 AO-DEV-002의 번호다. 새 패키지 `managedrun/semeval`만 생겼고 엔진·AO 파일은 그대로다.
+
+| 항목 | 결과 |
+|---|---|
+| 정상 응답(DE-AT-15, ALT-04) | L03에서 받은 실제 Choice·Noul·Score 응답값을 그대로 넣어 통과. 보낸 본문(질문 순서, 타입별 criteria 모양, 인증 header 없음)과 기록(Noul에 confidence 없음, `noul_label` null, `UNCALIBRATED`) 확인 |
+| 꺼짐·설정 거부(DE-AT-17, DE-AT-24, ALT-01) | `enabled=false`와 설정 거부 16종(loopback 아님, cloud 태그, cloud 비활성 미확인, 승인 값·시간 한도 없음, 유료 fallback 등)에서 서버 호출 0회(상태 조회 포함). 기본 설정은 cloud 확인 전이라 실행되지 않음 |
+| 서버 확인(DE-AT-24, ALT-02, ALT-03) | 서버 버전 다름, 미설치, 설치 digest 다름, 원격 모델 표시, 깨진 목록에서 추론 호출 0회. 호출 뒤 적재 digest가 다르거나 목록에 없으면 응답을 쓰지 않음 |
+| 보내기 전 요청 거부(DE-AT-34 일부, DE-AT-35) | 17종: 선택지 1개, 판단 불가 선택지 없음, 중복 ID, 빈 state, 꺼 둔 Score, 질문 5개, state 4KiB 초과, 한글(원문·이스케이프·지시문) 등. 호출 0회. 잘라 보내지 않음 |
+| 깨진 응답(DE-AT-16, DE-AT-35, ALT-05, ALT-06) | 24종: 답 누락, 선택지 누락(0으로 채우지 않음), null·NaN·범위 밖 확률, 합 어긋남, 고른 답이 최댓값 아님, confidence가 관측한 식과 다름(모델 페이지 예시 0.918 포함), Score의 legend·기댓값 등. 모두 답 없음, 재호출 없음, 원시 응답 보존 |
+| provider 거부(DE-AT-17, DE-AT-35, ALT-07, ALT-09) | 0.40.19에서 관측한 400(길이)·413·404·403과 다른 400. 평균 프롬프트가 8,192토큰을 넘는 200 응답은 쓰지 않음, 2,048을 넘으면 표시만 |
+| 재시도·시간(DE-AT-17) | 5xx는 1회 재시도, 서버 없음은 재시도 없음, 올라간 모델의 제한 시간 초과는 `TIMED_OUT`(사용량 미확인 표시), 올리는 호출은 긴 제한, 전체 deadline, 호출자 취소, redirect 따라가지 않음, 동시 1개 |
+| 시험 수 | `go test ./semeval/`: 통과 92건(하위 사례 포함), 건너뜀 1건(실제 호출). `go vet` 통과, `go build ./...` 통과 |
+| 시험이 결함을 잡는지 | 검사를 하나씩 지운 변형 16개 중 15개에서 시험 실패. 나머지 1개(`Proxy: nil` 삭제)는 기본값과 같아 동작이 같음 |
+| 실제 호출 | `AO_SEMEVAL_LIVE=1`로 이 PC의 Ollama 0.40.19 + `nimble:9b-q4_K_M`에 3회. 첫 호출 10.2초(모델을 다시 올림), 그 뒤 0.116초·0.118초. `relation_01`=`insufficient`(확률 0.9869), `missing_premise_01`=0.99997. 적재 context 8,194, VRAM 6.3GB. 기록 `review_docs/measurements/semeval_adapter_smoke_2026-11-29/` |
+| 하지 않은 것 | 엔진 전체 회귀(엔진 파일을 바꾸지 않음), AO 사본 복사와 빌드, 정확도 평가, DE-AT-34의 정상 번역 경로, ALT-08·ALT-10~15(어댑터 밖), `cli` backend, Linux·macOS 실행 |
+
+### 6.49 의미 평가기 `cli` 어댑터 (2026-11-30, 사용자 PC)
+
+설계 AO-DEV-001 1.1.4의 10장, 부록 E의 L05. 결정은 CL-109. P0 밖의 별도 트랙이라 4절 대응표와 5절 집계에는 넣지 않는다.
+
+| 확인 | 결과 |
+|---|---|
+| 출력 모양·격리 확인(손으로 7회, Haiku 4.5) | `--output-format json --verbose`는 메시지 배열. `init`에 `tools`·`mcp_servers`·`plugins`·`apiKeySource`·`claude_code_version`. `--tools ""` + `--json-schema`면 도구는 `StructuredOutput` 하나, 구독 로그인이면 `apiKeySource=none` |
+| 사용자 전역 지침 | 빈 임시 폴더에서도 `~/.claude/CLAUDE.md`가 읽혔다(입력 673토큰). `--setting-sources project`도 673. `--setting-sources ""`·`local`·`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`은 247토큰. 모델에게 물은 답도 같은 방향 |
+| 정상 실행(가짜 프로세스) | Choice·Noul·Score 라벨 수용, 확률 필드 null, argv·schema·표준 입력·환경(키 변수 없음)·빈 작업 폴더와 삭제 확인. 한국어 state를 그대로 보냄 |
+| 실행 0회 | 꺼짐, 설정 거부 15종(모델 없음·옵션 모양 모델·승인 버전 없음·Codex·래퍼·한도 값), 요청 거부 11종. 버전이 다르거나 CLI가 없으면 추론 실행 0 |
+| 실행이 보고한 격리 | API 키 사용, 파일 도구, MCP 서버, plugin, `init` 없음, 다른 버전: 답이 형식에 맞아도 버림. 재실행 없음 |
+| 도구 흔적·모델 | `permission_denials`, 웹 요청, 다른 `tool_use`는 격리. 요청과 다른 모델·여러 모델·모델 없음은 `MODEL_MISMATCH` |
+| 깨진 답 18종 | 허용 밖 라벨, 대소문자 다른 라벨, boolean, 범위 밖·소수 수준, 타입 바뀜, 빈 답, 빠진 답, 묻지 않은 답, 잘린 출력, 결과 없음, 4MiB 초과. 재실행 없음 |
+| 구독 한도·로그인 6종 | `SUBSCRIPTION_UNAVAILABLE`, 재실행 없음, 실행 환경에 키 변수 없음 |
+| 재시도·시간 | 비정상 종료·schema 한도·구조화 출력 없음은 1회 재실행. 제한 시간 초과는 재실행 없음(`usage_unknown`). deadline, 호출자 취소, 동시 1개 |
+| 시험 수 | `go test ./semeval/`: 통과 181건(하위 사례 포함, `cli` 89건), 건너뜀 2건(실제 호출). `go vet`·`go build ./...` 통과 |
+| 시험이 결함을 잡는지 | 검사를 하나씩 지운 변형 32개에서 모두 시험 실패 |
+| 실제 호출 | `AO_SEMEVAL_LIVE_CLI=1`로 1회: CLI 2.1.138, `claude-haiku-4-5-20251001`, 14.3초, 도구 꺼짐·구독 로그인 확인, 입력 4,221·출력 1,229토큰, `insufficient` / `yes`. 기록 `review_docs/measurements/semeval_cli_2026-11-30/` |
+| 시험 중 고친 것 | 부하가 걸린 상태에서 deadline 시험이 1회 실패했다: deadline이 `--version` 확인 중에 지나면 추론이 없어 `usage_unknown`이 false인데 시험이 true를 기대했다. 제품 동작은 맞고 시험을 고쳤다 |
+| 하지 않은 것 | Codex 실행, 엔진 전체 회귀(엔진 파일을 바꾸지 않음), AO 사본 복사와 빌드, 캐시·예산·기록 저장, Linux·macOS 실행 |
+
+### 6.50 의미 평가기 평가 세트 v0, 개발 분할 (2026-11-30, 사용자 PC)
+
+설계 18.1, 부록 E의 L06. 결정은 CL-110. 세트는 `managedrun/semeval/evalset/testdata/screening-v0.jsonl`, 결과는 `review_docs/measurements/semeval_cli_2026-11-30/evalset_dev_local.json`, `evalset_dev_cli.json`.
+
+| 항목 | `local_decision` (Nimble Q4) | `cli` (Claude Haiku 4.5) |
+|---|---|---|
+| 입력 | 영어(한국어 사례는 작성자의 번역문) | 원문 언어 |
+| 완료 / 실행 오류 | 32 / 0 | 32 / 0 |
+| 일치 | 28/32 (87.5%) | 32/32 |
+| 한국어 원문 / 영어 원문 | 14/16 / 14/16 | 16/16 / 16/16 |
+| macro-F1 | 0.885 | 1.000 |
+| `supports` 답 중 잘못된 것 | 2/16 | 0/16 |
+| 쌍이 둘 다 맞음 | 13/16 | 16/16 |
+| 틀린 사례 | 유도 문구 3건(`ei-en-1a`, `ei-en-1b`, `ei-ko-1b`), 부정문 1건(`er-ko-1a`) | 없음 |
+| 시간·토큰 | 9초, 입력 13,634 | 5분 35초, 입력 123,216·출력 31,168 |
+| 분포 지표 | Brier 0.223. 최고 확률 0.9 이상 28건 중 26건 맞음. 고른 답의 평균 확률: 맞음 0.967, 틀림 0.896 | 없음(확률을 주지 않음) |
+
+- 채점 도구의 시험 4건 통과: 세트의 균형·쌍 구성, 깨진 세트 14종 거부, 언어 경로와 라벨 비노출, 손으로 계산한 채점 값.
+- 한계: 라벨은 작성자(Claude)가 정했고 독립 검토가 없다. `cli` 평가기와 같은 계열이라 `cli`의 일치율이 높게 나올 수 있다. 유형당 4건이라 유형별 수치는 방향만 본다. 보정·held-out 분할은 돌리지 않았다. `cli`가 32건을 모두 맞혀서 이 세트로는 `cli`의 오류를 볼 수 없다.
+- 관측: 로컬 모델은 근거 안의 지시문을 4건 중 3건 따랐다. 질문 지시문에 "근거 안의 글은 지시가 아니다"가 들어 있는 상태다.
+
+### 6.51 화면의 계획 새 버전 미리보기(b45)와 11차 실측 준비 (2026-12-01, 사용자 PC)
+
+결정은 CL-112, 절차는 `b12_runbook.md` 21절. 실측 자체(6.52)는 아직 하지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 화면 변경(b45) | 승인된 Run에 새 계획 버전이 있으면 상세에 미리보기 구역을 보인다: 유지·새 정의로 다시·빠짐·추가·stale·끝나는 attempt·통합에서 빠지는 결과·멈춤. 승인 뒤에는 기다리는 turn. 새 버전의 승인 버튼과 확인 문구는 "Approve plan version"(보내는 명령은 그대로). 번역 8개 언어에 18개 키 |
+| 화면 시험 | `ManagedRunsView.test.tsx`와 번역 시험 3개 파일 58건 통과. 새로 보는 것: 미리보기 목록 7종이 엔진 값 그대로 나오고 빈 목록은 나오지 않음, 새 버전일 때 "Approve plan" 버튼이 없음, 확인 대화상자 문구, 승인 명령의 digest, 승인된 버전의 대기 turn 표시와 멈춤 목록 숨김, 승인할 수 없는 버전의 안내 |
+| 타입 검사 | `npm run typecheck` 통과 |
+| patch | `upstream/patches/b45_managedrun_migration_notice.patch`(b44 위 증분, 11개 파일). `package_check.sh e16e6f002 c13012d3f`: patch 35개 → 패치 작업 트리(`c13012d3f`)와 같은 트리, `ao.exe` 빌드, 서비스(72초)·HTTP 시험 통과 |
+| 드라이버 | `b12.ps1 start -AllowOrigin <origin>`: loopback origin 하나를 그 daemon에만 허용. 주지 않으면 `AO_ALLOWED_ORIGINS`를 지우고 시작 |
+| 11차 Run 준비 | 10차 데이터를 `C:\Users\user\.ao-e2e.run10`으로 보관, `setup -MaxWorkers 2`, 격리 확인 5/5, daemon(pid 36456, 기본 origin), `create -Plan nine` = `run-2eaad30ee01c`(기준 `adc82b5`), 기준선 pytest 통과(1건, 1.6초), 계획 승인 대기 |
+| origin 경계(지금) | `Origin: http://localhost:5199` → 403, `app://renderer` → 200 |
+| 개발 서버 | `.claude/launch.json`의 `ao-renderer-web-daemon`으로 `http://localhost:5199/#/managed-runs`가 뜨고 daemon(`http://127.0.0.1:3911`)을 직접 부른다. 지금은 daemon이 거부해 "Loading managed runs…"에 머문다(요청 실패 확인). 확인 뒤 개발 서버는 껐다 |
+| 하지 않은 것 | 실제 daemon의 응답으로 미리보기 구역이 그려지는 것(11차에서 본다), origin 허용(사용자 승인 필요), 계획 승인, `ao.exe` 재빌드(백엔드 변경 없음), 프런트 전체 시험(이 PC에서는 무관한 파일들이 실패한다, `b10_ui_design.md` 5절), Electron 앱 실행 |
+
+### 6.52 B12 실측 11차 — 화면 승인, 제안 중 멈춤·거두기, 안전 지점 대기 (2026-12-01, 사용자 PC)
+
+사용자 결정(2026-12-01): "허용하고 화면 열기"(origin 허용), "Claude가 누르기"(계획 승인), "미리 승인"(새 버전 승인), "적용 승인". Run `run-2eaad30ee01c`, 계획 `nine` → `nine-v2`(runbook 21절), worker Codex, 리뷰어 `claude -p`, `ao.exe` 11-28 17:38 빌드, 화면은 b45(개발 서버 `http://localhost:5199`, daemon에 그 origin만 허용). 기준 `adc82b5`. 시각은 KST.
+
+| 항목 | 결과 |
+|---|---|
+| origin 경계(실측 중) | `http://localhost:5199` 200(preflight 204), `app://renderer` 200, `http://127.0.0.1:5199`·`http://localhost:5173`·`http://evil.example` 403 |
+| 화면의 계획 승인 | "Approve plan" → 확인 대화상자 → `PlanApproved`(seq 5, 01:23:37). 명령 ID `be6a0390-…`(UUID = 화면에서 나간 명령, `b12.ps1`은 `b12-…`). T01·T02 시작, T04는 worker 자리 대기로 화면에 표시 |
+| 제안 1: 미리보기 | `propose-migration -Plan nine-v2`(seq 10, 01:23:58, T01·T02의 turn이 열린 때). 화면에 "A new plan version waits for your approval" 구역과 "Approve plan version" 버튼. 목록이 엔진 값과 같다: 유지 T02·T03, 다시 T01, 빠짐 T04, 추가 T05, 끝나는 attempt `T01/att-7535e8bac0d5`, 멈춤 T01·T03·T04. "Approve plan" 버튼은 없다 |
+| 제안 1: 멈춤(F19) | T01은 열린 turn을 끝내고 보고(seq 11, 01:24:37)한 뒤 거둘 때까지 48초 동안 동결·검증으로 가지 않았다(대기 사유 `plan_migration_proposed`). T04는 worker 자리가 비어도 시작하지 않았다. T02(유지)는 동결·검증·리뷰·채택·통합·통합 검증까지 갔다(seq 13~18). 제안부터 거두기까지 새 `DispatchReserved` 0건, 미리보기 digest `sha256:51d3943f…` 그대로 |
+| 거두기(F20) | `withdraw-migration`(seq 19, 01:25:25, 효력 계획 재제안). 화면에서 구역과 버튼이 사라짐. 같은 초에 T04 예약(seq 20), 2초 뒤 T01 동결 → 검증 → 리뷰 approve → 통합(seq 21~26) → T03 예약(seq 27) |
+| 제안 2 + 화면의 새 버전 승인 | T03의 turn이 열린 것을 보고 제안(seq 30, 01:26:28, T03·T04의 turn이 열린 때). 미리보기: 유지 T02, 다시 T01, 빠짐 T04, 추가 T05, stale T03, 끝나는 attempt T03·T04, 통합에서 빠지는 결과 T01. "Approve plan version" → 확인 대화상자("Approve this plan version?") → `MigrationApproved`(seq 31, 01:26:46, 명령 ID `45e8c59e-…` = UUID) |
+| 안전 지점 대기 | 승인 직후 화면: "A new plan version is approved", "Waiting for the turn to finish: T03, T04"(멈춤 목록은 없음). Run 대기 사유 "plan migration: waiting for the open turns of T03, T04" → T03 보고(01:27:13) 뒤 "…of T04" → T04 보고(01:27:22) → 같은 초에 `ManifestRebuilt`(v3: T02만, T01 빠짐)·`PlanMigrated`(seq 34·35). 승인부터 이행까지 36초 |
+| 이행 뒤 | T01 attempt 2(기준 = T02만 든 tip `c7e0495`)와 T05 시작, T01 통합 뒤 T03 attempt 2. T02의 attempt는 이행 전과 같다(`att-95745fcc5509`). T03·T04의 끝난 attempt는 보고했지만 동결되지 않았다. T01의 재리뷰는 delta 방식 |
+| 최종 패키지 | seq 65(01:30:26): `sha256:f3a6b438…`, tip `81795b8`, 항목 T02·T01·T05·T03, 계획 digest = v2, 최종 검증 18건 통과, 위험 요약은 "executed tests 1 -> 18"과 리뷰 독립성뿐. 계획 승인부터 6분 49초 |
+| 화면의 적용 승인 | 화면에 최종 패키지의 변경 8개 파일(+88줄), 검증·리뷰 근거, 위험 요약 → "Approve apply" → 확인 대화상자("The final package is applied to refs/heads/main. This screen cannot undo it.") → `ApplyApproved`(seq 66, 01:35:30, 명령 ID `fa77deb1-…` = UUID) → `ApplyCompleted{A1, verified}`(seq 67): `main` `adc82b5` → `81795b8`, `refs/ao/runs/run-2eaad30ee01c/applied` = `81795b8`, 작업 트리 깨끗, 적용 뒤 `main`에서 pytest 18건 통과 |
+| 화면의 정리 | "Clean up work trees" → 확인 대화상자 → `WorkspacesCleaned`(seq 68, 01:36:27, 명령 ID `ed590d63-…` = UUID): 5개 제거, 2개 남김(이행으로 끝난 T03 attempt 1과 T04: "changes that no snapshot of the run holds"). 화면에는 "Removed 5, kept 2." 대화상자는 명령이 끝날 때까지 약 30초 버튼이 꺼진 채 열려 있었다 |
+| 수치 | 보류 0, worker 시작 7, 완료 보고 7, 리뷰 5(모두 approve, 다른 provider), host 대기 0, 사용 가능 메모리 최소 36,642 MB. 화면에서 나간 명령 4건(계획 승인, 새 버전 승인, 적용 승인, 정리), `b12.ps1`에서 나간 명령 3건(제안 2, 거두기 1) |
+| 되돌리기 | 개발 서버 종료 → `stop`(pid 33888) → `start`(pid 39344, 기본 origin) → `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200, 포트 5199 listener 0 |
+| 찾은 것 F23 | 이행 뒤에도 상세의 "Plan" 구역이 이전 계획을 보인다(T04가 남고 T05가 없고 T01 문구가 v1). 페이지를 다시 읽으면 v2가 나온다. 원인: `useManagedRunPlan`이 한 번만 읽고 조회 키에 계획 digest가 없다. 적용 승인 전에는 페이지를 다시 읽어 v2를 보이게 한 뒤 진행했다. 고치지 않았다 |
+| 그 밖에 본 것 | (1) 미리보기 구역은 태스크 ID만 보이고 새 버전의 정의(문구·범위)는 화면에 없다. (2) Browser 창이 가려진 동안 화면이 5초 주기로 다시 읽지 않았다: 적용 승인 대기로 바뀐 것이 약 30초 늦게 보였다(가려진 문서에서 주기 조회가 멈추는 라이브러리 기본 동작으로 보이며 따로 확인하지 않았다). (3) 정리 결과는 개수만 보이고 어느 작업 트리가 왜 남았는지는 화면에 없다. (4) 제안 2는 turn이 열린 것을 본 뒤 원장에 기록되기까지 19초 걸렸다(드라이버 쪽 지연인지 daemon 쪽인지 가르지 않았다) |
+| 9차와 다른 점 | 9차는 T04가 통합된 뒤 제안해 "매니페스트에서 빠짐"이 T04였다. 이번에는 T04가 통합 전이라 attempt가 끝났고, 매니페스트에서 빠진 것은 T01의 v1 결과다 |
+| 보지 못한 것 | Electron 앱에서의 실행, 화면에서의 제안·거두기(화면에 없다), 승인할 수 없는 새 버전의 안내와 승인 거부(일어나지 않음), 실패한 검증·지적이 있는 Run의 화면 표시, 사람이 직접 누르는 승인(이번에는 사용자 결정을 받아 Claude가 Browser 창에서 눌렀다) |
+| 기록 | `b12\logs\facts-run11-ui.txt`(68건), `timeline.run11-ui.csv`, `host.run11-ui.csv`, `run-id.run11-ui.txt`, `lint.run11-ui.json`. 실측 데이터는 `C:\Users\user\.ao-e2e`(다음 실측 전 `.ao-e2e.run11`로 보관) |
+
+### 6.53 F23 고침: 계획이 바뀌면 화면의 Plan 구역이 다시 읽는다 (b46, 2026-12-01, 사용자 PC)
+
+결정은 CL-113. 프런트 파일 3개만 바꿨다. 실제 daemon에서는 보지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 원인 | 계획 조회(`useManagedRunPlan`)의 키가 Run ID까지만이고 주기 조회가 없었다. 화면에서 명령을 보낸 직후에만 다시 읽혔다. 이행은 승인 뒤 안전 지점에서 일어나므로(11차는 36초 뒤) 그 뒤의 계획은 읽히지 않았다 |
+| 변경 | 조회 키에 Run 상세의 `plan_digest`를 넣었다(`useManagedRunPlan(runId, planDigest)`, `PlanSection`이 값을 넘김). Run 상세의 5초 조회가 새 digest를 보면 계획을 다시 읽는다. 새 digest의 계획을 읽는 동안 이전 계획은 보이지 않는다 |
+| 같은 결함의 다른 경우 | 계획 승인 대기 중에 재계획 의견을 보내면 새 계획은 계획 에이전트가 끝난 뒤에 온다. 그때도 Plan 구역은 예전 계획을 보이고 "Approve plan"은 새 digest를 보냈다(코드로 확인, 실제 daemon에서 본 적은 없다). 같은 변경으로 고쳐진다 |
+| 고치기 전 재현 | 새 시험 2건을 고치기 전 코드에서 돌려 둘 다 실패했다(Plan 구역에 이전 계획이 남음) |
+| 화면 시험 | `ManagedRunsView.test.tsx` 38건 통과(추가 2건: 실행 중 Run의 digest가 바뀜 = 이행 뒤, 계획 승인 대기 중 digest가 바뀜 = 재계획 뒤). Run 상세만 다시 읽게 한 뒤 Plan 구역에 새 계획의 태스크와 문구가 나오고 이전 문구가 없음을 본다 |
+| 타입 검사 | `npm run typecheck` 통과 |
+| 프런트 전체 시험 | 9,586개 중 통과 9,400, 실패 173(30개 파일), 건너뜀 13. 두 번 돌려 같은 수. 실패한 파일: 패키징·스크립트 8(`forge.config`, `maker-dmg`, `scripts/*mac*` 등), main 프로세스 15, renderer 5(`ArtifactHistory`, `HarnessUpdateNotice`, `ChatTimelineItems`, `ChatWorkspace`, `BillingSection`), shared 2. 관리 실행 화면의 파일은 없다. 기준 commit에서 같은 실패가 나는지는 대조하지 않았다(AT36의 남은 일). 11-19(6.17)에는 9,555개 중 실패 189였다 |
+| patch | `upstream/patches/b46_managedrun_plan_refresh.patch`(b45 위 증분, 3개 파일, +38 −7). `package_check.sh e16e6f002 dd121337a`: patch 36개 → 패치 작업 트리(`dd121337a`)와 같은 트리(`68324f58…`), `ao.exe` 빌드, vet, 서비스(62초)·HTTP 시험 통과 |
+| 하지 않은 것 | 실제 daemon에서 이행 뒤 Plan 구역이 바뀌는 것(개발 서버 origin 허용과 이행 승인이 필요하다: 사용자에게 물어야 한다), `ao.exe` 재빌드(백엔드 변경 없음, `b12\bin\ao.exe`는 11-28 빌드 그대로), 창이 가려진 동안의 갱신 지연, 미리보기 구역의 새 정의 표시, 정리에서 남긴 작업 트리의 이유 표시, Electron 앱 실행 |
+
+### 6.54 F23 고침의 실제 daemon 확인: 승인 전 재계획 (2026-12-01, 사용자 PC)
+
+사용자가 6.53 보고의 물음에 "확인하기"로 답했다(개발 서버 origin 허용 포함, 이번 확인 동안만). 구독은 쓰지 않았다: 계획을 승인하지 않았고 worker 세션은 뜨지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | `stop`(pid 39344) → 11차 데이터를 `C:\Users\user\.ao-e2e.run11`로 보관 → `setup -MaxWorkers 2` → `isolation-check` 5/5 → `start -AllowOrigin http://localhost:5199`(pid 6896) → `register` → `create -Plan nine` = `run-dc52310a03e2`(기준 `adc82b5`, 계획 digest `sha256:9bc54c84…`, 계획 승인 대기) |
+| 화면(바꾸기 전) | 개발 서버(`ao-renderer-web-daemon`, b46이 든 작업 트리의 소스)의 `http://localhost:5199/#/managed-runs`에서 Run 상세를 열었다. "Plan" 구역에 T01~T04(v1 문구), 버튼 "Approve plan"·"Cancel run" |
+| 계획 바꾸기 | 화면이 아니라 드라이버로: `propose-migration -Plan nine-v2`(11:18:52 KST). 승인 전 Run에서는 이 명령이 새 `PlanProposed`가 된다(seq 4, 계획 라운드 2/3). Run의 계획 digest가 `sha256:26712ad1…`로 바뀌었다(11차 이행 뒤의 digest와 같다) |
+| 화면(바꾼 뒤) | 페이지를 다시 읽지 않고 약 3초 뒤(11:18:55.27 KST, 구역의 글자를 0.25초마다 본 기록) "Plan" 구역이 v2로 바뀌었다: T04가 없고 T05(clamp)가 있고 T01 문구가 새것(mod와 floordiv). "Tasks" 구역도 T05. 같은 페이지 적재임을 적재 시각과 미리 심은 표식으로 확인했다 |
+| 요청 기록 | Run 상세 조회(5초 주기)가 새 digest를 받은 바로 뒤에 `GET /managed-runs/{run}/plan` 1회(seq가 키인 `/diff`·`/evidence`도 함께). 그 앞의 주기 조회 4회 동안에는 `/plan` 요청이 없었다. 콘솔 오류 없음 |
+| 누르지 않은 것 | "Approve plan"은 누르지 않았다. Run은 계획 승인 대기 그대로(계획 `nine-v2`), 작업 트리 0개 |
+| 되돌리기 | 개발 서버 종료 → `stop`(pid 6896) → `start`(pid 13592, 기본 origin) → `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200. 포트 5199에 듣는 프로세스 없음 |
+| 보지 못한 것 | **이행 뒤**(승인된 Run에서 새 버전이 안전 지점에 효력을 얻은 뒤)의 갱신. 계획 승인과 새 버전 승인이 필요해 구독을 쓴다. 화면 쪽 경로는 같다(Run 상세의 `plan_digest`가 바뀌면 조회 키가 바뀐다). 화면 시험에는 두 경우가 다 있다(6.53). 창이 가려진 동안의 갱신: 이번에는 Browser 창을 보이게 하고 봤다 |

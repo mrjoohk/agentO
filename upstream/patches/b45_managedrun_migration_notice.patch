@@ -1,0 +1,411 @@
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index d131b3c1b..8396b80b1 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -151,19 +151,63 @@ describe("ManagedRunsView", () => {
+ 		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run", "approve_plan"], {
+ 			plan_approved: true,
+ 			migration: { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview",
+-				preview: { carried: ["T01"], changed: ["T02"], removed: [], new: [], stale: [], stop: [], manifest_remove: ["T02"] } },
++				preview: { carried: ["T01"], changed: ["T02"], removed: [], new: ["T05"], stale: ["T03"], stop: ["T02/a2"], manifest_remove: ["T02"], paused: ["T02", "T03"] } },
+ 		});
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		// What the approval does is on the screen before the button is pressed.
++		const notice = await screen.findByRole("status", { name: "New plan version" });
++		expect(notice).toHaveTextContent("A new plan version waits for your approval");
++		const shown = Object.fromEntries(within(notice).getAllByRole("term").map((term) => [term.textContent, term.nextElementSibling?.textContent]));
++		expect(shown).toEqual({
++			"Kept as they are": "T01",
++			"Start again under the new definition": "T02",
++			"Added": "T05",
++			"Start again, built on a changed task": "T03",
++			"Attempts that end": "T02/a2",
++			"Results taken out of the integration": "T02",
++			"Paused until you decide": "T02, T03",
++		});
+ 		const actions = await screen.findByRole("group", { name: "Run actions" });
+-		await user.click(within(actions).getByRole("button", { name: "Approve plan" }));
++		// It is not offered as the first plan approval.
++		expect(within(actions).queryByRole("button", { name: "Approve plan" })).toBeNull();
++		await user.click(within(actions).getByRole("button", { name: "Approve plan version" }));
+ 		const dialog = await screen.findByRole("dialog");
+-		await user.click(within(dialog).getByRole("button", { name: "Approve plan" }));
++		expect(dialog).toHaveTextContent("Approve this plan version?");
++		await user.click(within(dialog).getByRole("button", { name: "Approve plan version" }));
+ 		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
+ 		const [, init] = mocks.post.mock.calls[0];
+ 		expect(init.body.payload).toEqual({ plan_digest: "sha256:v2", request_revision: 1, owner_policy_version: "op-1", migration_digest: "sha256:preview" });
+ 	});
+ 
++	it("shows an approved plan version waiting for open turns, and a version that cannot be approved", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running"), summary("run-b", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], {
++			plan_approved: true,
++			migration: { state: "approved", plan_digest: "sha256:v2", approvable: false, request_revision: 1, waiting: ["T03"],
++				preview: { carried: ["T02"], changed: ["T01"], removed: ["T04"], new: [], stale: ["T03"], stop: [], manifest_remove: [], paused: ["T01", "T03", "T04"] } },
++		});
++		mocks.details["run-b"] = detail("run-b", "running", ["cancel_run"], {
++			plan_approved: true,
++			migration: { state: "proposed", plan_digest: "sha256:v3", approvable: false, request_revision: 2 },
++		});
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const approved = await screen.findByRole("status", { name: "New plan version" });
++		expect(approved).toHaveTextContent("A new plan version is approved");
++		expect(approved).toHaveTextContent("Waiting for the turn to finish: T03");
++		expect(approved).toHaveTextContent("Leave the run");
++		// Nothing is paused any more once the version is approved.
++		expect(approved).not.toHaveTextContent("Paused until you decide");
++		expect(screen.queryByRole("button", { name: "Approve plan version" })).toBeNull();
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		const refused = (await screen.findAllByRole("status", { name: "New plan version" })).find((section) => section.textContent?.includes("waits for your approval"));
++		expect(refused).toHaveTextContent("This version cannot be approved as the run is now.");
++		expect(within(refused as HTMLElement).queryByRole("term")).toBeNull();
++	});
++
+ 	it("approves the apply of the exact final package and shows its risks", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index d84371532..49f566e86 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from "react";
++import { Fragment, useState } from "react";
+ import { ScrollArea } from "radix-ui";
+ import { useTranslation } from "react-i18next";
+ import { ChevronRight, ListChecks, Plus } from "lucide-react";
+@@ -33,6 +33,7 @@ import {
+ 	type ManagedRunAction,
+ 	type ManagedRunApplyHint,
+ 	type ManagedRunHost,
++	type ManagedRunMigration,
+ 	type ManagedRunProjection,
+ 	type ManagedRunSummary,
+ 	type ManagedRunTask,
+@@ -218,7 +219,11 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const decidedInRow = new Set((projection.tasks ?? []).filter((task) => task.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification")).map((task) => task.id));
+ 	const taskDecisions = (detail.data?.pendingDecisions ?? []).filter((decision) => decision.scope === "task" && !decidedInRow.has(decision.taskId ?? ""));
+ 	const hostWaits = detail.data?.hostWaits ?? [];
+-	const confirmKey = pending ? ACTION_KEYS[pending] : null;
++	// On an approved run "approve_plan" approves a new plan version (AT45): it
++	// is named and confirmed as that, not as the first plan approval.
++	const migrating = Boolean(run.plan_approved && run.migration);
++	const keyOf = (action: ManagedRunAction) => (action === "approve_plan" && migrating ? "approveMigration" : ACTION_KEYS[action]);
++	const confirmKey = pending ? keyOf(pending) : null;
+ 
+ 	function runAction(action: ManagedRunAction, current: ManagedRunProjection) {
+ 		setCleanupResult(null);
+@@ -257,12 +262,13 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				<div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.actions.label")}>
+ 					{allowed.map((action) => (
+ 						<Button key={action} size="sm" variant={action === "approve_plan" || action === "approve_apply" ? "primary" : "outline"} disabled={command.isPending} onClick={() => { command.reset(); setPending(action); }}>
+-							{t(`managedRuns.action.${ACTION_KEYS[action]}`)}
++							{t(`managedRuns.action.${keyOf(action)}`)}
+ 						</Button>
+ 					))}
+ 				</div>
+ 			) : null}
+ 			{cleanupResult ? <p role="status" className="text-muted-foreground">{cleanupResult}</p> : null}
++			{run.migration ? <PlanMigrationNotice migration={run.migration} /> : null}
+ 			{run.apply_hint ? <ApplyHintNotice hint={run.apply_hint} /> : null}
+ 			{run.policy?.changed ? (
+ 				<p role="status" className="rounded-md bg-muted/40 px-3 py-2">{t("managedRuns.policy.changed")}</p>
+@@ -355,6 +361,48 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ // The next step after a failed apply (B12 F18). A moved target is refused in
+ // every mode; the engine then rebuilds the run on it (draft 8.5), and the
+ // notice follows that rebuild until a new package is approved.
++// The lists of a migration preview in the order they are shown, with the
++// message key of each.
++const MIGRATION_LISTS = [
++	["carried", "carried"],
++	["changed", "changed"],
++	["removed", "removed"],
++	["new", "added"],
++	["stale", "stale"],
++	["stop", "stop"],
++	["manifest_remove", "manifestRemove"],
++	["paused", "paused"],
++] as const;
++
++// A new plan version for an approved run (AT45): what approving it does to
++// the run, as the engine worked it out. The approval names this preview, so
++// what is listed here is what gets approved. "paused" only holds while the
++// version waits for the owner.
++function PlanMigrationNotice({ migration }: { migration: ManagedRunMigration }) {
++	const { t } = useTranslation();
++	const proposed = migration.state === "proposed";
++	const preview = migration.preview;
++	const lists = MIGRATION_LISTS.filter(([name]) => (name !== "paused" || proposed) && (preview?.[name]?.length ?? 0) > 0);
++	return (
++		<section role="status" aria-label={t("managedRuns.migration.title")} className="rounded-md bg-muted/40 px-3 py-2">
++			<h3 className="mb-1 text-xs font-medium">{t(proposed ? "managedRuns.migration.proposed" : "managedRuns.migration.approved")}</h3>
++			<p className="mb-1 text-[11px] text-muted-foreground">{t(proposed ? "managedRuns.migration.proposedHint" : "managedRuns.migration.approvedHint")}</p>
++			{proposed && !migration.approvable ? <p className="mb-1">{t("managedRuns.migration.notApprovable")}</p> : null}
++			{migration.waiting?.length ? <p className="mb-1">{t("managedRuns.migration.waiting", { tasks: migration.waiting.join(", ") })}</p> : null}
++			{lists.length > 0 ? (
++				<dl className="m-0 grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5">
++					{lists.map(([name, key]) => (
++						<Fragment key={name}>
++							<dt className="text-muted-foreground">{t(`managedRuns.migration.list.${key}`)}</dt>
++							<dd className="m-0 font-mono">{preview?.[name]?.join(", ")}</dd>
++						</Fragment>
++					))}
++				</dl>
++			) : null}
++		</section>
++	);
++}
++
+ function ApplyHintNotice({ hint }: { hint: ManagedRunApplyHint }) {
+ 	const { t } = useTranslation();
+ 	const target = hint.target ?? "";
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index d3ce48b41..c34fb8976 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -46,6 +46,8 @@ export type ManagedRunMigrationPreview = {
+ 	stale: string[];
+ 	stop: string[];
+ 	manifest_remove: string[];
++	/** Tasks that do no new work while the version waits for the owner (CL-103). */
++	paused?: string[];
+ };
+ 
+ export type ManagedRunMigration = {
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 4b89adab7..79643bfd2 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3738,5 +3738,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}} wurde von {{base}} auf {{at}} bewegt. Der Lauf wurde auf {{at}} neu aufgebaut und wird dort erneut validiert; geben Sie das neue Paket hier frei, sobald es bereit ist, oder brechen Sie den Lauf ab.",
+ 	"managedRuns.applyHint.rebaseFailed": "Der Lauf konnte nicht auf {{at}} neu aufgebaut werden, wo {{target}} jetzt steht: {{reason}}. Es wurde nichts angewendet, und der Lauf bleibt auf {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Setzen Sie {{target}} auf {{base}} zurück und geben Sie das Paket frei; oder geben Sie erneut frei, sobald {{target}} eine Korrektur enthält, damit der Lauf noch einmal neu aufgebaut wird; oder brechen Sie den Lauf ab.",
+-	"managedRuns.applyHint.otherMode": "Die Vorprüfung hat diesen Modus abgelehnt. Eine Freigabe als {{mode}} erstellt nur einen Ergebnis-Branch und lässt {{target}} unverändert."
++	"managedRuns.applyHint.otherMode": "Die Vorprüfung hat diesen Modus abgelehnt. Eine Freigabe als {{mode}} erstellt nur einen Ergebnis-Branch und lässt {{target}} unverändert.",
++	"managedRuns.action.approveMigration": "Planversion freigeben",
++	"managedRuns.confirm.approveMigration.title": "Diese Planversion freigeben?",
++	"managedRuns.confirm.approveMigration.description": "Der Lauf ändert sich wie unter der neuen Planversion aufgeführt. Geänderte und hinzugefügte Aufgaben starten Worker-Sitzungen und nutzen deine Agenten-Abos.",
++	"managedRuns.migration.title": "Neue Planversion",
++	"managedRuns.migration.proposed": "Eine neue Planversion wartet auf deine Freigabe",
++	"managedRuns.migration.approved": "Eine neue Planversion ist freigegeben",
++	"managedRuns.migration.proposedHint": "Mit der Freigabe ändert sich dieser Lauf wie hier aufgeführt. Bis dahin beginnen die pausierten Aufgaben keine neue Arbeit; ein offener Turn läuft noch zu Ende.",
++	"managedRuns.migration.approvedHint": "Der Lauf wechselt zu ihr, sobald die offenen Turns der betroffenen Aufgaben beendet sind.",
++	"managedRuns.migration.notApprovable": "Diese Version kann im jetzigen Zustand des Laufs nicht freigegeben werden.",
++	"managedRuns.migration.waiting": "Wartet auf das Ende des Turns: {{tasks}}",
++	"managedRuns.migration.list.carried": "Bleiben unverändert",
++	"managedRuns.migration.list.changed": "Beginnen mit der neuen Definition neu",
++	"managedRuns.migration.list.removed": "Verlassen den Lauf",
++	"managedRuns.migration.list.added": "Hinzugefügt",
++	"managedRuns.migration.list.stale": "Beginnen neu, da auf einer geänderten Aufgabe aufgebaut",
++	"managedRuns.migration.list.stop": "Endende Attempts",
++	"managedRuns.migration.list.manifestRemove": "Aus der Integration entfernte Ergebnisse",
++	"managedRuns.migration.list.paused": "Pausiert, bis du entscheidest"
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 475fc72b0..a299e5077 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3719,5 +3719,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}} moved from {{base}} to {{at}}. The run was rebuilt on {{at}} and is validated again there; when the new package is ready, approve it here, or cancel the run.",
+ 	"managedRuns.applyHint.rebaseFailed": "The run could not be rebuilt on {{at}}, where {{target}} is now: {{reason}}. Nothing was applied, and the run stays on {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Put {{target}} back at {{base}} and approve the package; or, once {{target}} holds a fix, approve again to rebuild once more; or cancel the run.",
+-	"managedRuns.applyHint.otherMode": "The pre-check refused this mode. Approving as {{mode}} makes only a result branch and leaves {{target}} as it is."
++	"managedRuns.applyHint.otherMode": "The pre-check refused this mode. Approving as {{mode}} makes only a result branch and leaves {{target}} as it is.",
++	"managedRuns.action.approveMigration": "Approve plan version",
++	"managedRuns.confirm.approveMigration.title": "Approve this plan version?",
++	"managedRuns.confirm.approveMigration.description": "The run changes as listed under the new plan version. Changed and added tasks start worker sessions and use your agent subscriptions.",
++	"managedRuns.migration.title": "New plan version",
++	"managedRuns.migration.proposed": "A new plan version waits for your approval",
++	"managedRuns.migration.approved": "A new plan version is approved",
++	"managedRuns.migration.proposedHint": "Approving it changes this run as listed here. Until then the paused tasks start no new work; a turn that is open still finishes.",
++	"managedRuns.migration.approvedHint": "The run changes to it once the open turns of the affected tasks have finished.",
++	"managedRuns.migration.notApprovable": "This version cannot be approved as the run is now.",
++	"managedRuns.migration.waiting": "Waiting for the turn to finish: {{tasks}}",
++	"managedRuns.migration.list.carried": "Kept as they are",
++	"managedRuns.migration.list.changed": "Start again under the new definition",
++	"managedRuns.migration.list.removed": "Leave the run",
++	"managedRuns.migration.list.added": "Added",
++	"managedRuns.migration.list.stale": "Start again, built on a changed task",
++	"managedRuns.migration.list.stop": "Attempts that end",
++	"managedRuns.migration.list.manifestRemove": "Results taken out of the integration",
++	"managedRuns.migration.list.paused": "Paused until you decide"
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index d624a5827..5c3936798 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3807,5 +3807,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}} pasó de {{base}} a {{at}}. La ejecución se reconstruyó sobre {{at}} y se valida de nuevo allí; cuando el nuevo paquete esté listo, apruébalo aquí o cancela la ejecución.",
+ 	"managedRuns.applyHint.rebaseFailed": "No se pudo reconstruir la ejecución sobre {{at}}, donde está ahora {{target}}: {{reason}}. No se aplicó nada y la ejecución sigue sobre {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Vuelve a poner {{target}} en {{base}} y aprueba el paquete; o, cuando {{target}} tenga una corrección, aprueba de nuevo para reconstruir una vez más; o cancela la ejecución.",
+-	"managedRuns.applyHint.otherMode": "La comprobación previa rechazó este modo. Aprobar como {{mode}} solo crea una rama de resultado y deja {{target}} como está."
++	"managedRuns.applyHint.otherMode": "La comprobación previa rechazó este modo. Aprobar como {{mode}} solo crea una rama de resultado y deja {{target}} como está.",
++	"managedRuns.action.approveMigration": "Aprobar versión del plan",
++	"managedRuns.confirm.approveMigration.title": "¿Aprobar esta versión del plan?",
++	"managedRuns.confirm.approveMigration.description": "La ejecución cambia como se indica en la nueva versión del plan. Las tareas modificadas y añadidas inician sesiones de trabajo y usan tus suscripciones de agentes.",
++	"managedRuns.migration.title": "Nueva versión del plan",
++	"managedRuns.migration.proposed": "Una nueva versión del plan espera tu aprobación",
++	"managedRuns.migration.approved": "Se aprobó una nueva versión del plan",
++	"managedRuns.migration.proposedHint": "Al aprobarla, esta ejecución cambia como se indica aquí. Hasta entonces, las tareas en pausa no inician trabajo nuevo; un turno abierto termina igualmente.",
++	"managedRuns.migration.approvedHint": "La ejecución pasa a ella cuando terminen los turnos abiertos de las tareas afectadas.",
++	"managedRuns.migration.notApprovable": "Esta versión no se puede aprobar con la ejecución en su estado actual.",
++	"managedRuns.migration.waiting": "Esperando a que termine el turno: {{tasks}}",
++	"managedRuns.migration.list.carried": "Se mantienen como están",
++	"managedRuns.migration.list.changed": "Empiezan de nuevo con la nueva definición",
++	"managedRuns.migration.list.removed": "Salen de la ejecución",
++	"managedRuns.migration.list.added": "Añadidas",
++	"managedRuns.migration.list.stale": "Empiezan de nuevo por basarse en una tarea modificada",
++	"managedRuns.migration.list.stop": "Attempts que terminan",
++	"managedRuns.migration.list.manifestRemove": "Resultados que salen de la integración",
++	"managedRuns.migration.list.paused": "En pausa hasta que decidas"
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index bbb903a66..04df707e8 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3807,5 +3807,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}} est passé de {{base}} à {{at}}. L’exécution a été reconstruite sur {{at}} et y est validée de nouveau ; quand le nouveau paquet est prêt, approuvez-le ici, ou annulez l’exécution.",
+ 	"managedRuns.applyHint.rebaseFailed": "L’exécution n’a pas pu être reconstruite sur {{at}}, où se trouve maintenant {{target}} : {{reason}}. Rien n’a été appliqué et l’exécution reste sur {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Remettez {{target}} sur {{base}} et approuvez le paquet ; ou, quand {{target}} contient une correction, approuvez de nouveau pour reconstruire une fois de plus ; ou annulez l’exécution.",
+-	"managedRuns.applyHint.otherMode": "La vérification préalable a refusé ce mode. Approuver en {{mode}} crée seulement une branche de résultat et laisse {{target}} tel quel."
++	"managedRuns.applyHint.otherMode": "La vérification préalable a refusé ce mode. Approuver en {{mode}} crée seulement une branche de résultat et laisse {{target}} tel quel.",
++	"managedRuns.action.approveMigration": "Approuver la version du plan",
++	"managedRuns.confirm.approveMigration.title": "Approuver cette version du plan ?",
++	"managedRuns.confirm.approveMigration.description": "L’exécution change comme indiqué sous la nouvelle version du plan. Les tâches modifiées et ajoutées démarrent des sessions de travail et utilisent vos abonnements d'agents.",
++	"managedRuns.migration.title": "Nouvelle version du plan",
++	"managedRuns.migration.proposed": "Une nouvelle version du plan attend votre approbation",
++	"managedRuns.migration.approved": "Une nouvelle version du plan est approuvée",
++	"managedRuns.migration.proposedHint": "L’approuver change cette exécution comme indiqué ici. D’ici là, les tâches en pause ne commencent aucun nouveau travail ; un tour ouvert se termine quand même.",
++	"managedRuns.migration.approvedHint": "L’exécution passe à cette version dès que les tours ouverts des tâches concernées sont terminés.",
++	"managedRuns.migration.notApprovable": "Cette version ne peut pas être approuvée dans l’état actuel de l’exécution.",
++	"managedRuns.migration.waiting": "En attente de la fin du tour : {{tasks}}",
++	"managedRuns.migration.list.carried": "Conservées telles quelles",
++	"managedRuns.migration.list.changed": "Recommencent avec la nouvelle définition",
++	"managedRuns.migration.list.removed": "Quittent l’exécution",
++	"managedRuns.migration.list.added": "Ajoutées",
++	"managedRuns.migration.list.stale": "Recommencent, car construites sur une tâche modifiée",
++	"managedRuns.migration.list.stop": "Attempts qui se terminent",
++	"managedRuns.migration.list.manifestRemove": "Résultats retirés de l’intégration",
++	"managedRuns.migration.list.paused": "En pause jusqu’à votre décision"
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index fe72aa9e6..8a3a37769 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3738,5 +3738,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}} が {{base}} から {{at}} に移動しました。Run を {{at}} の上に作り直し、そこで再検証しています。新しいパッケージの準備ができたらここで承認するか、Run をキャンセルしてください。",
+ 	"managedRuns.applyHint.rebaseFailed": "{{target}} が今ある {{at}} の上に Run を作り直せませんでした: {{reason}}。何も適用しておらず、Run は {{base}} の上のままです。",
+ 	"managedRuns.applyHint.rebaseFailedNext": "{{target}} を {{base}} に戻してパッケージを承認するか、{{target}} に修正を入れてから再承認してもう一度作り直すか、Run をキャンセルしてください。",
+-	"managedRuns.applyHint.otherMode": "事前チェックがこの方式を拒否しました。{{mode}} で承認すると結果ブランチだけを作り、{{target}} はそのままです。"
++	"managedRuns.applyHint.otherMode": "事前チェックがこの方式を拒否しました。{{mode}} で承認すると結果ブランチだけを作り、{{target}} はそのままです。",
++	"managedRuns.action.approveMigration": "計画の新バージョンを承認",
++	"managedRuns.confirm.approveMigration.title": "この計画バージョンを承認しますか?",
++	"managedRuns.confirm.approveMigration.description": "Run は新しい計画バージョンの欄に示されたとおりに変わります。変更されたタスクと追加されたタスクはワーカーセッションを開始し、エージェントのサブスクリプションを使用します。",
++	"managedRuns.migration.title": "計画の新バージョン",
++	"managedRuns.migration.proposed": "計画の新バージョンが承認を待っています",
++	"managedRuns.migration.approved": "計画の新バージョンが承認されました",
++	"managedRuns.migration.proposedHint": "承認すると、この Run はここに示されたとおりに変わります。それまで、一時停止中のタスクは新しい作業を始めません。開いているターンは最後まで進みます。",
++	"managedRuns.migration.approvedHint": "影響を受けるタスクの開いているターンが終わると、Run は新バージョンに切り替わります。",
++	"managedRuns.migration.notApprovable": "Run の現在の状態では、このバージョンを承認できません。",
++	"managedRuns.migration.waiting": "ターンの終了を待っています: {{tasks}}",
++	"managedRuns.migration.list.carried": "そのまま維持",
++	"managedRuns.migration.list.changed": "新しい定義でやり直し",
++	"managedRuns.migration.list.removed": "Run から外れる",
++	"managedRuns.migration.list.added": "追加",
++	"managedRuns.migration.list.stale": "変更されたタスクの上に作られたためやり直し",
++	"managedRuns.migration.list.stop": "終了する attempt",
++	"managedRuns.migration.list.manifestRemove": "統合から外れる結果",
++	"managedRuns.migration.list.paused": "決定するまで一時停止"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 904d3b583..b5171cd98 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3738,5 +3738,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}}이(가) {{base}}에서 {{at}}(으)로 움직였습니다. Run을 {{at}} 위에 다시 만들어 그 위에서 다시 검증하고 있습니다. 새 패키지가 준비되면 여기서 승인하거나, Run을 취소하세요.",
+ 	"managedRuns.applyHint.rebaseFailed": "{{target}}이(가) 지금 있는 {{at}} 위에 Run을 다시 만들지 못했습니다: {{reason}}. 아무것도 적용하지 않았고 Run은 {{base}} 위에 그대로 있습니다.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "{{target}}을(를) {{base}}(으)로 되돌리고 패키지를 승인하거나, {{target}}에 고친 commit을 올린 뒤 다시 승인해 한 번 더 다시 만들게 하거나, Run을 취소하세요.",
+-	"managedRuns.applyHint.otherMode": "사전 점검이 이 방식을 거부했습니다. {{mode}}(으)로 승인하면 결과 브랜치만 만들고 {{target}}은(는) 그대로 둡니다."
++	"managedRuns.applyHint.otherMode": "사전 점검이 이 방식을 거부했습니다. {{mode}}(으)로 승인하면 결과 브랜치만 만들고 {{target}}은(는) 그대로 둡니다.",
++	"managedRuns.action.approveMigration": "계획 새 버전 승인",
++	"managedRuns.confirm.approveMigration.title": "이 계획 버전을 승인할까요?",
++	"managedRuns.confirm.approveMigration.description": "Run이 새 계획 버전 구역에 적힌 대로 바뀝니다. 바뀐 태스크와 새 태스크는 worker 세션을 시작하고 에이전트 구독 사용량을 씁니다.",
++	"managedRuns.migration.title": "계획 새 버전",
++	"managedRuns.migration.proposed": "계획 새 버전이 승인을 기다립니다",
++	"managedRuns.migration.approved": "계획 새 버전이 승인됐습니다",
++	"managedRuns.migration.proposedHint": "승인하면 이 Run이 여기 적힌 대로 바뀝니다. 그때까지 멈춘 태스크는 새 일을 시작하지 않습니다. 열려 있는 turn은 끝까지 갑니다.",
++	"managedRuns.migration.approvedHint": "영향받는 태스크의 열린 turn이 끝나면 Run이 새 버전으로 바뀝니다.",
++	"managedRuns.migration.notApprovable": "Run의 지금 상태에서는 이 버전을 승인할 수 없습니다.",
++	"managedRuns.migration.waiting": "turn이 끝나기를 기다림: {{tasks}}",
++	"managedRuns.migration.list.carried": "그대로 유지",
++	"managedRuns.migration.list.changed": "새 정의로 다시 시작",
++	"managedRuns.migration.list.removed": "Run에서 빠짐",
++	"managedRuns.migration.list.added": "새로 추가",
++	"managedRuns.migration.list.stale": "바뀐 태스크 위에 만든 것이라 다시 시작",
++	"managedRuns.migration.list.stop": "끝나는 attempt",
++	"managedRuns.migration.list.manifestRemove": "통합에서 빠지는 결과",
++	"managedRuns.migration.list.paused": "결정할 때까지 멈춤"
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 2fa90f641..191533d72 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3807,5 +3807,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}} passou de {{base}} para {{at}}. A execução foi reconstruída sobre {{at}} e está sendo validada de novo ali; quando o novo pacote estiver pronto, aprove-o aqui ou cancele a execução.",
+ 	"managedRuns.applyHint.rebaseFailed": "Não foi possível reconstruir a execução sobre {{at}}, onde {{target}} está agora: {{reason}}. Nada foi aplicado e a execução continua sobre {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Volte {{target}} para {{base}} e aprove o pacote; ou, quando {{target}} tiver uma correção, aprove de novo para reconstruir mais uma vez; ou cancele a execução.",
+-	"managedRuns.applyHint.otherMode": "A verificação prévia recusou este modo. Aprovar como {{mode}} cria apenas um branch de resultado e deixa {{target}} como está."
++	"managedRuns.applyHint.otherMode": "A verificação prévia recusou este modo. Aprovar como {{mode}} cria apenas um branch de resultado e deixa {{target}} como está.",
++	"managedRuns.action.approveMigration": "Aprovar versão do plano",
++	"managedRuns.confirm.approveMigration.title": "Aprovar esta versão do plano?",
++	"managedRuns.confirm.approveMigration.description": "A execução muda conforme listado na nova versão do plano. As tarefas alteradas e adicionadas iniciam sessões de trabalho e usam suas assinaturas de agentes.",
++	"managedRuns.migration.title": "Nova versão do plano",
++	"managedRuns.migration.proposed": "Uma nova versão do plano aguarda sua aprovação",
++	"managedRuns.migration.approved": "Uma nova versão do plano foi aprovada",
++	"managedRuns.migration.proposedHint": "Ao aprová-la, esta execução muda conforme listado aqui. Até lá, as tarefas pausadas não iniciam trabalho novo; um turno aberto ainda termina.",
++	"managedRuns.migration.approvedHint": "A execução passa para ela quando os turnos abertos das tarefas afetadas terminarem.",
++	"managedRuns.migration.notApprovable": "Esta versão não pode ser aprovada com a execução no estado atual.",
++	"managedRuns.migration.waiting": "Aguardando o turno terminar: {{tasks}}",
++	"managedRuns.migration.list.carried": "Mantidas como estão",
++	"managedRuns.migration.list.changed": "Recomeçam com a nova definição",
++	"managedRuns.migration.list.removed": "Saem da execução",
++	"managedRuns.migration.list.added": "Adicionadas",
++	"managedRuns.migration.list.stale": "Recomeçam por terem sido feitas sobre uma tarefa alterada",
++	"managedRuns.migration.list.stop": "Attempts que terminam",
++	"managedRuns.migration.list.manifestRemove": "Resultados retirados da integração",
++	"managedRuns.migration.list.paused": "Pausadas até você decidir"
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index b505bc536..76d8c0dcc 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3720,5 +3720,23 @@
+ 	"managedRuns.applyHint.rebased": "{{target}} 已从 {{base}} 移到 {{at}}。此运行已在 {{at}} 上重建，并正在那里重新验证；新包就绪后请在这里批准，或取消此运行。",
+ 	"managedRuns.applyHint.rebaseFailed": "无法在 {{target}} 现在所在的 {{at}} 上重建此运行：{{reason}}。没有应用任何内容，此运行仍基于 {{base}}。",
+ 	"managedRuns.applyHint.rebaseFailedNext": "将 {{target}} 移回 {{base}} 并批准此包；或在 {{target}} 包含修复后重新批准，再重建一次；或取消此运行。",
+-	"managedRuns.applyHint.otherMode": "预检查拒绝了此方式。以 {{mode}} 批准只会创建结果分支，{{target}} 保持不变。"
++	"managedRuns.applyHint.otherMode": "预检查拒绝了此方式。以 {{mode}} 批准只会创建结果分支，{{target}} 保持不变。",
++	"managedRuns.action.approveMigration": "批准新计划版本",
++	"managedRuns.confirm.approveMigration.title": "批准此计划版本?",
++	"managedRuns.confirm.approveMigration.description": "此运行将按新计划版本一栏所列发生变化。已更改和新增的任务会启动工作会话并使用你的代理订阅额度。",
++	"managedRuns.migration.title": "新计划版本",
++	"managedRuns.migration.proposed": "新计划版本正在等待你的批准",
++	"managedRuns.migration.approved": "新计划版本已获批准",
++	"managedRuns.migration.proposedHint": "批准后，此运行将按这里所列发生变化。在此之前，已暂停的任务不会开始新工作；已打开的轮次仍会完成。",
++	"managedRuns.migration.approvedHint": "受影响任务的已打开轮次结束后，此运行将切换到新版本。",
++	"managedRuns.migration.notApprovable": "按此运行目前的状态，无法批准这个版本。",
++	"managedRuns.migration.waiting": "正在等待轮次结束:{{tasks}}",
++	"managedRuns.migration.list.carried": "保持不变",
++	"managedRuns.migration.list.changed": "按新定义重新开始",
++	"managedRuns.migration.list.removed": "退出此运行",
++	"managedRuns.migration.list.added": "新增",
++	"managedRuns.migration.list.stale": "因建立在已更改的任务之上而重新开始",
++	"managedRuns.migration.list.stop": "将结束的 attempt",
++	"managedRuns.migration.list.manifestRemove": "从集成中移除的结果",
++	"managedRuns.migration.list.paused": "在你决定之前暂停"
+ }

@@ -1,0 +1,94 @@
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 8396b80b1..44a064427 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -57,7 +57,7 @@ function detail(id: string, phase: string, allowed: string[], extra: Record<stri
+ 
+ function renderView() {
+ 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+-	return render(<ManagedRunsView />, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
++	return Object.assign(render(<ManagedRunsView />, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> }), { client });
+ }
+ 
+ describe("ManagedRunsView", () => {
+@@ -353,6 +353,31 @@ describe("ManagedRunsView", () => {
+ 		expect(mocks.get).toHaveBeenCalledWith("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId: "run-a" } } });
+ 	});
+ 
++	// The run's own poll is the only thing that tells the screen its plan changed:
++	// a migration lands at a safe point and a revised plan arrives from the
++	// planning agent, both some time after the owner's last command (F23).
++	it.each([
++		["a migration replaced the plan in force", "running", ["cancel_run"]],
++		["the plan waiting for approval was revised", "awaiting_plan_approval", ["approve_plan", "cancel_run"]],
++	])("shows the new plan once %s", async (_case, phase, allowed) => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", phase)];
++		mocks.details["run-a"] = detail("run-a", phase, allowed);
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:plan", plan: { tasks: [{ id: "T01", goal: "Create calc/mul.py" }] } };
++		const { client } = renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(plan).findByText("Create calc/mul.py")).toBeInTheDocument();
++
++		mocks.details["run-a"] = detail("run-a", phase, allowed, { plan_digest: "sha256:v2" });
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:v2", plan: { tasks: [{ id: "T01", goal: "Create calc/mul.py with a docstring" }, { id: "T05", goal: "Add calc/pow.py" }] } };
++		// Only the run is read again, as its poll does.
++		await client.refetchQueries({ queryKey: ["managed-runs", "run", "run-a"], exact: true });
++		expect(await within(plan).findByText("Add calc/pow.py")).toBeInTheDocument();
++		expect(within(plan).getByText("Create calc/mul.py with a docstring")).toBeInTheDocument();
++		expect(within(plan).queryByText("Create calc/mul.py")).toBeNull();
++	});
++
+ 	it("asks the planning agent for a plan from one requirement per line", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.post.mockResolvedValue({ data: { id: "plan-1", state: "planning" }, error: undefined });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 49f566e86..df4abde96 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -316,7 +316,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</section>
+ 			) : null}
+ 
+-			<PlanSection runId={runId} awaitingApproval={run.phase === "awaiting_plan_approval"} />
++			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} />
+ 
+ 			{run.guidance ? <GuidanceSection guidance={run.guidance} /> : null}
+ 
+@@ -486,9 +486,9 @@ function TaskRow({ task, busy, onDecide }:{ task: ManagedRunTask; busy: boolean;
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+-function PlanSection({ runId, awaitingApproval }: { runId: string; awaitingApproval: boolean }) {
++function PlanSection({ runId, planDigest, awaitingApproval }: { runId: string; planDigest?: string; awaitingApproval: boolean }) {
+ 	const { t } = useTranslation();
+-	const plan = useManagedRunPlan(runId);
++	const plan = useManagedRunPlan(runId, planDigest);
+ 	const tasks = plan.data?.plan.tasks ?? [];
+ 	// A plan that waits for approval can be sent back with what should change,
+ 	// while the daemon still holds the request it was made from.
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index c34fb8976..5cfddd10e 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -258,10 +258,16 @@ export type ManagedRunPlanDocument = { tasks?: ManagedRunPlanTask[] };
+ 
+ export const managedRunPlansQueryKey = ["managed-runs", "plans"] as const;
+ 
+-/** The plan a run was last proposed with: what a plan approval approves. */
+-export function useManagedRunPlan(runId: string | null) {
++/**
++ * The plan in force for a run: what a plan approval approves. planDigest is
++ * the digest the run names now. It is part of the key, so a plan that changed
++ * without a command from this screen (a migration at its safe point, a
++ * revised plan from the planning agent) is read again when the run's poll
++ * sees the new digest.
++ */
++export function useManagedRunPlan(runId: string | null, planDigest?: string) {
+ 	return useQuery({
+-		queryKey: ["managed-runs", "run", runId, "plan"],
++		queryKey: ["managed-runs", "run", runId, "plan", planDigest ?? ""],
+ 		queryFn: async () => {
+ 			if (!runId) return null;
+ 			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId } } });

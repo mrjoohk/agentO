@@ -365,3 +365,70 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F20 | 미리보기의 "끝낼 attempt"에 이미 통합된 attempt가 나온다 | **고침(11-28)**: 채택된 attempt는 "매니페스트에서 빼기"로만 나온다 |
 | F21 | 재구성 뒤 새 패키지가 준비돼도 대기 사유가 "apply_failed: …" | 후속: 새 패키지가 이전 실패보다 뒤면 대기 사유를 비운다 |
 | F22 | 이행으로 제거된 태스크의 작업 트리를 정리가 "not in the plan"으로 남김 | 고침(11-28): 정리는 attempt가 예약된 계획 버전의 태스크 정의를 쓴다(`definitionAt`). 고친 빌드로 7개 모두 제거 |
+
+## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
+
+목적: 통합 충돌 해결 worker(6.46)를 실제 daemon·실제 Codex로 본다. 결과 표는 `evaluation_plan.md` 6.47절에 적는다.
+
+계획: `templates/plan-ten.json` — T01 `sub`(calc/sub.py), T02 `mul`(calc/mul.py)은 병렬이고 둘 다 `calc/__init__.py` 끝에 import 줄을 더한다(범위 겹침 경고 `W-SCOPE-OVERLAP`, 의도). 나중에 통합되는 쪽이 `calc/__init__.py`에서 충돌한다. T03 `square_diff`는 T01·T02에 code 의존이라 해결된 통합 결과 위에서 시작한다. 오프라인 계획 검사: 승인 가능, 경고 1개(2026-11-28).
+
+준비(2026-11-28 끝남): 9차 데이터를 `C:\Users\user\.ao-e2e.run9`로 보관 → `setup -MaxWorkers 2` → `isolation-check`(5/5 통과) → `start`(pid 15616, port 3911, 이 세션의 PowerShell에서 띄움) → `register` → `create -Plan ten` = **`run-3437896ecb2a`**, 기준 `adc82b5`. 기준선(pytest) 통과, 계획 승인 대기.
+
+절차(굵은 단계는 매번 사용자에게 묻는다):
+1. `watch -Seconds 3`(백그라운드) → **`approve-plan`**.
+2. 볼 것: T01·T02가 같은 기준에서 병렬로 시작 → 먼저 채택된 쪽 통합 → 다른 쪽 `RouteDecided{resolve_conflict, F-MERGE, integration}`(보류 아님) → 그 태스크의 새 attempt(기준 = 통합 tip), 시작 지시의 "통합 충돌 해결" 절, 작업 트리의 `calc/__init__.py`에 충돌 표시(첫 turn 전) → 해결 후보의 gate·검증·리뷰·채택 → 통합 → T03 시작(두 import가 모두 있는 tip) → 최종 패키지.
+3. 충돌 표시가 남은 채 보고하면 `fail_conflict` → 같은 attempt 수리. 통합 예산(3)을 다 쓰면 보류.
+4. 확인: 원장의 `RouteDecided`(resolve_conflict) 1개, 해결 attempt의 `DispatchReserved.base_sha` = 첫 통합의 tip, 패키지의 `calc/__init__.py`에 두 import, 보류 없음.
+5. **`approve-apply`** → `applied`. `cleanup -DryRun` → `cleanup`. 기록 파일에 `.run10-conflict`를 붙여 복사.
+
+예상 비용: worker turn 약 4~6회(T01·T02·해결 1·T03, 수리 포함), 리뷰 약 4~6회. Run 한도 agent 120분, 검증 60분, integration 3회.
+
+### 20.1 10차 결과(2026-11-28)
+
+결과 표는 `evaluation_plan.md` 6.47. 절차 1~4 그대로: 충돌이 실제로 났고(`calc/__init__.py`), T02의 새 attempt가 통합 tip 위에서 충돌 표시를 풀어 한 번에 통과했다. 보류 0, 새 결함 없음. 최종 패키지 tip `89ab12a` → 적용 A1(`main` = `89ab12a`, verified). 정리로 작업 트리 4개 제거(seq 45). 기록: `logs\facts-run10-conflict.txt`, `run-id.run10-conflict.txt`, `lint.run10-conflict.json`(watch는 돌리지 않아 host·timeline 기록 없음).
+
+
+## 21. 11차 실측(화면 승인, 제안 중 멈춤·거두기, 안전 지점 대기) — 준비 2026-12-01
+
+목적: 소유자의 승인 세 가지(계획, 계획 새 버전, 적용)와 정리를 `b12.ps1`이 아니라 관리 실행 화면의 버튼으로 내고 Run을 끝까지 보낸다(B10의 남은 것). 같은 Run에서 9차 뒤에 고친 F19(제안 중에는 바뀔 수 있는 태스크가 새 일을 하지 않는다)와 거두기, 그리고 영향 태스크의 turn이 열린 채로 승인했을 때의 대기를 본다(B09의 남은 것). 결과 표는 `evaluation_plan.md` 6.52절에 적는다. 결정은 CL-112.
+
+계획: 9차와 같은 `templates/plan-nine.json`(v1)과 `templates/plan-nine-v2.json`(v2).
+
+화면: AO 프런트의 개발 서버(`.claude/launch.json`의 `ao-renderer-web-daemon`, `http://localhost:5199/#/managed-runs`)가 시험 daemon(`http://127.0.0.1:3911`)을 직접 부른다. daemon은 기본으로 데스크톱 앱의 origin만 받으므로 이 실측 동안만 `start -AllowOrigin http://localhost:5199`로 띄운다(이 PC의 loopback origin만 받는다). 화면에 없는 것: 새 버전의 제안과 거두기(`propose-migration`, `withdraw-migration`), A3.
+
+누가 누르나: 사용자가 Browser 창에서 직접 누르거나(그 클릭이 승인이다), 단계마다 사용자에게 물은 뒤 Claude가 누른다. 어느 쪽이든 명령은 화면에서 나간다.
+
+준비(2026-12-01 끝남): `stop`(10차 daemon pid 15616) → 10차 데이터를 `C:\Users\user\.ao-e2e.run10`으로 보관 → `setup -MaxWorkers 2` → `isolation-check`(5/5 통과) → `start`(pid 36456, port 3911, 기본 origin) → `register` → `create -Plan nine` = **`run-2eaad30ee01c`**, 기준 `adc82b5`. 기준선(pytest) 통과, 계획 승인 대기. 이 상태에서 `http://localhost:5199` origin은 403, 개발 서버 화면은 "Loading managed runs…"에 머문다(daemon이 거부, 의도된 경계).
+
+절차(굵은 단계는 매번 사용자에게 묻는다: origin 허용, 구독 사용, 대상 브랜치 변경):
+1. **origin 허용**: `stop` → `start -AllowOrigin http://localhost:5199` → `http://localhost:5199` origin은 200, 다른 origin은 403인지 확인 → 개발 서버 시작 → 화면에 Run이 보이는지 확인(계획 4태스크, 기준선 통과, CLI 준비 상태). 계획 승인 대기 Run은 daemon을 다시 띄워도 그대로다(6.38).
+2. `watch -Seconds 3`(백그라운드) → **화면의 "Approve plan"** → 확인 대화상자 → T01·T02 시작.
+3. 제안 1(구독을 쓰지 않는다): T01의 turn이 열려 있을 때 `propose-migration -Plan nine-v2`. 볼 것: 화면에 "A new plan version waits for your approval" 구역(승계 T02, 변경 T01, 제거 T04, 신규 T05, 멈춤 T01·T03·T04)과 "Approve plan version" 버튼. T01은 열린 turn을 끝내고 보고하지만 그 뒤 새 일을 하지 않는다(대기 사유 `plan_migration_proposed`). T04는 worker 자리가 비어도 시작하지 않는다. T02는 통합까지 간다.
+4. 거두기: `withdraw-migration`. 볼 것: 화면의 구역과 버튼이 사라지고, T01이 이어 가고(gate·검증·리뷰), T04가 시작한다. 미리보기 digest는 제안부터 거두기까지 바뀌지 않아야 한다.
+5. 제안 2: 영향 태스크의 turn이 열린 순간(T01 통합 뒤 T03의 첫 turn, 또는 T04의 turn)에 `propose-migration -Plan nine-v2` → 곧바로 **화면의 "Approve plan version"**. 볼 것: 구역이 "A new plan version is approved"와 "Waiting for the turn to finish: T0x"로 바뀌고, turn이 끝난 뒤 이행된다(`PlanMigrated`): T01·T03 다시, T05 시작, T04 결과가 매니페스트에서 빠짐. turn이 승인 전에 끝나면 대기는 보이지 않는다: 그때는 "보지 못함"으로 적는다.
+6. 최종 패키지가 준비되면 화면에서 변경 내용·근거·위험 요약 확인 → **화면의 "Approve apply"** → `applied`(C:의 시험 저장소 `main`만 바뀐다).
+7. 화면의 "Clean up work trees". 기록 파일에 `.run11-ui`를 붙여 복사.
+8. 되돌리기: 개발 서버 종료 → `stop` → `start`(기본) → `http://localhost:5199` origin이 다시 403인지 확인.
+
+확인: 원장의 `PlanApproved`·`MigrationApproved`·적용 승인이 화면에서 나간 명령인지는 명령 ID로 가른다(화면은 UUID, `b12.ps1`은 `b12-<종류>-…`). 미리보기 digest가 제안 1 동안 같은지, 멈춘 태스크에 그동안 새 `DispatchReserved`가 없는지, 이행 뒤 T02의 attempt가 이행 전과 같은지.
+
+알아 둘 것:
+- 계획 라운드는 3이다. 처음 제안 1 + 제안 1 + 제안 2로 다 쓴다(거두기는 라운드가 아니다). 제안 2의 승인이 거부되어 다시 제안하려면 `grant_budget`(planning)이 필요하다.
+- 화면은 5초마다 다시 읽는다: 제안 뒤 버튼이 뜨기까지 최대 5초. 승인은 화면이 읽은 미리보기 digest를 이름으로 대므로 그 사이 미리보기가 바뀌었으면 거부되고 이유가 대화상자에 남는다.
+- 드라이버 변경: `start -AllowOrigin <origin>`. 주지 않으면 `AO_ALLOWED_ORIGINS`를 지우고 시작하므로 셸에 남은 값이 경계를 넓히지 못한다.
+
+예상 비용: worker turn 약 7~9회, 리뷰 약 7회(9차와 같은 계획). Run 한도 agent 120분, 검증 60분.
+
+진행(2026-12-01):
+- 1단계 끝. 사용자가 origin 허용을 승인("허용하고 화면 열기"). `stop`(pid 36456) → `start -AllowOrigin http://localhost:5199`(pid 33888). origin별 응답: `http://localhost:5199` 200(`Access-Control-Allow-Origin`이 그 값, preflight 204), `app://renderer` 200, `http://127.0.0.1:5199`·`http://localhost:5173`·`http://evil.example` 403. 개발 서버(`ao-renderer-web-daemon`)의 `http://localhost:5199/#/managed-runs`에 Run `run-2eaad30ee01c`가 "Awaiting plan approval", "Decisions waiting: 1"로 보이고, 상세에 버튼 "Approve plan"·"Cancel run", 태스크 4개(`plan_not_approved`), 계획 4태스크(T03은 "After: T01"), CLI 준비 상태(worker-codex ready, claude 셋은 not checked), 기준선 pass(시험 1건, 1.6초)가 나온다. 콘솔 오류 없음. 왼쪽 프로젝트 목록의 `ao-demo`·`docs-site`는 개발 서버 웹 모드의 견본 자료(`lib/mock-data.ts`)이고 daemon의 것이 아니다.
+- 2단계 끝(01:23 KST). 사용자 결정 "Claude가 누르기". 화면의 "Approve plan" → 확인 대화상자("Approve this plan? Worker sessions start and use your agent subscriptions.") → `PlanApproved`(seq 5, 명령 ID `be6a0390-…` = UUID, 화면에서 나간 명령). T01·T02 시작, T04는 worker 자리 대기.
+- 3단계 끝. 제안 1(seq 10, `b12-propose-6fec9285`, T01·T02의 turn이 열린 때). 화면에 구역 "A new plan version waits for your approval"과 "Approve plan version" 버튼이 실제 daemon 응답으로 그려졌다: 유지 T02·T03, 다시 T01, 빠짐 T04, 추가 T05, 끝나는 attempt T01/att-7535e8bac0d5, 멈춤 T01·T03·T04(T03은 아직 시작 전이라 stale이 아니라 유지). T01은 turn을 끝내고 보고(seq 11)한 뒤 48초 동안 다음 단계(동결·검증)로 가지 않았고 대기 사유 `plan_migration_proposed`. T04는 worker 자리가 비어도 시작하지 않았다. T02는 검증·리뷰·통합까지 갔다(seq 13~18). 그동안 미리보기 digest `51d3943f…` 그대로, 새 `DispatchReserved` 없음.
+- 4단계 끝. `withdraw-migration`(seq 19, 01:25:25). 화면에서 구역과 버튼이 사라졌고, 같은 초에 T04가 예약(seq 20), 2초 뒤 T01이 동결·검증·리뷰·통합으로 이어 갔다(seq 21~26).
+- 5단계 끝(사용자가 미리 승인: "미리 승인"). T03의 turn이 열린 것을 보고 제안 2(seq 30, 01:26:28, T03·T04의 turn이 열린 때). 미리보기: 유지 T02, 다시 T01, 빠짐 T04, 추가 T05, stale T03, 끝나는 attempt T03·T04, 통합에서 빠지는 결과 T01, 멈춤 T01·T03·T04. 화면의 "Approve plan version" → 대화상자("Approve this plan version?") → `MigrationApproved`(seq 31, 01:26:46, 명령 ID `45e8c59e-…` = UUID). 화면이 "A new plan version is approved", "Waiting for the turn to finish: T03, T04"로 바뀌었다. T03 보고(01:27:13) → T04 보고(01:27:22) → 같은 초에 `ManifestRebuilt`(T01 빠짐)·`PlanMigrated`(seq 35): 승인부터 이행까지 36초를 기다렸다. 이행 뒤 T01 attempt 2, T05 attempt 1, T03 attempt 2(T01 통합 뒤). T02의 attempt는 이행 전과 같다(att-95745fcc5509). 9차와 다른 점: T04는 통합 전이라 "매니페스트에서 빠짐"이 아니라 attempt가 끝났고, 매니페스트에서 빠진 것은 T01의 v1 결과다.
+- 최종 패키지(seq 65, 01:30:26): `sha256:f3a6b438…`, tip `81795b8`, 항목 T02·T01·T05·T03, 최종 검증 18건 통과, 리뷰 5건 approve(다른 provider), 보류 0. 계획 승인부터 7분. 원장 기록 `logs\facts-run11-ui.txt`(65건).
+- 본 것(화면): **F23** 이행 뒤에도 상세의 "Plan" 구역이 이전 계획(v1: T04가 있고 T05가 없고 T01 문구가 예전)을 보인다. 페이지를 다시 읽으면 v2가 나온다. 원인: 계획 조회(`useManagedRunPlan`)가 한 번만 읽고 다시 읽는 조건에 계획 digest가 없다. 그 밖에: 미리보기 구역은 태스크 ID만 보이고 새 버전의 정의(문구·범위)는 화면에 없다. Browser 창이 가려져 있으면 화면이 5초 주기로 다시 읽지 않는다(가려진 문서에서는 주기 조회가 멈춘다): 적용 승인 대기로 바뀐 것이 화면에 30초쯤 늦게 보였다.
+- 6단계 끝(사용자 결정 "적용 승인"). 화면의 "Approve apply" → 대화상자 → `ApplyApproved`(seq 66, 01:35:30, 명령 ID `fa77deb1-…` = UUID) → `ApplyCompleted{A1, verified}`: `main` `adc82b5` → `81795b8`, 적용 뒤 `main`에서 pytest 18건 통과.
+- 7단계 끝. 화면의 "Clean up work trees" → 대화상자("Work trees whose changes are saved in the run's snapshots are removed. Work trees with unsaved changes are kept.") → `WorkspacesCleaned`(seq 68, 명령 ID `ed590d63-…` = UUID): 5개 제거, 2개 남김(이행으로 끝난 T03 attempt 1 `b12-sample-3`과 T04 `b12-sample-4`: 스냅숏에 없는 변경). 화면에는 "Removed 5, kept 2."만 나온다. 기록을 `.run11-ui`로 복사.
+- 8단계 끝. 개발 서버 종료 → `stop`(pid 33888) → `start`(pid 39344, 기본 origin) → `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200.
+- 결과 표는 `evaluation_plan.md` 6.52. 남은 것: 새 버전의 정의를 화면에서 보기, 정리에서 남긴 작업 트리의 이유 표시. F23은 같은 날 고쳤다(b46, 6.53): 다음 화면 실측에서 이행 뒤 "Plan" 구역이 페이지를 다시 읽지 않아도 새 계획으로 바뀌는지 본다.
+- F23 고침의 실제 daemon 확인(12-01, `evaluation_plan.md` 6.54, 구독 사용 없음): 11차 데이터를 `.ao-e2e.run11`로 보관하고 새로 준비한 뒤(`setup` → `isolation-check` → `start -AllowOrigin` → `register` → `create -Plan nine` = `run-dc52310a03e2`), 계획 승인 대기 Run에 `propose-migration -Plan nine-v2`를 보냈다(승인 전에는 새 `PlanProposed`, 계획 라운드 2/3). 화면의 "Plan" 구역이 다시 읽지 않고 약 3초 뒤 v2로 바뀌었다. 이행 뒤의 경우는 보지 않았다(구독 사용). origin은 기본으로 되돌렸다(pid 13592). 이 Run은 계획 승인 대기로 남아 있다: 다음 실측은 새로 준비한다(`.ao-e2e`를 `.ao-e2e.f23-check`로 보관).

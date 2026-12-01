@@ -2,13 +2,15 @@
 B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝까지 돌린다.
 
   .\b12.ps1 setup [-MaxWorkers 2]      # 데이터 폴더·설정 준비(daemon 시작 전에). host 전체 worker 상한(B17)
-  .\b12.ps1 start                      # 격리 daemon 시작(백그라운드, 로그 logs\daemon.log)
+  .\b12.ps1 start [-AllowOrigin http://localhost:5199]
+                                       # 격리 daemon 시작(백그라운드, 로그 logs\daemon.log). -AllowOrigin: 이 PC의 개발 서버
+                                       # origin 하나를 이번 daemon에만 허용(화면 승인 실측용, 쓸 때마다 사용자에게 묻는다)
   .\b12.ps1 register                   # 시험 프로젝트 등록(id b12-sample)
   .\b12.ps1 plan-request [-File templates\request-mul.json] [-Feedback '<고칠 점>']
                                        # 계획 에이전트에게 계획을 맡긴다(B18). -Feedback이면 지금 Run의 계획을 다시 짠다
   .\b12.ps1 plan-status                # 계획 요청 상태(작성 중·질문·Run 생성·실패)
   .\b12.ps1 plan-answer -Answers a,b   # 계획 에이전트의 질문에 순서대로 답
-  .\b12.ps1 create [-Plan smoke|three|fail] [-Binding worker-codex|worker-claude]
+  .\b12.ps1 create [-Plan smoke|three|fail|nine|ten] [-Binding worker-codex|worker-claude]
   .\b12.ps1 status                     # 단계·대기 이유·결정·태스크
   .\b12.ps1 approve-plan               # 계획 승인(이때부터 실제 agent 세션이 뜬다)
   .\b12.ps1 plan-export                # 효력 있는 계획을 logs\plan-<run>.json으로(이행안을 고칠 바탕)
@@ -41,7 +43,7 @@ param(
     [ValidateSet('setup', 'start', 'register', 'plan-request', 'plan-status', 'plan-answer', 'create', 'status', 'approve-plan', 'plan-export', 'propose-migration', 'approve-migration', 'withdraw-migration', 'watch', 'host', 'host-summary', 'resolve-hold', 'clarify', 'approve-scope', 'reports', 'approve-apply', 'sessions', 'pending', 'answer', 'cancel', 'cleanup', 'stop', 'reset', 'isolation-check')]
     [string]$Command,
     [ValidateRange(0, 16)][int]$MaxWorkers = 2,
-    [ValidateSet('smoke', 'three', 'fail', 'nine', 'nine-v2')][string]$Plan = 'smoke',
+    [ValidateSet('smoke', 'three', 'fail', 'nine', 'nine-v2', 'ten')][string]$Plan = 'smoke',
     [string]$Text = '',
     [string[]]$Paths = @(),
     [ValidateSet('worker-codex', 'worker-claude')][string]$Binding = 'worker-codex',
@@ -53,6 +55,7 @@ param(
     [switch]$Queue,
     [ValidateSet('', 'A1', 'A2', 'A3')][string]$ApplyMode = '',
     [string]$File = '',
+    [string]$AllowOrigin = '',
     [string]$Feedback = '',
     [string[]]$Answers = @(),
     [int]$Seconds = 10,
@@ -366,6 +369,17 @@ switch ($Command) {
     }
     'start' {
         Set-IsolatedEnv
+        # -AllowOrigin: one browser origin besides the desktop app's, for this daemon
+        # process only (the page of a development server on this PC driving the run).
+        # Only a loopback origin is taken. Without the switch the variable is removed,
+        # so a value left in the shell cannot widen the boundary unnoticed.
+        if ($AllowOrigin) {
+            if ($AllowOrigin -notmatch '^http://(localhost|127\.0\.0\.1):\d{1,5}$') {
+                throw "-AllowOrigin은 이 PC의 개발 서버 origin만 받는다(http://localhost:<port> 또는 http://127.0.0.1:<port>): $AllowOrigin"
+            }
+            $env:AO_ALLOWED_ORIGINS = "app://renderer,$AllowOrigin"
+            Write-Host "브라우저 origin 허용(이 daemon에만): $AllowOrigin"
+        } else { Remove-Item env:AO_ALLOWED_ORIGINS -ErrorAction SilentlyContinue }
         $out = Join-Path $Logs 'daemon.log'
         # Keep the previous daemon's log: Start-Process truncates it (the 6th run's log was
         # lost this way on 2026-11-19).
