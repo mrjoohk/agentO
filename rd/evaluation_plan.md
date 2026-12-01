@@ -1057,3 +1057,20 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 누르지 않은 것 | "Approve plan"은 누르지 않았다. Run은 계획 승인 대기 그대로(계획 `nine-v2`), 작업 트리 0개 |
 | 되돌리기 | 개발 서버 종료 → `stop`(pid 6896) → `start`(pid 13592, 기본 origin) → `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200. 포트 5199에 듣는 프로세스 없음 |
 | 보지 못한 것 | **이행 뒤**(승인된 Run에서 새 버전이 안전 지점에 효력을 얻은 뒤)의 갱신. 계획 승인과 새 버전 승인이 필요해 구독을 쓴다. 화면 쪽 경로는 같다(Run 상세의 `plan_digest`가 바뀌면 조회 키가 바뀐다). 화면 시험에는 두 경우가 다 있다(6.53). 창이 가려진 동안의 갱신: 이번에는 Browser 창을 보이게 하고 봤다 |
+
+### 6.55 화면: 새 버전의 태스크 정의와 정리에서 남긴 작업 트리 (b47, 2026-12-01, 사용자 PC)
+
+결정은 CL-114. 11차 실측(6.52)에서 본 두 가지를 메운다: 미리보기 구역이 태스크 ID만 보였고, 정리 결과가 개수만 보였다. 실제 daemon에서는 보지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 새 버전 읽기(백엔드) | `GET /managed-runs/{runId}/plan?digest=<digest>`: 그 Run이 그 digest로 제안받은 계획 문서를 돌려준다(서비스 `PlanVersion`). digest가 없으면 지금처럼 효력 계획. 그 Run에 없는 digest는 404 `MANAGED_RUN_PLAN_NOT_FOUND`, 볼 수 없는 Run은 지금처럼 404 `MANAGED_RUN_NOT_FOUND`(범위 검사는 `Plan`과 같다). 엔진은 바꾸지 않았다(원장의 `PlanProposed`에서 읽는다) |
+| 새 버전의 정의(화면) | 미리보기 구역 아래에 "Tasks as the new version defines them": 미리보기의 "다시 시작(changed)"과 "추가(new)" 태스크만, 새 버전의 문구·변경 범위·선행·완료 조건으로 보인다(각각 changed / new 표시). 그대로 두는 태스크와 stale 태스크는 되풀이하지 않는다(정의가 같다). 문서는 승인이 이름 대는 digest(`migration.plan_digest`)로 읽고, 다른 digest의 문서가 돌아오면 보이지 않고 오류를 낸다. "Plan" 구역은 계속 효력 계획이다 |
+| 정리 결과(화면) | "Removed n, kept m." 아래에 남긴 작업 트리마다 태스크·attempt·엔진이 준 이유·경로. 지운 것은 나열하지 않는다. 명령 응답에 이미 있던 값이라 백엔드 변경은 없다 |
+| 화면 시험 | `ManagedRunsView.test.tsx` 40건 통과(추가 2건: 새 버전의 정의가 digest로 읽혀 changed·new만 보이고 Plan 구역은 효력 계획 그대로, 다른 digest로 돌아온 문서는 보이지 않음. 정리 시험에 남긴 작업 트리의 이유·경로 확인을 더함). 번역 시험 22건 통과(8개 언어에 키 4개) |
+| 타입 검사 | `npm run typecheck` 통과 |
+| 백엔드 시험 | 서비스 `TestServicePlanMigration`에 더함: 제안 중 새 버전을 digest로 읽으면 새 문구, 효력 계획의 digest로 읽으면 `Plan`과 같은 문서, 없는 digest는 `MANAGED_RUN_PLAN_NOT_FOUND`, 없는 Run은 `MANAGED_RUN_NOT_FOUND`. HTTP 시험에 `?digest=` 200과 404. API 명세 시험(`apispec`, `specgen`) 통과. `openapi.yaml`과 `schema.ts`는 다시 만들었고 차이는 이 query 하나다 |
+| patch | `upstream/patches/b47_managedrun_version_definitions.patch`(b46 위 증분, 20개 파일, +312 −42). `package_check.sh e16e6f002 1ec13734e`: patch 37개 적용, 트리 `50748d8c…`가 작업 트리 HEAD와 같음, `ao.exe` 빌드, 서비스 시험 52.4초·`httpd` 시험 6.8초 통과, PACKAGE CHECK OK |
+| `ao.exe` | `b12\bin\ao.exe`를 다시 빌드했다(12-01 12:41, b47까지). 시험 daemon을 그 빌드로 다시 띄웠다(pid 35296, 기본 origin, `http://localhost:5199` 403). 새 query는 실제 daemon에서 확인했다(구독 사용 없음. 계획 승인 대기 Run `run-dc52310a03e2`의 원장에 두 버전이 있다): digest 없이 → 효력 계획 v2(T01·T02·T03·T05), `?digest=`v1 → T01~T04, `?digest=`v2 → 효력 계획과 같은 문서, 없는 digest → 404 `MANAGED_RUN_PLAN_NOT_FOUND` |
+| 알게 된 것 | AO 체크아웃의 번역 파일 8개는 CRLF이고 patch 작업 트리는 LF다. 그대로 복사하면 파일 전체가 바뀐 것으로 나온다: 작업 트리의 줄바꿈에 맞춰 복사한다(HANDOFF 5절). `httpd/controllers`의 알려진 무관 실패 3건(심볼릭 링크 권한, clone URL, `TestBridgeStatusConcurrentSecurePairing`)은 그대로다 |
+| 하지 않은 것 | 실제 daemon에서 보기(새 버전 제안이 있는 승인된 Run과 남긴 작업 트리가 있는 끝난 Run이 필요하다: 구독을 쓴다. 다음 화면 실측에서 F23의 이행 뒤 경우와 함께 본다). 정리 결과는 화면 상태에만 있어 페이지를 다시 읽으면 사라진다(원장의 `WorkspacesCleaned`를 도출 상태에 싣지 않았다). 정리 전에 무엇이 남을지 미리 보기(dry run), 새 버전의 제안·거두기 화면, 창이 가려진 동안의 갱신 지연, Electron 앱 실행 |

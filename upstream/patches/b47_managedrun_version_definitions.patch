@@ -1,0 +1,757 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 4ee60572c..d2ebf5db4 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3946,6 +3946,14 @@ paths:
+         schema:
+           description: Managed run identifier.
+           type: string
++      - description: 'The digest of a plan the run was proposed with (a new version
++          that waits for approval). Without it: the plan in force.'
++        in: query
++        name: digest
++        schema:
++          description: 'The digest of a plan the run was proposed with (a new version
++            that waits for approval). Without it: the plan in force.'
++          type: string
+       responses:
+         "200":
+           content:
+@@ -3983,7 +3991,7 @@ paths:
+               schema:
+                 $ref: '#/components/schemas/APIError'
+           description: Not Implemented
+-      summary: Get the plan document a managed run was last proposed with
++      summary: Get a managed run's plan in force, or the plan version a digest names
+       tags:
+       - managed-runs
+   /api/v1/mobile/browser-control:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 283c40fcd..bbb4d9c07 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -836,7 +836,7 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs", id: "createManagedRun", tag: "managed-runs", summary: "Create a managed run from a plan", reqBody: controllers.CreateManagedRunRequest{}, resps: append([]respUnit{{http.StatusCreated, controllers.CreateManagedRunResponse{}}}, writeErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}", id: "getManagedRun", tag: "managed-runs", summary: "Get a managed run's derived state and pending decisions", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/changes", id: "getManagedRunChanges", tag: "managed-runs", summary: "Tell a reconnecting client whether a managed run moved since a fact sequence, and its current state if so", pathParams: []any{controllers.ManagedRunIDParam{}, controllers.ManagedRunChangesQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunChangesResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+-		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/plan", id: "getManagedRunPlanDocument", tag: "managed-runs", summary: "Get the plan document a managed run was last proposed with", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanDocumentResponse{}}}, readErrors...)},
++		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/plan", id: "getManagedRunPlanDocument", tag: "managed-runs", summary: "Get a managed run's plan in force, or the plan version a digest names", pathParams: []any{controllers.ManagedRunIDParam{}, controllers.ManagedRunPlanDocumentQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunPlanDocumentResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/evidence", id: "getManagedRunEvidence", tag: "managed-runs", summary: "List the validations and reviews recorded for a managed run", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunEvidenceResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-runs/{runId}/diff", id: "getManagedRunDiff", tag: "managed-runs", summary: "Get what a managed run changes relative to its base", pathParams: id, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunDiffResponse{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-readiness", id: "getManagedRunReadiness", tag: "managed-runs", summary: "List a project's managed run bindings and whether their CLIs can run now", pathParams: []any{controllers.ManagedRunReadinessQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunReadinessResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index fee4adfb0..0a6b27b4c 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3966,7 +3966,13 @@ type ManagedRunChangesResponse struct {
+ 	Detail  *ManagedRunResponse `json:"detail,omitempty"`
+ }
+ 
+-// ManagedRunPlanDocumentResponse is the plan a run was last proposed with.
++// ManagedRunPlanDocumentQuery picks a plan version of the run.
++type ManagedRunPlanDocumentQuery struct {
++	Digest string `query:"digest,omitempty" description:"The digest of a plan the run was proposed with (a new version that waits for approval). Without it: the plan in force."`
++}
++
++// ManagedRunPlanDocumentResponse is a plan of a run: the plan in force, or
++// the version the digest names.
+ type ManagedRunPlanDocumentResponse struct {
+ 	RunID      string `json:"runId"`
+ 	PlanDigest string `json:"planDigest" description:"The digest a plan approval names."`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 1d90e8977..ec03d9f6e 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -28,6 +28,7 @@ type ManagedRunService interface {
+ 	HostStatus(ctx context.Context) (managedrunsvc.HostStatus, error)
+ 	Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error)
+ 	Plan(ctx context.Context, runID string) (managedrunsvc.PlanDocument, error)
++	PlanVersion(ctx context.Context, runID, digest string) (managedrunsvc.PlanDocument, error)
+ 	Diff(ctx context.Context, runID string) (managedrunsvc.RunDiff, error)
+ 	Evidence(ctx context.Context, runID string) (managedrunsvc.RunEvidence, error)
+ 	RemoteStatus(ctx context.Context) managedrunsvc.RemoteStatus
+@@ -165,14 +166,21 @@ func (c *ManagedRunsController) changes(w http.ResponseWriter, r *http.Request)
+ 	envelope.WriteJSON(w, http.StatusOK, out)
+ }
+ 
+-// plan returns the plan document the run was last proposed with: what a
+-// plan approval approves.
++// plan returns the run's plan in force: what a plan approval approves. With
++// ?digest= it returns the plan the run was proposed with under that digest
++// (a new version that waits for the owner).
+ func (c *ManagedRunsController) plan(w http.ResponseWriter, r *http.Request) {
+ 	if c.Svc == nil {
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-runs/{runId}/plan")
+ 		return
+ 	}
+-	doc, err := c.Svc.Plan(callerContext(r), chi.URLParam(r, "runId"))
++	var doc managedrunsvc.PlanDocument
++	var err error
++	if d := r.URL.Query().Get("digest"); d != "" {
++		doc, err = c.Svc.PlanVersion(callerContext(r), chi.URLParam(r, "runId"), d)
++	} else {
++		doc, err = c.Svc.Plan(callerContext(r), chi.URLParam(r, "runId"))
++	}
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index ce716d873..2bb011ef4 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -92,6 +92,13 @@ func (f *fakeManagedRuns) Plan(_ context.Context, runID string) (managedrunsvc.P
+ 	return managedrunsvc.PlanDocument{RunID: runID, Digest: "sha256:plan", Plan: json.RawMessage(`{"schema_version":2,"tasks":[{"id":"T01"}]}`)}, nil
+ }
+ 
++func (f *fakeManagedRuns) PlanVersion(_ context.Context, runID, d string) (managedrunsvc.PlanDocument, error) {
++	if runID != "run-1" || d != "sha256:v2" {
++		return managedrunsvc.PlanDocument{}, apierr.NotFound("MANAGED_RUN_PLAN_NOT_FOUND", "no")
++	}
++	return managedrunsvc.PlanDocument{RunID: runID, Digest: d, Plan: json.RawMessage(`{"schema_version":2,"tasks":[{"id":"T05"}]}`)}, nil
++}
++
+ func (f *fakeManagedRuns) Evidence(_ context.Context, runID string) (managedrunsvc.RunEvidence, error) {
+ 	if runID != "run-1" {
+ 		return managedrunsvc.RunEvidence{}, apierr.NotFound("MANAGED_RUN_NOT_FOUND", "no")
+@@ -342,6 +349,14 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ 	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-9/plan", "", false); w.Code != http.StatusNotFound {
+ 		t.Fatalf("plan of an unknown run: %d", w.Code)
+ 	}
++	// A digest picks the version the run was proposed with under it.
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/plan?digest=sha256:v2", "", false)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"planDigest":"sha256:v2"`) || !strings.Contains(w.Body.String(), `"tasks":[{"id":"T05"}]`) {
++		t.Fatalf("plan version: %d %s", w.Code, w.Body)
++	}
++	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/plan?digest=sha256:other", "", false); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "MANAGED_RUN_PLAN_NOT_FOUND") {
++		t.Fatalf("unknown plan version: %d %s", w.Code, w.Body)
++	}
+ 
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1/evidence", "", false)
+ 	var ev ManagedRunEvidenceResponse
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 835c8abb9..caea3f057 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+@@ -210,6 +211,35 @@ func (s *Service) Plan(ctx context.Context, runID string) (PlanDocument, error)
+ 	return PlanDocument{RunID: runID, Digest: string(pr.Run.PlanDigest), Plan: raw}, nil
+ }
+ 
++// PlanVersion returns the plan the run was proposed with under digest d: a
++// new version that waits for the owner (run.migration names its digest), or
++// the plan in force. What the owner reads before approving a version is the
++// document of the digest the approval names.
++func (s *Service) PlanVersion(ctx context.Context, runID, d string) (PlanDocument, error) {
++	acc, err := s.access(ctx)
++	if err != nil {
++		return PlanDocument{}, err
++	}
++	pr, err := s.projection(ctx, runID)
++	if err != nil {
++		return PlanDocument{}, err
++	}
++	if !acc.sees(pr.Run.ProjectID) {
++		return PlanDocument{}, errRunNotFound(runID)
++	}
++	if d == "" {
++		return PlanDocument{}, apierr.Invalid("MANAGED_RUN_INVALID", "digest is required", nil)
++	}
++	raw, found, err := s.findPlan(ctx, runID, digest.Digest(d))
++	if err != nil {
++		return PlanDocument{}, err
++	}
++	if !found {
++		return PlanDocument{}, apierr.NotFound("MANAGED_RUN_PLAN_NOT_FOUND", fmt.Sprintf("managed run %s has no plan %s", runID, d))
++	}
++	return PlanDocument{RunID: runID, Digest: d, Plan: raw}, nil
++}
++
+ // HostStatus returns the host gate's limits, use, memory and waiting
+ // requests (B17).
+ func (s *Service) HostStatus(ctx context.Context) (HostStatus, error) {
+diff --git a/backend/internal/service/managedrun/migration_test.go b/backend/internal/service/managedrun/migration_test.go
+index 36e1d7e4c..3f8f5a748 100644
+--- a/backend/internal/service/managedrun/migration_test.go
++++ b/backend/internal/service/managedrun/migration_test.go
+@@ -66,6 +66,25 @@ func TestServicePlanMigration(t *testing.T) {
+ 	if m == nil || m.Preview == nil || len(m.Preview.Changed) != 1 || !contains(pr.Run.AllowedActions, fact.ActionApprovePlan) {
+ 		t.Fatalf("migration %+v, actions %v", m, pr.Run.AllowedActions)
+ 	}
++	// The version that waits is read by the digest its approval names; the
++	// plan in force is read the same way; another digest is no plan of the run.
++	ver, err := f.svc.PlanVersion(ctx, job.RunID, string(m.PlanDigest))
++	if err != nil || ver.Digest != string(m.PlanDigest) {
++		t.Fatalf("proposed version: %s %v", ver.Digest, err)
++	}
++	var proposed plan.Plan
++	if err := json.Unmarshal(ver.Plan, &proposed); err != nil || proposed.Tasks[0].Goal != p.Tasks[0].Goal {
++		t.Fatalf("proposed version shows %q, want %q (%v)", proposed.Tasks[0].Goal, p.Tasks[0].Goal, err)
++	}
++	if ver, err = f.svc.PlanVersion(ctx, job.RunID, string(v1)); err != nil || string(ver.Plan) != string(doc.Plan) {
++		t.Fatalf("plan in force by digest: %v", err)
++	}
++	if _, err := f.svc.PlanVersion(ctx, job.RunID, "sha256:0000"); apiCode(err) != "MANAGED_RUN_PLAN_NOT_FOUND" {
++		t.Fatalf("unknown digest: %v", err)
++	}
++	if _, err := f.svc.PlanVersion(ctx, "run-none", string(v1)); apiCode(err) != "MANAGED_RUN_NOT_FOUND" {
++		t.Fatalf("unknown run: %v", err)
++	}
+ 	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "mig-ok", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
+ 		PlanDigest: m.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion,
+ 		MigrationDigest: m.PreviewDigest})}); err != nil {
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 10665d42b..2c7b266c3 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -357,23 +357,36 @@ func (s *Service) proposedPlan(ctx context.Context, runID string) ([]byte, error
+ // d is empty). For an approved run with a new version proposed (a plan
+ // migration, AT45) the plan in force is not the last proposal.
+ func (s *Service) planWithDigest(ctx context.Context, runID string, d digest.Digest) ([]byte, error) {
+-	fs, err := s.d.Facts.List(ctx, runID, 0)
++	raw, found, err := s.findPlan(ctx, runID, d)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if !found {
++		return nil, errRunNotFound(runID)
++	}
++	return raw, nil
++}
++
++// findPlan looks the run's ledger up for the last proposed plan with digest
++// d (any digest when d is empty); found is false when there is none.
++func (s *Service) findPlan(ctx context.Context, runID string, d digest.Digest) (raw []byte, found bool, err error) {
++	fs, err := s.d.Facts.List(ctx, runID, 0)
++	if err != nil {
++		return nil, false, err
++	}
+ 	for i := len(fs) - 1; i >= 0; i-- {
+ 		if fs[i].Type == fact.PlanProposed {
+ 			pl, err := fact.Decode[fact.PlanProposedPayload](fs[i])
+ 			if err != nil {
+-				return nil, err
++				return nil, false, err
+ 			}
+ 			if d != "" && pl.PlanDigest != d {
+ 				continue
+ 			}
+-			return pl.Plan, nil
++			return pl.Plan, true, nil
+ 		}
+ 	}
+-	return nil, errRunNotFound(runID)
++	return nil, false, nil
+ }
+ 
+ // planDefaults are the owner's values of an agent-made plan (CL-72). The
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 35a85e450..5e52624c1 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1535,7 +1535,7 @@ export interface paths {
+             path?: never;
+             cookie?: never;
+         };
+-        /** Get the plan document a managed run was last proposed with */
++        /** Get a managed run's plan in force, or the plan version a digest names */
+         get: operations["getManagedRunPlanDocument"];
+         put?: never;
+         post?: never;
+@@ -13568,7 +13568,10 @@ export interface operations {
+     };
+     getManagedRunPlanDocument: {
+         parameters: {
+-            query?: never;
++            query?: {
++                /** @description The digest of a plan the run was proposed with (a new version that waits for approval). Without it: the plan in force. */
++                digest?: string;
++            };
+             header?: never;
+             path: {
+                 /** @description Managed run identifier. */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 44a064427..8a02a13b6 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
+ 	listError: null as string | null,
+ 	plans: [] as Array<Record<string, unknown>>,
+ 	planDocs: {} as Record<string, unknown>,
++	// Plan versions by "<run>@<digest>" (GET .../plan?digest=).
++	planVersions: {} as Record<string, unknown>,
+ 	remote: null as Record<string, unknown> | null,
+ 	readiness: [] as Array<Record<string, unknown>>,
+ 	diffs: {} as Record<string, unknown>,
+@@ -68,6 +70,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.listError = null;
+ 		mocks.plans = [];
+ 		mocks.planDocs = {};
++		mocks.planVersions = {};
+ 		mocks.readiness = [];
+ 		mocks.diffs = {};
+ 		mocks.workspaces = [{ id: "demo", name: "Demo" }];
+@@ -76,10 +79,14 @@ describe("ManagedRunsView", () => {
+ 		mocks.post.mockReset();
+ 		mocks.post.mockResolvedValue({ data: { seq: 9, fact: "PlanApproved" }, error: undefined });
+ 		mocks.get.mockReset();
+-		mocks.get.mockImplementation(async (path: string, init?: { params?: { path?: { runId?: string } } }) => {
++		mocks.get.mockImplementation(async (path: string, init?: { params?: { path?: { runId?: string }; query?: { digest?: string } } }) => {
+ 			if (path === "/api/v1/managed-runs") return mocks.listError ? { data: undefined, error: mocks.listError } : { data: { runs: mocks.runs }, error: undefined };
+ 			if (path === "/api/v1/managed-run-host") return { data: mocks.host, error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}") return { data: mocks.details[init?.params?.path?.runId ?? ""], error: undefined };
++			if (path === "/api/v1/managed-runs/{runId}/plan" && init?.params?.query?.digest) {
++				const digest = init.params.query.digest;
++				return { data: mocks.planVersions[`${init.params.path?.runId ?? ""}@${digest}`] ?? { runId: "", planDigest: digest, plan: { tasks: [] } }, error: undefined };
++			}
+ 			if (path === "/api/v1/managed-runs/{runId}/plan") return { data: mocks.planDocs[init?.params?.path?.runId ?? ""] ?? { runId: "", planDigest: "sha256:plan", plan: { tasks: [] } }, error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}/evidence") return { data: mocks.evidence[init?.params?.path?.runId ?? ""] ?? { runId: "", validations: [], reviews: [], lastSeq: 0 }, error: undefined };
+ 			if (path === "/api/v1/managed-runs/{runId}/diff") return { data: mocks.diffs[init?.params?.path?.runId ?? ""] ?? { runId: "", base: "aaa", tip: "", final: false, files: [], patch: "", truncated: false }, error: undefined };
+@@ -180,6 +187,57 @@ describe("ManagedRunsView", () => {
+ 		expect(init.body.payload).toEqual({ plan_digest: "sha256:v2", request_revision: 1, owner_policy_version: "op-1", migration_digest: "sha256:preview" });
+ 	});
+ 
++	it("shows how a new plan version defines the tasks it changes and adds", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run", "approve_plan"], {
++			plan_approved: true,
++			migration: { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview",
++				preview: { carried: ["T02"], changed: ["T01"], removed: ["T04"], new: ["T05"], stale: ["T03"], stop: [], manifest_remove: [], paused: ["T01", "T03", "T04"] } },
++		});
++		// The plan in force and the version that waits are two documents.
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:plan", plan: { tasks: [{ id: "T01", goal: "Create calc/mod.py" }, { id: "T02", goal: "Create calc/neg.py" }] } };
++		mocks.planVersions["run-a@sha256:v2"] = { runId: "run-a", planDigest: "sha256:v2", plan: { tasks: [
++			{ id: "T01", goal: "Create calc/mod.py with floordiv", write_scope: ["calc/mod.py"], completion_criteria: [{ id: "AC-1", text: "both functions are tested" }] },
++			{ id: "T02", goal: "Create calc/neg.py" },
++			{ id: "T03", goal: "Create calc/parity.py", depends_on: [{ task: "T01", kind: "integrated" }] },
++			{ id: "T05", goal: "Create calc/clamp.py", write_scope: ["calc/clamp.py"] },
++		] } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const notice = await screen.findByRole("status", { name: "New plan version" });
++		const defined = within(notice).getByRole("group", { name: "Tasks as the new version defines them" });
++		await waitFor(() => expect(defined).toHaveTextContent("Create calc/mod.py with floordiv"));
++		expect(defined).toHaveTextContent("T01 changed Create calc/mod.py with floordiv");
++		expect(defined).toHaveTextContent("May change: calc/mod.py");
++		expect(within(defined).getByRole("list", { name: "Done when, for T01" })).toHaveTextContent("both functions are tested");
++		expect(defined).toHaveTextContent("T05 new Create calc/clamp.py");
++		// Tasks the version leaves as they are, or only restarts, are not repeated.
++		expect(defined).not.toHaveTextContent("calc/neg.py");
++		expect(defined).not.toHaveTextContent("calc/parity.py");
++		// It was read by the digest the approval names, and the Plan section still shows the plan in force.
++		expect(mocks.get).toHaveBeenCalledWith("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId: "run-a" }, query: { digest: "sha256:v2" } } });
++		const plan = screen.getByRole("region", { name: "Plan" });
++		expect(plan).toHaveTextContent("Create calc/mod.py");
++		expect(plan).not.toHaveTextContent("floordiv");
++	});
++
++	it("does not show a plan version that comes back under another digest", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run", "approve_plan"], {
++			plan_approved: true,
++			migration: { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview",
++				preview: { carried: [], changed: ["T01"], removed: [], new: [], stale: [], stop: [], manifest_remove: [], paused: ["T01"] } },
++		});
++		mocks.planVersions["run-a@sha256:v2"] = { runId: "run-a", planDigest: "sha256:other", plan: { tasks: [{ id: "T01", goal: "Something else" }] } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const notice = await screen.findByRole("status", { name: "New plan version" });
++		expect(await within(notice).findByRole("alert")).toHaveTextContent("sha256:other");
++		expect(notice).not.toHaveTextContent("Something else");
++	});
++
+ 	it("shows an approved plan version waiting for open turns, and a version that cannot be approved", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "running"), summary("run-b", "running")];
+@@ -259,6 +317,12 @@ describe("ManagedRunsView", () => {
+ 		await user.click(within(dialog).getByRole("button", { name: "Clean up work trees" }));
+ 		expect(await screen.findByText("Removed 1, kept 1.")).toBeInTheDocument();
+ 		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "cleanup_run", payload: {} });
++		// A work tree that was kept is named with the reason and where it is.
++		const kept = screen.getByRole("list", { name: "Work trees that were kept" });
++		expect(within(kept).getAllByRole("listitem")).toHaveLength(1);
++		expect(kept).toHaveTextContent("T02 a2 — changes that no snapshot of the run holds");
++		expect(kept).toHaveTextContent("/w/2");
++		expect(kept).not.toHaveTextContent("/w/1");
+ 	});
+ 
+ 	it("shows task decisions and capacity waits without offering them as actions", async () => {
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index df4abde96..93f8f4c8c 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -25,6 +25,7 @@ import {
+ 	type ManagedRunGuidance,
+ 	useManagedRunHost,
+ 	useManagedRunPlan,
++	useManagedRunPlanVersion,
+ 	useManagedRunPlans,
+ 	useManagedRunReadiness,
+ 	useManagedRunRemote,
+@@ -32,8 +33,10 @@ import {
+ 	useStartManagedRunPlan,
+ 	type ManagedRunAction,
+ 	type ManagedRunApplyHint,
++	type ManagedRunCleanupReport,
+ 	type ManagedRunHost,
+ 	type ManagedRunMigration,
++	type ManagedRunPlanTask,
+ 	type ManagedRunProjection,
+ 	type ManagedRunSummary,
+ 	type ManagedRunTask,
+@@ -203,7 +206,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const detail = useManagedRun(runId);
+ 	const command = useManagedRunCommand();
+ 	const [pending, setPending] = useState<ManagedRunAction | null>(null);
+-	const [cleanupResult, setCleanupResult] = useState<string | null>(null);
++	const [cleanupResult, setCleanupResult] = useState<ManagedRunCleanupReport | null>(null);
+ 	const [abandon, setAbandon] = useState<ManagedRunTask | null>(null);
+ 	const projection = projectionOf(detail.data ?? undefined);
+ 
+@@ -230,11 +233,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 		command.mutate({ runId, command: commandForAction(action, current) }, {
+ 			onSuccess: (result) => {
+ 				setPending(null);
+-				if (result.cleanup) {
+-					const removed = result.cleanup.items.filter((entry) => entry.action === "removed").length;
+-					const kept = result.cleanup.items.filter((entry) => entry.action === "kept").length;
+-					setCleanupResult(t("managedRuns.cleanup.result", { removed, kept }));
+-				}
++				if (result.cleanup) setCleanupResult(result.cleanup);
+ 			},
+ 		});
+ 	}
+@@ -267,8 +266,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 					))}
+ 				</div>
+ 			) : null}
+-			{cleanupResult ? <p role="status" className="text-muted-foreground">{cleanupResult}</p> : null}
+-			{run.migration ? <PlanMigrationNotice migration={run.migration} /> : null}
++			{cleanupResult ? <CleanupResult report={cleanupResult} /> : null}
++			{run.migration ? <PlanMigrationNotice runId={runId} migration={run.migration} /> : null}
+ 			{run.apply_hint ? <ApplyHintNotice hint={run.apply_hint} /> : null}
+ 			{run.policy?.changed ? (
+ 				<p role="status" className="rounded-md bg-muted/40 px-3 py-2">{t("managedRuns.policy.changed")}</p>
+@@ -378,11 +377,19 @@ const MIGRATION_LISTS = [
+ // the run, as the engine worked it out. The approval names this preview, so
+ // what is listed here is what gets approved. "paused" only holds while the
+ // version waits for the owner.
+-function PlanMigrationNotice({ migration }: { migration: ManagedRunMigration }) {
++function PlanMigrationNotice({ runId, migration }: { runId: string; migration: ManagedRunMigration }) {
+ 	const { t } = useTranslation();
+ 	const proposed = migration.state === "proposed";
+ 	const preview = migration.preview;
+ 	const lists = MIGRATION_LISTS.filter(([name]) => (name !== "paused" || proposed) && (preview?.[name]?.length ?? 0) > 0);
++	// The tasks the version defines anew, as it words them: the lists above
++	// only name them. The document is read by the digest the approval names.
++	const kinds = new Map<string, "changed" | "added">([
++		...(preview?.changed ?? []).map((id) => [id, "changed"] as const),
++		...(preview?.new ?? []).map((id) => [id, "added"] as const),
++	]);
++	const version = useManagedRunPlanVersion(runId, kinds.size > 0 ? migration.plan_digest : undefined);
++	const defined = (version.data?.plan.tasks ?? []).filter((task) => kinds.has(task.id));
+ 	return (
+ 		<section role="status" aria-label={t("managedRuns.migration.title")} className="rounded-md bg-muted/40 px-3 py-2">
+ 			<h3 className="mb-1 text-xs font-medium">{t(proposed ? "managedRuns.migration.proposed" : "managedRuns.migration.approved")}</h3>
+@@ -399,10 +406,65 @@ function PlanMigrationNotice({ migration }: { migration: ManagedRunMigration })
+ 					))}
+ 				</dl>
+ 			) : null}
++			{kinds.size > 0 ? (
++				<div className="mt-2" role="group" aria-label={t("managedRuns.migration.definitions")}>
++					<h4 className="text-[11px] font-medium text-muted-foreground">{t("managedRuns.migration.definitions")}</h4>
++					{version.isLoading ? <p className="text-muted-foreground">{t("managedRuns.plan.loading")}</p> : null}
++					{version.error ? <p role="alert" className="text-destructive">{version.error.message}</p> : null}
++					{defined.length > 0 ? (
++						<div className="divide-y divide-border">
++							{defined.map((task) => <PlanTaskItem key={task.id} task={task} note={t(`managedRuns.migration.kind.${kinds.get(task.id) ?? "changed"}`)} />)}
++						</div>
++					) : null}
++				</div>
++			) : null}
++		</section>
++	);
++}
++
++// What a cleanup did: how many work trees went, and each one that was kept
++// with the engine's reason and where it is, so the owner can look at it.
++function CleanupResult({ report }: { report: ManagedRunCleanupReport }) {
++	const { t } = useTranslation();
++	const removed = report.items.filter((entry) => entry.action === "removed").length;
++	const kept = report.items.filter((entry) => entry.action === "kept");
++	return (
++		<section role="status" aria-label={t("managedRuns.action.cleanup")} className="text-muted-foreground">
++			<p>{t("managedRuns.cleanup.result", { removed, kept: kept.length })}</p>
++			{kept.length > 0 ? (
++				<ul className="mt-1 list-none space-y-1 p-0" aria-label={t("managedRuns.cleanup.keptTitle")}>
++					{kept.map((entry) => (
++						<li key={`${entry.task_id}-${entry.attempt_id}`}>
++							<span className="font-mono text-foreground">{entry.task_id}</span>{" "}<span className="font-mono">{entry.attempt_id}</span>
++							{entry.reason ? <span className="text-foreground">{` — ${entry.reason}`}</span> : null}
++							<span className="block break-all font-mono text-[11px]">{entry.path}</span>
++						</li>
++					))}
++				</ul>
++			) : null}
+ 		</section>
+ 	);
+ }
+ 
++// One task of a plan document: its goal, the paths it may change, what it
++// waits for and when it counts as done. note says what the task is in a new
++// plan version (changed, new).
++function PlanTaskItem({ task, note }: { task: ManagedRunPlanTask; note?: string }) {
++	const { t } = useTranslation();
++	return (
++		<div className="py-2">
++			<p><span className="font-mono font-medium">{task.id}</span>{note ? <>{" "}<span className="text-muted-foreground">{note}</span></> : null}{" "}{task.goal}</p>
++			{task.write_scope?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.scope", { paths: task.write_scope.join(", ") })}</p> : null}
++			{task.depends_on?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.dependsOn", { tasks: task.depends_on.map((dependency) => dependency.task).join(", ") })}</p> : null}
++			{task.completion_criteria?.length ? (
++				<ul className="mt-1 list-none space-y-0.5 p-0 text-muted-foreground" aria-label={t("managedRuns.plan.criteria", { task: task.id })}>
++					{task.completion_criteria.map((criterion) => <li key={criterion.id}>{criterion.text}</li>)}
++				</ul>
++			) : null}
++		</div>
++	);
++}
++
+ function ApplyHintNotice({ hint }: { hint: ManagedRunApplyHint }) {
+ 	const { t } = useTranslation();
+ 	const target = hint.target ?? "";
+@@ -503,18 +565,7 @@ function PlanSection({ runId, planDigest, awaitingApproval }: { runId: string; p
+ 			{plan.error ? <p role="alert" className="text-destructive">{plan.error.message}</p> : null}
+ 			{tasks.length > 0 ? (
+ 				<div className="divide-y divide-border">
+-					{tasks.map((task) => (
+-						<div key={task.id} className="py-2">
+-							<p><span className="font-mono font-medium">{task.id}</span>{" "}{task.goal}</p>
+-							{task.write_scope?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.scope", { paths: task.write_scope.join(", ") })}</p> : null}
+-							{task.depends_on?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.dependsOn", { tasks: task.depends_on.map((dependency) => dependency.task).join(", ") })}</p> : null}
+-							{task.completion_criteria?.length ? (
+-								<ul className="mt-1 list-none space-y-0.5 p-0 text-muted-foreground" aria-label={t("managedRuns.plan.criteria", { task: task.id })}>
+-									{task.completion_criteria.map((criterion) => <li key={criterion.id}>{criterion.text}</li>)}
+-								</ul>
+-							) : null}
+-						</div>
+-					))}
++					{tasks.map((task) => <PlanTaskItem key={task.id} task={task} />)}
+ 				</div>
+ 			) : null}
+ 			{awaitingApproval && job ? (
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 5cfddd10e..547dda3f6 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -278,6 +278,27 @@ export function useManagedRunPlan(runId: string | null, planDigest?: string) {
+ 	});
+ }
+ 
++/**
++ * A plan the run was proposed with, by its digest: the new version that waits
++ * for the owner (run.migration.plan_digest). A document that comes back under
++ * another digest is not shown: an approval names the digest, so what is read
++ * before it has to be that plan.
++ */
++export function useManagedRunPlanVersion(runId: string | null, digest: string | undefined) {
++	return useQuery({
++		queryKey: ["managed-runs", "run", runId, "plan-version", digest ?? ""],
++		queryFn: async () => {
++			if (!runId || !digest) return null;
++			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId }, query: { digest } } });
++			if (error) throw new Error(apiErrorMessage(error));
++			if (!data) return null;
++			if (data.planDigest !== digest) throw new Error(`The daemon returned plan ${data.planDigest}, not ${digest}`);
++			return { planDigest: data.planDigest, plan: (data.plan ?? {}) as ManagedRunPlanDocument };
++		},
++		enabled: Boolean(runId && digest),
++	});
++}
++
+ /** Plan requests to the planning agent; they live in the daemon until they become runs. */
+ export function useManagedRunPlans() {
+ 	return useQuery({
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 79643bfd2..c3f99ec99 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3614,6 +3614,7 @@
+ 	"managedRuns.action.cancel": "Lauf abbrechen",
+ 	"managedRuns.action.cleanup": "Arbeitsverzeichnisse aufräumen",
+ 	"managedRuns.cleanup.result": "{{removed}} entfernt, {{kept}} behalten.",
++	"managedRuns.cleanup.keptTitle": "Behaltene Arbeitsverzeichnisse",
+ 	"managedRuns.tasks.title": "Aufgaben",
+ 	"managedRuns.tasks.empty": "Der Plan enthält keine Aufgaben.",
+ 	"managedRuns.tasks.turnOpen": "Turn läuft",
+@@ -3756,5 +3757,8 @@
+ 	"managedRuns.migration.list.stale": "Beginnen neu, da auf einer geänderten Aufgabe aufgebaut",
+ 	"managedRuns.migration.list.stop": "Endende Attempts",
+ 	"managedRuns.migration.list.manifestRemove": "Aus der Integration entfernte Ergebnisse",
+-	"managedRuns.migration.list.paused": "Pausiert, bis du entscheidest"
++	"managedRuns.migration.list.paused": "Pausiert, bis du entscheidest",
++	"managedRuns.migration.definitions": "Aufgaben, wie die neue Version sie festlegt",
++	"managedRuns.migration.kind.changed": "geändert",
++	"managedRuns.migration.kind.added": "neu"
+ }
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index a299e5077..d864b453a 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3595,6 +3595,7 @@
+ 	"managedRuns.action.cancel": "Cancel run",
+ 	"managedRuns.action.cleanup": "Clean up work trees",
+ 	"managedRuns.cleanup.result": "Removed {{removed}}, kept {{kept}}.",
++	"managedRuns.cleanup.keptTitle": "Work trees that were kept",
+ 	"managedRuns.tasks.title": "Tasks",
+ 	"managedRuns.tasks.empty": "The plan has no tasks.",
+ 	"managedRuns.tasks.turnOpen": "turn running",
+@@ -3737,5 +3738,8 @@
+ 	"managedRuns.migration.list.stale": "Start again, built on a changed task",
+ 	"managedRuns.migration.list.stop": "Attempts that end",
+ 	"managedRuns.migration.list.manifestRemove": "Results taken out of the integration",
+-	"managedRuns.migration.list.paused": "Paused until you decide"
++	"managedRuns.migration.list.paused": "Paused until you decide",
++	"managedRuns.migration.definitions": "Tasks as the new version defines them",
++	"managedRuns.migration.kind.changed": "changed",
++	"managedRuns.migration.kind.added": "new"
+ }
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 5c3936798..a7584b59e 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3683,6 +3683,7 @@
+ 	"managedRuns.action.cancel": "Cancelar ejecución",
+ 	"managedRuns.action.cleanup": "Limpiar árboles de trabajo",
+ 	"managedRuns.cleanup.result": "Eliminados: {{removed}}; conservados: {{kept}}.",
++	"managedRuns.cleanup.keptTitle": "Árboles de trabajo conservados",
+ 	"managedRuns.tasks.title": "Tareas",
+ 	"managedRuns.tasks.empty": "El plan no tiene tareas.",
+ 	"managedRuns.tasks.turnOpen": "turno en curso",
+@@ -3825,5 +3826,8 @@
+ 	"managedRuns.migration.list.stale": "Empiezan de nuevo por basarse en una tarea modificada",
+ 	"managedRuns.migration.list.stop": "Attempts que terminan",
+ 	"managedRuns.migration.list.manifestRemove": "Resultados que salen de la integración",
+-	"managedRuns.migration.list.paused": "En pausa hasta que decidas"
++	"managedRuns.migration.list.paused": "En pausa hasta que decidas",
++	"managedRuns.migration.definitions": "Tareas tal como las define la nueva versión",
++	"managedRuns.migration.kind.changed": "modificada",
++	"managedRuns.migration.kind.added": "nueva"
+ }
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 04df707e8..6daeca4cc 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3683,6 +3683,7 @@
+ 	"managedRuns.action.cancel": "Annuler l'exécution",
+ 	"managedRuns.action.cleanup": "Nettoyer les arbres de travail",
+ 	"managedRuns.cleanup.result": "Supprimés : {{removed}} ; conservés : {{kept}}.",
++	"managedRuns.cleanup.keptTitle": "Arbres de travail conservés",
+ 	"managedRuns.tasks.title": "Tâches",
+ 	"managedRuns.tasks.empty": "Le plan ne contient aucune tâche.",
+ 	"managedRuns.tasks.turnOpen": "tour en cours",
+@@ -3825,5 +3826,8 @@
+ 	"managedRuns.migration.list.stale": "Recommencent, car construites sur une tâche modifiée",
+ 	"managedRuns.migration.list.stop": "Attempts qui se terminent",
+ 	"managedRuns.migration.list.manifestRemove": "Résultats retirés de l’intégration",
+-	"managedRuns.migration.list.paused": "En pause jusqu’à votre décision"
++	"managedRuns.migration.list.paused": "En pause jusqu’à votre décision",
++	"managedRuns.migration.definitions": "Tâches telles que la nouvelle version les définit",
++	"managedRuns.migration.kind.changed": "modifiée",
++	"managedRuns.migration.kind.added": "nouvelle"
+ }
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 8a3a37769..962eb8960 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3614,6 +3614,7 @@
+ 	"managedRuns.action.cancel": "実行をキャンセル",
+ 	"managedRuns.action.cleanup": "作業ツリーを整理",
+ 	"managedRuns.cleanup.result": "削除 {{removed}}、保持 {{kept}}。",
++	"managedRuns.cleanup.keptTitle": "保持した作業ツリー",
+ 	"managedRuns.tasks.title": "タスク",
+ 	"managedRuns.tasks.empty": "計画にタスクがありません。",
+ 	"managedRuns.tasks.turnOpen": "ターン実行中",
+@@ -3756,5 +3757,8 @@
+ 	"managedRuns.migration.list.stale": "変更されたタスクの上に作られたためやり直し",
+ 	"managedRuns.migration.list.stop": "終了する attempt",
+ 	"managedRuns.migration.list.manifestRemove": "統合から外れる結果",
+-	"managedRuns.migration.list.paused": "決定するまで一時停止"
++	"managedRuns.migration.list.paused": "決定するまで一時停止",
++	"managedRuns.migration.definitions": "新しいバージョンでのタスク定義",
++	"managedRuns.migration.kind.changed": "変更",
++	"managedRuns.migration.kind.added": "新規"
+ }
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index b5171cd98..3db30914c 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3614,6 +3614,7 @@
+ 	"managedRuns.action.cancel": "실행 취소",
+ 	"managedRuns.action.cleanup": "작업 트리 정리",
+ 	"managedRuns.cleanup.result": "삭제 {{removed}}, 유지 {{kept}}.",
++	"managedRuns.cleanup.keptTitle": "남긴 작업 트리",
+ 	"managedRuns.tasks.title": "태스크",
+ 	"managedRuns.tasks.empty": "계획에 태스크가 없습니다.",
+ 	"managedRuns.tasks.turnOpen": "turn 진행 중",
+@@ -3756,5 +3757,8 @@
+ 	"managedRuns.migration.list.stale": "바뀐 태스크 위에 만든 것이라 다시 시작",
+ 	"managedRuns.migration.list.stop": "끝나는 attempt",
+ 	"managedRuns.migration.list.manifestRemove": "통합에서 빠지는 결과",
+-	"managedRuns.migration.list.paused": "결정할 때까지 멈춤"
++	"managedRuns.migration.list.paused": "결정할 때까지 멈춤",
++	"managedRuns.migration.definitions": "새 버전이 정의하는 태스크",
++	"managedRuns.migration.kind.changed": "변경",
++	"managedRuns.migration.kind.added": "신규"
+ }
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 191533d72..0b814793b 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3683,6 +3683,7 @@
+ 	"managedRuns.action.cancel": "Cancelar execução",
+ 	"managedRuns.action.cleanup": "Limpar árvores de trabalho",
+ 	"managedRuns.cleanup.result": "Removidas: {{removed}}; mantidas: {{kept}}.",
++	"managedRuns.cleanup.keptTitle": "Árvores de trabalho mantidas",
+ 	"managedRuns.tasks.title": "Tarefas",
+ 	"managedRuns.tasks.empty": "O plano não tem tarefas.",
+ 	"managedRuns.tasks.turnOpen": "turno em andamento",
+@@ -3825,5 +3826,8 @@
+ 	"managedRuns.migration.list.stale": "Recomeçam por terem sido feitas sobre uma tarefa alterada",
+ 	"managedRuns.migration.list.stop": "Attempts que terminam",
+ 	"managedRuns.migration.list.manifestRemove": "Resultados retirados da integração",
+-	"managedRuns.migration.list.paused": "Pausadas até você decidir"
++	"managedRuns.migration.list.paused": "Pausadas até você decidir",
++	"managedRuns.migration.definitions": "Tarefas como a nova versão as define",
++	"managedRuns.migration.kind.changed": "alterada",
++	"managedRuns.migration.kind.added": "nova"
+ }
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 76d8c0dcc..750ffc124 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3596,6 +3596,7 @@
+ 	"managedRuns.action.cancel": "取消运行",
+ 	"managedRuns.action.cleanup": "清理工作树",
+ 	"managedRuns.cleanup.result": "已删除 {{removed}},保留 {{kept}}。",
++	"managedRuns.cleanup.keptTitle": "保留的工作树",
+ 	"managedRuns.tasks.title": "任务",
+ 	"managedRuns.tasks.empty": "计划中没有任务。",
+ 	"managedRuns.tasks.turnOpen": "回合进行中",
+@@ -3738,5 +3739,8 @@
+ 	"managedRuns.migration.list.stale": "因建立在已更改的任务之上而重新开始",
+ 	"managedRuns.migration.list.stop": "将结束的 attempt",
+ 	"managedRuns.migration.list.manifestRemove": "从集成中移除的结果",
+-	"managedRuns.migration.list.paused": "在你决定之前暂停"
++	"managedRuns.migration.list.paused": "在你决定之前暂停",
++	"managedRuns.migration.definitions": "新版本定义的任务",
++	"managedRuns.migration.kind.changed": "已更改",
++	"managedRuns.migration.kind.added": "新增"
+ }
