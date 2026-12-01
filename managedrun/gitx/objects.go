@@ -78,17 +78,31 @@ func (e *ConflictError) Is(target error) bool { return target == ErrConflict }
 // the resulting tree, computed without a work tree
 // ("merge-tree --write-tree", git 2.40+). Conflicts return *ConflictError.
 func MergeOnto(ctx context.Context, r Runner, dir, mergeBase, onto, commit string) (string, error) {
-	res, err := r.Run(ctx, Cmd{Dir: dir, OK: []int{1},
-		Args: []string{"merge-tree", "--write-tree", "-z", "--name-only", "--merge-base=" + mergeBase, onto, commit}})
+	tree, conflicts, err := MergeTree(ctx, r, dir, mergeBase, onto, commit)
 	if err != nil {
 		return "", err
 	}
+	if len(conflicts) > 0 {
+		return "", &ConflictError{Paths: conflicts}
+	}
+	return tree, nil
+}
+
+// MergeTree is MergeOnto that also returns the tree of a merge with
+// conflicts: git writes the conflicted files with their conflict markers
+// into it. conflicts lists the conflicted paths (empty: a clean merge).
+func MergeTree(ctx context.Context, r Runner, dir, mergeBase, onto, commit string) (tree string, conflicts []string, err error) {
+	res, err := r.Run(ctx, Cmd{Dir: dir, OK: []int{1},
+		Args: []string{"merge-tree", "--write-tree", "-z", "--name-only", "--merge-base=" + mergeBase, onto, commit}})
+	if err != nil {
+		return "", nil, err
+	}
 	fields := strings.Split(string(res.Stdout), "\x00")
 	if len(fields) == 0 || fields[0] == "" {
-		return "", fmt.Errorf("gitx: merge-tree printed no tree")
+		return "", nil, fmt.Errorf("gitx: merge-tree printed no tree")
 	}
 	if res.Code == 0 {
-		return fields[0], nil
+		return fields[0], nil, nil
 	}
 	var paths []string
 	for _, f := range fields[1:] {
@@ -97,7 +111,20 @@ func MergeOnto(ctx context.Context, r Runner, dir, mergeBase, onto, commit strin
 		}
 		paths = append(paths, f)
 	}
-	return "", &ConflictError{Paths: dedupe(paths)}
+	if len(paths) == 0 {
+		return "", nil, fmt.Errorf("gitx: merge-tree reported a conflict without paths")
+	}
+	return fields[0], dedupe(paths), nil
+}
+
+// SeedWorktree makes the index and the files of the work tree at ws those of
+// tree, keeping HEAD: the difference to HEAD then shows as staged changes.
+// Tracked files that tree lacks are removed; untracked files stay. It
+// overwrites what the work tree holds, so it is only for a work tree no one
+// has written to yet. env is the environment git runs with (nil: inherit).
+func SeedWorktree(ctx context.Context, r Runner, ws, tree string, env []string) error {
+	_, err := r.Run(ctx, Cmd{Dir: ws, Env: env, Args: []string{"-c", "core.fsmonitor=false", "read-tree", "--reset", "-u", tree}})
+	return err
 }
 
 func dedupe(xs []string) []string {

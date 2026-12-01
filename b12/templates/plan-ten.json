@@ -1,0 +1,178 @@
+{
+  "plan": {
+    "schema_version": "managed-run/v2-proposal",
+    "project_id": "{{PROJECT_ID}}",
+    "request": {
+      "package_id": "b12-conflict",
+      "revision": 1
+    },
+    "policy": {
+      "owner_policy_version": "b12-op-1"
+    },
+    "base": {
+      "target_ref": "refs/heads/main",
+      "expected_target_sha": "{{BASE_SHA}}"
+    },
+    "publication": {
+      "allow_push": false,
+      "allow_deploy": false
+    },
+    "providers": {
+      "allowed_bindings": [
+        "{{WORKER_BINDING}}",
+        "review-claude"
+      ],
+      "allow_paid_api_fallback": false
+    },
+    "limits": {
+      "max_parallel_workers": 2,
+      "max_tasks": 3,
+      "run_agent_minutes": 120,
+      "run_validation_minutes": 60,
+      "max_integration_rounds": 3,
+      "max_planning_rounds": 3
+    },
+    "integration": {
+      "queue": "serial",
+      "integration_profile_id": "pytest",
+      "final_profile_id": "pytest",
+      "final_workspace_class": "clean"
+    },
+    "apply": {
+      "mode": "auto"
+    },
+    "tasks": [
+      {
+        "id": "T01",
+        "requirement_ids": [
+          "REQ-01"
+        ],
+        "goal": "calc/sub.py에 sub(a, b) -> a - b 를 만들고 tests/test_sub.py에 시험을 더한다. calc/__init__.py 끝에 `from calc.sub import sub` 줄을 더해 패키지에서 바로 쓸 수 있게 한다",
+        "completion_criteria": [
+          {
+            "id": "T01-C1",
+            "text": "pytest passes, including the new tests",
+            "verify": {
+              "kind": "auto",
+              "check": "unit"
+            }
+          }
+        ],
+        "depends_on": [],
+        "write_scope": [
+          "calc/sub.py",
+          "tests/test_sub.py",
+          "calc/__init__.py"
+        ],
+        "role": {
+          "worker": "implementer",
+          "allowed_bindings": [
+            "{{WORKER_BINDING}}"
+          ]
+        },
+        "validation_profile_id": "pytest",
+        "review": {
+          "policy": "independent_session"
+        },
+        "risk": "low",
+        "limits": {
+          "repair_rounds": 2,
+          "agent_minutes": 30
+        }
+      },
+      {
+        "id": "T02",
+        "requirement_ids": [
+          "REQ-02"
+        ],
+        "goal": "calc/mul.py에 mul(a, b) -> a * b 를 만들고 tests/test_mul.py에 시험을 더한다. calc/__init__.py 끝에 `from calc.mul import mul` 줄을 더해 패키지에서 바로 쓸 수 있게 한다",
+        "completion_criteria": [
+          {
+            "id": "T02-C1",
+            "text": "pytest passes, including the new tests",
+            "verify": {
+              "kind": "auto",
+              "check": "unit"
+            }
+          }
+        ],
+        "depends_on": [],
+        "write_scope": [
+          "calc/mul.py",
+          "tests/test_mul.py",
+          "calc/__init__.py"
+        ],
+        "role": {
+          "worker": "implementer",
+          "allowed_bindings": [
+            "{{WORKER_BINDING}}"
+          ]
+        },
+        "validation_profile_id": "pytest",
+        "review": {
+          "policy": "independent_session"
+        },
+        "risk": "low",
+        "limits": {
+          "repair_rounds": 2,
+          "agent_minutes": 30
+        }
+      },
+      {
+        "id": "T03",
+        "requirement_ids": [
+          "REQ-03"
+        ],
+        "goal": "calc/square_diff.py에 패키지에서 가져온 sub와 mul(`from calc import sub, mul`)로 square_diff(a, b) -> (a - b) ** 2 를 만들고 tests/test_square_diff.py에 시험을 더한다",
+        "completion_criteria": [
+          {
+            "id": "T03-C1",
+            "text": "pytest passes, including the new tests",
+            "verify": {
+              "kind": "auto",
+              "check": "unit"
+            }
+          }
+        ],
+        "depends_on": [
+          {
+            "task": "T01",
+            "kind": "code"
+          },
+          {
+            "task": "T02",
+            "kind": "code"
+          }
+        ],
+        "write_scope": [
+          "calc/square_diff.py",
+          "tests/test_square_diff.py"
+        ],
+        "role": {
+          "worker": "implementer",
+          "allowed_bindings": [
+            "{{WORKER_BINDING}}"
+          ]
+        },
+        "validation_profile_id": "pytest",
+        "review": {
+          "policy": "independent_session"
+        },
+        "risk": "low",
+        "limits": {
+          "repair_rounds": 2,
+          "agent_minutes": 30
+        }
+      }
+    ]
+  },
+  "requirements": {
+    "package_id": "b12-conflict",
+    "revision": 1,
+    "ids": [
+      "REQ-01",
+      "REQ-02",
+      "REQ-03"
+    ]
+  }
+}

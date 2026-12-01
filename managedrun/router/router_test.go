@@ -33,6 +33,7 @@ func TestClassifyTable(t *testing.T) {
 		{Signal{Kind: KindGate, GateOutcome: "blocked_secret"}, FIntegrity},
 		{Signal{Kind: KindGate, GateOutcome: "fail_integrity"}, FIntegrity},
 		{Signal{Kind: KindGate, GateOutcome: "fail_scope"}, FScope},
+		{Signal{Kind: KindGate, GateOutcome: "fail_conflict"}, FMerge},
 		{Signal{Kind: KindValidation, ValidationReason: "regression"}, FRegression},
 		{Signal{Kind: KindValidation, ValidationReason: "required_failed"}, FRegression},
 		{Signal{Kind: KindValidation, ValidationReason: "integrity"}, FIntegrity},
@@ -277,5 +278,25 @@ func TestBriefClarificationsAndDispute(t *testing.T) {
 	in.Findings, in.Clarifications = nil, nil
 	if text := BuildRepairBrief(in).Text; strings.Contains(text, "요구자 확인 사항") || strings.Contains(text, "지적마다") {
 		t.Fatalf("no clarification or dispute text without them:\n%s", text)
+	}
+}
+
+// TestDecideMergeConflictMarkers: a resolving candidate that left conflict
+// markers is repaired in its attempt (repair budget); an integration conflict
+// goes to a resolving attempt until the run's integration budget is spent
+// (CL-104).
+func TestDecideMergeConflictMarkers(t *testing.T) {
+	s := Signal{Kind: KindGate, TaskID: "T01", GateOutcome: "fail_conflict", ConflictPaths: []string{"a.txt"}}
+	d := Decide(s, Classify(s), ledger(t), nil)
+	if d.Action != fact.ActRepair || d.Bucket != budget.Repair || !strings.Contains(d.Reason, "conflict markers left in a.txt") {
+		t.Fatalf("markers: %+v", d)
+	}
+	m := Signal{Kind: KindMerge, TaskID: "T01", ConflictPaths: []string{"a.txt"}}
+	if d := Decide(m, Classify(m), ledger(t), nil); d.Action != fact.ActResolveConflict || d.Bucket != budget.Integration || d.Escalate {
+		t.Fatalf("conflict: %+v", d)
+	}
+	spent := ledger(t, route(t, "T01", budget.Integration), route(t, "T02", budget.Integration), route(t, "T01", budget.Integration))
+	if d := Decide(m, Classify(m), spent, nil); d.Action != fact.ActHold || !strings.Contains(d.Reason, "integration conflict budget exhausted") {
+		t.Fatalf("budget spent: %+v", d)
 	}
 }

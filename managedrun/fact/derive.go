@@ -849,9 +849,14 @@ func (d *deriver) applyTask(f Fact) {
 			t.State, t.HoldReason = StateWaitingInput, "clarification"
 		case ActReopen:
 			t.State, t.Attempt = stateWaiting, ""
+		case ActResolveConflict:
+			// A new attempt on the current integration tip starts from the
+			// adopted change merged there, conflicts marked (CL-104). The
+			// adoption is kept: it is what the next attempt resolves.
+			t.State, t.Attempt = stateWaiting, ""
 		case ActReopenProducer:
 			t.State, t.HoldReason, t.HoldClass = StateHeld, "waiting_producer:"+pl.Producer, pl.Class
-		default: // hold, wait_quota, resolve_conflict, request_scope_extension
+		default: // hold, wait_quota, request_scope_extension
 			t.State, t.HoldReason, t.HoldClass = StateHeld, holdReason(pl), pl.Class
 		}
 	case TaskReopened:

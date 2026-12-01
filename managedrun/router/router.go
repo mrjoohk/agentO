@@ -109,6 +109,9 @@ func Classify(s Signal) Class {
 			return FIntegrity
 		case "fail_scope":
 			return FScope
+		case "fail_conflict":
+			// A conflict resolution that left conflict markers (CL-104).
+			return FMerge
 		}
 	case KindValidation:
 		switch s.ValidationReason {
@@ -254,6 +257,11 @@ func Decide(s Signal, c Class, led budget.Ledger, history []fact.Route) Decision
 		d.Action, d.Escalate, d.Reason = fact.ActClarify, true, "requirement is ambiguous or conflicting"
 		return d
 	case FMerge:
+		if s.Kind == KindGate {
+			// The resolving attempt left conflict markers: it fixes them in
+			// the same work tree.
+			return repair("conflict markers left in " + strings.Join(s.ConflictPaths, ", "))
+		}
 		if led.RunRemaining(budget.Integration) <= 0 {
 			return hold("integration conflict budget exhausted")
 		}

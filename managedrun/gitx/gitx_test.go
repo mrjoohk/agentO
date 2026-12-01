@@ -566,3 +566,63 @@ func TestExecRunnerDropsRepoVars(t *testing.T) {
 		t.Fatalf("toplevel %q, want %q", got, want)
 	}
 }
+
+// TestMergeTreeSeedsConflict: MergeTree returns the tree of a conflicting
+// merge with the markers in it, and SeedWorktree puts that tree into a work
+// tree on the other side, staged, HEAD unchanged (CL-104). Seeding again
+// gives the same content.
+func TestMergeTreeSeedsConflict(t *testing.T) {
+	r := gittest.New(t)
+	r.Write("f.txt", "a\nb\nc\n")
+	r.Write("gone.txt", "x\n")
+	base := r.Commit("base")
+	one := branchCommit(t, r, base, "one", "f.txt", "A\nb\nc\n")
+	r.Git("checkout", "-q", "-b", "two", base)
+	r.Write("f.txt", "Z\nb\nc\n")
+	r.Write("new.txt", "n\n")
+	r.Git("rm", "-q", "gone.txt")
+	two := r.Commit("two")
+	tree, conflicts, err := gitx.MergeTree(ctx, r.Runner, r.Dir, base, one, two)
+	if err != nil || len(conflicts) != 1 || conflicts[0] != "f.txt" || tree == "" {
+		t.Fatalf("merge: %s %v %v", tree, conflicts, err)
+	}
+	ws := filepath.Join(t.TempDir(), "ws")
+	if err := gitx.WorktreeAdd(ctx, r.Runner, r.Dir, ws, one, "resolve"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := gitx.SeedWorktree(ctx, r.Runner, ws, tree, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, _ := os.ReadFile(filepath.Join(ws, "f.txt"))
+	if s := string(b); !strings.Contains(s, "<<<<<<<") || !strings.Contains(s, "A") || !strings.Contains(s, "Z") {
+		t.Fatalf("seeded f.txt: %q", s)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "gone.txt")); !os.IsNotExist(err) {
+		t.Fatalf("gone.txt still there: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(ws, "new.txt")); string(b) != "n\n" {
+		t.Fatalf("new.txt: %q", b)
+	}
+	head := strings.TrimSpace(gitIn(t, r, ws, "rev-parse", "HEAD"))
+	staged := gitIn(t, r, ws, "diff", "--cached", "--name-status")
+	if head != one || !strings.Contains(staged, "A\tnew.txt") || !strings.Contains(staged, "D\tgone.txt") {
+		t.Fatalf("head %s, staged:\n%s", head, staged)
+	}
+	// A clean merge has no conflicts and the same tree MergeOnto gives.
+	clean, conflicts, err := gitx.MergeTree(ctx, r.Runner, r.Dir, base, base, two)
+	want, _ := gitx.MergeOnto(ctx, r.Runner, r.Dir, base, base, two)
+	if err != nil || len(conflicts) != 0 || clean != want {
+		t.Fatalf("clean merge: %s %v %v (want %s)", clean, conflicts, err, want)
+	}
+}
+
+func gitIn(t *testing.T, r *gittest.Repo, dir string, args ...string) string {
+	t.Helper()
+	res, err := r.Runner.Run(ctx, gitx.Cmd{Dir: dir, Args: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(res.Stdout)
+}

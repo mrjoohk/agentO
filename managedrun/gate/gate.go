@@ -9,6 +9,7 @@ package gate
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -21,8 +22,10 @@ import (
 const (
 	OutcomeBlockedSecret = "blocked_secret"
 	OutcomeFailIntegrity = "fail_integrity"
-	OutcomeFailScope     = "fail_scope"
-	OutcomePass          = "pass"
+	// OutcomeFailConflict: a conflict resolution left conflict markers.
+	OutcomeFailConflict = "fail_conflict"
+	OutcomeFailScope    = "fail_scope"
+	OutcomePass         = "pass"
 )
 
 // Change statuses (same letters as gitx).
@@ -50,7 +53,15 @@ const (
 	// FlagUnscanned marks a file whose content could not be scanned for
 	// secrets and skip markers (larger than the read limit).
 	FlagUnscanned = "unscanned"
+	// FlagConflictMarker marks an added line that is a merge conflict
+	// marker, in a candidate that resolves an integration conflict.
+	FlagConflictMarker = "conflict_marker"
 )
+
+// conflictMarker matches the lines git writes around a conflict ("<<<<<<<
+// ours", "||||||| base", ">>>>>>> theirs"). The "=======" separator alone is
+// also a Markdown heading underline, so it is not matched.
+var conflictMarker = regexp.MustCompile(`^(<{7}|>{7}|\|{7})( |$)`)
 
 // Change is one changed path with its old and new content.
 type Change struct {
@@ -98,6 +109,9 @@ type Scope struct {
 	WriteScope       []string
 	Extensions       []string
 	ProtectedAllowed []string
+	// ConflictMarkers flags added conflict markers: the candidate resolves
+	// an integration conflict (CL-104).
+	ConflictMarkers bool
 	// Fold compares paths case-insensitively (core.ignorecase).
 	Fold bool
 }
@@ -248,6 +262,14 @@ func Evaluate(changes []Change, pol Policy, sc Scope) Result {
 				}
 			}
 		}
+		if sc.ConflictMarkers {
+			for _, l := range added {
+				if conflictMarker.MatchString(l.text) {
+					res.Integrity = append(res.Integrity, Flag{Path: c.Path, Kind: FlagConflictMarker, Detail: fmt.Sprintf("line %d: %s", l.no, clip(l.text, 60))})
+					break
+				}
+			}
+		}
 		res.Included = append(res.Included, c.Path)
 	}
 	sort.Strings(res.Included)
@@ -257,6 +279,8 @@ func Evaluate(changes []Change, pol Policy, sc Scope) Result {
 		res.Outcome = OutcomeBlockedSecret
 	case hasBlockingFlag(res.Integrity):
 		res.Outcome = OutcomeFailIntegrity
+	case hasFlag(res.Integrity, FlagConflictMarker):
+		res.Outcome = OutcomeFailConflict
 	case len(res.ScopeViolations) > 0:
 		res.Outcome = OutcomeFailScope
 	default:
@@ -272,6 +296,26 @@ func hasBlockingFlag(fs []Flag) bool {
 		}
 	}
 	return false
+}
+
+func hasFlag(fs []Flag, kind string) bool {
+	for _, f := range fs {
+		if f.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// ConflictMarkerPaths lists the paths flagged with leftover conflict markers.
+func (r Result) ConflictMarkerPaths() []string {
+	var out []string
+	for _, f := range r.Integrity {
+		if f.Kind == FlagConflictMarker {
+			out = append(out, f.Path)
+		}
+	}
+	return out
 }
 
 type line struct {

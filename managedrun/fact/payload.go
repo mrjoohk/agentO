@@ -252,6 +252,8 @@ const (
 	GateFailScope     = "fail_scope"
 	GateFailIntegrity = "fail_integrity"
 	GateBlockedSecret = "blocked_secret"
+	// GateFailConflict: a conflict resolution left conflict markers (CL-104).
+	GateFailConflict = "fail_conflict"
 )
 
 // CandidateFrozenPayload records a frozen candidate and its gate result.

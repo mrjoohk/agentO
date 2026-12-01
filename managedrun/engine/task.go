@@ -118,7 +118,15 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 		return held, err
 	}
 	guard := guardRecord(pf)
-	instr := c.startInstruction(st, pt, tv)
+	var seed *conflictSeed
+	if resolvesConflict(st, tv) {
+		if seed, err = c.seedConflict(ctx, tv, path, env); err != nil {
+			_, herr := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
+				Reason: "integration conflict could not be prepared", Detail: err.Error(), Class: string(router.FInfra)})
+			return true, herr
+		}
+	}
+	instr := c.startInstruction(st, pt, tv, seed)
 	rec, err = c.runEffect(ctx, effect.Record{Kind: effect.KindWorkerStart, IdemKey: "start:" + tv.Attempt, RunID: st.runID,
 		TaskID: pt.ID, Target: tv.Attempt, Meta: map[string]string{"push_guard": string(mustJSON(guard))}}, func() error {
 		return c.d.Worker.Send(ctx, WorkerRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: path,
@@ -379,7 +387,8 @@ func (c *Controller) freeze(ctx context.Context, st *runState, pt *plan.Task, tv
 		return false, err
 	}
 	pol := c.gatePolicy(st.plan, pt.ID)
-	scope := gate.Scope{WriteScope: writeScope(pt, tv), ProtectedAllowed: pt.ProtectedPathsAllowed, Fold: c.d.IgnoreCase}
+	scope := gate.Scope{WriteScope: writeScope(pt, tv), ProtectedAllowed: pt.ProtectedPathsAllowed, Fold: c.d.IgnoreCase,
+		ConflictMarkers: resolvesConflict(st, tv)}
 	var gres gate.Result
 	msg := fmt.Sprintf("candidate %s #%d\n\nAO-Run: %s\nAO-Task: %s\nAO-Attempt: %s\n", pt.ID, n, st.runID, pt.ID, tv.Attempt)
 	// The commit time is the time of the report that closed the turn, so

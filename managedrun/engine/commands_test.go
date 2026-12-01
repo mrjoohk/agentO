@@ -335,9 +335,10 @@ func TestProposePlanAfterRequestRevision(t *testing.T) {
 	if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
 		t.Fatalf("run: %s %s", pr.Run.Phase, pr.Run.WaitReason)
 	}
-	// After the approval a proposal is a plan migration (AT45), which is a
-	// planning round too: this run used its three.
-	if _, _, err := propose("p3", p, 2); !errors.Is(err, engine.ErrBudget) {
+	// After the approval a proposal is a plan migration (AT45). The plan in
+	// force proposed again would withdraw a proposed version (CL-103); with
+	// none proposed it is refused.
+	if _, _, err := propose("p3", p, 2); !errors.Is(err, engine.ErrInvalidCommand) {
 		t.Fatalf("after approval: %v", err)
 	}
 }

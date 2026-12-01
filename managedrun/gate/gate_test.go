@@ -201,3 +201,38 @@ func TestEvaluateUnscanned(t *testing.T) {
 		t.Fatalf("unscanned: %+v", r)
 	}
 }
+
+// TestEvaluateConflictMarkers: in a candidate that resolves an integration
+// conflict, an added conflict marker fails the gate (fail_conflict) and
+// names the path; a Markdown underline is not a marker, and without the
+// scope flag markers are not looked for (CL-104).
+func TestEvaluateConflictMarkers(t *testing.T) {
+	sc := scope("**")
+	sc.ConflictMarkers = true
+	left := []Change{
+		{Path: "a.txt", Status: StatusModified, Old: []byte("x\n"), New: []byte("<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n")},
+		{Path: "b.txt", Status: StatusModified, Old: []byte("x\n"), New: []byte("x\n||||||| base\n")},
+		{Path: "doc.md", Status: StatusModified, Old: []byte("x\n"), New: []byte("Title\n=======\n")},
+	}
+	r := Evaluate(left, DefaultPolicy(), sc)
+	if r.Outcome != OutcomeFailConflict || strings.Join(r.ConflictMarkerPaths(), ",") != "a.txt,b.txt" {
+		t.Fatalf("markers: %s %v %+v", r.Outcome, r.ConflictMarkerPaths(), r.Integrity)
+	}
+	if r := Evaluate(left[2:], DefaultPolicy(), sc); r.Outcome != OutcomePass {
+		t.Fatalf("underline: %+v", r)
+	}
+	if r := Evaluate(left, DefaultPolicy(), scope("**")); r.Outcome != OutcomePass {
+		t.Fatalf("without the flag: %+v", r)
+	}
+	// A marker that was there before is not added; a scope violation is
+	// less severe than a marker, a protected path more.
+	old := []byte(">>>>>>> fixture\n")
+	if r := Evaluate([]Change{{Path: "a.txt", Status: StatusModified, Old: old, New: append(old, 'z', '\n')}}, DefaultPolicy(), sc); r.Outcome != OutcomePass {
+		t.Fatalf("pre-existing marker: %+v", r)
+	}
+	narrow := scope("src/**")
+	narrow.ConflictMarkers = true
+	if r := Evaluate(left[:1], DefaultPolicy(), narrow); r.Outcome != OutcomeFailConflict {
+		t.Fatalf("marker and scope: %s", r.Outcome)
+	}
+}

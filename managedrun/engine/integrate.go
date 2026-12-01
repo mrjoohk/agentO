@@ -71,14 +71,28 @@ func (c *Controller) integrate(ctx context.Context, st *runState, task string) (
 	}
 	var ce *manifest.ConflictError
 	if errors.As(err, &ce) {
+		// The task's change does not apply on the integration tip: a new
+		// attempt of the task resolves it there (CL-104, draft 8.3). It
+		// starts from the change merged onto the tip with the conflicts
+		// marked, and goes through the gate, validation and review again.
+		// Only a first integration (append) is resolved this way.
 		sig := router.Signal{Kind: router.KindMerge, TaskID: task, ConflictPaths: ce.Paths}
 		dec := router.Decide(sig, router.FMerge, st.led, tv.Routes)
-		if dec.Action == fact.ActResolveConflict {
-			// No conflict-resolution worker in this version: ask the owner.
-			dec.Action, dec.Reason = fact.ActHold, "integration conflict needs a resolver: "+strings.Join(ce.Paths, ", ")
+		if dec.Action == fact.ActResolveConflict && replaced {
+			// A reworked item goes back to its place in the manifest, so it
+			// conflicts with the items after it, not with the tip a new
+			// attempt would start on: the owner decides (abandon the rework,
+			// or reopen the later items).
+			dec.Action, dec.Bucket, dec.Escalate = fact.ActHold, "", true
+			if ce.TaskID == task {
+				dec.Reason = fmt.Sprintf("integration conflict: the reworked %s does not fit at its place in the integration, "+
+					"the items after it changed the same lines in %s", task, strings.Join(ce.Paths, ", "))
+			} else {
+				dec.Reason = fmt.Sprintf("integration conflict: the reworked %s makes %s conflict in %s", task, ce.TaskID, strings.Join(ce.Paths, ", "))
+			}
 		}
 		_, err := c.record(ctx, st.runID, fact.RouteDecided, task, ad.Attempt, "", fact.RouteDecidedPayload{AttemptID: ad.Attempt,
-			Class: string(dec.Class), Action: dec.Action, Bucket: dec.Bucket, Signature: dec.Signature, Escalate: true, Reason: dec.Reason})
+			Class: string(dec.Class), Action: dec.Action, Bucket: dec.Bucket, Signature: dec.Signature, Escalate: dec.Escalate, Reason: dec.Reason})
 		return true, err
 	}
 	if err != nil {

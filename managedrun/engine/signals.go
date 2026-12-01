@@ -76,6 +76,7 @@ func evidenceOf(cause fact.Fact) evidence {
 		if json.Unmarshal(pl.Gate, &g) == nil {
 			ev.gate = &g
 			ev.scope = g.ScopeViolations
+			ev.conflicts = g.ConflictMarkerPaths()
 			var parts []string
 			for _, fl := range g.Integrity {
 				if fl.Kind != gate.FlagProtectedAllowed {
@@ -302,6 +303,9 @@ func (c *Controller) signal(st *runState, pt *plan.Task, tv *fact.TaskView, caus
 	case fact.CandidateFrozen:
 		pl, _ := fact.Decode[fact.CandidateFrozenPayload](cause)
 		s.Kind, s.GateOutcome, s.ScopeViolations = router.KindGate, pl.Outcome, ev.scope
+		if pl.Outcome == fact.GateFailConflict {
+			s.ConflictPaths = ev.conflicts
+		}
 		if pl.Outcome == fact.GateFailScope && len(tv.ScopeExtension) > 0 {
 			all := true
 			for _, v := range ev.scope {
@@ -379,7 +383,7 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView)
 		in.Class, in.Reason = router.Class(pl.Class), pl.Reason
 		if cause, ok := st.factBySeq(rf.Cause); ok {
 			ev := evidenceOf(cause)
-			in.NewFailures, in.FailedChecks, in.Findings = ev.tests, ev.checks, ev.findings
+			in.NewFailures, in.FailedChecks, in.Findings, in.ConflictPaths = ev.tests, ev.checks, ev.findings, ev.conflicts
 			// Out-of-scope paths the owner approved since are no longer
 			// violations to revert.
 			scope := writeScope(pt, tv)
@@ -400,7 +404,7 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView)
 }
 
 // startInstruction is the first instruction of an attempt.
-func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.TaskView) string {
+func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.TaskView, seed *conflictSeed) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format, a...) }
 	w("# 작업 지시 (AO managed run)\n\n")
@@ -456,6 +460,9 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 				w("- 리뷰 지적 [%s] %s:%d %s\n", f.Severity, f.Path, f.Line, f.Claim)
 			}
 		}
+	}
+	if seed != nil {
+		w("%s", conflictInstruction(seed, tv.BaseSHA))
 	}
 	w("\n## 보고 형식\n%s\n", router.ReportFormat(c.rulesDigest(st)))
 	return b.String()
