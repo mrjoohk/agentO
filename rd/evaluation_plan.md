@@ -1131,3 +1131,20 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 이 확인이 바꾼 것: 12차 데이터의 원장에 `WorkspacesCleaned` 한 건(seq 67)이 더해졌다. 대상 저장소와 구독 사용은 그대로다.
 
 같은 날 사용자 질문("codex에 작업지시 줬던 것들은 codex 세션/대화창에서 없앨 수 있어?")으로 본 것(읽기만): worker의 Codex 세션은 이 PC의 Codex 폴더(`~/.codex`)에 쌓인다. daemon이 worker를 사용자의 Codex 계정 폴더 그대로 띄우기 때문이다. `sessions/2026/11/28`에 11개, `12/01`에 14개(모두 `originator`가 `agent-orchestrator`, 작업 폴더가 `.ao-e2e\data\worktrees\b12-sample\…`, 합쳐 6.5 MB)이고 Codex의 상태 DB(`state_5.sqlite`의 `threads`)에도 25행이 있다(보관 표시 없음). 같은 폴더의 나머지 32개는 사용자의 Codex Desktop 세션(다른 프로젝트)이다. Codex CLI(0.171.0-alpha.13.2)에 `codex archive <id>`(보관, `unarchive`로 되돌림)와 `codex delete <id>`(영구 삭제)가 있다. 사용자 결정 "보관하기"(12-02)로 25개를 `codex archive`로 보관했다: 하나를 먼저 해 보고(파일이 `archived_sessions`로 옮겨지고 `threads`의 `archived`가 1) 나머지 24개를 했다. 실패 0. 뒤의 상태: `threads` 57행 가운데 보관 25(모두 `agent-orchestrator`), 보관 안 됨 32(모두 `Codex Desktop`), `sessions`의 파일 32개, `archived_sessions` 25개. 지운 것은 없다(`codex unarchive <id>`로 되돌린다). Codex 창에서 목록이 줄었는지는 보지 않았다. 다음 실측부터 쌓이지 않게 하려면 시험 daemon의 worker에 따로 둔 Codex 계정 폴더를 쓰는 길이 있다(그 폴더에서 로그인은 사용자가 한다): 정하지 않았다.
+
+### 6.59 F15: Run의 worker가 sandbox 밖에서 허용받은 것 (b49, 2026-12-02, 사용자 PC)
+
+결정은 CL-116. B12 5차의 F15("최종 위험 요약은 sandbox 밖에서 돈 worker 명령을 보여 주지 않는다")의 남은 부분이다. b35(CL-92)는 Run 밖의 commit과 세션을 넣었고, 관리 세션 자신의 것은 "F14가 막으므로 기록하지 않는다"로 남겨 두었다. F14를 지키는 것은 Codex 드라이버뿐이라, 다른 harness의 worker가 받은 승인은 Run의 기록에 없었다. 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 | `UnmanagedObserved`의 새 종류 둘: `worker_boundary`(AO가 sandbox 안에 묶어 두지 못하는 harness로 돈 worker 세션), `worker_approval`(그런 세션의 승인 요청 하나와 그 답). host가 attempt와 함께 알리면 엔진은 자기 Run의 attempt만 받고 메모 앞에 태스크와 attempt를 붙인다. 경고일 뿐이다: 보류·결정 없음, 최종 패키지의 `unmanaged_activity`에 들어간다(새 사실 종류·패키지의 새 칸 없음) |
+| AO 서비스 | 세션 목록에서: 관리 세션이고, Run이 열린 뒤에 만들어졌거나 움직였고, harness가 묶이지 않은 것(`ConfinedHarness`: 지금은 `codex`만 묶임)이면 harness 메모 하나와, 대화 기록의 승인 요청 가운데 끝난 것마다 메모 하나. 답은 고른 선택지의 이름과 종류를 그대로 적는다(예: `answered "Allow once", allow`). AO 밖에서 풀린 것은 "answered outside AO", 답 없이 끝난 것은 그 상태. 기다리는 요청은 적지 않는다. 요청 문구는 한 줄로 줄여 200자에서 자른다 |
+| daemon 연결 | 세션의 생성 요청 ID(`managedrun:ws:<attempt>`, 회전 뒤 `…:r<n>`)에서 attempt를 읽고, 승인 요청은 세션의 대화를 저장소에서 읽는다. 묶인 세션(Codex)의 대화는 읽지 않는다 |
+| 화면 | 메모를 두 구역으로 나눠 보인다: "Activity outside this run"(Run이 쓰지 않는 변경)과 "What this run's workers did outside the sandbox"(Run이 쓰는 작업에 대한 것, 안내 문구가 다르다). 화면이 모르는 종류는 앞 구역에 남는다. 번역 8개 언어에 키 2개 |
+| 엔진 시험 | `TestE2EWorkerApprovalsAreListedOnTheRun`(새로): host가 다른 Run의 attempt 것과 이 Run의 attempt 것을 함께 알리면 이 Run의 둘만 태스크 이름과 함께 기록되고 최종 패키지에 들어간다, 보류 없음, 다시 알려도 한 번만 기록. 엔진 전체 통과: 비 E2E 128.7초, E2E A–M 283.0초, N–R 373.9초, S–Z 143.7초. 엔진 밖 패키지는 처음에 `validate`의 `TestRunTimeoutKillsProcess` 하나가 실패했다("grandchild pid missing": 그때 AO 빌드를 함께 돌리고 있었다. 바꾼 패키지가 아니다). 혼자 다시 돌려 통과(32.0초) |
+| AO 시험 | 서비스: `TestUnmanagedSinceListsWhatUnconfinedWorkersWereAllowed`(묶이지 않은 worker만, Run 전의 세션·attempt 없는 세션·묶인 세션은 없음, 묶인 세션의 대화는 읽지 않음, 읽기 실패는 오류), `TestConfinedHarness`, `TestWorkerApprovals`(답의 여섯 경우와 200자 자르기), 기존 `TestUnmanagedSince` 유지. 세션 어댑터: `TestAttemptOfRequest`. daemon: `TestManagedRunSessionApprovalsReadsAnsweredRequestsFromTheStore`(실제 SQLite 저장소에 세션·대화·승인 요청을 넣고 답을 기록한 뒤 읽음: 저장소가 답을 요청의 선택지 목록에 합쳐 두는 것을 확인). 서비스 패키지 전체 93.2초, 세션 어댑터 46.7초 통과 |
+| 화면 시험 | `ManagedRunsView.test.tsx` 44건 통과(추가 1건: 두 구역이 따로 나오고, worker 메모만 있는 Run에는 "Run 밖의 활동" 구역이 없고, 승인 버튼은 그대로 켜져 있다). 번역 시험 22건, `npm run typecheck` 통과 |
+| patch | `upstream/patches/b49_managedrun_worker_boundary.patch`(b48 위 증분, 16개 파일, +486 −25). 엔진 모듈은 patch에 들어가지 않는다(원본 `managedrun`을 그대로 쓴다). `package_check.sh e16e6f002 77689d145`: patch 39개 적용, 트리 `85a75c77…`가 작업 트리 HEAD와 같음, `ao.exe` 빌드, 서비스 시험 88.5초·`httpd` 시험 7.3초 통과, PACKAGE CHECK OK |
+| 실제 daemon | `b12\bin\ao.exe`를 다시 빌드해(12-02 12:47, b49까지) 시험 daemon을 다시 띄웠다(pid 42116, 기본 origin, `http://localhost:5199` 403). 12차 Run의 상세는 전과 같다(메모 없음: worker가 Codex였다) |
+| 하지 않은 것 | Codex가 아닌 worker로의 실측(Claude worker는 ACP 런타임이 없다: 내려받기는 사용자 결정). 그래서 실제 승인 카드의 문구와 답이 메모에 어떻게 나오는지는 저장소 시험까지만 봤다. 화면의 새 구역을 실제 daemon에 붙여 보기(메모가 있는 Run이 없다). 다른 harness의 상승 차단 자체. 답을 기다리는 요청의 표시 |

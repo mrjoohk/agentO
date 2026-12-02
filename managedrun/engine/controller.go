@@ -553,12 +553,17 @@ func (c *Controller) observeGuidance(ctx context.Context, st *runState) (bool, e
 }
 
 // UnmanagedActivity is something in the run's project that the run did not
-// do. Kind is fact.UnmanagedSession or fact.UnmanagedTargetCommit; ID names
-// it once (a session ID, a commit).
+// do, or that one of its workers did outside the run's boundary. Kind is one
+// of the fact.Unmanaged* kinds; ID names it once (a session ID, a commit, a
+// session's approval request).
 type UnmanagedActivity struct {
 	Kind   string
 	ID     string
 	Detail string
+	// AttemptID is set for what a managed worker session did (the worker
+	// kinds): the attempt the session works for. A run records only its own
+	// attempts' and names the task in the note.
+	AttemptID string
 }
 
 // observeUnmanaged records, once each, what the run did not do in its
@@ -601,7 +606,16 @@ func (c *Controller) observeUnmanaged(ctx context.Context, st *runState) (bool, 
 		since := r0At(st)
 		// What the host cannot tell now it may tell on a later Step.
 		if more, err := c.d.Unmanaged(ctx, since); err == nil {
-			found = append(found, more...)
+			for _, a := range more {
+				if a.AttemptID != "" {
+					task, mine := taskOfAttempt(st, a.AttemptID)
+					if !mine {
+						continue // another run's worker
+					}
+					a.Detail = task + " " + a.AttemptID + ": " + a.Detail
+				}
+				found = append(found, a)
+			}
 		} else if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -614,6 +628,17 @@ func (c *Controller) observeUnmanaged(ctx context.Context, st *runState) (bool, 
 		return err == nil, err
 	}
 	return false, nil
+}
+
+// taskOfAttempt is the task an attempt of this run works for; ok is false
+// when the run has no such attempt.
+func taskOfAttempt(st *runState, attempt string) (string, bool) {
+	for _, f := range st.facts {
+		if f.AttemptID == attempt && f.TaskID != "" {
+			return f.TaskID, true
+		}
+	}
+	return "", false
 }
 
 // r0At is when the run's plan was approved: the run is open from then.

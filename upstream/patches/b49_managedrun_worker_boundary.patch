@@ -1,0 +1,749 @@
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index c18041fe2..0267fd567 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -116,6 +116,21 @@ func ClientRequestKey(attemptID string) string {
+ 	return domain.ManagedRunRequestPrefix + "ws:" + attemptID
+ }
+ 
++// AttemptOfRequest is the attempt a managed run session works for, read from
++// its create request (ClientRequestKey, RotationKey); ok is false for any
++// other session.
++func AttemptOfRequest(clientRequestID string) (string, bool) {
++	rest, ok := strings.CutPrefix(clientRequestID, domain.ManagedRunRequestPrefix+"ws:")
++	if !ok {
++		return "", false
++	}
++	// A rotation key ends in ":r<seq>"; attempt IDs hold no colon.
++	if i := strings.Index(rest, ":"); i >= 0 {
++		rest = rest[:i]
++	}
++	return rest, rest != ""
++}
++
+ // session is the attempt's current session: the first one, or the one of its
+ // latest rotation (rotate.go).
+ func (a *Adapter) session(ctx context.Context, attemptID string) (domain.SessionRecord, bool, error) {
+diff --git a/backend/internal/adapters/managedrunsession/session_test.go b/backend/internal/adapters/managedrunsession/session_test.go
+index 5f9a25458..290c909d0 100644
+--- a/backend/internal/adapters/managedrunsession/session_test.go
++++ b/backend/internal/adapters/managedrunsession/session_test.go
+@@ -676,3 +676,20 @@ func (p plainGit) push(dir string) (string, error) {
+ 	out, err := cmd.CombinedOutput()
+ 	return string(out), err
+ }
++
++// A managed session's create request names its attempt, first session or
++// rotated; any other request names none (B12 F15).
++func TestAttemptOfRequest(t *testing.T) {
++	for req, want := range map[string]string{
++		ClientRequestKey("att-59852f6a6c5b"): "att-59852f6a6c5b",
++		RotationKey("att-59852f6a6c5b", 2):   "att-59852f6a6c5b",
++		"managedrun:ws:":                     "",
++		"managedrun:plan:req-1":              "",
++		"client-7":                           "",
++		"":                                   "",
++	} {
++		if got, ok := AttemptOfRequest(req); got != want || ok != (want != "") {
++			t.Errorf("AttemptOfRequest(%q) = %q, %v; want %q", req, got, ok, want)
++		}
++	}
++}
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 2c541d4ec..9e4496f8e 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -53,8 +53,14 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 			}
+ 			out := make([]managedrunsvc.ProjectSession, 0, len(recs))
+ 			for _, r := range recs {
+-				out = append(out, managedrunsvc.ProjectSession{ID: string(r.ID), Harness: string(r.Harness), ManagedRun: r.IsManagedRun(),
+-					CreatedAt: r.CreatedAt, LastActivityAt: r.Activity.LastActivityAt})
++				ps := managedrunsvc.ProjectSession{ID: string(r.ID), Harness: string(r.Harness), ManagedRun: r.IsManagedRun(),
++					CreatedAt: r.CreatedAt, LastActivityAt: r.Activity.LastActivityAt}
++				if ps.ManagedRun {
++					ps.AttemptID, _ = managedrunsession.AttemptOfRequest(r.ClientRequestID)
++					ps.Confined = managedrunsvc.ConfinedHarness(ps.Harness)
++					ps.Approvals = managedRunSessionApprovals(store, r.ID)
++				}
++				out = append(out, ps)
+ 			}
+ 			return out, nil
+ 		},
+@@ -67,6 +73,26 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 	})
+ }
+ 
++// managedRunSessionApprovals reads the answered approval requests of a
++// managed session from its conversation (B12 F15). It loads the whole
++// conversation, so the service asks only for sessions AO does not confine.
++func managedRunSessionApprovals(store *sqlite.Store, session domain.SessionID) func(context.Context) ([]managedrunsvc.SessionApproval, error) {
++	return func(ctx context.Context) ([]managedrunsvc.SessionApproval, error) {
++		conv, err := store.ConversationForSession(ctx, session)
++		if errors.Is(err, domain.ErrNoConversation) {
++			return nil, nil
++		}
++		if err != nil {
++			return nil, err
++		}
++		snap, err := store.LoadConversationSnapshot(ctx, conv.ID)
++		if err != nil {
++			return nil, err
++		}
++		return managedrunsvc.WorkerApprovals(snap.Activities), nil
++	}
++}
++
+ // managedRunCLIReadiness reads AO's agent readiness for managed runs (AT17):
+ // the snapshots AO already keeps, without starting a check. A harness that
+ // is not installed or not signed in is not ready, with AO's reason.
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+new file mode 100644
+index 000000000..8af046e15
+--- /dev/null
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -0,0 +1,87 @@
++package daemon
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
++)
++
++// B12 F15: the answered approval requests of a managed worker session are
++// read from its stored conversation, with the answer the store merged into
++// the request when it was resolved. A session without a conversation and a
++// request that still waits say nothing.
++func TestManagedRunSessionApprovalsReadsAnsweredRequestsFromTheStore(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	session, err := store.CreateSession(ctx, domain.SessionRecord{
++		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeChat,
++		Activity:        domain.Activity{State: domain.ActivityActive, LastActivityAt: now},
++		Metadata:        domain.SessionMetadata{Branch: "managedrun/att-1", WorkspacePath: "/ws"},
++		ClientRequestID: managedrunsession.ClientRequestKey("att-1"),
++		CreatedAt:       now, UpdatedAt: now,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !session.IsManagedRun() {
++		t.Fatal("the session is not a managed run's")
++	}
++	if attempt, ok := managedrunsession.AttemptOfRequest(session.ClientRequestID); !ok || attempt != "att-1" {
++		t.Fatalf("attempt of the session: %q %v", attempt, ok)
++	}
++	read := managedRunSessionApprovals(store, session.ID)
++	if got, err := read(ctx); err != nil || len(got) != 0 {
++		t.Fatalf("without a conversation: %+v %v", got, err)
++	}
++
++	conv, err := store.CreateConversation(ctx, "conv-att-1", domain.ConversationScopeSession, "mer", session.ID, now)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if created, err := store.AppendUserMessage(ctx, conv.ID, session.ID, "gen-1", domain.ConversationMessage{
++		ID: "turn-1-msg", Text: "do the task", Origin: domain.MessageOriginAutomation}, "turn-1", now); err != nil || !created {
++		t.Fatalf("append the task message: created=%v err=%v", created, err)
++	}
++	if err := store.BindTurnToProvider(ctx, "turn-1", "provider-turn-1", now); err != nil {
++		t.Fatal(err)
++	}
++	offered := `{"command":"pip install requests","decisions":[{"id":"allow_once","label":"Allow once","kind":"allow"},{"id":"reject_once","label":"Reject","kind":"reject"}]}`
++	for _, a := range []domain.ConversationActivity{
++		{ID: "a1", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusPending, Summary: "pip install requests", RequestID: "req-1", ProviderItemID: "item-1", Detail: []byte(offered)},
++		{ID: "a2", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusPending, Summary: "curl https://example.com", RequestID: "req-2", ProviderItemID: "item-2", Detail: []byte(offered)},
++		{ID: "a3", Kind: domain.ActivityKindCommand, Status: domain.ActivityStatusCompleted, Summary: "go test ./...", ProviderItemID: "item-3"},
++	} {
++		if err := store.UpsertActivity(ctx, conv.ID, "provider-turn-1", a, now); err != nil {
++			t.Fatalf("activity %s: %v", a.ID, err)
++		}
++	}
++	if got, err := read(ctx); err != nil || len(got) != 0 {
++		t.Fatalf("while the requests wait: %+v %v", got, err)
++	}
++
++	if err := store.ResolveApproval(ctx, conv.ID, "req-1", `{"decision":"allow_once"}`, now.Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	got, err := read(ctx)
++	if err != nil || len(got) != 1 {
++		t.Fatalf("after one answer: %+v %v", got, err)
++	}
++	if want := (managedrunsvc.SessionApproval{RequestID: "req-1", Summary: "pip install requests", Answer: `answered "Allow once", allow`}); got[0] != want {
++		t.Fatalf("approval %+v, want %+v", got[0], want)
++	}
++	if err := store.ResolveApproval(ctx, conv.ID, "req-2", `{"resolvedBy":"provider"}`, now.Add(2*time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if got, err = read(ctx); err != nil || len(got) != 2 || got[1].RequestID != "req-2" || got[1].Answer != "answered outside AO" {
++		t.Fatalf("after the provider resolved the other: %+v %v", got, err)
++	}
++}
+diff --git a/backend/internal/service/managedrun/unmanaged.go b/backend/internal/service/managedrun/unmanaged.go
+index 30bd62c71..e84cbfb3e 100644
+--- a/backend/internal/service/managedrun/unmanaged.go
++++ b/backend/internal/service/managedrun/unmanaged.go
+@@ -2,10 +2,13 @@ package managedrun
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"fmt"
+ 	"sort"
++	"strings"
+ 	"time"
+ 
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ )
+@@ -14,6 +17,11 @@ import (
+ // session of the same project that no managed run drives (a New task, an
+ // orchestrator spawn, a tracker intake) can change the same code. AO does
+ // not stop it; the run shows it as a warning and never adopts its result.
++//
++// The run's own workers (B12 F15). A worker session is meant to stay inside
++// the workspace sandbox with no way to widen it (B12 F14). Where AO cannot
++// hold that, the run says so: a harness AO does not confine, and every
++// approval request such a session got an answer to.
+ 
+ // ProjectSession is what the service reads of an AO session.
+ type ProjectSession struct {
+@@ -23,28 +31,154 @@ type ProjectSession struct {
+ 	ManagedRun     bool
+ 	CreatedAt      time.Time
+ 	LastActivityAt time.Time
++	// AttemptID is the attempt a managed run's session works for.
++	AttemptID string
++	// Confined is true when AO keeps the managed session inside the workspace
++	// sandbox and no approval can widen it (ConfinedHarness).
++	Confined bool
++	// Approvals reads the approval requests of a managed session that are
++	// no longer pending. It is asked only for a session that is not Confined
++	// and belongs to the time the run is open; nil reads as none.
++	Approvals func(ctx context.Context) ([]SessionApproval, error)
+ }
+ 
+-// unmanagedSince lists the sessions that are not a managed run's and were
+-// created or active at or after since, by ID.
+-func unmanagedSince(sessions []ProjectSession, since time.Time) []engine.UnmanagedActivity {
++// SessionApproval is one approval request a session's agent made and how it
++// ended.
++type SessionApproval struct {
++	// RequestID names the request within its session.
++	RequestID string
++	// Summary is what was asked, as AO shows it on the approval card.
++	Summary string
++	// Answer is how it ended, in words (WorkerApprovals).
++	Answer string
++}
++
++// ConfinedHarness reports whether AO keeps a managed worker of this harness
++// inside the workspace sandbox. Only the Codex app-server driver maps
++// ports.ChatStartConfig.NoEscalation (approval policy "never" in the
++// workspace-write sandbox, B12 F14); the other drivers ignore it, so what
++// their agents run is limited by the agent's own permission rules and by the
++// approvals it is given.
++func ConfinedHarness(harness string) bool {
++	return harness == string(domain.HarnessCodex)
++}
++
++// maxApprovalSummary bounds what one approval contributes to a note.
++const maxApprovalSummary = 200
++
++// WorkerApprovals reads the approval requests that are no longer pending out
++// of a conversation's activities, in order. The answer is the option the
++// request was answered with (its label, and the option's kind when the
++// provider gave one), "answered outside AO" when the provider reported it
++// resolved without AO's answer, or how the request ended without an answer.
++func WorkerApprovals(activities []domain.ConversationActivity) []SessionApproval {
++	out := []SessionApproval{}
++	for _, a := range activities {
++		if a.Kind != domain.ActivityKindApproval || a.Status == domain.ActivityStatusPending {
++			continue
++		}
++		id := a.RequestID
++		if id == "" {
++			id = a.ID
++		}
++		summary := strings.Join(strings.Fields(a.Summary), " ")
++		if r := []rune(summary); len(r) > maxApprovalSummary {
++			summary = string(r[:maxApprovalSummary]) + "…"
++		}
++		if summary == "" {
++			summary = "(no summary)"
++		}
++		out = append(out, SessionApproval{RequestID: id, Summary: summary, Answer: approvalAnswer(a)})
++	}
++	return out
++}
++
++func approvalAnswer(a domain.ConversationActivity) string {
++	if a.Status != domain.ActivityStatusResolved {
++		return fmt.Sprintf("ended without an answer (%s)", a.Status)
++	}
++	var d struct {
++		Decision  string `json:"decision"`
++		Decisions []struct {
++			ID    string `json:"id"`
++			Label string `json:"label"`
++			Kind  string `json:"kind"`
++		} `json:"decisions"`
++	}
++	_ = json.Unmarshal(a.Detail, &d)
++	if d.Decision == "" {
++		return "answered outside AO"
++	}
++	for _, o := range d.Decisions {
++		if o.ID != d.Decision {
++			continue
++		}
++		label := o.Label
++		if label == "" {
++			label = o.ID
++		}
++		if o.Kind != "" {
++			return fmt.Sprintf("answered %q, %s", label, o.Kind)
++		}
++		return fmt.Sprintf("answered %q", label)
++	}
++	return fmt.Sprintf("answered %q", d.Decision)
++}
++
++// unmanagedSince lists, by kind and ID, what the sessions tell an open run:
++// the sessions that are not a managed run's and were created or active at or
++// after since, and for the managed sessions of that time that AO does not
++// confine, the harness and each approval request that got an answer.
++func unmanagedSince(ctx context.Context, sessions []ProjectSession, since time.Time) ([]engine.UnmanagedActivity, error) {
+ 	out := []engine.UnmanagedActivity{}
+ 	for _, s := range sessions {
+-		if s.ManagedRun || s.ID == "" {
++		if s.ID == "" {
+ 			continue
+ 		}
+ 		if s.CreatedAt.Before(since) && s.LastActivityAt.Before(since) {
+ 			continue
+ 		}
+-		what := "session " + s.ID
+-		if s.Harness != "" {
+-			what = fmt.Sprintf("session %s (%s)", s.ID, s.Harness)
++		if !s.ManagedRun {
++			what := "session " + s.ID
++			if s.Harness != "" {
++				what = fmt.Sprintf("session %s (%s)", s.ID, s.Harness)
++			}
++			out = append(out, engine.UnmanagedActivity{Kind: fact.UnmanagedSession, ID: s.ID,
++				Detail: what + " worked in this project while the run was open; it is not part of the run"})
++			continue
++		}
++		if s.AttemptID == "" || s.Confined {
++			continue
++		}
++		harness := s.Harness
++		if harness == "" {
++			harness = "an unknown harness"
++		}
++		out = append(out, engine.UnmanagedActivity{Kind: fact.UnmanagedWorkerBoundary, ID: s.ID, AttemptID: s.AttemptID,
++			Detail: fmt.Sprintf("worker session %s ran on %s, which AO does not keep inside the workspace sandbox: "+
++				"what it ran was limited by that agent's own permission rules and the approvals it got", s.ID, harness)})
++		if s.Approvals == nil {
++			continue
++		}
++		approvals, err := s.Approvals(ctx)
++		if err != nil {
++			return nil, fmt.Errorf("approvals of session %s: %w", s.ID, err)
++		}
++		for _, a := range approvals {
++			if a.RequestID == "" {
++				continue
++			}
++			out = append(out, engine.UnmanagedActivity{Kind: fact.UnmanagedWorkerApproval, ID: s.ID + "/" + a.RequestID, AttemptID: s.AttemptID,
++				Detail: fmt.Sprintf("worker session %s asked for approval: %s (%s)", s.ID, a.Summary, a.Answer)})
+ 		}
+-		out = append(out, engine.UnmanagedActivity{Kind: fact.UnmanagedSession, ID: s.ID,
+-			Detail: what + " worked in this project while the run was open; it is not part of the run"})
+ 	}
+-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+-	return out
++	sort.SliceStable(out, func(i, j int) bool {
++		if out[i].Kind != out[j].Kind {
++			return out[i].Kind < out[j].Kind
++		}
++		return out[i].ID < out[j].ID
++	})
++	return out, nil
+ }
+ 
+ // unmanagedOf is engine.Deps.Unmanaged for one project; nil when the
+@@ -58,6 +192,6 @@ func (s *Service) unmanagedOf(projectID string) func(context.Context, time.Time)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		return unmanagedSince(sessions, since), nil
++		return unmanagedSince(ctx, sessions, since)
+ 	}
+ }
+diff --git a/backend/internal/service/managedrun/unmanaged_test.go b/backend/internal/service/managedrun/unmanaged_test.go
+index bd4968027..3ff81176e 100644
+--- a/backend/internal/service/managedrun/unmanaged_test.go
++++ b/backend/internal/service/managedrun/unmanaged_test.go
+@@ -2,24 +2,32 @@ package managedrun
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"sync"
+ 	"testing"
+ 	"time"
+ 
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ )
+ 
+ func TestUnmanagedSince(t *testing.T) {
+ 	since := time.Date(2026, 11, 19, 10, 0, 0, 0, time.UTC)
+ 	before, after := since.Add(-time.Hour), since.Add(time.Minute)
+-	got := unmanagedSince([]ProjectSession{
++	got, err := unmanagedSince(context.Background(), []ProjectSession{
+ 		{ID: "mer-9", Harness: "codex", CreatedAt: after},                               // started during the run
+ 		{ID: "mer-2", Harness: "claude-code", CreatedAt: before, LastActivityAt: after}, // older, but worked during the run
+ 		{ID: "mer-3", Harness: "codex", CreatedAt: before, LastActivityAt: before},      // idle since before the run
+-		{ID: "mer-4", Harness: "codex", ManagedRun: true, CreatedAt: after},             // the run's own worker
+-		{ID: "mer-5", CreatedAt: since},                                                 // exactly at the approval
+-		{CreatedAt: after},                                                              // no ID: nothing to name
++		{ID: "mer-4", Harness: "codex", ManagedRun: true, CreatedAt: after, AttemptID: "att-4", Confined: true, // the run's own worker, confined
++			Approvals: func(context.Context) ([]SessionApproval, error) {
++				return nil, errors.New("a confined session is not read")
++			}},
++		{ID: "mer-5", CreatedAt: since}, // exactly at the approval
++		{CreatedAt: after},              // no ID: nothing to name
+ 	}, since)
++	if err != nil {
++		t.Fatal(err)
++	}
+ 	if len(got) != 3 || got[0].ID != "mer-2" || got[1].ID != "mer-5" || got[2].ID != "mer-9" {
+ 		t.Fatalf("unmanaged sessions: %+v", got)
+ 	}
+@@ -29,6 +37,107 @@ func TestUnmanagedSince(t *testing.T) {
+ 	}
+ }
+ 
++// B12 F15: a managed worker session that AO does not confine is on the run
++// with its harness and with every approval request that got an answer. A
++// confined worker, one from before the run and one without an attempt say
++// nothing; a conversation that cannot be read fails the look (the engine
++// looks again).
++func TestUnmanagedSinceListsWhatUnconfinedWorkersWereAllowed(t *testing.T) {
++	since := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
++	before, after := since.Add(-time.Hour), since.Add(time.Minute)
++	read := 0
++	approvals := func(context.Context) ([]SessionApproval, error) {
++		read++
++		return []SessionApproval{
++			{RequestID: "req-2", Summary: "pip install requests", Answer: `answered "Allow once", allow`},
++			{RequestID: "req-1", Summary: "curl https://example.com", Answer: `answered "Reject", reject`},
++			{Summary: "no request ID: nothing to name"},
++		}, nil
++	}
++	got, err := unmanagedSince(context.Background(), []ProjectSession{
++		{ID: "mer-7", Harness: "claude-code", ManagedRun: true, CreatedAt: after, AttemptID: "att-7", Approvals: approvals},
++		{ID: "mer-8", Harness: "claude-code", ManagedRun: true, CreatedAt: after, AttemptID: "att-8"},                                                // no reader: the harness only
++		{ID: "mer-6", Harness: "claude-code", ManagedRun: true, CreatedAt: before, LastActivityAt: before, AttemptID: "att-6", Approvals: approvals}, // before the run
++		{ID: "mer-5", Harness: "claude-code", ManagedRun: true, CreatedAt: after, Approvals: approvals},                                              // no attempt
++		{ID: "mer-4", Harness: "codex", ManagedRun: true, CreatedAt: after, AttemptID: "att-4", Confined: true, Approvals: approvals},
++	}, since)
++	if err != nil || read != 1 {
++		t.Fatalf("err %v, conversations read %d", err, read)
++	}
++	type row struct{ kind, id, attempt string }
++	want := []row{
++		{fact.UnmanagedWorkerApproval, "mer-7/req-1", "att-7"},
++		{fact.UnmanagedWorkerApproval, "mer-7/req-2", "att-7"},
++		{fact.UnmanagedWorkerBoundary, "mer-7", "att-7"},
++		{fact.UnmanagedWorkerBoundary, "mer-8", "att-8"},
++	}
++	if len(got) != len(want) {
++		t.Fatalf("activities: %+v", got)
++	}
++	for i, w := range want {
++		if (row{got[i].Kind, got[i].ID, got[i].AttemptID}) != w {
++			t.Fatalf("activity %d: %+v, want %+v", i, got[i], w)
++		}
++	}
++	if got[1].Detail != `worker session mer-7 asked for approval: pip install requests (answered "Allow once", allow)` ||
++		got[2].Detail != "worker session mer-7 ran on claude-code, which AO does not keep inside the workspace sandbox: what it ran was limited by that agent's own permission rules and the approvals it got" {
++		t.Fatalf("details: %q / %q", got[1].Detail, got[2].Detail)
++	}
++	broken := errors.New("store closed")
++	if _, err := unmanagedSince(context.Background(), []ProjectSession{{ID: "mer-9", Harness: "gemini", ManagedRun: true, CreatedAt: after, AttemptID: "att-9",
++		Approvals: func(context.Context) ([]SessionApproval, error) { return nil, broken }}}, since); !errors.Is(err, broken) {
++		t.Fatalf("an unreadable conversation: %v", err)
++	}
++}
++
++// Only the Codex driver keeps a worker in the sandbox (B12 F14).
++func TestConfinedHarness(t *testing.T) {
++	if !ConfinedHarness("codex") || ConfinedHarness("claude-code") || ConfinedHarness("gemini") || ConfinedHarness("") {
++		t.Fatal("confined harnesses changed: update the note of unconfined workers with the driver that maps NoEscalation")
++	}
++}
++
++// The answered approval requests of a conversation: pending ones and other
++// activities are left out, and the answer names the option that was chosen.
++func TestWorkerApprovals(t *testing.T) {
++	offered := `"decisions":[{"id":"allow_once","label":"Allow once","kind":"allow"},{"id":"reject","label":"Reject"},{"id":"bare"}]`
++	long := ""
++	for i := 0; i < 60; i++ {
++		long += "word  "
++	}
++	got := WorkerApprovals([]domain.ConversationActivity{
++		{ID: "a1", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusResolved, RequestID: "r1", Summary: " pip  install\nrequests ",
++			Detail: []byte(`{` + offered + `,"decision":"allow_once"}`)},
++		{ID: "a2", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusResolved, RequestID: "r2", Summary: "rm -rf build",
++			Detail: []byte(`{` + offered + `,"decision":"reject"}`)},
++		{ID: "a3", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusResolved, RequestID: "r3", Summary: "x", Detail: []byte(`{` + offered + `,"decision":"bare"}`)},
++		{ID: "a4", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusResolved, RequestID: "r4", Summary: "y", Detail: []byte(`{"decision":"gone"}`)},
++		{ID: "a5", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusResolved, RequestID: "r5", Summary: "z", Detail: []byte(`{"resolvedBy":"provider"}`)},
++		{ID: "a6", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusCancelled, Summary: long},
++		{ID: "a7", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusPending, RequestID: "r7", Summary: "still waiting"},
++		{ID: "a8", Kind: domain.ActivityKindCommand, Status: domain.ActivityStatusCompleted, Summary: "go test ./..."},
++	})
++	want := []SessionApproval{
++		{RequestID: "r1", Summary: "pip install requests", Answer: `answered "Allow once", allow`},
++		{RequestID: "r2", Summary: "rm -rf build", Answer: `answered "Reject"`},
++		{RequestID: "r3", Summary: "x", Answer: `answered "bare"`},
++		{RequestID: "r4", Summary: "y", Answer: `answered "gone"`},
++		{RequestID: "r5", Summary: "z", Answer: "answered outside AO"},
++	}
++	if len(got) != len(want)+1 {
++		t.Fatalf("approvals: %+v", got)
++	}
++	for i, w := range want {
++		if got[i] != w {
++			t.Fatalf("approval %d: %+v, want %+v", i, got[i], w)
++		}
++	}
++	last := got[len(got)-1]
++	if last.RequestID != "a6" || last.Answer != "ended without an answer (cancelled)" || len([]rune(last.Summary)) != maxApprovalSummary+1 {
++		t.Fatalf("unanswered approval: %+v (%d runes)", last, len([]rune(last.Summary)))
++	}
++}
++
+ // AT49 through the service: while a run is open, a session of the project
+ // that the run did not create is on the run as unmanaged activity. It is a
+ // warning: the run goes on, there is no decision for it, and the final
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index e59582634..8b63e126b 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -869,6 +869,38 @@ describe("ManagedRunsView", () => {
+ 		await waitFor(() => expect(screen.queryByRole("region", { name: "Activity outside this run" })).not.toBeInTheDocument());
+ 	});
+ 
++	it("lists what the run's own workers were allowed apart from activity outside the run (B12 F15)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123" },
++			unmanaged: [
++				{ kind: "session", id: "demo-7", detail: "session demo-7 (codex) worked in this project while the run was open; it is not part of the run" },
++				{ kind: "worker_approval", id: "demo-9/req-1", detail: 'T03 att-1: worker session demo-9 asked for approval: pip install requests (answered "Allow once", allow)' },
++				{ kind: "worker_boundary", id: "demo-9", detail: "T03 att-1: worker session demo-9 ran on claude-code, which AO does not keep inside the workspace sandbox" },
++			] });
++		// A run whose notes are all about its workers has no "outside this run" section.
++		mocks.details["run-b"] = detail("run-b", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg-b", expected_target_sha: "abc123" },
++			unmanaged: [{ kind: "worker_boundary", id: "demo-12", detail: "T01 att-5: worker session demo-12 ran on gemini, which AO does not keep inside the workspace sandbox" }] });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const outside = await screen.findByRole("region", { name: "Activity outside this run" });
++		expect(within(outside).getAllByRole("listitem")).toHaveLength(1);
++		expect(outside).toHaveTextContent("session demo-7 (codex)");
++		const workers = screen.getByRole("region", { name: "What this run's workers did outside the sandbox" });
++		expect(workers).toHaveTextContent("The run uses that work; check what was allowed before you approve the apply.");
++		const notes = within(workers).getAllByRole("listitem");
++		expect(notes).toHaveLength(2);
++		expect(notes[0]).toHaveTextContent('asked for approval: pip install requests (answered "Allow once", allow)');
++		expect(notes[1]).toHaveTextContent("ran on claude-code");
++		// Notes, not a gate.
++		expect(screen.getByRole("button", { name: "Approve apply" })).toBeEnabled();
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		expect(await screen.findByRole("region", { name: "What this run's workers did outside the sandbox" })).toHaveTextContent("ran on gemini");
++		expect(screen.queryByRole("region", { name: "Activity outside this run" })).not.toBeInTheDocument();
++	});
++
+ 	it("says what to do when the apply was refused because the target moved", async () => {
+ 		const user = userEvent.setup();
+ 		const base = "fa63475824d206af528530b2fec689ac73f8dabc";
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index e9ed40b7b..db60bdc73 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -282,13 +282,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 			{run.policy?.changed ? (
+ 				<p role="status" className="rounded-md bg-muted/40 px-3 py-2">{t("managedRuns.policy.changed")}</p>
+ 			) : null}
+-			{run.unmanaged?.length ? (
+-				<section aria-label={t("managedRuns.unmanaged.title")} className="rounded-md bg-muted/40 px-3 py-2">
+-					<h3 className="mb-1 text-xs font-medium">{t("managedRuns.unmanaged.title")}</h3>
+-					<p className="mb-1 text-[11px] text-muted-foreground">{t("managedRuns.unmanaged.hint")}</p>
+-					<ul className="list-none space-y-0.5 p-0">{run.unmanaged.map((note) => <li key={`${note.kind}-${note.id}`}>{note.detail}</li>)}</ul>
+-				</section>
+-			) : null}
++			<UnmanagedNotes notes={run.unmanaged ?? []} />
+ 			{run.blocked_reasons?.length ? (
+ 				<div>
+ 					<h3 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.detail.blocked")}</h3>
+@@ -443,6 +437,37 @@ function PlanMigrationNotice({ runId, migration, busy, onWithdraw }: { runId: st
+ 
+ // What a cleanup did: how many work trees went, and each one that was kept
+ // with the engine's reason and where it is, so the owner can look at it.
++// The notes of an open run come in two groups (CL-92, CL-116): what happened
++// in the project outside the run, and what the run's own workers did outside
++// the sandbox the run keeps them in. They read differently, so each has its
++// own heading; a kind this screen does not know stays with the first group.
++const WORKER_NOTE_KINDS = new Set(["worker_approval", "worker_boundary"]);
++
++function UnmanagedNotes({ notes }: { notes: { kind: string; id: string; detail: string }[] }) {
++	const { t } = useTranslation();
++	const groups = [
++		{ key: "unmanaged", notes: notes.filter((note) => !WORKER_NOTE_KINDS.has(note.kind)) },
++		{ key: "workerBoundary", notes: notes.filter((note) => WORKER_NOTE_KINDS.has(note.kind)) },
++	] as const;
++	return (
++		<>
++			{groups.map((group) =>
++				group.notes.length ? (
++					<section key={group.key} aria-label={t(`managedRuns.${group.key}.title`)} className="rounded-md bg-muted/40 px-3 py-2">
++						<h3 className="mb-1 text-xs font-medium">{t(`managedRuns.${group.key}.title`)}</h3>
++						<p className="mb-1 text-[11px] text-muted-foreground">{t(`managedRuns.${group.key}.hint`)}</p>
++						<ul className="list-none space-y-0.5 p-0">
++							{group.notes.map((note) => (
++								<li key={`${note.kind}-${note.id}`}>{note.detail}</li>
++							))}
++						</ul>
++					</section>
++				) : null,
++			)}
++		</>
++	);
++}
++
+ function CleanupResult({ report }: { report: ManagedRunCleanup }) {
+ 	const { t } = useTranslation();
+ 	const removed = report.items.filter((entry) => entry.action === "removed").length;
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index e1034ab7f..60d87867e 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3727,6 +3727,8 @@
+ 	"managedRuns.phase.queued": "In Warteschlange",
+ 	"managedRuns.unmanaged.title": "Aktivität außerhalb dieses Laufs",
+ 	"managedRuns.unmanaged.hint": "In diesem Projekt bemerkt, während der Lauf offen war. Der Lauf verwendet diese Änderungen nicht; prüfen Sie sie, bevor Sie das Anwenden freigeben.",
++	"managedRuns.workerBoundary.title": "Was die Worker dieses Laufs außerhalb der Sandbox getan haben",
++	"managedRuns.workerBoundary.hint": "Ein Worker dieses Laufs hat um Freigabe gebeten oder lief auf einem Agenten, den AO nicht in der Arbeitsbereich-Sandbox hält. Der Lauf verwendet diese Arbeit; prüfen Sie, was erlaubt wurde, bevor Sie das Anwenden freigeben.",
+ 	"managedRuns.requests.form.queue": "Einreihen, wenn das Ziel belegt ist",
+ 	"managedRuns.requests.form.queueHint": "Ohne diese Option wird die Anfrage abgelehnt, solange ein anderer Lauf des Projekts nicht beendet ist, noch bevor der Agent gefragt wird.",
+ 	"managedRuns.filter.project": "Projekt",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index d35e1857c..c78dc9a40 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3708,6 +3708,8 @@
+ 	"managedRuns.phase.queued": "Queued",
+ 	"managedRuns.unmanaged.title": "Activity outside this run",
+ 	"managedRuns.unmanaged.hint": "Seen in this project while the run was open. The run does not use these changes; check them before you approve the apply.",
++	"managedRuns.workerBoundary.title": "What this run's workers did outside the sandbox",
++	"managedRuns.workerBoundary.hint": "A worker of this run asked for approval, or ran on an agent that AO does not keep inside the workspace sandbox. The run uses that work; check what was allowed before you approve the apply.",
+ 	"managedRuns.requests.form.queue": "Wait in line if the target is in use",
+ 	"managedRuns.requests.form.queueHint": "Without this, a request is refused while another run of the project is not finished, before the agent is asked.",
+ 	"managedRuns.filter.project": "Project",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index a9949d2ce..356e21245 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3796,6 +3796,8 @@
+ 	"managedRuns.phase.queued": "En cola",
+ 	"managedRuns.unmanaged.title": "Actividad fuera de esta ejecución",
+ 	"managedRuns.unmanaged.hint": "Detectada en este proyecto mientras la ejecución estaba abierta. La ejecución no usa estos cambios; revísalos antes de aprobar la aplicación.",
++	"managedRuns.workerBoundary.title": "Lo que los workers de esta ejecución hicieron fuera del sandbox",
++	"managedRuns.workerBoundary.hint": "Un worker de esta ejecución pidió aprobación o se ejecutó en un agente que AO no mantiene dentro del sandbox del espacio de trabajo. La ejecución usa ese trabajo; revisa qué se permitió antes de aprobar la aplicación.",
+ 	"managedRuns.requests.form.queue": "Esperar en cola si el destino está en uso",
+ 	"managedRuns.requests.form.queueHint": "Sin esto, la solicitud se rechaza mientras otra ejecución del proyecto no haya terminado, antes de consultar al agente.",
+ 	"managedRuns.filter.project": "Proyecto",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index ccaed0b1e..95f367585 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3796,6 +3796,8 @@
+ 	"managedRuns.phase.queued": "En file d'attente",
+ 	"managedRuns.unmanaged.title": "Activité hors de cette exécution",
+ 	"managedRuns.unmanaged.hint": "Observée dans ce projet pendant que l'exécution était ouverte. L'exécution n'utilise pas ces changements ; vérifiez-les avant d'approuver l'application.",
++	"managedRuns.workerBoundary.title": "Ce que les workers de cette exécution ont fait hors du sandbox",
++	"managedRuns.workerBoundary.hint": "Un worker de cette exécution a demandé une approbation ou a tourné sur un agent qu'AO ne maintient pas dans le sandbox de l'espace de travail. L'exécution utilise ce travail ; vérifiez ce qui a été autorisé avant d'approuver l'application.",
+ 	"managedRuns.requests.form.queue": "Attendre son tour si la cible est occupée",
+ 	"managedRuns.requests.form.queueHint": "Sans cela, la demande est refusée tant qu'une autre exécution du projet n'est pas terminée, avant que l'agent ne soit sollicité.",
+ 	"managedRuns.filter.project": "Projet",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 817de1589..e116de7ab 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3727,6 +3727,8 @@
+ 	"managedRuns.phase.queued": "待機列",
+ 	"managedRuns.unmanaged.title": "この Run の外の活動",
+ 	"managedRuns.unmanaged.hint": "Run が開いている間にこのプロジェクトで検出されました。Run はこれらの変更を使いません。適用を承認する前に確認してください。",
++	"managedRuns.workerBoundary.title": "この Run の worker が sandbox の外で行ったこと",
++	"managedRuns.workerBoundary.hint": "この Run の worker が承認を求めたか、AO が作業フォルダーの sandbox 内に留められないエージェントで作業しました。Run はその作業を使います。適用を承認する前に、何が許可されたかを確認してください。",
+ 	"managedRuns.requests.form.queue": "対象が使用中なら順番を待つ",
+ 	"managedRuns.requests.form.queueHint": "選択しない場合、プロジェクトの別の Run が終わっていない間は、エージェントに依頼する前に要求が拒否されます。",
+ 	"managedRuns.filter.project": "プロジェクト",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 764964263..5bbb474b6 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3727,6 +3727,8 @@
+ 	"managedRuns.phase.queued": "대기열",
+ 	"managedRuns.unmanaged.title": "이 Run 밖의 활동",
+ 	"managedRuns.unmanaged.hint": "Run이 열려 있는 동안 이 프로젝트에서 보였습니다. Run은 이 변경을 쓰지 않습니다. 적용을 승인하기 전에 확인하세요.",
++	"managedRuns.workerBoundary.title": "이 Run의 worker가 sandbox 밖에서 한 일",
++	"managedRuns.workerBoundary.hint": "이 Run의 worker가 승인을 요청했거나, AO가 작업 폴더 sandbox 안에 묶어 두지 못하는 에이전트로 일했습니다. Run은 그 작업을 씁니다. 적용을 승인하기 전에 무엇이 허용됐는지 확인하세요.",
+ 	"managedRuns.requests.form.queue": "대상이 사용 중이면 줄을 서기",
+ 	"managedRuns.requests.form.queueHint": "선택하지 않으면, 이 프로젝트의 다른 Run이 끝나지 않은 동안에는 에이전트에게 묻기 전에 요청이 거부됩니다.",
+ 	"managedRuns.filter.project": "프로젝트",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 5a0e11df0..bfd9fd4f4 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3796,6 +3796,8 @@
+ 	"managedRuns.phase.queued": "Na fila",
+ 	"managedRuns.unmanaged.title": "Atividade fora desta execução",
+ 	"managedRuns.unmanaged.hint": "Vista neste projeto enquanto a execução estava aberta. A execução não usa essas alterações; verifique-as antes de aprovar a aplicação.",
++	"managedRuns.workerBoundary.title": "O que os workers desta execução fizeram fora do sandbox",
++	"managedRuns.workerBoundary.hint": "Um worker desta execução pediu aprovação ou rodou em um agente que o AO não mantém dentro do sandbox do espaço de trabalho. A execução usa esse trabalho; verifique o que foi permitido antes de aprovar a aplicação.",
+ 	"managedRuns.requests.form.queue": "Aguardar na fila se o destino estiver em uso",
+ 	"managedRuns.requests.form.queueHint": "Sem isto, o pedido é recusado enquanto outra execução do projeto não terminar, antes de o agente ser consultado.",
+ 	"managedRuns.filter.project": "Projeto",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 0534aecab..e6abdc4ab 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3709,6 +3709,8 @@
+ 	"managedRuns.phase.queued": "排队中",
+ 	"managedRuns.unmanaged.title": "本次 Run 之外的活动",
+ 	"managedRuns.unmanaged.hint": "在 Run 进行期间于本项目中发现。Run 不会使用这些更改;请在批准应用前检查。",
++	"managedRuns.workerBoundary.title": "本次 Run 的 worker 在 sandbox 之外所做的事",
++	"managedRuns.workerBoundary.hint": "本次 Run 的某个 worker 请求了批准,或运行在 AO 无法限制在工作区 sandbox 内的代理上。Run 会使用这些工作;请在批准应用前检查允许了什么。",
+ 	"managedRuns.requests.form.queue": "目标被占用时排队等待",
+ 	"managedRuns.requests.form.queueHint": "不勾选时,只要项目的另一个 Run 尚未结束,请求会在询问代理之前被拒绝。",
+ 	"managedRuns.filter.project": "项目",

@@ -107,6 +107,55 @@ func TestE2EUnmanagedSessionIsAWarningOnTheRun(t *testing.T) {
 	}
 }
 
+// B12 F15: what the run's own workers did outside the boundary the run sets
+// for them. The host reports, by attempt, an approval a worker session asked
+// for and a harness it cannot keep in the sandbox. The run records those of
+// its own attempts with the task named, and the final package lists them;
+// what belongs to another run's attempt is not this run's.
+func TestE2EWorkerApprovalsAreListedOnTheRun(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	var run string
+	w.unmanaged = func(context.Context, time.Time) ([]engine.UnmanagedActivity, error) {
+		out := []engine.UnmanagedActivity{{Kind: fact.UnmanagedWorkerApproval, ID: "other-1/req-9", AttemptID: "att-of-another-run",
+			Detail: "the worker asked for approval: rm -rf / (answered accept)"}}
+		for _, f := range w.factsOf(run, fact.AttemptStarted) {
+			out = append(out,
+				engine.UnmanagedActivity{Kind: fact.UnmanagedWorkerBoundary, ID: "proj-3", AttemptID: f.AttemptID,
+					Detail: "worker session proj-3 ran on claude-code, which the host cannot keep inside the workspace sandbox"},
+				engine.UnmanagedActivity{Kind: fact.UnmanagedWorkerApproval, ID: "proj-3/req-1", AttemptID: f.AttemptID,
+					Detail: "the worker asked for approval: pip install requests (answered allow_once)"})
+		}
+		return out, nil
+	}
+	w.c = w.controller(w.repo.Runner)
+	w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
+	run = w.start(w.plan(task("T01", "add", "src/t01.txt")))
+	pr := w.settle(run)
+	started := w.factsOf(run, fact.AttemptStarted)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval || len(started) != 1 || len(pr.Run.Unmanaged) != 2 || len(w.factsOf(run, fact.HoldRaised)) != 0 {
+		t.Fatalf("run %s %s, %d attempts, unmanaged %+v", pr.Run.Phase, pr.Run.WaitReason, len(started), pr.Run.Unmanaged)
+	}
+	who := "T01 " + started[0].AttemptID + ": "
+	byKind := map[string]fact.UnmanagedNote{}
+	for _, n := range pr.Run.Unmanaged {
+		byKind[n.Kind] = n
+	}
+	if n := byKind[fact.UnmanagedWorkerBoundary]; n.ID != "proj-3" || n.Detail != who+"worker session proj-3 ran on claude-code, which the host cannot keep inside the workspace sandbox" {
+		t.Fatalf("boundary note %+v", n)
+	}
+	if n := byKind[fact.UnmanagedWorkerApproval]; n.ID != "proj-3/req-1" || n.Detail != who+"the worker asked for approval: pip install requests (answered allow_once)" {
+		t.Fatalf("approval note %+v", n)
+	}
+	got := packageRisk(t, w, run)["unmanaged_activity"]
+	if all := strings.Join(got, "; "); len(got) != 2 || !strings.Contains(all, "pip install requests") || strings.Contains(all, "rm -rf") {
+		t.Fatalf("final package: %v", got)
+	}
+	// Reported again on every Step, recorded once.
+	if pr = w.settle(run); len(pr.Run.Unmanaged) != 2 || len(w.factsOf(run, fact.UnmanagedObserved)) != 2 {
+		t.Fatalf("recorded again: %+v", pr.Run.Unmanaged)
+	}
+}
+
 // A run nobody disturbed has nothing to show.
 func TestE2ENoUnmanagedActivityWithoutAny(t *testing.T) {
 	w := newWorld(t, 0, nil)

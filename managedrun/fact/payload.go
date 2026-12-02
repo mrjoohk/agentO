@@ -68,11 +68,20 @@ const (
 	// UnmanagedSession: a session no managed run drives worked in the
 	// project while the run was open.
 	UnmanagedSession = "session"
+	// UnmanagedWorkerApproval: one of the run's own worker sessions asked
+	// for approval of something its harness does not let it do by itself
+	// (a command outside the sandbox, a permission), and got an answer
+	// (B12 F15). The run did the work; the approval was not the run's.
+	UnmanagedWorkerApproval = "worker_approval"
+	// UnmanagedWorkerBoundary: one of the run's own worker sessions ran on
+	// a harness that the host cannot keep inside the workspace sandbox.
+	UnmanagedWorkerBoundary = "worker_boundary"
 )
 
 // UnmanagedObservedPayload records activity in the run's project that the
 // run did not do (draft 8.6): a warning for the owner. The run does not use
-// such changes, and nothing is held.
+// such changes, and nothing is held. The worker kinds are about the run's
+// own workers: what they did outside the boundary the run sets for them.
 type UnmanagedObservedPayload struct {
 	Kind   string `json:"kind"`
 	ID     string `json:"id"`
