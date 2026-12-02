@@ -1114,3 +1114,20 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | patch | `upstream/patches/b48_managedrun_withdraw_cleanup_record.patch`(b47 위 증분, 19개 파일, +457 −25). `package_check.sh e16e6f002 fd1a72d7e`: patch 38개 적용, 트리 `cafdeef9…`가 작업 트리 HEAD와 같음, `ao.exe` 빌드, 서비스 시험 54.9초·`httpd` 시험 6.9초 통과, PACKAGE CHECK OK |
 | 실제 daemon | `b12\bin\ao.exe`를 다시 빌드했다(12-01 23:17, b48까지). 시험 daemon을 그 빌드로 다시 띄웠다(pid 36872, 기본 origin, `http://localhost:5199` 403). 12차 Run `run-5d960acc4bb8`의 상세에 `cleanup`: seq 66, 14:41:21 KST, 7건(지움 5, 남김 2: T03 `att-38f3c37bd66b`와 T04 `att-e2201f84e6db`, 이유와 경로가 6.56의 화면과 같다). 같은 Run에 `withdraw_plan` → 409 `MANAGED_RUN_PRECONDITION`("no plan version is proposed"), digest 없이 → 400 `MANAGED_RUN_INVALID`. 두 번 다 원장은 그대로다(lastSeq 66). 구독 사용 없음 |
 | 하지 않은 것 | 화면을 실제 daemon에 붙여 보기(다시 읽은 뒤의 정리 기록은 origin 허용만 있으면 12차 데이터로 볼 수 있다. 거두기는 새 버전이 제안된 승인된 Run이 필요해 구독을 쓴다). 화면에서 새 버전 제안하기(화면에서 계획 문서를 만드는 길은 계획 에이전트뿐이고, 실행 중 Run의 이행안을 에이전트가 만드는 경로는 B09에 남아 있다). 거두기의 버전 확인을 엔진 잠금 안으로 넣기(CL-115의 2). 보이는 창과 Electron 앱에서의 확인 |
+
+### 6.58 b48 화면의 실제 daemon 확인 (2026-12-02, 사용자 PC, 구독 사용 없음)
+
+사용자가 "커밋 push -> 화면 확인 해"로 승인했다(origin 허용은 이번 확인에만). b48과 6.57의 기록은 먼저 커밋·push했다(`a7a4fdf`). 절차는 runbook 21절의 1단계와 8단계: `stop` → `start -AllowOrigin http://localhost:5199`(pid 31352: 그 origin 200, `http://127.0.0.1:5199`·`http://localhost:5173` 403) → 개발 서버(`ao-renderer-web-daemon`) → 12차 Run `run-5d960acc4bb8`(적용·정리 끝)의 상세. 데이터는 12차의 `.ao-e2e` 그대로다.
+
+| 볼 것 | 결과 |
+|---|---|
+| 정리 기록이 명령 없이 보임 | 통과. 새로 연 페이지(이 페이지에서 보낸 명령 없음)의 Run 상세에 "Removed 5, kept 2."와 "Cleaned up 2026. 12. 1. 오후 2:41:21. …", 남긴 작업 트리 2개(T03 `att-38f3c37bd66b`, T04 `att-e2201f84e6db`)의 이유와 경로. 12차의 정리 직후 화면(6.56)과 같은 내용이다. 페이지를 다시 읽은 뒤에도 같았다 |
+| 진행 표시 | 통과. "Clean up work trees" → 확인 대화상자 → 누른 뒤 대화상자에 "Working…"이 3.1초 보였다가 대화상자가 닫혔다(화면에 심은 관찰 기록: 나타남 66.1초, 사라짐 69.2초) |
+| 새 결과가 옛 기록을 대신함 | 통과. 그 정리 뒤 구역이 "Removed 0, kept 2."와 새 시각(12-02 12:14:09 KST)으로 바뀌었고, 다시 읽은 뒤에도 그대로다. daemon의 Run 상세: `cleanup` seq 67(12차의 66 다음), 7건(이미 없음 5, 남김 2). 화면의 "Removed"는 이번에 지운 것만 센다: 이미 없던 5건은 세지 않는다 |
+| 다시 보일 때 읽기 | 통과. 문서가 보이는 동안 목록 조회 간격은 최대 5.03초. 마지막으로 건드린 26.8초 뒤 `hidden`이 됐고 그 뒤 22초 동안 조회 0건. 화면 캡처로 `visible`이 된 1~2 ms 뒤 목록과 Run 상세 조회가 한 번씩 나갔다(응답 200). 스크립트 실행만으로는 `visible`이 되지 않았고, `visible`은 17 ms 뒤 다시 `hidden`이 됐다(창이 보이지 않는 채였다: Browser 창을 보이라고 했지만 Claude 창 자체가 화면에 없었을 것이다) |
+| 거두기 버튼 | 끝난 Run에는 버튼이 없다(제안된 버전이 없다). 버튼이 보이고 명령이 나가는 것은 보지 않았다: 새 버전이 제안된 승인된 Run이 필요하고 계획 승인은 구독을 쓴다 |
+| 되돌리기 | 개발 서버 종료 → `stop` → `start`(pid 17588, 기본 origin): `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200. 5199 포트 닫힘 |
+
+이 확인이 바꾼 것: 12차 데이터의 원장에 `WorkspacesCleaned` 한 건(seq 67)이 더해졌다. 대상 저장소와 구독 사용은 그대로다.
+
+같은 날 사용자 질문("codex에 작업지시 줬던 것들은 codex 세션/대화창에서 없앨 수 있어?")으로 본 것(읽기만): worker의 Codex 세션은 이 PC의 Codex 폴더(`~/.codex`)에 쌓인다. daemon이 worker를 사용자의 Codex 계정 폴더 그대로 띄우기 때문이다. `sessions/2026/11/28`에 11개, `12/01`에 14개(모두 `originator`가 `agent-orchestrator`, 작업 폴더가 `.ao-e2e\data\worktrees\b12-sample\…`, 합쳐 6.5 MB)이고 Codex의 상태 DB(`state_5.sqlite`의 `threads`)에도 25행이 있다(보관 표시 없음). 같은 폴더의 나머지 32개는 사용자의 Codex Desktop 세션(다른 프로젝트)이다. Codex CLI(0.171.0-alpha.13.2)에 `codex archive <id>`(보관, `unarchive`로 되돌림)와 `codex delete <id>`(영구 삭제)가 있다. 사용자 결정 "보관하기"(12-02)로 25개를 `codex archive`로 보관했다: 하나를 먼저 해 보고(파일이 `archived_sessions`로 옮겨지고 `threads`의 `archived`가 1) 나머지 24개를 했다. 실패 0. 뒤의 상태: `threads` 57행 가운데 보관 25(모두 `agent-orchestrator`), 보관 안 됨 32(모두 `Codex Desktop`), `sessions`의 파일 32개, `archived_sessions` 25개. 지운 것은 없다(`codex unarchive <id>`로 되돌린다). Codex 창에서 목록이 줄었는지는 보지 않았다. 다음 실측부터 쌓이지 않게 하려면 시험 daemon의 worker에 따로 둔 Codex 계정 폴더를 쓰는 길이 있다(그 폴더에서 로그인은 사용자가 한다): 정하지 않았다.
