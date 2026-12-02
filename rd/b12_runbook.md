@@ -472,3 +472,4 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 - 7단계. 개발 서버 종료 → `stop`(pid 40532) → `start`(pid 39352, 기본 origin) → `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200.
 - 결과 표는 `evaluation_plan.md` 6.56. 찾은 것: 가려진 창의 갱신 지연(다시 봄), 닫힌 대화상자 뒤 첫 클릭이 먹지 않음(원인 미확인), 정리 22초 동안 진행 표시 없음.
 - 알게 된 것: 원장의 명령 ID 열 이름은 `command`다(`managedrun_facts`: seq, run_id, type, module, task_id, attempt_id, principal, command, cause, at, payload). Browser 도구의 요청 기록 앞 숫자는 시각이 아니라 요청 번호다: 순서만 믿는다. `host.csv`는 지우지 않으면 지난 실측의 표본이 이어진다.
+- 원인(12-01 밤, `evaluation_plan.md` 6.57): 갱신 지연은 문서가 `hidden`이 되면 화면의 주기 조회가 멈추는 것이다(Browser 창은 마지막으로 건드린 30초쯤 뒤 `hidden`). b48부터는 다시 건드리는 순간 읽는다. 첫 클릭은 보이지 않는 창이 프레임을 그리지 않아 닫힌 대화상자의 덮개가 남은 것이다. 보이지 않는 창으로 화면 실측을 할 때: 대화상자를 닫은 뒤 다음 버튼을 누르기 전에 화면 캡처를 한 번 하고, 화면의 시각을 재려면 30초 안에 한 번씩 페이지를 건드린다. 정리 대화상자에는 b48부터 진행 표시가 있다.

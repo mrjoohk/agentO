@@ -1,0 +1,956 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index d2ebf5db4..5dd5154b2 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18383,6 +18383,7 @@ components:
+         type:
+           enum:
+           - propose_plan
++          - withdraw_plan
+           - approve_plan
+           - grant_budget
+           - approve_scope_extension
+@@ -18989,6 +18990,10 @@ components:
+       type: object
+     ManagedRunResponse:
+       properties:
++        cleanup:
++          description: 'The last cleanup a finished run recorded: its fact sequence
++            (seq), when (at) and what was done with each attempt work tree (items).
++            It is the record of that cleanup, not the work trees as they are now.'
+         hostRef:
+           type: string
+         hostWaits:
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 0a6b27b4c..0d809bf12 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3948,6 +3948,7 @@ type ManagedRunResponse struct {
+ 	HostWaits        []ManagedRunHostWait `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
+ 	LastSeq          int64                `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
+ 	HostRef          string               `json:"hostRef"`
++	Cleanup          any                  `json:"cleanup,omitempty" description:"The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree (items). It is the record of that cleanup, not the work trees as they are now."`
+ }
+ 
+ // ManagedRunChangesQuery is the reconnecting client's cursor.
+@@ -4227,7 +4228,7 @@ type ListManagedRunPlansResponse struct {
+ // payload with its preconditions.
+ type ManagedRunCommandRequest struct {
+ 	CommandID string `json:"commandId" required:"true"`
+-	Type      string `json:"type" required:"true" enum:"propose_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect,cleanup_run"`
++	Type      string `json:"type" required:"true" enum:"propose_plan,withdraw_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect,cleanup_run"`
+ 	Payload   any    `json:"payload,omitempty"`
+ }
+ 
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index ec03d9f6e..58c463dd0 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -138,7 +138,11 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 		waits = append(waits, ManagedRunHostWait{TaskID: x.TaskID, Kind: string(x.Kind), Scope: x.Scope, Reason: x.Reason,
+ 			Detail: x.Detail, Since: x.Since, Seen: x.Seen})
+ 	}
+-	return ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, LastSeq: d.LastSeq, HostRef: d.HostRef}
++	out := ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, LastSeq: d.LastSeq, HostRef: d.HostRef}
++	if d.Cleanup != nil {
++		out.Cleanup = d.Cleanup
++	}
++	return out
+ }
+ 
+ // changes answers a reconnecting client: nothing when the run did not move
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 2bb011ef4..c384ab526 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/http/httptest"
+ 	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/go-chi/chi/v5"
+ 
+@@ -14,6 +15,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
+ )
+ 
+@@ -25,6 +27,8 @@ type fakeManagedRuns struct {
+ 	runID    string
+ 	err      error
+ 	projects []string
++	// cleanup is the recorded cleanup Get returns with the run.
++	cleanup *managedrunsvc.LastCleanup
+ 	// remoteCalls records, per Changes call, whether the caller was marked remote.
+ 	remoteCalls []bool
+ }
+@@ -52,7 +56,8 @@ func (f *fakeManagedRuns) Get(_ context.Context, runID string) (managedrunsvc.Ru
+ 	}
+ 	return managedrunsvc.RunDetail{Projection: json.RawMessage(`{"run":{"id":"run-1","phase":"held"}}`),
+ 		PendingDecisions: []managedrunsvc.Decision{{Scope: "run", Kind: "hold", AllowedActions: []string{"resolve_hold"}}},
+-		HostWaits:        []engine.HostWait{{TaskID: "T01", Kind: engine.WorkReview, Scope: engine.WaitScopeHost, Reason: "host_memory"}}}, nil
++		HostWaits:        []engine.HostWait{{TaskID: "T01", Kind: engine.WorkReview, Scope: engine.WaitScopeHost, Reason: "host_memory"}},
++		Cleanup:          f.cleanup}, nil
+ }
+ 
+ func (f *fakeManagedRuns) Command(ctx context.Context, runID string, cmd managedrunsvc.Command) (managedrunsvc.CommandResult, error) {
+@@ -262,9 +267,18 @@ func TestManagedRunsRoutes(t *testing.T) {
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1", "", false)
+ 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"projection":{"run":{"id":"run-1","phase":"held"}}`) ||
+ 		!strings.Contains(w.Body.String(), `"allowedActions":["resolve_hold"]`) ||
+-		!strings.Contains(w.Body.String(), `"hostWaits":[{"taskId":"T01","kind":"review","scope":"host","reason":"host_memory"`) {
++		!strings.Contains(w.Body.String(), `"hostWaits":[{"taskId":"T01","kind":"review","scope":"host","reason":"host_memory"`) ||
++		strings.Contains(w.Body.String(), `"cleanup"`) {
+ 		t.Fatalf("get: %d %s", w.Code, w.Body)
+ 	}
++	// A run that was cleaned up carries the record of it.
++	f.cleanup = &managedrunsvc.LastCleanup{Seq: 30, At: time.Date(2026, 12, 1, 5, 24, 30, 0, time.UTC), Items: []fact.CleanupItem{
++		{TaskID: "T03", AttemptID: "att-3", Path: "/ws/att-3", Action: fact.CleanupKept, Reason: "changes that no snapshot of the run holds"}}}
++	w = serve(h, http.MethodGet, "/api/v1/managed-runs/run-1", "", false)
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"cleanup":{"seq":30,"at":"2026-12-01T05:24:30Z","items":[{"task_id":"T03","attempt_id":"att-3","path":"/ws/att-3","action":"kept","reason":"changes that no snapshot of the run holds"}]}`) {
++		t.Fatalf("get of a cleaned up run: %d %s", w.Code, w.Body)
++	}
++	f.cleanup = nil
+ 	if w := serve(h, http.MethodGet, "/api/v1/managed-runs/run-x", "", false); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "MANAGED_RUN_NOT_FOUND") {
+ 		t.Fatalf("missing: %d %s", w.Code, w.Body)
+ 	}
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index caea3f057..6d13d1d9f 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -5,6 +5,8 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"sort"
++	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+@@ -52,6 +54,18 @@ type RunDetail struct {
+ 	// whether anything moved (B11).
+ 	LastSeq int64  `json:"lastSeq"`
+ 	HostRef string `json:"hostRef"`
++	// Cleanup is the last cleanup the run recorded (B19), nil when it has
++	// none: the screen shows it after a reload too.
++	Cleanup *LastCleanup `json:"cleanup,omitempty"`
++}
++
++// LastCleanup is the last cleanup a finished run recorded: what it did with
++// each attempt work tree, and when. It is the record of that cleanup, not the
++// work trees as they are now. A dry run records nothing and is not one.
++type LastCleanup struct {
++	Seq   int64              `json:"seq"`
++	At    time.Time          `json:"at"`
++	Items []fact.CleanupItem `json:"items"`
+ }
+ 
+ // CreateInput creates a run.
+@@ -106,8 +120,18 @@ const (
+ 	CmdResolveEffect         = "resolve_effect"
+ 	// CmdCleanupRun removes the work trees of a finished run (B19).
+ 	CmdCleanupRun = "cleanup_run"
++	// CmdWithdrawPlan withdraws the plan version that waits for the owner
++	// (CL-103): the service proposes the plan in force again, as it is in the
++	// ledger.
++	CmdWithdrawPlan = "withdraw_plan"
+ )
+ 
++// WithdrawPlanCmd is the payload of withdraw_plan. PlanDigest names the
++// proposed version the owner was shown: another version is not withdrawn.
++type WithdrawPlanCmd struct {
++	PlanDigest digest.Digest `json:"plan_digest"`
++}
++
+ // List returns the runs of a project (all projects when empty), newest
+ // first.
+ func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, error) {
+@@ -178,7 +202,38 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 	if waits == nil {
+ 		waits = []engine.HostWait{}
+ 	}
+-	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal}, nil
++	// Only a finished run is cleaned up, so only it has a cleanup to read.
++	var cleanup *LastCleanup
++	if pr.Run.Phase == fact.PhaseApplied || pr.Run.Phase == fact.PhaseCancelled {
++		if cleanup, err = s.lastCleanup(ctx, runID); err != nil {
++			return RunDetail{}, err
++		}
++	}
++	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal, Cleanup: cleanup}, nil
++}
++
++// lastCleanup reads the run's last WorkspacesCleaned fact, nil when the run
++// was never cleaned up.
++func (s *Service) lastCleanup(ctx context.Context, runID string) (*LastCleanup, error) {
++	fs, err := s.d.Facts.List(ctx, runID, 0)
++	if err != nil {
++		return nil, err
++	}
++	for i := len(fs) - 1; i >= 0; i-- {
++		if fs[i].Type != fact.WorkspacesCleaned {
++			continue
++		}
++		pl, err := fact.Decode[fact.WorkspacesCleanedPayload](fs[i])
++		if err != nil {
++			return nil, err
++		}
++		items := pl.Items
++		if items == nil {
++			items = []fact.CleanupItem{}
++		}
++		return &LastCleanup{Seq: fs[i].Seq, At: fs[i].At, Items: items}, nil
++	}
++	return nil, nil
+ }
+ 
+ // PlanDocument is the plan a run was last proposed with: what the owner
+@@ -404,6 +459,11 @@ func (s *Service) dispatch(ctx context.Context, c *engine.Controller, principal,
+ 				cleanup = &rep
+ 			}
+ 		}
++	case CmdWithdrawPlan:
++		var v WithdrawPlanCmd
++		if v, err = decode(cmd, func(*WithdrawPlanCmd) {}); err == nil {
++			f, err = s.withdrawPlan(ctx, c, principal, runID, cmd.CommandID, v)
++		}
+ 	default:
+ 		return CommandResult{}, apierr.Invalid("MANAGED_RUN_UNKNOWN_COMMAND", fmt.Sprintf("unknown command type %q", cmd.Type), nil)
+ 	}
+@@ -413,6 +473,70 @@ func (s *Service) dispatch(ctx context.Context, c *engine.Controller, principal,
+ 	return CommandResult{Seq: f.Seq, Fact: string(f.Type), Lint: lint, Cleanup: cleanup}, nil
+ }
+ 
++// withdrawPlan withdraws the proposed plan version v names. The engine
++// withdraws a version when the plan in force is proposed again (CL-103), so
++// the service sends the plan in force as the ledger holds it: a client that
++// read the document and sent it back could change it on the way, and a plan
++// that differs is a new version, not a withdrawal. The version is checked
++// against the run as it is read here; the engine then withdraws whatever is
++// proposed, so a version that replaced it in between goes with it.
++func (s *Service) withdrawPlan(ctx context.Context, c *engine.Controller, principal, runID, id string, v WithdrawPlanCmd) (fact.Fact, error) {
++	if v.PlanDigest == "" {
++		return fact.Fact{}, apierr.Invalid("MANAGED_RUN_INVALID", "plan_digest is required: the proposed version to withdraw", nil)
++	}
++	fs, err := s.d.Facts.List(ctx, runID, 0)
++	if err != nil {
++		return fact.Fact{}, err
++	}
++	// A repeated command ID is the withdrawal it recorded the first time.
++	for _, f := range fs {
++		if id == "" || f.Command != id {
++			continue
++		}
++		if pl, derr := fact.Decode[fact.PlanProposedPayload](f); f.Type == fact.PlanProposed && derr == nil && pl.Withdraw {
++			return f, nil
++		}
++		return fact.Fact{}, fmt.Errorf("%w: command %s recorded %s", engine.ErrReceiptConflict, id, f.Type)
++	}
++	pr, err := c.Projection(ctx, runID)
++	if err != nil {
++		return fact.Fact{}, err
++	}
++	m := pr.Run.Migration
++	switch {
++	case !pr.Run.PlanApproved || m == nil:
++		return fact.Fact{}, fmt.Errorf("%w: no plan version is proposed", engine.ErrInvalidState)
++	case m.State != fact.MigrationStateProposed:
++		return fact.Fact{}, fmt.Errorf("%w: the plan version is approved; it cannot be withdrawn any more", engine.ErrInvalidState)
++	case m.PlanDigest != v.PlanDigest:
++		return fact.Fact{}, fmt.Errorf("%w: plan digest %s, proposed %s", engine.ErrStalePrecondition, v.PlanDigest.Short(), m.PlanDigest.Short())
++	}
++	raw, err := s.planWithDigest(ctx, runID, pr.Run.PlanDigest)
++	if err != nil {
++		return fact.Fact{}, err
++	}
++	p, err := plan.Parse(raw)
++	if err != nil {
++		return fact.Fact{}, err
++	}
++	// The requirements the plan in force covers, as its tasks name them: the
++	// check of a withdrawal has nothing else to hold the plan against.
++	seen := map[string]bool{}
++	ids := []string{}
++	for _, t := range p.Tasks {
++		for _, rid := range t.RequirementIDs {
++			if !seen[rid] {
++				seen[rid] = true
++				ids = append(ids, rid)
++			}
++		}
++	}
++	sort.Strings(ids)
++	f, _, err := c.ProposePlan(ctx, principal, engine.ProposePlanCmd{ID: id, RunID: runID, Plan: raw,
++		Requirements: plan.Requirements{PackageID: p.Request.PackageID, Revision: p.Request.Revision, IDs: ids}})
++	return f, err
++}
++
+ // PendingDecisions lists what the owner has to decide in a run: the run's
+ // approvals and holds, then the tasks waiting on a decision.
+ func PendingDecisions(pr fact.Projection) []Decision {
+diff --git a/backend/internal/service/managedrun/migration_test.go b/backend/internal/service/managedrun/migration_test.go
+index 3f8f5a748..ee83b596b 100644
+--- a/backend/internal/service/managedrun/migration_test.go
++++ b/backend/internal/service/managedrun/migration_test.go
+@@ -98,6 +98,102 @@ func TestServicePlanMigration(t *testing.T) {
+ 	<-done
+ }
+ 
++// TestServiceWithdrawPlanVersion: the owner withdraws a proposed plan version
++// by naming it (withdraw_plan, CL-103). The service proposes the plan in
++// force again as the ledger holds it; the run has no proposal afterwards and
++// its plan is the one it had. Another digest, a run with nothing proposed and
++// a missing digest are refused; a repeated command ID is the same fact.
++func TestServiceWithdrawPlanVersion(t *testing.T) {
++	f := newFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := f.svc.Start(ctx)
++	f.planner.set(planT01)
++	job, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-w", Request: planRequest()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	job = f.waitPlan(t, "ask-w", PlanCreated, PlanFailed)
++	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "ap", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, job.RunID, fact.PhaseAwaitingApplyApproval)
++	v1 := pr.Run.PlanDigest
++	withdraw := func(id string, d any) (CommandResult, error) {
++		return f.svc.Command(ctx, job.RunID, Command{CommandID: id, Type: CmdWithdrawPlan, Payload: mustJSON(t, map[string]any{"plan_digest": d})})
++	}
++	// Nothing is proposed yet.
++	if _, err := withdraw("w-early", v1); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("withdraw with nothing proposed: %v", err)
++	}
++
++	doc, err := f.svc.Plan(ctx, job.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var p plan.Plan
++	if err := json.Unmarshal(doc.Plan, &p); err != nil {
++		t.Fatal(err)
++	}
++	p.Tasks[0].Goal = "add the 2+2 case, with a comment"
++	raw, _ := json.Marshal(p)
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "mig", Type: CmdProposePlan, Payload: mustJSON(t, engine.ProposePlanCmd{
++		Plan: raw, Requirements: plan.Requirements{PackageID: "rp", Revision: p.Request.Revision, IDs: []string{"REQ-01"}}})}); err != nil {
++		t.Fatal(err)
++	}
++	if pr, err = f.svc.projection(ctx, job.RunID); err != nil || pr.Run.Migration == nil {
++		t.Fatalf("no proposal: %+v %v", pr.Run.Migration, err)
++	}
++	v2 := pr.Run.Migration.PlanDigest
++	if _, err := withdraw("w-none", ""); apiCode(err) != "MANAGED_RUN_INVALID" {
++		t.Fatalf("withdraw without a digest: %v", err)
++	}
++	// The plan in force is not the version that waits.
++	if _, err := withdraw("w-other", v1); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("withdraw of another version: %v", err)
++	}
++	if pr, err = f.svc.projection(ctx, job.RunID); err != nil || pr.Run.Migration == nil || pr.Run.Migration.PlanDigest != v2 {
++		t.Fatalf("a refused withdrawal changed the proposal: %+v %v", pr.Run.Migration, err)
++	}
++	res, err := withdraw("w", v2)
++	if err != nil || res.Fact != string(fact.PlanProposed) {
++		t.Fatalf("withdraw: %+v %v", res, err)
++	}
++	if pr, err = f.svc.projection(ctx, job.RunID); err != nil || pr.Run.Migration != nil || pr.Run.PlanDigest != v1 || len(pr.Run.Migrations) != 0 {
++		t.Fatalf("after the withdrawal: migration %+v plan %s %v", pr.Run.Migration, pr.Run.PlanDigest.Short(), err)
++	}
++	fs, err := f.svc.d.Facts.List(ctx, job.RunID, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var last fact.Fact
++	for _, x := range fs {
++		if x.Seq == res.Seq {
++			last = x
++		}
++	}
++	if pl, err := fact.Decode[fact.PlanProposedPayload](last); err != nil || !pl.Withdraw || pl.PlanDigest != v1 || last.Command != "w" {
++		t.Fatalf("the recorded fact is not a withdrawal of the proposal: %+v %v", last, err)
++	}
++	// The same command again is the fact it recorded; a new one finds nothing
++	// to withdraw.
++	if again, err := withdraw("w", v2); err != nil || again.Seq != res.Seq {
++		t.Fatalf("repeated withdraw: %+v %v", again, err)
++	}
++	if _, err := withdraw("w-2", v2); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("second withdraw: %v", err)
++	}
++	// A command ID that recorded something else is not a withdrawal.
++	if _, err := withdraw("mig", v2); apiCode(err) != "MANAGED_RUN_COMMAND_CONFLICT" {
++		t.Fatalf("withdraw under a used command ID: %v", err)
++	}
++	f.waitPhase(t, job.RunID, fact.PhaseAwaitingApplyApproval)
++	cancel()
++	<-done
++}
++
+ // waitMigrated waits until the run's plan in force is to and the run waits
+ // for its apply approval again.
+ func (f fixture) waitMigrated(t *testing.T, runID string, to interface{ Short() string }) fact.Projection {
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 8fc849655..6e6a25088 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -359,6 +359,9 @@ func runToApplied(t *testing.T, f fixture) {
+ 	// lists them and records nothing, the command removes them, a repeat of
+ 	// its ID is the same fact.
+ 	ws := pr.Task("T01").Workspace
++	if d, err := f.svc.Get(ctx, created.RunID); err != nil || d.Cleanup != nil {
++		t.Fatalf("a run that was never cleaned up shows a cleanup: %+v %v", d.Cleanup, err)
++	}
+ 	dry, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean-dry", Type: CmdCleanupRun, Payload: mustJSON(t, map[string]any{"dry_run": true})})
+ 	if err != nil || dry.Fact != "" || dry.Seq != 0 || dry.Cleanup == nil || !dry.Cleanup.DryRun || len(dry.Cleanup.Items) != 1 ||
+ 		dry.Cleanup.Items[0].Action != fact.CleanupWouldRemove || dry.Cleanup.Items[0].Path != ws {
+@@ -367,6 +370,9 @@ func runToApplied(t *testing.T, f fixture) {
+ 	if _, err := os.Stat(ws); err != nil {
+ 		t.Fatalf("the dry run removed the work tree: %v", err)
+ 	}
++	if d, err := f.svc.Get(ctx, created.RunID); err != nil || d.Cleanup != nil {
++		t.Fatalf("a dry run is shown as the run's cleanup: %+v %v", d.Cleanup, err)
++	}
+ 	clean, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean", Type: CmdCleanupRun})
+ 	if err != nil || clean.Fact != string(fact.WorkspacesCleaned) || clean.Cleanup == nil || len(clean.Cleanup.Items) != 1 ||
+ 		clean.Cleanup.Items[0].Action != fact.CleanupRemoved {
+@@ -375,6 +381,11 @@ func runToApplied(t *testing.T, f fixture) {
+ 	if _, err := os.Stat(ws); !errors.Is(err, os.ErrNotExist) {
+ 		t.Fatalf("the work tree is still there: %v", err)
+ 	}
++	// The run keeps what the cleanup did: a later read shows it (B10).
++	if d, err := f.svc.Get(ctx, created.RunID); err != nil || d.Cleanup == nil || d.Cleanup.Seq != clean.Seq || d.Cleanup.At.IsZero() ||
++		len(d.Cleanup.Items) != 1 || d.Cleanup.Items[0].Action != fact.CleanupRemoved || d.Cleanup.Items[0].Path != ws || d.Cleanup.Items[0].AttemptID != clean.Cleanup.Items[0].AttemptID {
++		t.Fatalf("the run's recorded cleanup: %+v %v", d.Cleanup, err)
++	}
+ 	repeat, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean", Type: CmdCleanupRun})
+ 	if err != nil || repeat.Seq != clean.Seq || repeat.Cleanup == nil || repeat.Cleanup.Items[0].Action != fact.CleanupRemoved {
+ 		t.Fatalf("repeated cleanup: %+v %v", repeat, err)
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 5e52624c1..5c4567d87 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6332,7 +6332,7 @@ export interface components {
+             commandId: string;
+             payload?: unknown;
+             /** @enum {string} */
+-            type: "propose_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run";
++            type: "propose_plan" | "withdraw_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run";
+         };
+         ManagedRunCommandResponse: {
+             /** @description cleanup_run: what was done with each attempt work tree (dry_run, items). A dry run records no fact (seq 0). */
+@@ -6576,6 +6576,8 @@ export interface components {
+             revision: number;
+         };
+         ManagedRunResponse: {
++            /** @description The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree (items). It is the record of that cleanup, not the work trees as they are now. */
++            cleanup?: unknown;
+             hostRef: string;
+             /** @description Capacity waits: observations beside the derived state, not recorded facts. */
+             hostWaits: components["schemas"]["ManagedRunHostWait"][];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 8a02a13b6..e59582634 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1,4 +1,4 @@
+-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { render, screen, waitFor, within } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+@@ -57,8 +57,8 @@ function detail(id: string, phase: string, allowed: string[], extra: Record<stri
+ 	};
+ }
+ 
+-function renderView() {
+-	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++function renderView(queries: Record<string, unknown> = {}) {
++	const client = new QueryClient({ defaultOptions: { queries: { retry: false, ...queries } } });
+ 	return Object.assign(render(<ManagedRunsView />, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> }), { client });
+ }
+ 
+@@ -187,6 +187,34 @@ describe("ManagedRunsView", () => {
+ 		expect(init.body.payload).toEqual({ plan_digest: "sha256:v2", request_revision: 1, owner_policy_version: "op-1", migration_digest: "sha256:preview" });
+ 	});
+ 
++	it("withdraws the proposed plan version the owner was shown, after a confirmation (CL-103)", async () => {
++		const user = userEvent.setup();
++		mocks.post.mockResolvedValue({ data: { seq: 31, fact: "PlanProposed" }, error: undefined });
++		mocks.runs = [summary("run-a", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run", "approve_plan"], {
++			plan_approved: true,
++			migration: { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview",
++				preview: { carried: ["T01"], changed: ["T02"], removed: [], new: [], stale: [], stop: [], manifest_remove: [], paused: ["T02"] } },
++		});
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const notice = await screen.findByRole("status", { name: "New plan version" });
++		// It is offered with the version, not among the engine's run actions.
++		expect(within(await screen.findByRole("group", { name: "Run actions" })).queryByRole("button", { name: "Withdraw plan version" })).toBeNull();
++		await user.click(within(notice).getByRole("button", { name: "Withdraw plan version" }));
++		expect(mocks.post).not.toHaveBeenCalled();
++		const dialog = await screen.findByRole("dialog");
++		expect(dialog).toHaveTextContent("Withdraw this plan version?");
++		expect(dialog).toHaveTextContent("the paused tasks start work again");
++		await user.click(within(dialog).getByRole("button", { name: "Withdraw plan version" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		const [path, init] = mocks.post.mock.calls[0];
++		expect(path).toBe("/api/v1/managed-runs/{runId}/commands");
++		// The withdrawal names the version on the screen; the plan itself is not sent.
++		expect(init.body).toMatchObject({ type: "withdraw_plan", payload: { plan_digest: "sha256:v2" } });
++		expect(Object.keys(init.body.payload)).toEqual(["plan_digest"]);
++	});
++
+ 	it("shows how a new plan version defines the tasks it changes and adds", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "running")];
+@@ -259,6 +287,8 @@ describe("ManagedRunsView", () => {
+ 		// Nothing is paused any more once the version is approved.
+ 		expect(approved).not.toHaveTextContent("Paused until you decide");
+ 		expect(screen.queryByRole("button", { name: "Approve plan version" })).toBeNull();
++		// An approved version is past withdrawing.
++		expect(within(approved).queryByRole("button", { name: "Withdraw plan version" })).toBeNull();
+ 
+ 		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
+ 		const refused = (await screen.findAllByRole("status", { name: "New plan version" })).find((section) => section.textContent?.includes("waits for your approval"));
+@@ -304,18 +334,32 @@ describe("ManagedRunsView", () => {
+ 
+ 	it("cleans up a finished run and reports what was removed and kept", async () => {
+ 		const user = userEvent.setup();
+-		mocks.post.mockResolvedValue({ data: { seq: 30, fact: "WorkspacesCleaned", cleanup: { dry_run: false, items: [
+-			{ task_id: "T01", attempt_id: "a1", path: "/w/1", action: "removed" },
+-			{ task_id: "T02", attempt_id: "a2", path: "/w/2", action: "kept", reason: "changes that no snapshot of the run holds" },
+-		] } }, error: undefined });
++		// The daemon answers when the test lets it: a cleanup looks at every work tree.
++		let answer: (value: unknown) => void = () => {};
++		mocks.post.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+ 		mocks.runs = [summary("run-a", "applied")];
+-		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"]);
++		// An earlier cleanup of the run is on record.
++		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"], {}, { cleanup: { seq: 20, at: "2026-12-01T05:00:00Z", items: [
++			{ task_id: "T01", attempt_id: "a1", path: "/w/1", action: "kept", reason: "the worker session is still working" },
++			{ task_id: "T02", attempt_id: "a2", path: "/w/2", action: "kept", reason: "changes that no snapshot of the run holds" },
++		] } });
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByText("Removed 0, kept 2.")).toBeInTheDocument();
+ 		await user.click(await screen.findByRole("button", { name: "Clean up work trees" }));
+ 		const dialog = await screen.findByRole("dialog");
++		expect(within(dialog).queryByRole("status")).toBeNull();
+ 		await user.click(within(dialog).getByRole("button", { name: "Clean up work trees" }));
++		// While the command runs the dialog says so and takes no second press.
++		expect(await within(dialog).findByRole("status")).toHaveTextContent("Working…");
++		expect(within(dialog).getByRole("button", { name: "Clean up work trees" })).toBeDisabled();
++		answer({ data: { seq: 30, fact: "WorkspacesCleaned", cleanup: { dry_run: false, items: [
++			{ task_id: "T01", attempt_id: "a1", path: "/w/1", action: "removed" },
++			{ task_id: "T02", attempt_id: "a2", path: "/w/2", action: "kept", reason: "changes that no snapshot of the run holds" },
++		] } }, error: undefined });
++		// The command's result replaces the older record at once.
+ 		expect(await screen.findByText("Removed 1, kept 1.")).toBeInTheDocument();
++		expect(screen.queryByText("Removed 0, kept 2.")).toBeNull();
+ 		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "cleanup_run", payload: {} });
+ 		// A work tree that was kept is named with the reason and where it is.
+ 		const kept = screen.getByRole("list", { name: "Work trees that were kept" });
+@@ -325,6 +369,45 @@ describe("ManagedRunsView", () => {
+ 		expect(kept).not.toHaveTextContent("/w/1");
+ 	});
+ 
++	it("shows the cleanup a finished run has on record, without a command from this screen", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "applied")];
++		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"], {}, { cleanup: { seq: 66, at: "2026-12-01T05:24:30Z", items: [
++			{ task_id: "T01", attempt_id: "a1", path: "/w/1", action: "removed" },
++			{ task_id: "T03", attempt_id: "a3", path: "/w/3", action: "kept", reason: "changes that no snapshot of the run holds" },
++		] } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		// What a reload of the screen shows: the daemon's record of the last cleanup.
++		const result = await screen.findByRole("status", { name: "Clean up work trees" });
++		expect(result).toHaveTextContent("Removed 1, kept 1.");
++		const kept = within(result).getByRole("list", { name: "Work trees that were kept" });
++		expect(kept).toHaveTextContent("T03 a3 — changes that no snapshot of the run holds");
++		expect(kept).toHaveTextContent("/w/3");
++		// It is a record, and says of when.
++		expect(result.querySelector("time")).toHaveAttribute("datetime", "2026-12-01T05:24:30Z");
++		expect(result).toHaveTextContent("the work trees may have changed since");
++		expect(mocks.post).not.toHaveBeenCalled();
++	});
++
++	it("reads the runs at once when the window is shown again", async () => {
++		// As the app's query client is set up: nothing is read again on focus
++		// unless a query asks for it, and a read stays fresh for 10 s.
++		renderView({ staleTime: 10_000, refetchOnWindowFocus: false });
++		expect(await screen.findByText("No managed runs yet")).toBeInTheDocument();
++		const reads = () => mocks.get.mock.calls.filter(([path]) => path === "/api/v1/managed-runs").length;
++		try {
++			focusManager.setFocused(false);
++			const before = reads();
++			mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++			focusManager.setFocused(true);
++			await waitFor(() => expect(reads()).toBeGreaterThan(before));
++			expect(await screen.findByRole("button", { name: "Show details of run-a" })).toBeInTheDocument();
++		} finally {
++			focusManager.setFocused(undefined);
++		}
++	});
++
+ 	it("shows task decisions and capacity waits without offering them as actions", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "running", { pendingDecisions: 1, hostWaits: 1 })];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 93f8f4c8c..e9ed40b7b 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -15,6 +15,7 @@ import {
+ 	commandForTaskAction,
+ 	exhaustedBudget,
+ 	planRevisionFromJob,
++	lastCleanupOf,
+ 	projectionOf,
+ 	useManagedRun,
+ 	useManagedRunCommand,
+@@ -33,7 +34,7 @@ import {
+ 	useStartManagedRunPlan,
+ 	type ManagedRunAction,
+ 	type ManagedRunApplyHint,
+-	type ManagedRunCleanupReport,
++	type ManagedRunCleanup,
+ 	type ManagedRunHost,
+ 	type ManagedRunMigration,
+ 	type ManagedRunPlanTask,
+@@ -56,6 +57,7 @@ const ACTION_KEYS = {
+ 	resolve_hold: "resolveHold",
+ 	cancel_run: "cancel",
+ 	cleanup_run: "cleanup",
++	withdraw_plan: "withdrawPlan",
+ } as const satisfies Record<ManagedRunAction, string>;
+ 
+ // Phases in which the run waits for its owner.
+@@ -206,7 +208,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const detail = useManagedRun(runId);
+ 	const command = useManagedRunCommand();
+ 	const [pending, setPending] = useState<ManagedRunAction | null>(null);
+-	const [cleanupResult, setCleanupResult] = useState<ManagedRunCleanupReport | null>(null);
++	const [cleanupResult, setCleanupResult] = useState<ManagedRunCleanup | null>(null);
+ 	const [abandon, setAbandon] = useState<ManagedRunTask | null>(null);
+ 	const projection = projectionOf(detail.data ?? undefined);
+ 
+@@ -227,13 +229,18 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const migrating = Boolean(run.plan_approved && run.migration);
+ 	const keyOf = (action: ManagedRunAction) => (action === "approve_plan" && migrating ? "approveMigration" : ACTION_KEYS[action]);
+ 	const confirmKey = pending ? keyOf(pending) : null;
++	// What the last cleanup did stays with the run: the daemon returns its
++	// record, so it is shown after a reload too. The result a command just
++	// returned is shown until the run's poll brings that record.
++	const recorded = lastCleanupOf(detail.data ?? undefined);
++	const cleanup = cleanupResult && (!recorded || recorded.seq < cleanupResult.seq) ? cleanupResult : recorded;
+ 
+ 	function runAction(action: ManagedRunAction, current: ManagedRunProjection) {
+ 		setCleanupResult(null);
+ 		command.mutate({ runId, command: commandForAction(action, current) }, {
+ 			onSuccess: (result) => {
+ 				setPending(null);
+-				if (result.cleanup) setCleanupResult(result.cleanup);
++				if (result.cleanup) setCleanupResult({ seq: result.seq, items: result.cleanup.items });
+ 			},
+ 		});
+ 	}
+@@ -266,8 +273,11 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 					))}
+ 				</div>
+ 			) : null}
+-			{cleanupResult ? <CleanupResult report={cleanupResult} /> : null}
+-			{run.migration ? <PlanMigrationNotice runId={runId} migration={run.migration} /> : null}
++			{cleanup ? <CleanupResult report={cleanup} /> : null}
++			{run.migration ? (
++				<PlanMigrationNotice runId={runId} migration={run.migration} busy={command.isPending}
++					onWithdraw={run.plan_approved ? () => { command.reset(); setPending("withdraw_plan"); } : undefined} />
++			) : null}
+ 			{run.apply_hint ? <ApplyHintNotice hint={run.apply_hint} /> : null}
+ 			{run.policy?.changed ? (
+ 				<p role="status" className="rounded-md bg-muted/40 px-3 py-2">{t("managedRuns.policy.changed")}</p>
+@@ -338,7 +348,10 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				error={command.error?.message ?? null}
+ 				onOpenChange={(open) => { if (!open) { setPending(null); command.reset(); } }}
+ 				onConfirm={() => { if (pending) runAction(pending, projection); }}
+-			/>
++			>
++				{/* A command can take a while (a cleanup looks at every work tree): say that it runs. */}
++				{pending && command.isPending ? <p role="status" className="text-caption text-settings-muted">{t("managedRuns.confirm.inProgress")}</p> : undefined}
++			</ConfirmDialog>
+ 			<ConfirmDialog
+ 				open={Boolean(abandon)}
+ 				title={t("managedRuns.confirm.abandon.title", { task: abandon?.id ?? "" })}
+@@ -377,7 +390,7 @@ const MIGRATION_LISTS = [
+ // the run, as the engine worked it out. The approval names this preview, so
+ // what is listed here is what gets approved. "paused" only holds while the
+ // version waits for the owner.
+-function PlanMigrationNotice({ runId, migration }: { runId: string; migration: ManagedRunMigration }) {
++function PlanMigrationNotice({ runId, migration, busy, onWithdraw }: { runId: string; migration: ManagedRunMigration; busy?: boolean; onWithdraw?: () => void }) {
+ 	const { t } = useTranslation();
+ 	const proposed = migration.state === "proposed";
+ 	const preview = migration.preview;
+@@ -418,19 +431,27 @@ function PlanMigrationNotice({ runId, migration }: { runId: string; migration: M
+ 					) : null}
+ 				</div>
+ 			) : null}
++			{/* A version that waits can be withdrawn; an approved one cannot (the engine refuses it). */}
++			{proposed && onWithdraw ? (
++				<div className="mt-2">
++					<Button size="sm" variant="outline" disabled={busy} onClick={onWithdraw}>{t("managedRuns.action.withdrawPlan")}</Button>
++				</div>
++			) : null}
+ 		</section>
+ 	);
+ }
+ 
+ // What a cleanup did: how many work trees went, and each one that was kept
+ // with the engine's reason and where it is, so the owner can look at it.
+-function CleanupResult({ report }: { report: ManagedRunCleanupReport }) {
++function CleanupResult({ report }: { report: ManagedRunCleanup }) {
+ 	const { t } = useTranslation();
+ 	const removed = report.items.filter((entry) => entry.action === "removed").length;
+ 	const kept = report.items.filter((entry) => entry.action === "kept");
+ 	return (
+ 		<section role="status" aria-label={t("managedRuns.action.cleanup")} className="text-muted-foreground">
+ 			<p>{t("managedRuns.cleanup.result", { removed, kept: kept.length })}</p>
++			{/* The record of a cleanup, not the work trees as they are now: say when it was. */}
++			{report.at ? <p className="text-[11px]"><time dateTime={report.at}>{t("managedRuns.cleanup.recordedAt", { time: new Date(report.at).toLocaleString() })}</time></p> : null}
+ 			{kept.length > 0 ? (
+ 				<ul className="mt-1 list-none space-y-1 p-0" aria-label={t("managedRuns.cleanup.keptTitle")}>
+ 					{kept.map((entry) => (
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 547dda3f6..a189706e2 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -103,9 +103,18 @@ export type ManagedRunProjection = {
+ 
+ export type ManagedRunCleanupItem = { task_id: string; attempt_id: string; path: string; action: string; reason?: string };
+ export type ManagedRunCleanupReport = { dry_run: boolean; items: ManagedRunCleanupItem[] };
++/**
++ * What a cleanup did, by the sequence number of the fact it recorded: the
++ * last one the run holds (with its time), or the one a command just returned.
++ */
++export type ManagedRunCleanup = { seq: number; at?: string; items: ManagedRunCleanupItem[] };
+ 
+-/** What the owner can do with a run from this screen. */
+-export type ManagedRunAction = "approve_plan" | "approve_apply" | "resolve_hold" | "cancel_run" | "cleanup_run";
++/**
++ * What the owner can do with a run from this screen. withdraw_plan is not
++ * among the engine's allowed actions: it is offered with a proposed plan
++ * version (CL-103).
++ */
++export type ManagedRunAction = "approve_plan" | "approve_apply" | "resolve_hold" | "cancel_run" | "cleanup_run" | "withdraw_plan";
+ 
+ export const managedRunsQueryKey = ["managed-runs"] as const;
+ export const managedRunHostQueryKey = ["managed-runs", "host"] as const;
+@@ -116,6 +125,17 @@ export function projectionOf(detail: ManagedRunDetail | undefined): ManagedRunPr
+ 	return projection?.run ? projection : undefined;
+ }
+ 
++/** The last cleanup the run recorded, as the daemon returns it with the run. */
++export function lastCleanupOf(detail: ManagedRunDetail | undefined): ManagedRunCleanup | undefined {
++	const cleanup = detail?.cleanup as ManagedRunCleanup | undefined;
++	return cleanup && Array.isArray(cleanup.items) ? cleanup : undefined;
++}
++
++// A window that was hidden does not poll (the query library stops interval
++// reads of a hidden document). When it is shown again the run is read at
++// once, not at the next interval: what the owner looks at first is current.
++const readWhenShown = { refetchOnWindowFocus: "always" } as const;
++
+ export function useManagedRuns() {
+ 	return useQuery({
+ 		queryKey: managedRunsQueryKey,
+@@ -125,6 +145,7 @@ export function useManagedRuns() {
+ 			return data?.runs ?? [];
+ 		},
+ 		refetchInterval: 5_000,
++		...readWhenShown,
+ 	});
+ }
+ 
+@@ -139,6 +160,7 @@ export function useManagedRun(runId: string | null) {
+ 		},
+ 		enabled: Boolean(runId),
+ 		refetchInterval: 5_000,
++		...readWhenShown,
+ 	});
+ }
+ 
+@@ -151,6 +173,7 @@ export function useManagedRunHost() {
+ 			return data ?? null;
+ 		},
+ 		refetchInterval: 5_000,
++		...readWhenShown,
+ 	});
+ }
+ 
+@@ -183,6 +206,13 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ 			return { type: "cancel", payload: {} };
+ 		case "cleanup_run":
+ 			return { type: "cleanup_run", payload: {} };
++		case "withdraw_plan": {
++			// The withdrawal names the version the owner was shown; the daemon
++			// proposes the plan in force again from its ledger (CL-103).
++			const m = run.migration;
++			if (!run.plan_approved || m?.state !== "proposed") return null;
++			return { type: "withdraw_plan", payload: { plan_digest: m.plan_digest } };
++		}
+ 	}
+ }
+ 
+@@ -237,7 +267,7 @@ export function useManagedRunCommand() {
+ 				body: { commandId: crypto.randomUUID(), type: command.type, payload: command.payload },
+ 			});
+ 			if (error) throw new Error(apiErrorMessage(error));
+-			return { cleanup: (data?.cleanup as ManagedRunCleanupReport | undefined) ?? null };
++			return { seq: data?.seq ?? 0, cleanup: (data?.cleanup as ManagedRunCleanupReport | undefined) ?? null };
+ 		},
+ 		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
+ 	});
+@@ -309,6 +339,7 @@ export function useManagedRunPlans() {
+ 			return data?.plans ?? [];
+ 		},
+ 		refetchInterval: 5_000,
++		...readWhenShown,
+ 	});
+ }
+ 
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index c3f99ec99..e1034ab7f 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3615,6 +3615,11 @@
+ 	"managedRuns.action.cleanup": "Arbeitsverzeichnisse aufräumen",
+ 	"managedRuns.cleanup.result": "{{removed}} entfernt, {{kept}} behalten.",
+ 	"managedRuns.cleanup.keptTitle": "Behaltene Arbeitsverzeichnisse",
++	"managedRuns.action.withdrawPlan": "Planversion zurückziehen",
++	"managedRuns.confirm.withdrawPlan.title": "Diese Planversion zurückziehen?",
++	"managedRuns.confirm.withdrawPlan.description": "Die vorgeschlagene Version wird verworfen, und der Lauf geht mit dem gültigen Plan weiter; die pausierten Aufgaben nehmen die Arbeit wieder auf. Die Version kann später erneut vorgeschlagen werden.",
++	"managedRuns.cleanup.recordedAt": "Bereinigt am {{time}}. Das ist, was diese Bereinigung getan hat; die Arbeitsverzeichnisse können sich seitdem geändert haben.",
++	"managedRuns.confirm.inProgress": "Wird ausgeführt…",
+ 	"managedRuns.tasks.title": "Aufgaben",
+ 	"managedRuns.tasks.empty": "Der Plan enthält keine Aufgaben.",
+ 	"managedRuns.tasks.turnOpen": "Turn läuft",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index d864b453a..d35e1857c 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3596,6 +3596,11 @@
+ 	"managedRuns.action.cleanup": "Clean up work trees",
+ 	"managedRuns.cleanup.result": "Removed {{removed}}, kept {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Work trees that were kept",
++	"managedRuns.action.withdrawPlan": "Withdraw plan version",
++	"managedRuns.confirm.withdrawPlan.title": "Withdraw this plan version?",
++	"managedRuns.confirm.withdrawPlan.description": "The proposed version is dropped and the run goes on under the plan in force; the paused tasks start work again. The version can be proposed again later.",
++	"managedRuns.cleanup.recordedAt": "Cleaned up {{time}}. This is what that cleanup did; the work trees may have changed since.",
++	"managedRuns.confirm.inProgress": "Working…",
+ 	"managedRuns.tasks.title": "Tasks",
+ 	"managedRuns.tasks.empty": "The plan has no tasks.",
+ 	"managedRuns.tasks.turnOpen": "turn running",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index a7584b59e..a9949d2ce 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3684,6 +3684,11 @@
+ 	"managedRuns.action.cleanup": "Limpiar árboles de trabajo",
+ 	"managedRuns.cleanup.result": "Eliminados: {{removed}}; conservados: {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Árboles de trabajo conservados",
++	"managedRuns.action.withdrawPlan": "Retirar versión del plan",
++	"managedRuns.confirm.withdrawPlan.title": "¿Retirar esta versión del plan?",
++	"managedRuns.confirm.withdrawPlan.description": "La versión propuesta se descarta y la ejecución continúa con el plan vigente; las tareas en pausa vuelven a trabajar. La versión se puede proponer de nuevo más tarde.",
++	"managedRuns.cleanup.recordedAt": "Limpieza del {{time}}. Esto es lo que hizo esa limpieza; los árboles de trabajo pueden haber cambiado desde entonces.",
++	"managedRuns.confirm.inProgress": "En curso…",
+ 	"managedRuns.tasks.title": "Tareas",
+ 	"managedRuns.tasks.empty": "El plan no tiene tareas.",
+ 	"managedRuns.tasks.turnOpen": "turno en curso",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 6daeca4cc..ccaed0b1e 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3684,6 +3684,11 @@
+ 	"managedRuns.action.cleanup": "Nettoyer les arbres de travail",
+ 	"managedRuns.cleanup.result": "Supprimés : {{removed}} ; conservés : {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Arbres de travail conservés",
++	"managedRuns.action.withdrawPlan": "Retirer la version du plan",
++	"managedRuns.confirm.withdrawPlan.title": "Retirer cette version du plan ?",
++	"managedRuns.confirm.withdrawPlan.description": "La version proposée est abandonnée et l’exécution continue avec le plan en vigueur ; les tâches en pause reprennent le travail. La version pourra être proposée à nouveau plus tard.",
++	"managedRuns.cleanup.recordedAt": "Nettoyage du {{time}}. Voici ce que ce nettoyage a fait ; les arbres de travail ont pu changer depuis.",
++	"managedRuns.confirm.inProgress": "En cours…",
+ 	"managedRuns.tasks.title": "Tâches",
+ 	"managedRuns.tasks.empty": "Le plan ne contient aucune tâche.",
+ 	"managedRuns.tasks.turnOpen": "tour en cours",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 962eb8960..817de1589 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3615,6 +3615,11 @@
+ 	"managedRuns.action.cleanup": "作業ツリーを整理",
+ 	"managedRuns.cleanup.result": "削除 {{removed}}、保持 {{kept}}。",
+ 	"managedRuns.cleanup.keptTitle": "保持した作業ツリー",
++	"managedRuns.action.withdrawPlan": "計画バージョンを取り下げる",
++	"managedRuns.confirm.withdrawPlan.title": "この計画バージョンを取り下げますか?",
++	"managedRuns.confirm.withdrawPlan.description": "提案されたバージョンは破棄され、Run は現在有効な計画で続行します。一時停止中のタスクは作業を再開します。同じバージョンは後でもう一度提案できます。",
++	"managedRuns.cleanup.recordedAt": "{{time}} にクリーンアップしました。これはそのクリーンアップが行った内容で、その後に作業ツリーが変わっている可能性があります。",
++	"managedRuns.confirm.inProgress": "処理中…",
+ 	"managedRuns.tasks.title": "タスク",
+ 	"managedRuns.tasks.empty": "計画にタスクがありません。",
+ 	"managedRuns.tasks.turnOpen": "ターン実行中",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 3db30914c..764964263 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3615,6 +3615,11 @@
+ 	"managedRuns.action.cleanup": "작업 트리 정리",
+ 	"managedRuns.cleanup.result": "삭제 {{removed}}, 유지 {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "남긴 작업 트리",
++	"managedRuns.action.withdrawPlan": "계획 버전 거두기",
++	"managedRuns.confirm.withdrawPlan.title": "이 계획 버전을 거둘까요?",
++	"managedRuns.confirm.withdrawPlan.description": "제안된 버전을 버리고 Run은 지금 효력이 있는 계획으로 계속합니다. 멈춘 태스크가 다시 일을 시작합니다. 같은 버전은 나중에 다시 제안할 수 있습니다.",
++	"managedRuns.cleanup.recordedAt": "{{time}}에 정리했습니다. 그때의 정리가 한 일이며, 그 뒤 작업 트리가 바뀌었을 수 있습니다.",
++	"managedRuns.confirm.inProgress": "처리 중…",
+ 	"managedRuns.tasks.title": "태스크",
+ 	"managedRuns.tasks.empty": "계획에 태스크가 없습니다.",
+ 	"managedRuns.tasks.turnOpen": "turn 진행 중",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 0b814793b..5a0e11df0 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3684,6 +3684,11 @@
+ 	"managedRuns.action.cleanup": "Limpar árvores de trabalho",
+ 	"managedRuns.cleanup.result": "Removidas: {{removed}}; mantidas: {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Árvores de trabalho mantidas",
++	"managedRuns.action.withdrawPlan": "Retirar versão do plano",
++	"managedRuns.confirm.withdrawPlan.title": "Retirar esta versão do plano?",
++	"managedRuns.confirm.withdrawPlan.description": "A versão proposta é descartada e a execução continua com o plano em vigor; as tarefas pausadas voltam a trabalhar. A versão pode ser proposta de novo mais tarde.",
++	"managedRuns.cleanup.recordedAt": "Limpeza de {{time}}. Isto é o que essa limpeza fez; as árvores de trabalho podem ter mudado desde então.",
++	"managedRuns.confirm.inProgress": "Em andamento…",
+ 	"managedRuns.tasks.title": "Tarefas",
+ 	"managedRuns.tasks.empty": "O plano não tem tarefas.",
+ 	"managedRuns.tasks.turnOpen": "turno em andamento",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 750ffc124..0534aecab 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3597,6 +3597,11 @@
+ 	"managedRuns.action.cleanup": "清理工作树",
+ 	"managedRuns.cleanup.result": "已删除 {{removed}},保留 {{kept}}。",
+ 	"managedRuns.cleanup.keptTitle": "保留的工作树",
++	"managedRuns.action.withdrawPlan": "撤回计划版本",
++	"managedRuns.confirm.withdrawPlan.title": "撤回此计划版本?",
++	"managedRuns.confirm.withdrawPlan.description": "提议的版本将被丢弃，此运行按当前生效的计划继续；已暂停的任务重新开始工作。之后可以再次提议该版本。",
++	"managedRuns.cleanup.recordedAt": "已于 {{time}} 清理。这是那次清理所做的事；此后工作树可能已有变化。",
++	"managedRuns.confirm.inProgress": "处理中…",
+ 	"managedRuns.tasks.title": "任务",
+ 	"managedRuns.tasks.empty": "计划中没有任务。",
+ 	"managedRuns.tasks.turnOpen": "回合进行中",
