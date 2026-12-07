@@ -63,6 +63,7 @@ const (
 	ActionAnswerClarification = "answer_clarification"
 	ActionReopenTask          = "reopen_task"
 	ActionResolveEffect       = "resolve_effect"
+	ActionRepinGuidance       = "repin_guidance"
 )
 
 // Hold decisions beyond retry/abandon.
@@ -271,16 +272,22 @@ type MigrationView struct {
 	// Waiting are the affected tasks whose open turn the approved migration
 	// waits for.
 	Waiting []string `json:"waiting,omitempty"`
+	// Guidance is set when this is not a new plan version but the run
+	// starting its work over for a guidance re-pin (AT08): the digest the
+	// owner pinned. PlanDigest is then the plan in force.
+	Guidance digest.Digest `json:"guidance,omitempty"`
 }
 
-// MigrationNote is one plan migration the run went through.
+// MigrationNote is one plan migration the run went through, or one guidance
+// re-pin that made it start work over (Guidance set, From and To the same).
 type MigrationNote struct {
-	From    digest.Digest `json:"from"`
-	To      digest.Digest `json:"to"`
-	Seq     int64         `json:"seq"`
-	Reset   []string      `json:"reset"`
-	Removed []string      `json:"removed"`
-	New     []string      `json:"new"`
+	From     digest.Digest `json:"from"`
+	To       digest.Digest `json:"to"`
+	Seq      int64         `json:"seq"`
+	Reset    []string      `json:"reset"`
+	Removed  []string      `json:"removed"`
+	New      []string      `json:"new"`
+	Guidance digest.Digest `json:"guidance,omitempty"`
 }
 
 // PolicyView is the owner policy of a run.
@@ -350,8 +357,12 @@ type GuidanceView struct {
 	Sources   []guidance.Source `json:"sources"`
 	Truncated bool              `json:"truncated,omitempty"`
 	Seq       int64             `json:"seq"`
+	// RepinnedFrom is the snapshot this one replaced when the owner pinned
+	// the documents again (AT08); empty for the snapshot the run began with.
+	RepinnedFrom digest.Digest `json:"repinned_from,omitempty"`
 	// Drift is set while the documents differ from the snapshot. The run
-	// keeps the snapshot; a change applies to the next run.
+	// keeps the snapshot; a change applies to the next run, or to this one
+	// when the owner pins the documents again (repin_guidance).
 	Drift *GuidanceDrift `json:"drift,omitempty"`
 }
 
@@ -361,6 +372,66 @@ type GuidanceDrift struct {
 	Changed []string      `json:"changed,omitempty"`
 	Reason  string        `json:"reason,omitempty"`
 	Seq     int64         `json:"seq"`
+	// Impact is what pinning the documents again does to the run as it is
+	// now, and ImpactDigest names it in the command (set while
+	// repin_guidance is allowed).
+	Impact       *MigrationPreview `json:"impact,omitempty"`
+	ImpactDigest digest.Digest     `json:"impact_digest,omitempty"`
+}
+
+// RepinImpact is what pinning the guidance again does to a run (AT08). The
+// run does not mix guidance versions (D18), so every task that has work
+// under the old snapshot (an attempt, an adoption, an integrated item) drops
+// it and starts again: listed as Stale, with the attempts that end (Stop)
+// and the items that leave the manifest. Tasks without work only get the new
+// text when they start (Carried). The plan stays the same.
+func RepinImpact(p Projection) MigrationPreview {
+	r := p.Run
+	pv := MigrationPreview{From: r.PlanDigest, To: r.PlanDigest, Carried: []string{}, Changed: []string{}, Removed: []string{},
+		New: []string{}, Stale: []string{}, Stop: []string{}, ManifestRemove: []string{}}
+	for _, t := range p.Tasks {
+		if t.Attempt == "" && t.Adopted == nil && t.IntegratedVersion == 0 {
+			pv.Carried = append(pv.Carried, t.ID)
+			continue
+		}
+		pv.Stale = append(pv.Stale, t.ID)
+		if t.Attempt != "" && (t.Adopted == nil || t.Adopted.Attempt != t.Attempt) {
+			pv.Stop = append(pv.Stop, t.ID+"/"+t.Attempt)
+		}
+	}
+	pv.ManifestRemove = append(pv.ManifestRemove, r.Manifest.Items...)
+	return pv
+}
+
+// repinBlocked says why the guidance cannot be pinned again now ("" when it
+// can). A run without a snapshot, or whose documents are what it pinned, has
+// nothing to pin again and gets no reason either (ok false).
+func repinBlocked(r *RunView) (reason string, ok bool) {
+	g := r.Guidance
+	if g == nil || g.Drift == nil {
+		return "", false
+	}
+	switch r.Phase {
+	case PhaseApplied, PhaseCancelled:
+		return "", false
+	case PhaseQueued:
+		return "a queued run pins the documents as they are when its turn comes", false
+	case PhaseApplying:
+		return "the apply is approved", false
+	case PhaseRecovering:
+		return "effects need an owner verdict first", false
+	}
+	switch {
+	case g.Drift.Current == "":
+		return "the documents cannot be read: " + g.Drift.Reason, false
+	case r.ApplyApproved != nil:
+		return "the apply is approved", false
+	case r.Migration != nil && r.Migration.State == MigrationStateApproved:
+		return "the run is starting work over for an approved change", false
+	case r.Migration != nil:
+		return "a plan version is proposed; approve or withdraw it first", false
+	}
+	return "", true
 }
 
 // Projection is the derived state of one run.
@@ -414,6 +485,16 @@ func Derive(facts []Fact, pl *plan.Plan) Projection {
 	}
 	if d.p.Tasks == nil {
 		d.p.Tasks = []TaskView{}
+	}
+	// Pinning the guidance again (AT08): offered while the documents differ
+	// from the snapshot, with what it does to the run as it is now.
+	r := &d.p.Run
+	if reason, ok := repinBlocked(r); ok {
+		impact := RepinImpact(d.p)
+		r.Guidance.Drift.Impact, r.Guidance.Drift.ImpactDigest = &impact, digest.MustOf(impact)
+		r.AllowedActions = append(r.AllowedActions, ActionRepinGuidance)
+	} else if reason != "" {
+		r.BlockedReasons = append(r.BlockedReasons, ActionRepinGuidance+": "+reason)
 	}
 	return d.p
 }
@@ -502,6 +583,19 @@ func (d *deriver) apply(f Fact) {
 	case GuidancePinned:
 		pl := decode[GuidancePinnedPayload](f)
 		r.Guidance = &GuidanceView{Digest: pl.Digest, Sources: pl.Sources, Truncated: pl.Truncated, Seq: f.Seq}
+		if rp := pl.Repin; rp != nil {
+			r.Guidance.RepinnedFrom = rp.From
+			if r.PlanApproved && r.Migration == nil && len(rp.Impact.Affected()) > 0 {
+				// The work done under the old snapshot is dropped and done
+				// again: the run follows the impact like an approved migration
+				// to the plan in force (nothing new starts, open turns end, the
+				// items leave the manifest, PlanMigrated starts the tasks over).
+				impact := rp.Impact
+				r.Migration = &MigrationView{State: MigrationStateApproved, PlanDigest: r.PlanDigest, PlanSeq: r.PlanSeq,
+					Approvable: r.PlanApprovable, RequestRevision: r.PlanRequestRevision, ApprovedSeq: f.Seq,
+					Preview: &impact, PreviewDigest: rp.ImpactDigest, Guidance: pl.Digest}
+			}
+		}
 	case GuidanceDrifted:
 		pl := decode[GuidanceDriftedPayload](f)
 		if r.Guidance != nil {
@@ -569,7 +663,8 @@ func (d *deriver) apply(f Fact) {
 			}
 		}
 		r.PlanDigest, r.PlanSeq, r.Migration = pl.To, pl.PlanSeq, nil
-		r.Migrations = append(r.Migrations, MigrationNote{From: pl.From, To: pl.To, Seq: f.Seq, Reset: pl.Reset, Removed: pl.Removed, New: pl.New})
+		r.Migrations = append(r.Migrations, MigrationNote{From: pl.From, To: pl.To, Seq: f.Seq, Reset: pl.Reset, Removed: pl.Removed, New: pl.New,
+			Guidance: pl.Guidance})
 		for _, id := range pl.Reset {
 			t := d.tasks[id]
 			if t == nil {
@@ -1183,6 +1278,9 @@ func (d *deriver) phase() {
 		}
 		if migrating {
 			r.WaitReason = "plan migration"
+			if r.Migration.Guidance != "" {
+				r.WaitReason = "guidance re-pin"
+			}
 			if w := r.Migration.Waiting; len(w) > 0 {
 				r.WaitReason += ": waiting for the open turns of " + strings.Join(w, ", ")
 			}

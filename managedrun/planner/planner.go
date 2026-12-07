@@ -199,6 +199,11 @@ type Brief struct {
 	// Files are the tracked files at the base commit, sorted.
 	Files []string
 	Prior *Prior
+	// Guidance is the text of the project's guidance documents as the run's
+	// workers get it, and GuidanceDigest the digest of that snapshot; empty
+	// for a project without guidance documents.
+	Guidance       string
+	GuidanceDigest digest.Digest
 }
 
 // MaxFiles caps the file list of a brief.
@@ -258,6 +263,14 @@ func RenderBrief(b Brief) string {
 	p("- at most %d tasks, %d running side by side", lim.MaxTasks, lim.MaxParallelWorkers)
 	if d.IgnoreCase {
 		p("- paths are compared without case")
+	}
+	if b.Guidance != "" {
+		p("")
+		p("## Project guidance")
+		p("The guidance documents of this project, as the workers of the run get them (digest `%s`). Plan tasks that can", b.GuidanceDigest)
+		p("be done within them; if the request cannot be met without going against them, ask instead of planning around them.")
+		p("")
+		p("%s", strings.TrimRight(b.Guidance, "\n"))
 	}
 	p("")
 	p("## Files at the base commit")

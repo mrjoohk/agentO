@@ -283,7 +283,11 @@ func (c *Controller) migrate(ctx context.Context, st *runState) (bool, error) {
 		}
 	}
 	if rebuilt == nil && len(pv.ManifestRemove) > 0 {
-		return c.migrateManifest(ctx, st, m.PlanDigest, affected)
+		why := "plan migration to " + m.PlanDigest.Short()
+		if m.Guidance != "" {
+			why = "guidance pinned again as " + m.Guidance.Short()
+		}
+		return c.migrateManifest(ctx, st, m.PlanDigest, why, affected)
 	}
 	var conflict []string
 	if rebuilt != nil {
@@ -305,14 +309,79 @@ func (c *Controller) migrate(ctx context.Context, st *runState) (bool, error) {
 	}
 	sort.Strings(ids)
 	_, err := c.record(ctx, st.runID, fact.PlanMigrated, "", "", "", fact.PlanMigratedPayload{From: pv.From, To: m.PlanDigest,
-		PlanSeq: m.PlanSeq, Reset: ids, Removed: pv.Removed, New: pv.New, Conflict: conflict})
+		PlanSeq: m.PlanSeq, Reset: ids, Removed: pv.Removed, New: pv.New, Conflict: conflict, Guidance: m.Guidance})
 	return true, err
+}
+
+// RepinGuidanceCmd pins the project's guidance documents again for an open
+// run (draft 9.2, AT08). GuidanceDigest names the documents the owner was
+// shown (the drift's current digest) and ImpactDigest what the re-pin does
+// to the run (the drift's impact): the command is refused when either moved.
+type RepinGuidanceCmd struct {
+	ID             string        `json:"-"`
+	RunID          string        `json:"run_id"`
+	GuidanceDigest digest.Digest `json:"guidance_digest"`
+	ImpactDigest   digest.Digest `json:"impact_digest"`
+}
+
+// RepinGuidance records the new snapshot of the guidance documents for the
+// run. A run does not mix guidance versions (D18): every task with work under
+// the old snapshot starts again under the new one, by the steps of an
+// approved plan migration to the plan in force (migrate). Tasks that have
+// not started only get the new text; a run whose plan is not approved has no
+// work and just takes the snapshot. Budgets are not reset: what the dropped
+// attempts used stays used.
+func (c *Controller) RepinGuidance(ctx context.Context, principal string, cmd RepinGuidanceCmd) (fact.Fact, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.withReceipt(ctx, principal, "repin_guidance", cmd.ID, cmd, func() (fact.Fact, error) {
+		st, err := c.load(ctx, cmd.RunID)
+		if err != nil {
+			return fact.Fact{}, err
+		}
+		r := st.proj.Run
+		g := r.Guidance
+		if g == nil {
+			return fact.Fact{}, fmt.Errorf("%w: the run has no pinned guidance", ErrInvalidState)
+		}
+		switch r.Phase {
+		case fact.PhaseApplied, fact.PhaseCancelled, fact.PhaseQueued, fact.PhaseApplying, fact.PhaseRecovering:
+			return fact.Fact{}, fmt.Errorf("%w: the run is %s", ErrInvalidState, r.Phase)
+		}
+		switch {
+		case r.ApplyApproved != nil:
+			return fact.Fact{}, fmt.Errorf("%w: the apply is approved", ErrInvalidState)
+		case r.Migration != nil && r.Migration.State == fact.MigrationStateApproved:
+			return fact.Fact{}, fmt.Errorf("%w: the run is starting work over for an approved change", ErrInvalidState)
+		case r.Migration != nil:
+			return fact.Fact{}, fmt.Errorf("%w: a plan version is proposed; approve or withdraw it first", ErrInvalidState)
+		}
+		snap, ok, err := c.resolveGuidance(ctx)
+		switch {
+		case err != nil:
+			return fact.Fact{}, err
+		case !ok:
+			return fact.Fact{}, fmt.Errorf("%w: the project has no guidance documents any more", ErrInvalidState)
+		case snap.Digest == g.Digest:
+			return fact.Fact{}, fmt.Errorf("%w: the documents are what the run pinned", ErrInvalidState)
+		case cmd.GuidanceDigest != snap.Digest:
+			return fact.Fact{}, fmt.Errorf("%w: guidance %s, the documents are %s now", ErrStalePrecondition, cmd.GuidanceDigest.Short(), snap.Digest.Short())
+		}
+		impact := fact.RepinImpact(st.proj)
+		id := digest.MustOf(impact)
+		if cmd.ImpactDigest != id {
+			return fact.Fact{}, fmt.Errorf("%w: impact %s, current %s (the run moved since it was shown)", ErrStalePrecondition, cmd.ImpactDigest.Short(), id.Short())
+		}
+		pl := pinned(snap)
+		pl.Repin = &fact.GuidanceRepin{From: g.Digest, Impact: impact, ImpactDigest: id}
+		return c.recordCmd(ctx, st, cmd.ID, fact.GuidancePinned, "", principal, pl)
+	})
 }
 
 // migrateManifest takes the items of the affected tasks out of the manifest
 // as a new version. An item that no longer applies without them is taken
 // out as well, with the carried tasks whose work was built on it.
-func (c *Controller) migrateManifest(ctx context.Context, st *runState, to digest.Digest, affected map[string]bool) (bool, error) {
+func (c *Controller) migrateManifest(ctx context.Context, st *runState, to digest.Digest, why string, affected map[string]bool) (bool, error) {
 	if ok, err := c.checkRefs(ctx, st); !ok || err != nil {
 		return true, err
 	}
@@ -365,7 +434,7 @@ func (c *Controller) migrateManifest(ctx context.Context, st *runState, to diges
 			removed = append(removed, it.TaskID)
 		}
 	}
-	pl := integrationPayload(next, "", "", fmt.Sprintf("plan migration to %s: items of %s taken out", to.Short(), strings.Join(removed, ", ")), removed, nil)
+	pl := integrationPayload(next, "", "", fmt.Sprintf("%s: items of %s taken out", why, strings.Join(removed, ", ")), removed, nil)
 	pl.Migration = to
 	_, err = c.record(ctx, st.runID, fact.ManifestRebuilt, "", "", "", pl)
 	return true, err

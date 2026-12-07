@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/envguard"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
@@ -52,6 +53,10 @@ type DraftInput struct {
 	// (CL-75).
 	PriorPlan []byte
 	Feedback  string
+	// RunID is the run whose plan is revised. The brief then carries the
+	// guidance that run pinned; without it, the documents as they are now
+	// (what a new run pins).
+	RunID string
 	// MaxAttempts bounds the agent runs (default DefaultDraftAttempts).
 	MaxAttempts int
 }
@@ -115,6 +120,10 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 	if d, err = d.Normalize(); err != nil {
 		return DraftOutcome{}, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 	}
+	gText, gDigest, err := c.draftGuidance(ctx, in.RunID)
+	if err != nil {
+		return DraftOutcome{}, err
+	}
 	tree, err := gitx.ListTree(ctx, c.d.Git, c.d.Repo, d.BaseSHA)
 	if err != nil {
 		return DraftOutcome{}, err
@@ -162,7 +171,7 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 		}
 	}
 	for n := 1; n <= max; n++ {
-		brief := planner.Brief{Request: req, Defaults: d, Files: files, Prior: prior}
+		brief := planner.Brief{Request: req, Defaults: d, Files: files, Prior: prior, Guidance: gText, GuidanceDigest: gDigest}
 		text := planner.RenderBrief(brief)
 		out.Attempts, out.BriefDigest = n, string(brief.Digest())
 		_ = os.WriteFile(filepath.Join(evidence, fmt.Sprintf("attempt-%d.brief.md", n)), []byte(text), 0o600)
@@ -194,6 +203,29 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 		prior = &planner.Prior{Proposal: string(pr.Plan), Issues: issues, Feedback: in.Feedback}
 	}
 	return out, nil
+}
+
+// draftGuidance is the guidance text a plan is drafted under: what the
+// tasks' workers will be given. A revision of a run's plan gets the snapshot
+// that run pinned; a new request gets the documents as they are now, which
+// is what the run made from the plan pins. Documents that cannot be read
+// fail the draft, as they would fail the run's creation.
+func (c *Controller) draftGuidance(ctx context.Context, runID string) (string, digest.Digest, error) {
+	if runID != "" {
+		st, err := c.load(ctx, runID)
+		if err != nil {
+			return "", "", err
+		}
+		if g := st.proj.Run.Guidance; g != nil {
+			return st.guidanceText(), g.Digest, nil
+		}
+		return "", "", nil
+	}
+	snap, ok, err := c.resolveGuidance(ctx)
+	if err != nil || !ok {
+		return "", "", err
+	}
+	return snap.Text, snap.Digest, nil
 }
 
 // checkDraft assembles the agent's part into a plan and checks it like

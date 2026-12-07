@@ -63,7 +63,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT05 | 두 writer, 옛 generation 결과 | L1 | `TestDeriveFencing` | 부분 | 도출의 세대 차단은 확인. 작업 공간 단일 writer 잠금은 AO |
 | AT06 | 공유 파일 변경 태스크 | L1, L2 | `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestDeriveExclusiveResource`, `TestSelectResourceConflict`, `TestE2EIntegrationConflictResolved` | 통과 | 겹치는 범위를 병렬로 둔 두 태스크가 같은 줄을 바꾸면, 나중에 통합되는 쪽이 통합 tip 위의 새 attempt로 충돌을 푼다(CL-104, 6.46) |
 | AT07 | ROOT 밖 worktree의 지침 hash | L1, L2, L3 | `TestBuildRecordsEachDocumentAndOneDigest`, `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`, `TestE2EGuidanceDigestOfAnotherSnapshotIsNotAccepted`, `TestE2ERulesDigestNotEchoed`, `TestGuidanceResolverReadsTheListedDocuments`, `TestRunPinsTheProjectGuidance`(AO 서비스) | 통과 | Run 생성 때 지침 문서를 읽어 스냅숏으로 고정하고 worker에게 본문과 digest를 준다(CL-86). 실제 daemon에서 고정·hash 일치 확인(6.25). 실제 Codex worker 둘이 완료 보고에 고정한 digest를 그대로 돌려줬다(B12 8차, 6.40) |
-| AT08 | 지침 변경 중 실행 | L2, L3 | `TestE2EGuidanceChangeIsANoticeAndTheRunKeepsItsSnapshot`, `TestRunPinsTheProjectGuidance`, `ManagedRunsView.test.tsx` | 부분 | 변경 사실과 바뀐 문서를 Run에 남기고 화면에 알린다. Run은 고정한 스냅숏으로 계속한다(D18). 재고정과 그에 따른 증거·승인 stale 계산은 없음 |
+| AT08 | 지침 변경 중 실행 | L2, L3 | `TestE2EGuidanceChangeIsANoticeAndTheRunKeepsItsSnapshot`, `TestE2EGuidanceRepinStartsTheWorkOver`, `TestE2EGuidanceRepinWaitsForOpenTurn`, `TestGuidanceRepinBeforeApprovalAndRefusals`, `TestRunPinsTheProjectGuidance`, `ManagedRunsView.test.tsx` | 통과 | 변경 사실과 바뀐 문서를 Run에 남기고 화면에 알린다. Run은 고정한 스냅숏으로 계속한다(D18). 소유자가 다시 고정하면(`repin_guidance`, 12-07 b50, CL-117, 6.60) 영향(다시 시작하는 태스크, 끝나는 attempt, 매니페스트에서 빠지는 항목)을 먼저 보이고, 옛 스냅숏으로 한 일을 버리고 새 스냅숏으로 다시 해 증거·최종 패키지·적용 승인을 새로 만든다. 실제 worker로는 아직 |
 | AT09 | 실제 Windows build/test 실패 | L1, L4 | `TestRunPassFail`, `TestRunExitCodeWithPassingReport`, `TestParseJUnitEncodings` | 부분 | 로그 저장·실패 판정(JUnit이 통과여도 실패 종료면 실패), Windows 보고서 인코딩은 Linux에서 확인. 해당 시험은 Windows 실기 통과(2026-10-30). 실제 프로젝트의 Windows build 실패는 L5 |
 | AT10 | WSL 통과·Windows 미실행 | L1, L3 | `TestRunDoesNotReuseAcrossPlatforms`, `TestRunReuse`, `runToApplied`(AO 서비스: 근거의 플랫폼), `ManagedRunsView.test.tsx` | 통과 | 검증 결과에 검사를 돌린 플랫폼이 남고 근거 화면에 보인다. 다른 플랫폼의 runner는 그 결과를 재사용하지 않고 다시 돌린다(6.38). 실제 daemon의 기준선에서 `windows/amd64` 확인. WSL에서 검사를 돌리는 runner 자체는 없다(`Runner.Platform`으로 이름을 줄 수 있을 뿐) |
 | AT11 | 필수 검사 skip/timeout/불명 | L1, L2 | `TestRunTimeoutKillsProcess`, `TestRunBaselineFailedNoTests`, `TestEvaluateSkipMarkers`, `TestE2EIntegrationBlockedRetry` | 통과 | 통합 검사가 실행 불가(127) → blocked → Run 보류, 최종 패키지 없음, 고친 뒤 retry로 재검증(E2E). 최종 검증의 blocked도 같은 보류 경로 |
@@ -159,8 +159,8 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 
 | 상태 | 개수 | AT |
 |---|---|---|
-| 통과 | 72 | AT01, AT02, AT03, AT06, AT07, AT10, AT11, AT12, AT13, AT14, AT15, AT16, AT17, AT18, AT20, AT21, AT22, AT23, AT27, AT28, AT29, AT30, AT37, AT38, AT39, AT40, AT41, AT42, AT43, AT44, AT45, AT46, AT48, AT50, AT52, AT54, AT55, AT56, AT57, AT58, AT59, AT60, AT62, AT63, AT64, AT65, AT67, AT68, AT69, AT70, AT71, AT72, AT73, AT76, AT79, AT80, AT81, AT82, AT83, AT84, AT85, AT86, AT87, AT88, AT89, AT90, AT91, AT92, AT93, AT94, AT95, AT96 |
-| 부분 | 18 | AT04, AT05, AT08, AT09, AT19, AT24, AT26, AT31, AT32, AT33, AT36, AT47, AT49, AT51, AT53, AT61, AT74, AT78 |
+| 통과 | 73 | AT01, AT02, AT03, AT06, AT07, AT08, AT10, AT11, AT12, AT13, AT14, AT15, AT16, AT17, AT18, AT20, AT21, AT22, AT23, AT27, AT28, AT29, AT30, AT37, AT38, AT39, AT40, AT41, AT42, AT43, AT44, AT45, AT46, AT48, AT50, AT52, AT54, AT55, AT56, AT57, AT58, AT59, AT60, AT62, AT63, AT64, AT65, AT67, AT68, AT69, AT70, AT71, AT72, AT73, AT76, AT79, AT80, AT81, AT82, AT83, AT84, AT85, AT86, AT87, AT88, AT89, AT90, AT91, AT92, AT93, AT94, AT95, AT96 |
+| 부분 | 17 | AT04, AT05, AT09, AT19, AT24, AT26, AT31, AT32, AT33, AT36, AT47, AT49, AT51, AT53, AT61, AT74, AT78 |
 | 후속 | 4 | AT25, AT66, AT75, AT77 |
 | AO | 2 | AT34, AT35 |
 | 합계 | 96 | |
@@ -1148,3 +1148,25 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | patch | `upstream/patches/b49_managedrun_worker_boundary.patch`(b48 위 증분, 16개 파일, +486 −25). 엔진 모듈은 patch에 들어가지 않는다(원본 `managedrun`을 그대로 쓴다). `package_check.sh e16e6f002 77689d145`: patch 39개 적용, 트리 `85a75c77…`가 작업 트리 HEAD와 같음, `ao.exe` 빌드, 서비스 시험 88.5초·`httpd` 시험 7.3초 통과, PACKAGE CHECK OK |
 | 실제 daemon | `b12\bin\ao.exe`를 다시 빌드해(12-02 12:47, b49까지) 시험 daemon을 다시 띄웠다(pid 42116, 기본 origin, `http://localhost:5199` 403). 12차 Run의 상세는 전과 같다(메모 없음: worker가 Codex였다) |
 | 하지 않은 것 | Codex가 아닌 worker로의 실측(Claude worker는 ACP 런타임이 없다: 내려받기는 사용자 결정). 그래서 실제 승인 카드의 문구와 답이 메모에 어떻게 나오는지는 저장소 시험까지만 봤다. 화면의 새 구역을 실제 daemon에 붙여 보기(메모가 있는 Run이 없다). 다른 harness의 상승 차단 자체. 답을 기다리는 요청의 표시 |
+
+### 6.60 AT08: 지침 재고정과 그 영향, 계획 에이전트에게 지침 (b50, 2026-12-07, 사용자 PC)
+
+결정은 CL-117. AT08("지침 변경 중 실행: 영향 표시, 필요한 증거·승인 stale")의 남은 부분이다. b31(CL-86)은 바뀐 사실을 알리기만 했고, 그 Run에 바뀐 지침을 쓰는 길이 없었다. 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진: 재고정 | 명령 `RepinGuidance`(`guidance_digest`, `impact_digest`). 지금의 문서를 다시 읽어 `GuidancePinned`에 `repin`(앞의 digest, 영향, 영향 digest)을 달아 기록한다. 이름 붙인 문서나 영향이 지금과 다르면 `stale_precondition`. 영향(`fact.RepinImpact`)은 일이 있는 태스크 전부를 다시 시작(`stale`), 채택 전 attempt 끝(`stop`), 통합 항목을 매니페스트에서 빼기(`manifest_remove`), 시작 안 한 태스크는 그대로(`carried`) |
+| 엔진: 다시 하기 | 영향이 있으면 그 사실이 곧 같은 계획으로의 승인된 이행이다(`migration.guidance`에 새 digest). 기존 이행 절차를 그대로 탄다: 새 일 없음 → 열린 turn 대기 → 매니페스트에서 빼기(`ManifestRebuilt`의 이유 "guidance pinned again as …") → `PlanMigrated`(From = To, `guidance`). 새 attempt의 시작 지시와 보고 형식은 새 본문·새 digest다. 계획 승인 전에는 스냅숏만 바뀐다 |
+| 엔진: 상태 | 재고정할 수 있으면 `guidance.drift.impact`·`impact_digest`와 `allowed_actions`의 `repin_guidance`, 할 수 없으면 `blocked_reasons`에 이유. 다시 고정한 스냅숏에는 `repinned_from`. 다시 하는 동안의 대기 이유는 "guidance re-pin: waiting for the open turns of …" |
+| 엔진: 계획 에이전트 | brief에 "Project guidance" 절(본문과 digest). 새 요청은 지금의 문서, Run의 계획 수정(`DraftInput.RunID`)은 그 Run이 고정한 스냅숏. 읽을 수 없으면 초안 실패(에이전트를 돌리지 않는다). 지침이 없으면 절이 없다 |
+| AO | 명령 종류 `repin_guidance`(서비스 dispatch, API 스키마, 원격에서는 거부: 승인 명령 목록에 넣음). 계획 수정 요청은 Run ID를 초안에 넘긴다 |
+| 화면 | 지침 구역: 영향 목록 넷과 "Pin guidance again" 버튼(Run이 허용할 때만, Run 동작 버튼 줄이 아니라 바뀐 문서 옆), 확인 창, 다시 고정한 스냅숏의 앞 digest. 다시 하는 동안의 안내는 "The guidance was pinned again: the run starts its work over"(계획 새 버전 안내와 구분). 번역 8개 언어에 키 14개 |
+| 엔진 시험(새로) | `TestE2EGuidanceRepinStartsTheWorkOver`: 적용 승인 대기에서 문서를 바꾸면 영향(두 태스크 다시, 항목 둘 빠짐)과 동작이 나오고, 다른 문서·다른 영향을 이름 붙인 명령은 거부, 재고정 뒤 옛 패키지의 적용 승인과 계획 새 버전 제안은 거부, 같은 명령 ID는 같은 사실, 두 태스크가 새 본문·새 digest로 다시 돌아 새 패키지가 되고 적용까지. `TestE2EGuidanceRepinWaitsForOpenTurn`: turn이 열려 있으면 끝나기를 기다리고 그 보고는 기록만 되고 고정·채택되지 않음, 시작 안 한 태스크는 새 본문만 한 번. `TestGuidanceRepinBeforeApprovalAndRefusals`: 승인 전에는 스냅숏만, 읽을 수 없는 문서·적용 승인 뒤·적용된 Run·지침 없는 Run은 거부. `TestDraftPlanBriefCarriesTheGuidance`: brief의 지침 절, Run의 계획 수정은 고정한 스냅숏, 새 요청은 지금 문서, 읽을 수 없으면 실패 |
+| 엔진 전체 | 엔진 밖 패키지 전부 통과(`fact`, `planner`, `validate` 53.1초 포함). `engine`은 4묶음으로 나눠 전부 통과: E2E 아닌 것 89.1초, `TestE2E[A-M]` 191.5초, `[N-R]` 222.4초, `[S-Z]` 88.4초 |
+| AO 시험 | 서비스 `TestRunPinsTheProjectGuidance`에 재고정을 이어 붙임(옛 digest를 이름 붙이면 `MANAGED_RUN_PRECONDITION`, 재고정 뒤 worker가 새 본문으로 다시 돌고 Run 이력에 남음), `TestRemoteOperateNeverApproves`에 `repin_guidance` 추가. 서비스 패키지 81.3초, `httpd` 7.2초, `apispec` 0.2초, `specgen` 6.2초 통과. `httpd/controllers`의 4건(`TestListDirsRejectsRelativeAndMissingPaths`, `TestBridgeStatusConcurrentSecurePairing`, `TestArtifactFileRouteServesOnlyRegularFilesInsideTheDirectory`, `TestProjectsAPI_Clone`)은 이 변경과 무관한 이 PC의 기존 실패 그대로 |
+| 화면 시험 | `ManagedRunsView.test.tsx` 46건 통과(추가 2건: 영향 목록·확인 창·명령이 본 digest 둘만 보냄, 다시 하는 동안의 안내와 승인 전 재고정). 번역 시험 22건 통과, `npm run typecheck` 통과 |
+| patch | `upstream/patches/b50_managedrun_guidance_repin.patch`(파일 19개, +307 −12, 누적 40개). `package_check.sh e16e6f002 9ea16d8b4`: 40개 적용, tree `06896a0e6273f7582f804b0e8f4ba5163d97a6be`가 worktree HEAD `9ea16d8b4`와 같음, `ao.exe` 빌드, 서비스 72.7초·`httpd` 6.7초 통과, PACKAGE CHECK OK |
+| 실제 daemon | `b12\bin\ao.exe`를 b50까지로 다시 빌드(12-07 20:33)해 시험 daemon을 띄움(12-07 20:35, pid 25268, port 3911). 12차 Run `run-5d960acc4bb8`은 앞과 같이 읽힘(단계 applied, 지난 이행 seq 33, 허용 동작 `cleanup_run`만: 지침 없는 Run이라 재고정 동작도 막힌 이유도 없음). 기본 origin 그대로(`http://localhost:5199`는 403). 재고정 명령 자체는 실제 daemon에 보내지 않았다. 띄우다 찾은 것: 드라이버 `start`가 앞 daemon의 로그를 옮길 이름을 파일의 쓴 시각으로 지었는데, 12-02에 끝난 로그의 쓴 시각이 11-16으로 남아 있어 이미 있는 이름과 겹쳐 멈췄다. 겹치면 지금 시각으로 이름을 짓게 고침(`b12/b12.ps1`) |
+| 하지 않은 것 | 실제 worker·실제 daemon에서의 재고정(다시 하기는 구독 사용), 화면의 새 버튼을 실제 daemon에 붙여 보기(origin 허용 필요), 최종 패키지에 지침 digest, 태스크별 의존 그래프, 리뷰어에게 지침 전달 |
+
+수용 시험: AT08 부분 → 통과(영향 표시, 다시 하기로 증거·승인을 새로 만든다). 통과 73, 부분 17 → (73 + 8.5) ÷ 96 = 85%.

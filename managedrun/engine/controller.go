@@ -308,6 +308,10 @@ func (c *Controller) load(ctx context.Context, runID string) (*runState, error) 
 		st.next, nextDigest = p, pl.PlanDigest
 	}
 	st.proj = fact.Derive(fs, st.plan)
+	if m := st.proj.Run.Migration; m != nil && m.Guidance != "" && st.next == nil {
+		// A guidance re-pin starts the work over under the plan in force.
+		st.next = st.plan
+	}
 	st.led = budget.Compute(fs, st.plan)
 	st.manifest = manifest.Manifest{RunID: runID}
 	if st.plan != nil {
@@ -517,7 +521,8 @@ func (st *runState) guidanceText() string {
 
 // observeGuidance records a notice when the guidance documents stopped
 // being what the run pinned, changed again, or are back (AT08, AT56). The
-// run keeps its snapshot (D18): nothing is re-sent and nothing goes stale.
+// run keeps its snapshot (D18): nothing is re-sent and nothing goes stale,
+// unless the owner pins the documents again (RepinGuidance).
 func (c *Controller) observeGuidance(ctx context.Context, st *runState) (bool, error) {
 	g := st.proj.Run.Guidance
 	if g == nil || c.d.Guidance == nil {

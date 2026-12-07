@@ -23,12 +23,29 @@ type RunCreatedPayload struct {
 
 // GuidancePinnedPayload is the guidance snapshot a run is created with (draft
 // 9.2, D18): the documents as they were read then, and the text the run's
-// workers are given. The run keeps it until it ends.
+// workers are given. The run keeps it until it ends, unless the owner pins
+// the documents again (Repin).
 type GuidancePinnedPayload struct {
 	Digest    digest.Digest     `json:"digest"`
 	Sources   []guidance.Source `json:"sources"`
 	Text      string            `json:"text"`
 	Truncated bool              `json:"truncated,omitempty"`
+	// Repin is set when the owner pinned the documents again for a run that
+	// had a snapshot (AT08).
+	Repin *GuidanceRepin `json:"repin,omitempty"`
+}
+
+// GuidanceRepin is the owner's decision to pin the guidance documents again
+// for a run (draft 9.2 "explicit re-pin and its impact"). A run does not mix
+// guidance versions (D18): the work done under the old snapshot is dropped
+// and done again under the new one. Impact is that work as the owner was
+// shown it; the run follows it like an approved plan migration to the same
+// plan (open turns end first, the results leave the manifest, the tasks
+// start again).
+type GuidanceRepin struct {
+	From         digest.Digest    `json:"from"`
+	Impact       MigrationPreview `json:"impact"`
+	ImpactDigest digest.Digest    `json:"impact_digest"`
 }
 
 // GuidanceDriftedPayload records that the guidance documents no longer are
@@ -455,6 +472,9 @@ type PlanMigratedPayload struct {
 	Removed  []string      `json:"removed"`
 	New      []string      `json:"new"`
 	Conflict []string      `json:"conflict,omitempty"`
+	// Guidance is the guidance digest pinned again when the run started its
+	// work over for a guidance re-pin (From and To are then the same plan).
+	Guidance digest.Digest `json:"guidance,omitempty"`
 }
 
 // Stages at which a rebuild on a moved target can fail.

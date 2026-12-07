@@ -385,7 +385,12 @@ switch ($Command) {
         # lost this way on 2026-11-19).
         $err = Join-Path $Logs 'daemon.err.log'
         if ((Test-Path $err) -and (Get-Item $err).Length -gt 0) {
-            Move-Item $err (Join-Path $Logs ("daemon.err.{0}.log" -f (Get-Item $err).LastWriteTime.ToString('yyyyMMdd-HHmmss')))
+            # The write time of this file is not always kept by the drive (2026-12-07: a log
+            # that ended on 12-02 still carried 11-16, a name already taken). A taken name
+            # gets the time of this start instead, so the start never stops on the rename.
+            $kept = Join-Path $Logs ("daemon.err.{0}.log" -f (Get-Item $err).LastWriteTime.ToString('yyyyMMdd-HHmmss'))
+            if (Test-Path $kept) { $kept = Join-Path $Logs ("daemon.err.{0}.log" -f (Get-Date).ToString('yyyyMMdd-HHmmss')) }
+            Move-Item $err $kept
         }
         $p = Start-Process -FilePath $Ao -ArgumentList 'daemon' -WorkingDirectory $Root -RedirectStandardOutput $out `
             -RedirectStandardError (Join-Path $Logs 'daemon.err.log') -WindowStyle Hidden -PassThru

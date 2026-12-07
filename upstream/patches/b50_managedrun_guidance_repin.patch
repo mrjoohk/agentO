@@ -1,0 +1,596 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 5dd5154b2..0966e0801 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18394,6 +18394,7 @@ components:
+           - approve_apply
+           - resolve_effect
+           - cleanup_run
++          - repin_guidance
+           type: string
+       required:
+       - commandId
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 0d809bf12..d5415512a 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4228,7 +4228,7 @@ type ListManagedRunPlansResponse struct {
+ // payload with its preconditions.
+ type ManagedRunCommandRequest struct {
+ 	CommandID string `json:"commandId" required:"true"`
+-	Type      string `json:"type" required:"true" enum:"propose_plan,withdraw_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect,cleanup_run"`
++	Type      string `json:"type" required:"true" enum:"propose_plan,withdraw_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect,cleanup_run,repin_guidance"`
+ 	Payload   any    `json:"payload,omitempty"`
+ }
+ 
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 6d13d1d9f..ee5b292ed 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -124,6 +124,9 @@ const (
+ 	// (CL-103): the service proposes the plan in force again, as it is in the
+ 	// ledger.
+ 	CmdWithdrawPlan = "withdraw_plan"
++	// CmdRepinGuidance pins the guidance documents again for an open run
++	// (AT08): the work done under the old snapshot starts over.
++	CmdRepinGuidance = "repin_guidance"
+ )
+ 
+ // WithdrawPlanCmd is the payload of withdraw_plan. PlanDigest names the
+@@ -459,6 +462,11 @@ func (s *Service) dispatch(ctx context.Context, c *engine.Controller, principal,
+ 				cleanup = &rep
+ 			}
+ 		}
++	case CmdRepinGuidance:
++		var v engine.RepinGuidanceCmd
++		if v, err = decode(cmd, func(x *engine.RepinGuidanceCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.RepinGuidance(ctx, principal, v)
++		}
+ 	case CmdWithdrawPlan:
+ 		var v WithdrawPlanCmd
+ 		if v, err = decode(cmd, func(*WithdrawPlanCmd) {}); err == nil {
+diff --git a/backend/internal/service/managedrun/guidance_test.go b/backend/internal/service/managedrun/guidance_test.go
+index bc765e54e..566d4292e 100644
+--- a/backend/internal/service/managedrun/guidance_test.go
++++ b/backend/internal/service/managedrun/guidance_test.go
+@@ -220,4 +220,58 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 	if err != nil || len(d.PendingDecisions) != 1 || len(pr.Run.BlockedReasons) != 0 {
+ 		t.Fatalf("decisions %+v blocked %v %v", d.PendingDecisions, pr.Run.BlockedReasons, err)
+ 	}
++
++	// AT08: the owner pins the changed documents again. The command names
++	// the documents and the impact the run shows; the work done under the old
++	// snapshot is done again under the new one, and the worker gets the new
++	// text.
++	drift := pr.Run.Guidance.Drift
++	if drift.Impact == nil || len(drift.Impact.Stale) != 1 || drift.Impact.Stale[0] != "T01" || !hasAction(pr.Run.AllowedActions, fact.ActionRepinGuidance) {
++		t.Fatalf("impact %+v, actions %v", drift.Impact, pr.Run.AllowedActions)
++	}
++	oldAttempt := pr.Task("T01").Adopted.Attempt
++	stale := Command{CommandID: "repin-stale", Type: CmdRepinGuidance, Payload: mustJSON(t, map[string]any{"guidance_digest": g.Digest, "impact_digest": drift.ImpactDigest})}
++	if _, err := f.svc.Command(ctx, run, stale); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("re-pin naming the old documents: %v", err)
++	}
++	for len(seen) > 0 {
++		<-seen
++	}
++	res, err := f.svc.Command(ctx, run, Command{CommandID: "repin", Type: CmdRepinGuidance,
++		Payload: mustJSON(t, map[string]any{"guidance_digest": drift.Current, "impact_digest": drift.ImpactDigest})})
++	if err != nil || res.Fact != string(fact.GuidancePinned) {
++		t.Fatalf("re-pin: %+v %v", res, err)
++	}
++	deadline = time.Now().Add(time.Minute)
++	for {
++		pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++		if len(pr.Run.Migrations) == 1 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("the run did not start its work over: %s %s", pr.Run.Phase, pr.Run.WaitReason)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if pr.Run.Guidance.Digest != drift.Current || pr.Run.Guidance.RepinnedFrom != g.Digest || pr.Run.Guidance.Drift != nil ||
++		pr.Run.Migrations[0].Guidance != drift.Current || pr.Task("T01").Adopted == nil || pr.Task("T01").Adopted.Attempt == oldAttempt {
++		t.Fatalf("after the re-pin: %+v, T01 %+v", pr.Run.Guidance, pr.Task("T01"))
++	}
++	select {
++	case ins := <-seen:
++		if !strings.Contains(ins, "Sums go in lib/, one file per case.") || !strings.Contains(ins, string(drift.Current)) || strings.Contains(ins, string(g.Digest)) {
++			t.Fatalf("instruction after the re-pin:\n%s", ins)
++		}
++	default:
++		t.Fatal("the worker was not asked again")
++	}
++}
++
++func hasAction(actions []string, want string) bool {
++	for _, a := range actions {
++		if a == want {
++			return true
++		}
++	}
++	return false
+ }
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 2c7b266c3..ee37b7cd7 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -299,6 +299,8 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 			return
+ 		}
+ 		di.PriorPlan = prior
++		// The revision is drafted under the guidance the run pinned.
++		di.RunID = in.RunID
+ 		// The revision keeps the run's target, whatever the defaults say now.
+ 		if p, err := plan.Parse(prior); err == nil {
+ 			di.Defaults.TargetRef = p.Base.TargetRef
+diff --git a/backend/internal/service/managedrun/remote.go b/backend/internal/service/managedrun/remote.go
+index 494ed04bf..6bf5dbf19 100644
+--- a/backend/internal/service/managedrun/remote.go
++++ b/backend/internal/service/managedrun/remote.go
+@@ -171,6 +171,8 @@ func (a access) operate() error {
+ // run may do. They are local only.
+ var approvals = map[string]bool{
+ 	CmdApprovePlan: true, CmdApproveApply: true, CmdApproveScopeExtension: true, CmdGrantBudget: true, CmdResolveEffect: true,
++	// Pinning the guidance again starts the run's work over (subscription use).
++	CmdRepinGuidance: true,
+ }
+ 
+ // command checks a command type against the caller.
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index e4b3e4ae6..270d5df20 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -220,7 +220,7 @@ func TestRemoteOperateNeverApproves(t *testing.T) {
+ 	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer", "oth"}, Capabilities: []string{CapOperate}}
+ 	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
+ 
+-	for _, typ := range []string{CmdApprovePlan, CmdApproveApply, CmdApproveScopeExtension, CmdGrantBudget, CmdResolveEffect} {
++	for _, typ := range []string{CmdApprovePlan, CmdApproveApply, CmdApproveScopeExtension, CmdGrantBudget, CmdResolveEffect, CmdRepinGuidance} {
+ 		cmd := approvePlanCmd("r-"+typ, pr, t)
+ 		cmd.Type = typ
+ 		if _, err := f.svc.Command(remote, run, cmd); apiCode(err) != "MANAGED_RUN_REMOTE_UNSUPPORTED" {
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 5c4567d87..c9be453ac 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6332,7 +6332,7 @@ export interface components {
+             commandId: string;
+             payload?: unknown;
+             /** @enum {string} */
+-            type: "propose_plan" | "withdraw_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run";
++            type: "propose_plan" | "withdraw_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run" | "repin_guidance";
+         };
+         ManagedRunCommandResponse: {
+             /** @description cleanup_run: what was done with each attempt work tree (dry_run, items). A dry run records no fact (seq 0). */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 8b63e126b..f7133891e 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -799,6 +799,68 @@ describe("ManagedRunsView", () => {
+ 		expect(within(section).queryByRole("button")).not.toBeInTheDocument();
+ 	});
+ 
++	it("pins the changed guidance again with the impact the owner was shown, after a confirmation (AT08)", async () => {
++		const user = userEvent.setup();
++		mocks.post.mockResolvedValue({ data: { seq: 40, fact: "GuidancePinned" }, error: undefined });
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run", "repin_guidance"], { plan_approved: true,
++			guidance: { digest: "sha256:old", sources: [{ id: "PROJECT_RULES.md", digest: "sha256:old", bytes: 20, included: 20 }],
++				drift: { current: "sha256:new", changed: ["PROJECT_RULES.md"], impact_digest: "sha256:impact",
++					impact: { carried: ["T03"], changed: [], removed: [], new: [], stale: ["T01", "T02"], stop: ["T02/att-2"], manifest_remove: ["T01"] } } } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "Guidance" });
++		// It is offered with the changed documents, not among the run actions.
++		expect(within(await screen.findByRole("group", { name: "Run actions" })).queryByRole("button", { name: "Pin guidance again" })).toBeNull();
++		const repin = within(section).getByRole("group", { name: "Pin the changed documents again" });
++		expect(repin).toHaveTextContent("What that does to the run as it is now");
++		expect(repin).toHaveTextContent("Start overT01, T02");
++		expect(repin).toHaveTextContent("Attempts that endT02/att-2");
++		expect(repin).toHaveTextContent("Results droppedT01");
++		expect(repin).toHaveTextContent("Not started yetT03");
++		await user.click(within(repin).getByRole("button", { name: "Pin guidance again" }));
++		expect(mocks.post).not.toHaveBeenCalled();
++		const dialog = await screen.findByRole("dialog");
++		expect(dialog).toHaveTextContent("Pin the guidance again for this run?");
++		expect(dialog).toHaveTextContent("uses your subscriptions again");
++		await user.click(within(dialog).getByRole("button", { name: "Pin guidance again" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		const [, init] = mocks.post.mock.calls[0];
++		// The command names the documents and the impact on the screen.
++		expect(init.body).toMatchObject({ type: "repin_guidance", payload: { guidance_digest: "sha256:new", impact_digest: "sha256:impact" } });
++		expect(Object.keys(init.body.payload)).toEqual(["guidance_digest", "impact_digest"]);
++	});
++
++	it("says a run starts its work over for a re-pinned guidance, and what was replaced", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running"), summary("run-b", "awaiting_plan_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true,
++			guidance: { digest: "sha256:new", repinned_from: `sha256:${"cd".repeat(32)}`, sources: [{ id: "PROJECT_RULES.md", digest: "sha256:new", bytes: 20, included: 20 }] },
++			migration: { state: "approved", plan_digest: "sha256:v1", approvable: true, request_revision: 1, guidance: "sha256:new", waiting: ["T02"],
++				preview: { carried: [], changed: [], removed: [], new: [], stale: ["T01", "T02"], stop: ["T02/att-2"], manifest_remove: ["T01"] } } });
++		// Before the plan is approved nothing has started: only the text changes.
++		mocks.details["run-b"] = detail("run-b", "awaiting_plan_approval", ["approve_plan", "cancel_run", "repin_guidance"], {
++			guidance: { digest: "sha256:old", sources: [{ id: "PROJECT_RULES.md", digest: "sha256:old", bytes: 20, included: 20 }],
++				drift: { current: "sha256:new", changed: ["PROJECT_RULES.md"], impact_digest: "sha256:none",
++					impact: { carried: ["T01"], changed: [], removed: [], new: [], stale: [], stop: [], manifest_remove: [] } } } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const notice = await screen.findByRole("status", { name: "Guidance pinned again" });
++		expect(notice).toHaveTextContent("the run starts its work over");
++		expect(notice).toHaveTextContent("Waiting for the turn to finish: T02");
++		expect(notice).not.toHaveTextContent("new plan version");
++		expect(screen.queryByRole("status", { name: "New plan version" })).toBeNull();
++		const section = await screen.findByRole("region", { name: "Guidance" });
++		expect(section).toHaveTextContent(`Pinned again by the owner; it replaced sha256:${"cd".repeat(6)}`);
++		// Nothing differs any more: no re-pin is offered.
++		expect(within(section).queryByRole("button")).toBeNull();
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		const repin = await screen.findByRole("group", { name: "Pin the changed documents again" });
++		expect(repin).toHaveTextContent("No task has started yet, so only the text changes.");
++		expect(within(repin).queryByRole("term")).toBeNull();
++		expect(within(repin).getByRole("button", { name: "Pin guidance again" })).toBeEnabled();
++	});
++
+ 	it("says why the guidance cannot be compared, and shows no guidance section without a snapshot", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "running"), summary("run-b", "running")];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index db60bdc73..49373532d 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -58,6 +58,7 @@ const ACTION_KEYS = {
+ 	cancel_run: "cancel",
+ 	cleanup_run: "cleanup",
+ 	withdraw_plan: "withdrawPlan",
++	repin_guidance: "repinGuidance",
+ } as const satisfies Record<ManagedRunAction, string>;
+ 
+ // Phases in which the run waits for its owner.
+@@ -321,7 +322,10 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 
+ 			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} />
+ 
+-			{run.guidance ? <GuidanceSection guidance={run.guidance} /> : null}
++			{run.guidance ? (
++				<GuidanceSection guidance={run.guidance} busy={command.isPending}
++					onRepin={run.allowed_actions?.includes("repin_guidance") ? () => { command.reset(); setPending("repin_guidance"); } : undefined} />
++			) : null}
+ 
+ 			{run.phase !== "applied" && run.phase !== "cancelled" ? <ReadinessSection projectId={projectId} /> : null}
+ 
+@@ -387,6 +391,9 @@ const MIGRATION_LISTS = [
+ function PlanMigrationNotice({ runId, migration, busy, onWithdraw }: { runId: string; migration: ManagedRunMigration; busy?: boolean; onWithdraw?: () => void }) {
+ 	const { t } = useTranslation();
+ 	const proposed = migration.state === "proposed";
++	// A guidance re-pin makes the run start its work over by the same steps
++	// as an approved plan version (AT08); it is named as what it is.
++	const repin = Boolean(migration.guidance);
+ 	const preview = migration.preview;
+ 	const lists = MIGRATION_LISTS.filter(([name]) => (name !== "paused" || proposed) && (preview?.[name]?.length ?? 0) > 0);
+ 	// The tasks the version defines anew, as it words them: the lists above
+@@ -398,9 +405,9 @@ function PlanMigrationNotice({ runId, migration, busy, onWithdraw }: { runId: st
+ 	const version = useManagedRunPlanVersion(runId, kinds.size > 0 ? migration.plan_digest : undefined);
+ 	const defined = (version.data?.plan.tasks ?? []).filter((task) => kinds.has(task.id));
+ 	return (
+-		<section role="status" aria-label={t("managedRuns.migration.title")} className="rounded-md bg-muted/40 px-3 py-2">
+-			<h3 className="mb-1 text-xs font-medium">{t(proposed ? "managedRuns.migration.proposed" : "managedRuns.migration.approved")}</h3>
+-			<p className="mb-1 text-[11px] text-muted-foreground">{t(proposed ? "managedRuns.migration.proposedHint" : "managedRuns.migration.approvedHint")}</p>
++		<section role="status" aria-label={t(repin ? "managedRuns.repin.title" : "managedRuns.migration.title")} className="rounded-md bg-muted/40 px-3 py-2">
++			<h3 className="mb-1 text-xs font-medium">{t(repin ? "managedRuns.repin.inProgress" : proposed ? "managedRuns.migration.proposed" : "managedRuns.migration.approved")}</h3>
++			<p className="mb-1 text-[11px] text-muted-foreground">{t(repin ? "managedRuns.repin.inProgressHint" : proposed ? "managedRuns.migration.proposedHint" : "managedRuns.migration.approvedHint")}</p>
+ 			{proposed && !migration.approvable ? <p className="mb-1">{t("managedRuns.migration.notApprovable")}</p> : null}
+ 			{migration.waiting?.length ? <p className="mb-1">{t("managedRuns.migration.waiting", { tasks: migration.waiting.join(", ") })}</p> : null}
+ 			{lists.length > 0 ? (
+@@ -689,11 +696,23 @@ function ChangesSection({ runId, seq }: { runId: string; seq: number }) {
+ 	);
+ }
+ 
+-// The guidance documents the run pinned when it was created. A later change
+-// of a document is a notice: this run keeps its snapshot.
+-function GuidanceSection({ guidance }: { guidance: ManagedRunGuidance }) {
++// What pinning the guidance again does to the run, in the order it is read.
++const REPIN_LISTS = [
++	["stale", "stale"],
++	["stop", "stop"],
++	["manifest_remove", "manifestRemove"],
++	["carried", "carried"],
++] as const;
++
++// The guidance documents the run pinned. A later change of a document is a
++// notice: this run keeps its snapshot unless the owner pins the documents
++// again (AT08). onRepin is there while the run allows that; the impact shown
++// with it is the one the command names.
++function GuidanceSection({ guidance, busy, onRepin }: { guidance: ManagedRunGuidance; busy?: boolean; onRepin?: () => void }) {
+ 	const { t } = useTranslation();
+ 	const drift = guidance.drift;
++	const impact = onRepin ? drift?.impact : undefined;
++	const lists = REPIN_LISTS.filter(([name]) => (impact?.[name]?.length ?? 0) > 0);
+ 	return (
+ 		<section aria-label={t("managedRuns.guidance.title")}>
+ 			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.guidance.title")}</h3>
+@@ -707,11 +726,30 @@ function GuidanceSection({ guidance }: { guidance: ManagedRunGuidance }) {
+ 					</li>
+ 				))}
+ 			</ul>
++			{guidance.repinned_from ? <p className="mt-1 text-[11px] text-muted-foreground">{t("managedRuns.guidance.repinned", { digest: guidance.repinned_from.slice(0, 19) })}</p> : null}
+ 			{drift ? (
+ 				<p role="status" className="mt-2 rounded-md bg-muted/40 px-3 py-2">
+ 					{drift.changed?.length ? t("managedRuns.guidance.drift", { docs: drift.changed.join(", ") }) : t("managedRuns.guidance.driftUnknown", { reason: drift.reason ?? "" })}
+ 				</p>
+ 			) : null}
++			{impact && onRepin ? (
++				<div className="mt-2" role="group" aria-label={t("managedRuns.guidance.repinTitle")}>
++					<p className="mb-1 text-[11px] text-muted-foreground">{t(impact.stale.length > 0 ? "managedRuns.guidance.repinHint" : "managedRuns.guidance.repinNothing")}</p>
++					{impact.stale.length > 0 ? (
++						<dl className="m-0 grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5">
++							{lists.map(([name, key]) => (
++								<Fragment key={name}>
++									<dt className="text-muted-foreground">{t(`managedRuns.guidance.impact.${key}`)}</dt>
++									<dd className="m-0 font-mono">{impact[name].join(", ")}</dd>
++								</Fragment>
++							))}
++						</dl>
++					) : null}
++					<div className="mt-2">
++						<Button size="sm" variant="outline" disabled={busy} onClick={onRepin}>{t("managedRuns.action.repinGuidance")}</Button>
++					</div>
++				</div>
++			) : null}
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index a189706e2..8caed53b6 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -34,7 +34,14 @@ export type ManagedRunGuidance = {
+ 	digest: string;
+ 	sources?: { id: string; digest: string; bytes: number; included: number }[];
+ 	truncated?: boolean;
+-	drift?: { current?: string; changed?: string[]; reason?: string };
++	/** The snapshot this one replaced when the owner pinned the documents again (AT08). */
++	repinned_from?: string;
++	/**
++	 * How the documents differ now. impact is what pinning them again does to
++	 * the run as it is (the work done under the old snapshot starts over); it
++	 * is there while repin_guidance is allowed, and the command names its digest.
++	 */
++	drift?: { current?: string; changed?: string[]; reason?: string; impact?: ManagedRunMigrationPreview; impact_digest?: string };
+ };
+ 
+ /** What approving a new plan version does to the running run (engine fact.MigrationPreview). */
+@@ -58,6 +65,8 @@ export type ManagedRunMigration = {
+ 	preview?: ManagedRunMigrationPreview;
+ 	preview_digest?: string;
+ 	waiting?: string[];
++	/** Set when the run starts work over for a guidance re-pin, not for a new plan version (AT08). */
++	guidance?: string;
+ };
+ 
+ export type ManagedRunApplyHint = {
+@@ -114,7 +123,7 @@ export type ManagedRunCleanup = { seq: number; at?: string; items: ManagedRunCle
+  * among the engine's allowed actions: it is offered with a proposed plan
+  * version (CL-103).
+  */
+-export type ManagedRunAction = "approve_plan" | "approve_apply" | "resolve_hold" | "cancel_run" | "cleanup_run" | "withdraw_plan";
++export type ManagedRunAction = "approve_plan" | "approve_apply" | "resolve_hold" | "cancel_run" | "cleanup_run" | "withdraw_plan" | "repin_guidance";
+ 
+ export const managedRunsQueryKey = ["managed-runs"] as const;
+ export const managedRunHostQueryKey = ["managed-runs", "host"] as const;
+@@ -213,6 +222,13 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ 			if (!run.plan_approved || m?.state !== "proposed") return null;
+ 			return { type: "withdraw_plan", payload: { plan_digest: m.plan_digest } };
+ 		}
++		case "repin_guidance": {
++			// The re-pin names the documents and the impact the owner was shown:
++			// documents that changed again, or a run that moved, refuse it (AT08).
++			const drift = run.guidance?.drift;
++			if (!drift?.current || !drift.impact_digest) return null;
++			return { type: "repin_guidance", payload: { guidance_digest: drift.current, impact_digest: drift.impact_digest } };
++		}
+ 	}
+ }
+ 
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 60d87867e..22d5e071e 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3723,6 +3723,20 @@
+ 	"managedRuns.guidance.leftOut": "ausgelassen: über der Größengrenze",
+ 	"managedRuns.guidance.drift": "Seitdem geändert: {{docs}}. Dieser Lauf behält seinen festgeschriebenen Text; ein neuer Lauf nutzt die Dokumente in ihrem jetzigen Stand.",
+ 	"managedRuns.guidance.driftUnknown": "Die Dokumente lassen sich gerade nicht vergleichen: {{reason}}. Dieser Lauf behält seinen festgeschriebenen Text.",
++	"managedRuns.action.repinGuidance": "Leitlinien neu festlegen",
++	"managedRuns.confirm.repinGuidance.title": "Leitlinien für diesen Run neu festlegen?",
++	"managedRuns.confirm.repinGuidance.description": "Der Run übernimmt die Dokumente in ihrem jetzigen Stand. Ein Run mischt keine Leitlinienversionen: Die als Neustart aufgeführten Aufgaben verwerfen ihre Arbeit und erledigen sie unter dem neuen Text erneut, was Ihre Abonnements erneut belastet. Das finale Paket wird neu gebaut und braucht eine neue Freigabe zum Anwenden.",
++	"managedRuns.guidance.repinTitle": "Geänderte Dokumente neu festlegen",
++	"managedRuns.guidance.repinHint": "Um die geänderten Dokumente in diesem Run zu verwenden, legen Sie sie neu fest. Was das für den Run in seinem jetzigen Stand bedeutet:",
++	"managedRuns.guidance.repinNothing": "Um die geänderten Dokumente in diesem Run zu verwenden, legen Sie sie neu fest. Es hat noch keine Aufgabe begonnen, also ändert sich nur der Text.",
++	"managedRuns.guidance.impact.stale": "Neustart",
++	"managedRuns.guidance.impact.stop": "Endende Attempts",
++	"managedRuns.guidance.impact.manifestRemove": "Verworfene Ergebnisse",
++	"managedRuns.guidance.impact.carried": "Noch nicht begonnen",
++	"managedRuns.guidance.repinned": "Vom Eigentümer neu festgelegt; ersetzt {{digest}}.",
++	"managedRuns.repin.title": "Leitlinien neu festgelegt",
++	"managedRuns.repin.inProgress": "Die Leitlinien wurden neu festgelegt: Der Run beginnt seine Arbeit von vorn",
++	"managedRuns.repin.inProgressHint": "Die Aufgaben beginnen unter dem neuen Text neu, sobald die offenen Turns der betroffenen Aufgaben beendet sind.",
+ 	"managedRuns.evidence.baselineFailures": "Das ist der Stand vor dem Lauf. Was hier bereits fehlschlägt, wird keiner Aufgabe angelastet.",
+ 	"managedRuns.phase.queued": "In Warteschlange",
+ 	"managedRuns.unmanaged.title": "Aktivität außerhalb dieses Laufs",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index c78dc9a40..aee501ca1 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3704,6 +3704,20 @@
+ 	"managedRuns.guidance.leftOut": "left out: over the size limit",
+ 	"managedRuns.guidance.drift": "Changed since then: {{docs}}. This run keeps its pinned text; a new run uses the documents as they are now.",
+ 	"managedRuns.guidance.driftUnknown": "The documents cannot be compared right now: {{reason}}. This run keeps its pinned text.",
++	"managedRuns.action.repinGuidance": "Pin guidance again",
++	"managedRuns.confirm.repinGuidance.title": "Pin the guidance again for this run?",
++	"managedRuns.confirm.repinGuidance.description": "The run takes the documents as they are now. A run does not mix guidance versions: the tasks listed as starting over drop their work and do it again under the new text, which uses your subscriptions again. The final package is built again and needs a new apply approval.",
++	"managedRuns.guidance.repinTitle": "Pin the changed documents again",
++	"managedRuns.guidance.repinHint": "To use the changed documents in this run, pin them again. What that does to the run as it is now:",
++	"managedRuns.guidance.repinNothing": "To use the changed documents in this run, pin them again. No task has started yet, so only the text changes.",
++	"managedRuns.guidance.impact.stale": "Start over",
++	"managedRuns.guidance.impact.stop": "Attempts that end",
++	"managedRuns.guidance.impact.manifestRemove": "Results dropped",
++	"managedRuns.guidance.impact.carried": "Not started yet",
++	"managedRuns.guidance.repinned": "Pinned again by the owner; it replaced {{digest}}.",
++	"managedRuns.repin.title": "Guidance pinned again",
++	"managedRuns.repin.inProgress": "The guidance was pinned again: the run starts its work over",
++	"managedRuns.repin.inProgressHint": "The tasks start again under the new text once the open turns of the affected tasks have finished.",
+ 	"managedRuns.evidence.baselineFailures": "This is the state before the run. What fails here already is not counted against a task.",
+ 	"managedRuns.phase.queued": "Queued",
+ 	"managedRuns.unmanaged.title": "Activity outside this run",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 356e21245..737c8ad66 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3792,6 +3792,20 @@
+ 	"managedRuns.guidance.leftOut": "omitido: supera el límite de tamaño",
+ 	"managedRuns.guidance.drift": "Cambiaron desde entonces: {{docs}}. Esta ejecución conserva su texto fijado; una nueva usa los documentos tal como están ahora.",
+ 	"managedRuns.guidance.driftUnknown": "No se pueden comparar los documentos ahora: {{reason}}. Esta ejecución conserva su texto fijado.",
++	"managedRuns.action.repinGuidance": "Fijar de nuevo las directrices",
++	"managedRuns.confirm.repinGuidance.title": "¿Fijar de nuevo las directrices para este Run?",
++	"managedRuns.confirm.repinGuidance.description": "El Run toma los documentos tal como están ahora. Un Run no mezcla versiones de directrices: las tareas que figuran como reinicio descartan su trabajo y lo rehacen con el texto nuevo, lo que vuelve a consumir sus suscripciones. El paquete final se construye de nuevo y necesita una nueva aprobación de aplicación.",
++	"managedRuns.guidance.repinTitle": "Fijar de nuevo los documentos cambiados",
++	"managedRuns.guidance.repinHint": "Para usar los documentos cambiados en este Run, fíjelos de nuevo. Lo que eso supone para el Run tal como está ahora:",
++	"managedRuns.guidance.repinNothing": "Para usar los documentos cambiados en este Run, fíjelos de nuevo. Aún no ha empezado ninguna tarea, así que solo cambia el texto.",
++	"managedRuns.guidance.impact.stale": "Reinician",
++	"managedRuns.guidance.impact.stop": "Attempts que terminan",
++	"managedRuns.guidance.impact.manifestRemove": "Resultados descartados",
++	"managedRuns.guidance.impact.carried": "Sin empezar",
++	"managedRuns.guidance.repinned": "Fijadas de nuevo por el propietario; sustituyen a {{digest}}.",
++	"managedRuns.repin.title": "Directrices fijadas de nuevo",
++	"managedRuns.repin.inProgress": "Las directrices se fijaron de nuevo: el Run rehace su trabajo",
++	"managedRuns.repin.inProgressHint": "Las tareas empiezan de nuevo con el texto nuevo cuando terminan los turnos abiertos de las tareas afectadas.",
+ 	"managedRuns.evidence.baselineFailures": "Este es el estado previo a la ejecución. Lo que ya falla aquí no se atribuye a ninguna tarea.",
+ 	"managedRuns.phase.queued": "En cola",
+ 	"managedRuns.unmanaged.title": "Actividad fuera de esta ejecución",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 95f367585..f6bd425dd 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3792,6 +3792,20 @@
+ 	"managedRuns.guidance.leftOut": "omis : au-delà de la limite de taille",
+ 	"managedRuns.guidance.drift": "Modifiés depuis : {{docs}}. Cette exécution garde son texte figé ; une nouvelle utilise les documents dans leur état actuel.",
+ 	"managedRuns.guidance.driftUnknown": "Les documents ne peuvent pas être comparés pour l'instant : {{reason}}. Cette exécution garde son texte figé.",
++	"managedRuns.action.repinGuidance": "Figer à nouveau les consignes",
++	"managedRuns.confirm.repinGuidance.title": "Figer à nouveau les consignes pour ce Run ?",
++	"managedRuns.confirm.repinGuidance.description": "Le Run prend les documents tels qu’ils sont maintenant. Un Run ne mélange pas les versions des consignes : les tâches indiquées comme recommencées abandonnent leur travail et le refont avec le nouveau texte, ce qui consomme à nouveau vos abonnements. Le paquet final est reconstruit et demande une nouvelle approbation d’application.",
++	"managedRuns.guidance.repinTitle": "Figer à nouveau les documents modifiés",
++	"managedRuns.guidance.repinHint": "Pour utiliser les documents modifiés dans ce Run, figez-les à nouveau. Ce que cela fait au Run tel qu’il est maintenant :",
++	"managedRuns.guidance.repinNothing": "Pour utiliser les documents modifiés dans ce Run, figez-les à nouveau. Aucune tâche n’a encore commencé : seul le texte change.",
++	"managedRuns.guidance.impact.stale": "Recommencent",
++	"managedRuns.guidance.impact.stop": "Attempts qui se terminent",
++	"managedRuns.guidance.impact.manifestRemove": "Résultats abandonnés",
++	"managedRuns.guidance.impact.carried": "Pas encore commencées",
++	"managedRuns.guidance.repinned": "Figées à nouveau par le propriétaire ; elles remplacent {{digest}}.",
++	"managedRuns.repin.title": "Consignes figées à nouveau",
++	"managedRuns.repin.inProgress": "Les consignes ont été figées à nouveau : le Run recommence son travail",
++	"managedRuns.repin.inProgressHint": "Les tâches recommencent avec le nouveau texte une fois terminés les tours ouverts des tâches concernées.",
+ 	"managedRuns.evidence.baselineFailures": "C'est l'état avant l'exécution. Ce qui échoue déjà ici n'est imputé à aucune tâche.",
+ 	"managedRuns.phase.queued": "En file d'attente",
+ 	"managedRuns.unmanaged.title": "Activité hors de cette exécution",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index e116de7ab..27ca043df 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3723,6 +3723,20 @@
+ 	"managedRuns.guidance.leftOut": "サイズ上限のため除外",
+ 	"managedRuns.guidance.drift": "その後に変更: {{docs}}。この Run は固定した本文のまま進みます。新しい Run は現在の文書を使います。",
+ 	"managedRuns.guidance.driftUnknown": "いまは文書を比較できません: {{reason}}。この Run は固定した本文のまま進みます。",
++	"managedRuns.action.repinGuidance": "ガイダンスを固定し直す",
++	"managedRuns.confirm.repinGuidance.title": "このRunのガイダンスを固定し直しますか？",
++	"managedRuns.confirm.repinGuidance.description": "Runは現在の文書を使います。1つのRunでガイダンスの版は混ぜないため、やり直しと表示されたタスクは作業を捨て、新しい本文でやり直します。サブスクリプションの使用量が再びかかります。最終パッケージは作り直され、適用の承認も改めて必要です。",
++	"managedRuns.guidance.repinTitle": "変更された文書を固定し直す",
++	"managedRuns.guidance.repinHint": "このRunで変更後の文書を使うには固定し直します。現在のRunに起きること:",
++	"managedRuns.guidance.repinNothing": "このRunで変更後の文書を使うには固定し直します。まだ開始したタスクがないため、本文だけが変わります。",
++	"managedRuns.guidance.impact.stale": "やり直す",
++	"managedRuns.guidance.impact.stop": "終了するattempt",
++	"managedRuns.guidance.impact.manifestRemove": "捨てる結果",
++	"managedRuns.guidance.impact.carried": "未開始",
++	"managedRuns.guidance.repinned": "所有者が固定し直しました。以前のものは {{digest}}。",
++	"managedRuns.repin.title": "ガイダンスを固定し直しました",
++	"managedRuns.repin.inProgress": "ガイダンスを固定し直しました: Runは作業をやり直します",
++	"managedRuns.repin.inProgressHint": "影響を受けるタスクの開いているturnが終わると、タスクは新しい本文でやり直します。",
+ 	"managedRuns.evidence.baselineFailures": "これは Run 開始前の状態です。ここで既に失敗しているものはタスクの失敗に数えません。",
+ 	"managedRuns.phase.queued": "待機列",
+ 	"managedRuns.unmanaged.title": "この Run の外の活動",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 5bbb474b6..b6baddd14 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3723,6 +3723,20 @@
+ 	"managedRuns.guidance.leftOut": "길이 상한을 넘어 빠짐",
+ 	"managedRuns.guidance.drift": "그 뒤에 바뀜: {{docs}}. 이 Run은 고정한 본문으로 계속합니다. 새 Run은 지금의 문서를 씁니다.",
+ 	"managedRuns.guidance.driftUnknown": "지금은 문서를 비교할 수 없습니다: {{reason}}. 이 Run은 고정한 본문으로 계속합니다.",
++	"managedRuns.action.repinGuidance": "지침 다시 고정",
++	"managedRuns.confirm.repinGuidance.title": "이 Run의 지침을 다시 고정할까요?",
++	"managedRuns.confirm.repinGuidance.description": "Run이 지금의 문서를 씁니다. 한 Run 안에서는 지침 버전을 섞지 않으므로, 다시 시작하는 것으로 나온 태스크는 한 일을 버리고 새 본문으로 다시 합니다. 구독 사용량이 다시 듭니다. 최종 패키지를 다시 만들고 적용 승인도 다시 받습니다.",
++	"managedRuns.guidance.repinTitle": "바뀐 문서를 다시 고정",
++	"managedRuns.guidance.repinHint": "이 Run에서 바뀐 문서를 쓰려면 다시 고정합니다. 지금의 Run에 일어나는 일:",
++	"managedRuns.guidance.repinNothing": "이 Run에서 바뀐 문서를 쓰려면 다시 고정합니다. 아직 시작한 태스크가 없어 본문만 바뀝니다.",
++	"managedRuns.guidance.impact.stale": "다시 시작",
++	"managedRuns.guidance.impact.stop": "끝나는 attempt",
++	"managedRuns.guidance.impact.manifestRemove": "버리는 결과",
++	"managedRuns.guidance.impact.carried": "아직 시작 안 함",
++	"managedRuns.guidance.repinned": "소유자가 다시 고정했습니다. 앞의 것은 {{digest}}.",
++	"managedRuns.repin.title": "지침 다시 고정됨",
++	"managedRuns.repin.inProgress": "지침을 다시 고정했습니다: Run이 한 일을 다시 시작합니다",
++	"managedRuns.repin.inProgressHint": "영향받는 태스크의 열린 turn이 끝나면 태스크가 새 본문으로 다시 시작합니다.",
+ 	"managedRuns.evidence.baselineFailures": "Run을 시작하기 전의 상태입니다. 여기서 이미 실패하는 것은 태스크의 실패로 세지 않습니다.",
+ 	"managedRuns.phase.queued": "대기열",
+ 	"managedRuns.unmanaged.title": "이 Run 밖의 활동",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index bfd9fd4f4..1c7149033 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3792,6 +3792,20 @@
+ 	"managedRuns.guidance.leftOut": "omitido: acima do limite de tamanho",
+ 	"managedRuns.guidance.drift": "Alterados desde então: {{docs}}. Esta execução mantém o texto fixado; uma nova usa os documentos como estão agora.",
+ 	"managedRuns.guidance.driftUnknown": "Não é possível comparar os documentos agora: {{reason}}. Esta execução mantém o texto fixado.",
++	"managedRuns.action.repinGuidance": "Fixar as diretrizes de novo",
++	"managedRuns.confirm.repinGuidance.title": "Fixar as diretrizes de novo para este Run?",
++	"managedRuns.confirm.repinGuidance.description": "O Run passa a usar os documentos como estão agora. Um Run não mistura versões de diretrizes: as tarefas listadas como recomeço descartam o trabalho e o refazem com o texto novo, o que consome suas assinaturas de novo. O pacote final é construído de novo e precisa de uma nova aprovação de aplicação.",
++	"managedRuns.guidance.repinTitle": "Fixar de novo os documentos alterados",
++	"managedRuns.guidance.repinHint": "Para usar os documentos alterados neste Run, fixe-os de novo. O que isso faz com o Run como ele está agora:",
++	"managedRuns.guidance.repinNothing": "Para usar os documentos alterados neste Run, fixe-os de novo. Nenhuma tarefa começou ainda, então só o texto muda.",
++	"managedRuns.guidance.impact.stale": "Recomeçam",
++	"managedRuns.guidance.impact.stop": "Attempts que terminam",
++	"managedRuns.guidance.impact.manifestRemove": "Resultados descartados",
++	"managedRuns.guidance.impact.carried": "Ainda não começaram",
++	"managedRuns.guidance.repinned": "Fixadas de novo pelo proprietário; substituem {{digest}}.",
++	"managedRuns.repin.title": "Diretrizes fixadas de novo",
++	"managedRuns.repin.inProgress": "As diretrizes foram fixadas de novo: o Run refaz o trabalho",
++	"managedRuns.repin.inProgressHint": "As tarefas recomeçam com o texto novo quando terminam os turnos abertos das tarefas afetadas.",
+ 	"managedRuns.evidence.baselineFailures": "Este é o estado antes da execução. O que já falha aqui não é atribuído a nenhuma tarefa.",
+ 	"managedRuns.phase.queued": "Na fila",
+ 	"managedRuns.unmanaged.title": "Atividade fora desta execução",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index e6abdc4ab..eab5a8aa7 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3705,6 +3705,20 @@
+ 	"managedRuns.guidance.leftOut": "超出大小上限,未包含",
+ 	"managedRuns.guidance.drift": "此后有变更:{{docs}}。本次 Run 继续使用已固定的内容;新的 Run 会使用当前文档。",
+ 	"managedRuns.guidance.driftUnknown": "目前无法比较文档:{{reason}}。本次 Run 继续使用已固定的内容。",
++	"managedRuns.action.repinGuidance": "重新固定指引",
++	"managedRuns.confirm.repinGuidance.title": "为此 Run 重新固定指引？",
++	"managedRuns.confirm.repinGuidance.description": "Run 将使用文档当前的内容。同一个 Run 不混用指引版本：列为重新开始的任务会丢弃已做的工作，并按新文本重做，这会再次消耗您的订阅用量。最终包将重新构建，并需要新的应用批准。",
++	"managedRuns.guidance.repinTitle": "重新固定已更改的文档",
++	"managedRuns.guidance.repinHint": "要在此 Run 中使用更改后的文档，请重新固定。这对当前 Run 的影响：",
++	"managedRuns.guidance.repinNothing": "要在此 Run 中使用更改后的文档，请重新固定。尚无任务开始，因此只有文本会变。",
++	"managedRuns.guidance.impact.stale": "重新开始",
++	"managedRuns.guidance.impact.stop": "结束的 attempt",
++	"managedRuns.guidance.impact.manifestRemove": "丢弃的结果",
++	"managedRuns.guidance.impact.carried": "尚未开始",
++	"managedRuns.guidance.repinned": "所有者已重新固定；替换了 {{digest}}。",
++	"managedRuns.repin.title": "指引已重新固定",
++	"managedRuns.repin.inProgress": "指引已重新固定：Run 将重做其工作",
++	"managedRuns.repin.inProgressHint": "受影响任务的进行中 turn 结束后，任务将按新文本重新开始。",
+ 	"managedRuns.evidence.baselineFailures": "这是 Run 开始前的状态。此处已有的失败不计入任务。",
+ 	"managedRuns.phase.queued": "排队中",
+ 	"managedRuns.unmanaged.title": "本次 Run 之外的活动",
