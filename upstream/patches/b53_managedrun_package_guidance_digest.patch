@@ -1,0 +1,232 @@
+diff --git a/backend/internal/service/managedrun/guidance_test.go b/backend/internal/service/managedrun/guidance_test.go
+index 566d4292e..07b28a501 100644
+--- a/backend/internal/service/managedrun/guidance_test.go
++++ b/backend/internal/service/managedrun/guidance_test.go
+@@ -2,6 +2,7 @@ package managedrun
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"os"
+ 	"path/filepath"
+ 	"reflect"
+@@ -198,6 +199,10 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 	if pr.Run.Guidance.Digest != g.Digest || pr.Task("T01").Adopted == nil {
+ 		t.Fatalf("the run was not adopted on its snapshot: %+v %+v", pr.Run.Guidance, pr.Task("T01"))
+ 	}
++	// The package the owner is asked to approve names that snapshot.
++	if got := packageGuidance(t, pr); got != g.Digest {
++		t.Fatalf("the final package names guidance %q, pinned %s", got, g.Digest)
++	}
+ 
+ 	// The project's document changes while the run waits for the owner.
+ 	writeDoc(t, project, "Sums go in lib/, one file per case.\n")
+@@ -257,6 +262,9 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 		pr.Run.Migrations[0].Guidance != drift.Current || pr.Task("T01").Adopted == nil || pr.Task("T01").Adopted.Attempt == oldAttempt {
+ 		t.Fatalf("after the re-pin: %+v, T01 %+v", pr.Run.Guidance, pr.Task("T01"))
+ 	}
++	if got := packageGuidance(t, pr); got != drift.Current {
++		t.Fatalf("the final package after the re-pin names guidance %q, pinned %s", got, drift.Current)
++	}
+ 	select {
+ 	case ins := <-seen:
+ 		if !strings.Contains(ins, "Sums go in lib/, one file per case.") || !strings.Contains(ins, string(drift.Current)) || strings.Contains(ins, string(g.Digest)) {
+@@ -267,6 +275,21 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 	}
+ }
+ 
++// packageGuidance is the guidance snapshot the run's final package names.
++func packageGuidance(t *testing.T, pr fact.Projection) digest.Digest {
++	t.Helper()
++	if pr.Run.FinalPackage == nil {
++		t.Fatal("the run has no final package")
++	}
++	var pkg struct {
++		GuidanceDigest digest.Digest `json:"guidance_digest"`
++	}
++	if err := json.Unmarshal(pr.Run.FinalPackage.Package, &pkg); err != nil {
++		t.Fatal(err)
++	}
++	return pkg.GuidanceDigest
++}
++
+ func hasAction(actions []string, want string) bool {
+ 	for _, a := range actions {
+ 		if a == want {
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index bfb74f11b..efe5a8b92 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -296,6 +296,20 @@ describe("ManagedRunsView", () => {
+ 		expect(within(refused as HTMLElement).queryByRole("term")).toBeNull();
+ 	});
+ 
++	it("names the guidance snapshot the final package was made under", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123", package: { guidance_digest: "sha256:0123456789abcdef0123456789abcdef", risk: { skip_markers: [] } } },
++		});
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const risk = await screen.findByRole("region", { name: "Risk summary" });
++		expect(risk).toHaveTextContent("Nothing flagged.");
++		expect(risk).toHaveTextContent("Made under guidance snapshot sha256:0123456789ab.");
++		expect(risk).not.toHaveTextContent("0123456789abc");
++	});
++
+ 	it("approves the apply of the exact final package and shows its risks", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
+@@ -308,6 +322,8 @@ describe("ManagedRunsView", () => {
+ 		expect(risk).toHaveTextContent("test_count_changes");
+ 		expect(risk).toHaveTextContent("executed tests 1 -> 6");
+ 		expect(risk).not.toHaveTextContent("skip_markers");
++		// A run without guidance: the package names no snapshot.
++		expect(risk).not.toHaveTextContent("guidance snapshot");
+ 
+ 		await user.click(screen.getByRole("button", { name: "Approve apply" }));
+ 		const dialog = await screen.findByRole("dialog");
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 04f46a047..99ff1b633 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -333,7 +333,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 
+ 			<EvidenceSection runId={runId} seq={detail.data?.lastSeq ?? 0} />
+ 
+-			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} /> : null}
++			{run.final_package ? <RiskSummary risk={run.final_package.package?.risk} guidance={run.final_package.package?.guidance_digest} /> : null}
+ 
+ 			<ConfirmDialog
+ 				open={Boolean(pending)}
+@@ -901,7 +901,10 @@ function ReviewRow({ review }: { review: ManagedRunEvidenceReview }) {
+ 	);
+ }
+ 
+-function RiskSummary({ risk }: { risk: Record<string, string[] | undefined> | undefined }) {
++// The risks of the final package, and the guidance snapshot its work was
++// done under: the owner approves the result together with the rules it
++// was made by. A run without guidance has no such line.
++function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undefined> | undefined; guidance?: string }) {
+ 	const { t } = useTranslation();
+ 	const flagged = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+ 	return (
+@@ -915,6 +918,7 @@ function RiskSummary({ risk }: { risk: Record<string, string[] | undefined> | un
+ 					])}
+ 				</dl>
+ 			)}
++			{guidance ? <p className="mt-2 text-[11px] text-muted-foreground">{t("managedRuns.risk.guidance", { digest: guidance.slice(0, 19) })}</p> : null}
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 4e4aa30cd..5e4ae621c 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -27,7 +27,8 @@ export type ManagedRunTask = {
+ export type ManagedRunFinalPackage = {
+ 	digest: string;
+ 	expected_target_sha: string;
+-	package?: { risk?: Record<string, string[] | undefined> };
++	/** guidance_digest: the guidance snapshot the package's work was done under; absent for a run without guidance. */
++	package?: { guidance_digest?: string; risk?: Record<string, string[] | undefined> };
+ };
+ 
+ /** The guidance snapshot a run pinned when it was created, and how the documents differ now. */
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index b6cfc299f..1f3b8b13c 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3637,6 +3637,7 @@
+ 	"managedRuns.capacity.title": "Warten auf Kapazität",
+ 	"managedRuns.risk.title": "Risikoübersicht",
+ 	"managedRuns.risk.none": "Nichts markiert.",
++	"managedRuns.risk.guidance": "Unter dem Leitlinien-Snapshot {{digest}} erstellt.",
+ 	"managedRuns.confirm.approvePlan.title": "Diesen Plan freigeben?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker-Sitzungen starten und nutzen deine Agenten-Abos.",
+ 	"managedRuns.confirm.approveApply.title": "Diesen Lauf anwenden?",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 29567a048..fe5bcb63c 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3618,6 +3618,7 @@
+ 	"managedRuns.capacity.title": "Capacity waits",
+ 	"managedRuns.risk.title": "Risk summary",
+ 	"managedRuns.risk.none": "Nothing flagged.",
++	"managedRuns.risk.guidance": "Made under guidance snapshot {{digest}}.",
+ 	"managedRuns.confirm.approvePlan.title": "Approve this plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker sessions start and use your agent subscriptions.",
+ 	"managedRuns.confirm.approveApply.title": "Apply this run?",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index e2ddc06aa..9b4555a73 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3706,6 +3706,7 @@
+ 	"managedRuns.capacity.title": "Esperas de capacidad",
+ 	"managedRuns.risk.title": "Resumen de riesgos",
+ 	"managedRuns.risk.none": "Nada señalado.",
++	"managedRuns.risk.guidance": "Realizado con la instantánea de directrices {{digest}}.",
+ 	"managedRuns.confirm.approvePlan.title": "¿Aprobar este plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Se inician sesiones de trabajo que usan tus suscripciones de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "¿Aplicar esta ejecución?",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index cb525ec14..425975266 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3706,6 +3706,7 @@
+ 	"managedRuns.capacity.title": "Attentes de capacité",
+ 	"managedRuns.risk.title": "Résumé des risques",
+ 	"managedRuns.risk.none": "Rien à signaler.",
++	"managedRuns.risk.guidance": "Réalisé avec l'instantané des consignes {{digest}}.",
+ 	"managedRuns.confirm.approvePlan.title": "Approuver ce plan ?",
+ 	"managedRuns.confirm.approvePlan.description": "Des sessions de travail démarrent et utilisent vos abonnements d'agents.",
+ 	"managedRuns.confirm.approveApply.title": "Appliquer cette exécution ?",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index fe479705a..9d2eb2db4 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3637,6 +3637,7 @@
+ 	"managedRuns.capacity.title": "容量待ち",
+ 	"managedRuns.risk.title": "リスクの要約",
+ 	"managedRuns.risk.none": "指摘はありません。",
++	"managedRuns.risk.guidance": "指針のスナップショット {{digest}} のもとで行われた作業です。",
+ 	"managedRuns.confirm.approvePlan.title": "この計画を承認しますか?",
+ 	"managedRuns.confirm.approvePlan.description": "ワーカーセッションが開始され、エージェントのサブスクリプションを使用します。",
+ 	"managedRuns.confirm.approveApply.title": "この実行を適用しますか?",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index b1ad4a890..d4293ea63 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3637,6 +3637,7 @@
+ 	"managedRuns.capacity.title": "용량 대기",
+ 	"managedRuns.risk.title": "위험 요약",
+ 	"managedRuns.risk.none": "표시된 항목이 없습니다.",
++	"managedRuns.risk.guidance": "지침 스냅숏 {{digest}}로 한 작업입니다.",
+ 	"managedRuns.confirm.approvePlan.title": "이 계획을 승인할까요?",
+ 	"managedRuns.confirm.approvePlan.description": "worker 세션이 시작되고 에이전트 구독 사용량을 씁니다.",
+ 	"managedRuns.confirm.approveApply.title": "이 실행을 적용할까요?",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 6acccb5e2..469f60cdb 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3706,6 +3706,7 @@
+ 	"managedRuns.capacity.title": "Esperas por capacidade",
+ 	"managedRuns.risk.title": "Resumo de riscos",
+ 	"managedRuns.risk.none": "Nada sinalizado.",
++	"managedRuns.risk.guidance": "Feito com o snapshot de diretrizes {{digest}}.",
+ 	"managedRuns.confirm.approvePlan.title": "Aprovar este plano?",
+ 	"managedRuns.confirm.approvePlan.description": "As sessões de trabalho começam e usam suas assinaturas de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "Aplicar esta execução?",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index c46fd6963..dc455d5e6 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3619,6 +3619,7 @@
+ 	"managedRuns.capacity.title": "容量等待",
+ 	"managedRuns.risk.title": "风险摘要",
+ 	"managedRuns.risk.none": "没有标记的项目。",
++	"managedRuns.risk.guidance": "基于指引快照 {{digest}} 完成。",
+ 	"managedRuns.confirm.approvePlan.title": "批准此计划?",
+ 	"managedRuns.confirm.approvePlan.description": "工作会话将启动并使用你的代理订阅额度。",
+ 	"managedRuns.confirm.approveApply.title": "应用此运行?",

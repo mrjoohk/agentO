@@ -51,7 +51,7 @@ Step 반복 ─ ref 무결성 → 적용 효과(A1/A2/A3) ─ ApplyCompleted 또
 | `guidance` | 지침 스냅숏: 문서별 hash·본문·전체 digest, 크기 상한에서 자르기, 스냅숏 사이에 바뀐 문서 찾기(CL-86) | `Build`, `Changed` | — |
 | `router` | 실패 분류·서명·경로 결정·RepairBrief·인계 결정 | `Classify`, `Decide`, `BuildRepairBrief`, `DecideHandoff` | UF-24~28 |
 | `manifest` | 통합 매니페스트(squash + trailer), 재구성, 계약 digest | `Integrator.Append/Remove/Replace/Rebase`, `ContractDigest` | UF-30, 32 |
-| `finalpkg` | 최종 패키지와 위험 요약 | `Build`, `Verify`, `Render` | UF-33 |
+| `finalpkg` | 최종 패키지와 위험 요약. 패키지는 계획 digest와, 지침이 있으면 그 일을 한 지침 스냅숏의 digest를 담는다(CL-121) | `Build`, `Verify`, `Render` | UF-33 |
 | `apply` | 적용 모드 A1/A2/A3, 사전·사후 점검, 잠금 탐침, 재시작 뒤 사후 대조 | `Applier.Apply`, `Applier.Recheck` | UF-34 |
 | `engine` | Controller(명령, Step), port 정의(`SessionRotator`: 새 세션이 새 작업 트리를 받는 worker, `TurnPoller`: turn을 기다리지 않고 보는 worker) | `New`, `CreateRun`, `ProposePlan`, `ApprovePlan`, `GrantBudget`, `ApproveScopeExtension`, `ResolveHold`, `ReopenTask`, `Cancel`, `ApproveApply`, `ResolveEffect`, `ReviseRequest`, `AnswerClarification`, `DraftPlan`, `RepinGuidance`, `Cleanup`, `Projection`, `Step`, `RunUntilQuiescent`. 승인된 Run의 계획 이행과 거두기는 `ProposePlan`·`ApprovePlan`으로 한다(CL-97, CL-103) | UF-35~37 |
 | `storetest` | 저장소 계약 시험(사실·효과·receipt). 메모리 저장소와 AO SQLite 저장소가 같은 계약을 통과한다 | `Facts`, `Effects`, `Receipts`, `NewClock` | UF-09, 14, 37 |
@@ -127,9 +127,9 @@ Windows에서는 git 프로세스 시작이 느려(백신 실시간 검사 등) 
 | 항목 | 결과 |
 |---|---|
 | Windows 전체 시험(사용자 PC, Go 1.27.0, git 2.53.0.windows.1, 2026-12-08): `go test ./... -count=1 -cover -timeout 60m` | 통과. 패키지 26개 가운데 시험이 있는 25개 모두(`internal/gittest`는 시험용 도우미라 시험 파일이 없다). `engine` 988.3초, 패키지 시간 합 1428초. 기록은 `rd/evaluation_plan.md` 6.63 |
-| `Test` 함수 | 399개(시험 도우미 `TestHelperProcess` 3개 제외). Windows 전용 1개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
+| `Test` 함수 | 400개(시험 도우미 `TestHelperProcess` 3개 제외. 위 실행 때는 399개였고 b53에서 1개 늘었다). Windows 전용 1개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
 | 문장 coverage(같은 실행) | 65.5%(`fact`) ~ 100.0%(`guidance`). `engine` 85.1% |
-| AO와 함께 | AO v0.14.7 위의 patch 42개(b01 … b52). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-08 통과, `rd/evaluation_plan.md` 6.62) |
+| AO와 함께 | AO v0.14.7 위의 patch 43개(b01 … b53). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-08 통과, `rd/evaluation_plan.md` 6.64) |
 | 실제 실행 | B12 실측 12회(실제 Codex worker, 실제 Claude 리뷰어. 1차는 계획 승인부터 로컬 적용까지: `rd/evaluation_plan.md` 6.7. 12차는 6.56. 절차는 `rd/b12_runbook.md`) |
 | 수용 시험 | 96개 가운데 통과 73, 부분 17, 후속 4, AO 2(`rd/evaluation_plan.md` 5절). P0 진척 93%(`rd/progress.md`) |
 | 다시 하지 않은 것 | Linux 실행, `go test -race`, `GOOS=darwin go vet`은 B15b(11-12) 뒤 다시 하지 않았다. 그 뒤에 더한 시험은 Windows에서만 돌렸다 |
@@ -171,7 +171,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 
 ## 6. AO 쪽 구현 (port와 접점)
 
-아래는 AO에 붙이며 구현한 것이다. 코드는 AO 체크아웃에 있고 `upstream/patches/`의 patch 42개(b01 … b52)가 그 기록이다. 이 표는 처음 붙인 단계(B01, B15a·B15b, B16)를 적은 것이고, 그 뒤에 더한 것은 표 아래에 설계 문서로 가리킨다.
+아래는 AO에 붙이며 구현한 것이다. 코드는 AO 체크아웃에 있고 `upstream/patches/`의 patch 43개(b01 … b53)가 그 기록이다. 이 표는 처음 붙인 단계(B01, B15a·B15b, B16)를 적은 것이고, 그 뒤에 더한 것은 표 아래에 설계 문서로 가리킨다.
 
 | port / 저장소 | AO 쪽 구현 | 접점 |
 |---|---|---|

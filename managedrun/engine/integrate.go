@@ -430,6 +430,11 @@ func (c *Controller) buildPackage(st *runState, finalPID string) (finalpkg.Packa
 	in := finalpkg.Input{RunID: st.runID, PlanDigest: st.proj.Run.PlanDigest, TargetRef: st.plan.Base.TargetRef,
 		ExpectedTargetSHA: m.Base, Mode: st.plan.ApplyMode(), Base: m.Base, Tip: m.CurrentTip(),
 		Tree: m.Tree, ManifestVersion: m.Version}
+	if g := st.proj.Run.Guidance; g != nil {
+		// The snapshot in force: a re-pin dropped whatever was made under an
+		// earlier one before this package could be built.
+		in.GuidanceDigest = g.Digest
+	}
 	for _, n := range st.proj.Run.Unmanaged {
 		in.Unmanaged = append(in.Unmanaged, n.Detail)
 	}

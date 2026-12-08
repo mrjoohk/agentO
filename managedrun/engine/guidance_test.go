@@ -13,6 +13,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
 	"github.com/aoagents/agent-orchestrator/managedrun/guidance"
 )
 
@@ -107,6 +108,12 @@ func TestE2EGuidancePinnedForAWorktreeOutsideTheRoot(t *testing.T) {
 	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval || pr.Run.Guidance == nil || pr.Run.Guidance.Digest != pin.Digest ||
 		pr.Run.Guidance.Seq != fs[1].Seq || pr.Run.Guidance.Drift != nil || len(pr.Run.Guidance.Sources) != 2 {
 		t.Fatalf("run %s guidance %+v", pr.Run.Phase, pr.Run.Guidance)
+	}
+	// The final package names the snapshot the work was done under: the
+	// owner approves the result together with the rules it was made by.
+	if pkg := packageOf(t, w, run); pkg.GuidanceDigest != pin.Digest || !finalpkg.Verify(pkg) ||
+		!strings.Contains(finalpkg.Render(pkg), "지침 스냅숏 "+pin.Digest.Short()) {
+		t.Fatalf("package guidance %q, pinned %s", pkg.GuidanceDigest, pin.Digest)
 	}
 	if len(seen) != 1 {
 		t.Fatalf("worker turns: %d", len(seen))

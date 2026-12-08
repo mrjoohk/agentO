@@ -43,6 +43,9 @@ func TestE2EGuidanceRepinStartsTheWorkOver(t *testing.T) {
 		t.Fatalf("phase %s, actions %v", pr.Run.Phase, pr.Run.AllowedActions)
 	}
 	oldDigest, oldPlan, oldPackage := pr.Run.Guidance.Digest, pr.Run.PlanDigest, pr.Run.FinalPackage.Digest
+	if pkg := packageOf(t, w, run); pkg.GuidanceDigest != oldDigest {
+		t.Fatalf("the first package names guidance %q, pinned %s", pkg.GuidanceDigest, oldDigest)
+	}
 	oldAttempt := pr.Task("T01").Adopted.Attempt
 	// Nothing changed: nothing to pin again.
 	if _, err := w.c.RepinGuidance(ctx, "owner", engine.RepinGuidanceCmd{ID: "early", RunID: run, GuidanceDigest: oldDigest}); !errors.Is(err, engine.ErrInvalidState) {
@@ -132,6 +135,11 @@ func TestE2EGuidanceRepinStartsTheWorkOver(t *testing.T) {
 	if pr.Run.FinalPackage == nil || pr.Run.FinalPackage.Digest == oldPackage || len(w.factsOf(run, fact.FinalPackageBuilt)) != 2 ||
 		!same(pr.Run.Manifest.Items, []string{"T01", "T02"}) {
 		t.Fatalf("package %+v, manifest %v", pr.Run.FinalPackage, pr.Run.Manifest.Items)
+	}
+	// The package built after the re-pin names the new snapshot, and no
+	// package of the run names both.
+	if pkg := packageOf(t, w, run); pkg.GuidanceDigest != d.Current || pkg.GuidanceDigest == oldDigest {
+		t.Fatalf("the package after the re-pin names guidance %q, pinned %s", pkg.GuidanceDigest, d.Current)
 	}
 	if n := len(w.factsOf(run, fact.HoldRaised)); n != 0 {
 		t.Fatalf("%d holds", n)

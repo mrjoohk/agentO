@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 )
 
 func input() Input {
@@ -55,6 +57,40 @@ func TestBuildDeterministic(t *testing.T) {
 	}
 	if len(r.ReviewIndependence) != 2 {
 		t.Fatal("independence per task")
+	}
+}
+
+// The guidance snapshot the work was done under is part of what the owner
+// approves: another snapshot is another package. A run without guidance
+// keeps the package it had before the field existed.
+func TestGuidanceDigestIsPartOfThePackage(t *testing.T) {
+	plain, _ := Build(input())
+	in := input()
+	in.GuidanceDigest = digest.Digest("sha256:" + strings.Repeat("ab", 32))
+	a, err := Build(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.GuidanceDigest = digest.Digest("sha256:" + strings.Repeat("cd", 32))
+	b, _ := Build(in)
+	if a.Digest == plain.Digest || a.Digest == b.Digest || !Verify(a) || !Verify(b) {
+		t.Fatalf("digests: none %s, a %s, b %s", plain.Digest, a.Digest, b.Digest)
+	}
+	tampered := a
+	tampered.GuidanceDigest = b.GuidanceDigest
+	if Verify(tampered) {
+		t.Fatal("a package with another guidance digest verified")
+	}
+	raw, _ := json.Marshal(a)
+	rawPlain, _ := json.Marshal(plain)
+	if !strings.Contains(string(raw), `"guidance_digest":"sha256:abab`) || strings.Contains(string(rawPlain), "guidance_digest") {
+		t.Fatalf("with: %s\nwithout: %s", raw, rawPlain)
+	}
+	if txt := Render(a); !strings.Contains(txt, "지침 스냅숏 abababababab\n") {
+		t.Fatalf("render:\n%s", txt)
+	}
+	if txt := Render(plain); !strings.Contains(txt, "지침 스냅숏 없음\n") {
+		t.Fatalf("render:\n%s", txt)
 	}
 }
 

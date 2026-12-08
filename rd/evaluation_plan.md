@@ -62,7 +62,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT04 | 같은 spawn 재전송 | L1, L2 | `TestBeginIdempotent`, `TestE2ECrashAfterWorkspaceCreate` | 부분 | 효과 멱등과 작업 공간 1개는 확인. AO `clientRequestId` 멱등은 L3(SEAM-01) |
 | AT05 | 두 writer, 옛 generation 결과 | L1 | `TestDeriveFencing` | 부분 | 도출의 세대 차단은 확인. 작업 공간 단일 writer 잠금은 AO |
 | AT06 | 공유 파일 변경 태스크 | L1, L2 | `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestDeriveExclusiveResource`, `TestSelectResourceConflict`, `TestE2EIntegrationConflictResolved` | 통과 | 겹치는 범위를 병렬로 둔 두 태스크가 같은 줄을 바꾸면, 나중에 통합되는 쪽이 통합 tip 위의 새 attempt로 충돌을 푼다(CL-104, 6.46) |
-| AT07 | ROOT 밖 worktree의 지침 hash | L1, L2, L3 | `TestBuildRecordsEachDocumentAndOneDigest`, `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`, `TestE2EGuidanceDigestOfAnotherSnapshotIsNotAccepted`, `TestE2ERulesDigestNotEchoed`, `TestGuidanceResolverReadsTheListedDocuments`, `TestRunPinsTheProjectGuidance`(AO 서비스) | 통과 | Run 생성 때 지침 문서를 읽어 스냅숏으로 고정하고 worker에게 본문과 digest를 준다(CL-86). 실제 daemon에서 고정·hash 일치 확인(6.25). 실제 Codex worker 둘이 완료 보고에 고정한 digest를 그대로 돌려줬다(B12 8차, 6.40) |
+| AT07 | ROOT 밖 worktree의 지침 hash | L1, L2, L3 | `TestBuildRecordsEachDocumentAndOneDigest`, `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`, `TestE2EGuidanceDigestOfAnotherSnapshotIsNotAccepted`, `TestE2ERulesDigestNotEchoed`, `TestGuidanceResolverReadsTheListedDocuments`, `TestRunPinsTheProjectGuidance`(AO 서비스), `TestGuidanceDigestIsPartOfThePackage` | 통과 | Run 생성 때 지침 문서를 읽어 스냅숏으로 고정하고 worker에게 본문과 digest를 준다(CL-86). 최종 패키지가 그 스냅숏의 digest를 담는다(12-08 b53, CL-121, 6.64). 실제 daemon에서 고정·hash 일치 확인(6.25). 실제 Codex worker 둘이 완료 보고에 고정한 digest를 그대로 돌려줬다(B12 8차, 6.40) |
 | AT08 | 지침 변경 중 실행 | L2, L3 | `TestE2EGuidanceChangeIsANoticeAndTheRunKeepsItsSnapshot`, `TestE2EGuidanceRepinStartsTheWorkOver`, `TestE2EGuidanceRepinWaitsForOpenTurn`, `TestGuidanceRepinBeforeApprovalAndRefusals`, `TestRunPinsTheProjectGuidance`, `ManagedRunsView.test.tsx` | 통과 | 변경 사실과 바뀐 문서를 Run에 남기고 화면에 알린다. Run은 고정한 스냅숏으로 계속한다(D18). 소유자가 다시 고정하면(`repin_guidance`, 12-07 b50, CL-117, 6.60) 영향(다시 시작하는 태스크, 끝나는 attempt, 매니페스트에서 빠지는 항목)을 먼저 보이고, 옛 스냅숏으로 한 일을 버리고 새 스냅숏으로 다시 해 증거·최종 패키지·적용 승인을 새로 만든다. 실제 worker로는 아직 |
 | AT09 | 실제 Windows build/test 실패 | L1, L4 | `TestRunPassFail`, `TestRunExitCodeWithPassingReport`, `TestParseJUnitEncodings` | 부분 | 로그 저장·실패 판정(JUnit이 통과여도 실패 종료면 실패), Windows 보고서 인코딩은 Linux에서 확인. 해당 시험은 Windows 실기 통과(2026-10-30). 실제 프로젝트의 Windows build 실패는 L5 |
 | AT10 | WSL 통과·Windows 미실행 | L1, L3 | `TestRunDoesNotReuseAcrossPlatforms`, `TestRunReuse`, `runToApplied`(AO 서비스: 근거의 플랫폼), `ManagedRunsView.test.tsx` | 통과 | 검증 결과에 검사를 돌린 플랫폼이 남고 근거 화면에 보인다. 다른 플랫폼의 runner는 그 결과를 재사용하지 않고 다시 돌린다(6.38). 실제 daemon의 기준선에서 `windows/amd64` 확인. WSL에서 검사를 돌리는 runner 자체는 없다(`Runner.Platform`으로 이름을 줄 수 있을 뿐) |
@@ -129,7 +129,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT71 | 이전 revision 계획 승인 | L1, L2 | `TestDeriveRequestRevisionStale`, `TestApprovePlanStale`, `TestProposePlanAfterRequestRevision` | 통과 | — |
 | AT72 | 계획 구조 오류·경고 | L1 | `TestLintCoverage`, `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestLintCriteria` | 통과 | — |
 | AT73 | 보고 없이 idle | L1, L2 | `TestDecideStallOnce`, `TestE2EStallRequestsReportOnce` | 통과 | — |
-| AT74 | 위험 항목이 모두 있는 최종 후보 | L1, L2 | `TestBuildDeterministic`, `TestRenderShowsNone`, `TestE2EAbandonFinishesRun`(포기한 태스크) | 부분 | 모든 위험 종류를 한 Run에서 만드는 E2E 없음. 실제 Run에서 `scope_extensions`·`abandoned_tasks`·`test_count_changes`가 함께 표시됨(B12 3차, 6.9절) |
+| AT74 | 위험 항목이 모두 있는 최종 후보 | L1, L2 | `TestBuildDeterministic`, `TestRenderShowsNone`, `TestGuidanceDigestIsPartOfThePackage`, `TestE2EAbandonFinishesRun`(포기한 태스크) | 부분 | 모든 위험 종류를 한 Run에서 만드는 E2E 없음. 실제 Run에서 `scope_extensions`·`abandoned_tasks`·`test_count_changes`가 함께 표시됨(B12 3차, 6.9절) |
 | AT75 | 메모리 anchor 변경 | — | — | 후속 | 메모리(P1) |
 | AT76 | BudgetGrant | L1, L2 | `TestGrantRaisesCap`, `TestGrantBudgetKeepsPlanDigest`, `TestE2ERestartKeepsBudget`, `TestE2EGrantBudgetRetryGrantsOnce` | 통과 | — |
 | AT77 | 긴 경로·submodule·LFS | L1 | `TestSafeArgsPerPlatform`(Windows 긴 경로 설정) | 후속 | Windows에서 관리 실행의 git과 worker 환경에 `core.longpaths=true`, 잠금 탐침에 `\\?\`를 쓰지만 실측은 L4. 미추적 submodule은 후보에서 제외. LFS(clean filter)는 미검증 |
@@ -1223,3 +1223,21 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | Linux 실행, `go test -race`, `GOOS=darwin go vet`(B15b 뒤 다시 하지 않음), README 7절 나머지 행의 코드 대조, `uf_if_coverage_review.md`·`if_decomposition.md`를 지금 코드와 맞추는 일 |
 
 진척: 바뀌지 않았다(문서 정리는 진척에 세지 않는다). 수용 시험의 상태도 그대로다.
+
+### 6.64 B02: 최종 패키지에 지침 스냅숏의 digest (b53, 2026-12-08, 사용자 PC)
+
+결정은 CL-121. 최종 패키지(적용 승인의 대상)가 Run이 고정한 지침 스냅숏의 digest를 담는다. CL-117이 남긴 것이다. 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진: 패키지 | `finalpkg.Package`에 `guidance_digest`(지침이 없으면 필드 자체가 없다). 패키지 digest에 들어간다. `Render`에 "지침 스냅숏 <앞 12자>" 또는 "지침 스냅숏 없음". 값은 패키지를 만들 때 Run이 고정하고 있는 스냅숏(`engine` `buildPackage`) |
+| 엔진 시험 | 새 `TestGuidanceDigestIsPartOfThePackage`: 지침이 다르면 패키지 digest가 다르고, 지침만 바꿔 치운 패키지는 검증에 실패하고, 지침 없는 패키지의 JSON에는 필드가 없다. 넓힌 것: `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`(패키지가 고정한 digest를 가리키고 검증된다), `TestE2EGuidanceRepinStartsTheWorkOver`(첫 패키지는 옛 스냅숏, 재고정 뒤의 패키지는 새 스냅숏), `TestE2ESingleTaskToApply`(지침 없는 Run의 패키지에 필드가 없다). `finalpkg` 0.8초, 세 엔진 시험 21.6초 |
+| 엔진 모듈 전체 | `go test ./... -count=1 -timeout 60m`: 24개 패키지 통과(`engine` 921.9초), `validate`의 `TestRunTimeoutKillsProcess` 1건 실패("grandchild pid missing"). 그 패키지가 돌던 때 프런트 typecheck와 번역 시험을 함께 돌리고 있었다. 재구성 검사가 끝난 뒤 `go test -count=1 ./validate`만 다시 돌려 통과(29.7초). 6.62에서와 같은 시험이고, 다른 것을 돌리지 않은 6.63에서는 전체 실행 안에서 통과했다. 이번 변경은 `validate`를 건드리지 않는다. `Test` 함수는 400개(시험 도우미 3개 제외) |
+| AO 시험 | `TestRunPinsTheProjectGuidance`(넓힘): 적용 승인을 기다리는 Run의 패키지가 고정한 digest를, 재고정 뒤의 패키지가 새 digest를 가리킨다. 서비스 전체 133.8초, `managedrunsession` 63.2초, `httpd` 8.1초 통과(엔진 전체 시험과 함께 돌림). `go vet` 통과. API 명세는 바뀌지 않는다(패키지는 투영에 그대로 실린다) |
+| 화면 시험 | `ManagedRunsView.test.tsx` 49건 통과(새 1건: 위험 요약 구역에 "Made under guidance snapshot sha256:0123456789ab." 한 줄, digest는 앞 19자만. 기존 시험에 지침 없는 패키지에는 이 줄이 없음을 더함). 번역 시험 22건(8개 언어에 새 키 1개), typecheck 통과. 프런트 전체 9,605개 가운데 통과 9,419, 실패 173(30개 파일), 건너뜀 13: 실패 수는 12-01 기준(173건·30개 파일)과 같고 통과가 1 늘었다. 실패 줄에 이름이 나온 22개 파일에 관리 실행·번역 파일은 없다 |
+| patch | `upstream/patches/b53_managedrun_package_guidance_digest.patch`(b52 위 증분, 12개 파일, +55 −3). 엔진 모듈은 patch에 들어가지 않는다. `package_check.sh e16e6f002 df1ef6139`: patch 43개 적용, 트리 `499a69d6…`가 작업 트리 HEAD와 같음, `ao.exe` 빌드, 서비스 시험 80.0초·`httpd` 7.3초, PACKAGE CHECK OK |
+| 임시 worktree | `%TEMP%\ao-b18-base-005645`에서 추적 파일 6,069개 가운데 6,031개가 지워져 있었다(폴더의 수정 시각 12-08 11:45, 12-01에도 같은 일이 있었다). patch는 명시한 12개 파일만 index에 올려 commit하므로 영향이 없다. commit 뒤 `git checkout -- .`로 되살렸다(지워진 것 0) |
+| 실제 daemon | `ao.exe`를 b53으로 다시 빌드해 시험 daemon을 다시 띄웠다(12-08 14:40, pid 1748). 12차 Run `run-5d960acc4bb8`(지침 없는 프로젝트, 이 변경 전에 만든 패키지)의 조회: 패키지에 `guidance_digest`가 없고 패키지 digest `sha256:5b0a41a2…`가 새 코드의 `finalpkg.Verify`로 그대로 검증된다 |
+| 하지 않은 것 | 지침이 있는 실제 Run에서 패키지의 새 값과 화면의 새 줄을 보는 것(새 Run이 최종 패키지까지 가야 하고 구독을 쓴다: 다음 실측에서), 리뷰어에게 지침 전달, 태스크별 근거의 의존 그래프 |
+
+진척: B02 95 → 96. 수용 시험의 상태는 바뀌지 않았다(AT07은 이미 통과).

@@ -48,8 +48,11 @@ type TaskEvidence struct {
 
 // Input is everything the package is built from.
 type Input struct {
-	RunID             string
-	PlanDigest        digest.Digest
+	RunID      string
+	PlanDigest digest.Digest
+	// GuidanceDigest is the guidance snapshot the run's work was done under
+	// (D18); empty for a project without guidance documents.
+	GuidanceDigest    digest.Digest
 	TargetRef         string
 	ExpectedTargetSHA string
 	Mode              string
@@ -87,9 +90,15 @@ type Risk struct {
 
 // Package is the approval target.
 type Package struct {
-	Schema            string        `json:"schema"`
-	RunID             string        `json:"run_id"`
-	PlanDigest        digest.Digest `json:"plan_digest"`
+	Schema     string        `json:"schema"`
+	RunID      string        `json:"run_id"`
+	PlanDigest digest.Digest `json:"plan_digest"`
+	// GuidanceDigest names the guidance snapshot every item of the package
+	// was made under: a run does not mix guidance versions (D18), and a
+	// re-pin starts the work over and builds the package again. It is left
+	// out for a run without guidance, so such a package has the digest it
+	// had before this field existed.
+	GuidanceDigest    digest.Digest `json:"guidance_digest,omitempty"`
 	TargetRef         string        `json:"target_ref"`
 	ExpectedTargetSHA string        `json:"expected_target_sha"`
 	Mode              string        `json:"mode"`
@@ -121,7 +130,7 @@ func sortedOrEmpty(xs []string) []string {
 // Build assembles the package and its digest. The digest covers every field
 // except Digest itself.
 func Build(in Input) (Package, error) {
-	p := Package{Schema: Schema, RunID: in.RunID, PlanDigest: in.PlanDigest, TargetRef: in.TargetRef,
+	p := Package{Schema: Schema, RunID: in.RunID, PlanDigest: in.PlanDigest, GuidanceDigest: in.GuidanceDigest, TargetRef: in.TargetRef,
 		ExpectedTargetSHA: in.ExpectedTargetSHA, Mode: in.Mode, Base: in.Base, Tip: in.Tip, Tree: in.Tree,
 		ManifestVersion: in.ManifestVersion, Items: append([]ItemRef{}, in.Items...), Evidence: []Evidence{},
 		FinalValidationID: in.FinalValidationID}
@@ -181,7 +190,12 @@ func Render(p Package) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "최종 승인 패키지 %s\n", p.Digest.Short())
 	fmt.Fprintf(&b, "Run %s · 대상 %s · 예상 기준 %s · 적용 모드 %s\n", p.RunID, p.TargetRef, short(p.ExpectedTargetSHA), p.Mode)
-	fmt.Fprintf(&b, "최종 commit %s (tree %s, 매니페스트 v%d)\n\n", short(p.Tip), short(p.Tree), p.ManifestVersion)
+	fmt.Fprintf(&b, "최종 commit %s (tree %s, 매니페스트 v%d)\n", short(p.Tip), short(p.Tree), p.ManifestVersion)
+	if p.GuidanceDigest != "" {
+		fmt.Fprintf(&b, "지침 스냅숏 %s\n\n", p.GuidanceDigest.Short())
+	} else {
+		b.WriteString("지침 스냅숏 없음\n\n")
+	}
 	b.WriteString("통합 항목\n")
 	for _, it := range p.Items {
 		fmt.Fprintf(&b, "- %s → %s\n", it.TaskID, short(it.Commit))

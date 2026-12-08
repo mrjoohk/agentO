@@ -54,6 +54,12 @@ func TestE2ESingleTaskToApply(t *testing.T) {
 	if strings.Count(finalpkg.Render(pkg), "없음") < 8 {
 		t.Fatalf("render:\n%s", finalpkg.Render(pkg))
 	}
+	// A project without guidance documents: the package names no snapshot,
+	// and does not carry the field at all (its digest is what it always was).
+	if raw := string(w.factsOf(run, fact.FinalPackageBuilt)[0].Payload); pkg.GuidanceDigest != "" || strings.Contains(raw, "guidance_digest") ||
+		!strings.Contains(finalpkg.Render(pkg), "지침 스냅숏 없음") {
+		t.Fatalf("package of a run without guidance: %s", raw)
+	}
 	// The integration tree equals the candidate tree, so its validation is
 	// reused; the final validation runs again in a clean work tree (AT46).
 	var iv []fact.ValidationPayload
