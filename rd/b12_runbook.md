@@ -260,7 +260,8 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 - `.\b12.ps1 cleanup -DryRun` — 지울 작업 트리 목록(`would_remove`·`kept`·`gone`). 바뀌는 것 없음.
 - `.\b12.ps1 cleanup` — 스냅숏에 다 있는 작업 트리만 지운다. 저장 안 된 변경이 있으면 `kept`와 이유.
 - `.\b12.ps1 cleanup -Preserve` — 저장 안 된 변경을 `refs/ao/runs/<run>/preserved/<attempt>`로 남긴 뒤 지운다.
-- 적용·취소된 Run에만 된다. attempt 브랜치, Run의 ref, 대상 저장소는 그대로다.
+- 적용·취소된 Run에만 된다. Run의 ref와 대상 저장소는 그대로다.
+- 2026-12-08부터(b52, CL-119) 작업 트리가 없는 attempt의 브랜치(`ao/mr/<attempt>`)와 Run의 검증용 작업 트리(`validation/pool/<run>`)도 함께 지운다. Run이 갖지 않은 커밋이 있는 브랜치는 `kept`와 이유로 남고, `-Preserve`면 `refs/ao/runs/<run>/branches/<attempt>`로 옮긴 뒤 지운다. 이미 정리한 Run에 다시 보내면 남은 브랜치와 검증용 작업 트리를 지운다. 출력에는 항목마다 브랜치 줄이, 끝에 검증용 작업 트리 줄이 나온다.
 
 다음 실측 후보: `setup -MaxWorkers 1`로 `host_workers` 대기 보기, 계획 에이전트의 질문(`plan-answer`)·재계획(`-Feedback`) 경로, 저장 안 된 변경이 있는 작업 트리의 `cleanup -Preserve`.
 

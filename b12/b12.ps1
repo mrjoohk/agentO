@@ -30,7 +30,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
   .\b12.ps1 pending -Session <id>      # 그 세션의 열린 승인·입력 요청
   .\b12.ps1 answer -Session <id> -Request <id> -DecisionId <id>   # 승인 요청에 답
   .\b12.ps1 cancel
-  .\b12.ps1 cleanup [-DryRun] [-Preserve]   # 끝난 Run의 작업 트리 정리(B19). -Preserve: 스냅숏에 없는 변경을 ref로 남기고 지움
+  .\b12.ps1 cleanup [-DryRun] [-Preserve]   # 끝난 Run의 작업 트리·attempt 브랜치·검증용 작업 트리 정리(B19). -Preserve: 스냅숏에 없는 변경과 Run이 갖지 않은 브랜치 커밋을 ref로 남기고 지움
   .\b12.ps1 isolation-check            # Codex sandbox 계정이 소유자 정보를 못 읽는지 확인(F12)
   .\b12.ps1 stop                       # daemon 종료
   .\b12.ps1 reset                      # 시험 데이터 폴더 삭제, sample을 기준 commit으로(확인 후)
@@ -628,8 +628,10 @@ for seq, at, typ, task, p in c.execute("select seq, at, type, task_id, payload f
     }
     'cancel' { Send-Command 'cancel' @{ reason = 'B12 operator' } }
     'cleanup' {
-        # Work trees of a finished run (applied or cancelled). -DryRun only lists; without
-        # -Preserve a work tree with changes no snapshot holds is kept (B19).
+        # Work trees of a finished run (applied or cancelled), the branches of the attempts
+        # whose work tree is gone, and the run's validation work tree. -DryRun only lists;
+        # without -Preserve a work tree with changes no snapshot holds is kept, and so is a
+        # branch with commits no ref of the run holds (B19).
         $payload = @{ dry_run = [bool]$DryRun }
         if ($Preserve) { $payload.dirty = 'preserve' }
         $id = "b12-cleanup-$([guid]::NewGuid().ToString('N').Substring(0,8))"
@@ -639,6 +641,15 @@ for seq, at, typ, task, p in c.execute("select seq, at, type, task_id, payload f
             $extra = $it.reason
             if ($it.preserved_ref) { $extra = "보존: $($it.preserved_ref)" }
             Write-Host ("  {0,-4} {1,-14} {2,-13} {3}  {4}" -f $it.task_id, $it.attempt_id, $it.action, $it.path, $extra)
+            if ($it.branch_action) {
+                $bextra = $it.branch_reason
+                if ($it.branch_ref) { $bextra = "보존: $($it.branch_ref)" }
+                Write-Host ("  {0,-4} {1,-14} {2,-13} 브랜치 {3}  {4}" -f '', '', $it.branch_action, $it.branch, $bextra)
+            }
+        }
+        foreach ($tr in @($res.cleanup.validation)) {
+            if (-not $tr) { continue }
+            Write-Host ("  {0,-19} {1,-13} {2}  {3}" -f '검증용 작업 트리', $tr.action, $tr.path, $tr.reason)
         }
         if ($DryRun) { Write-Host '미리 보기만 했다(바뀐 것 없음)' } else { Write-Host "정리 기록: fact $($res.fact) (seq $($res.seq))" }
     }

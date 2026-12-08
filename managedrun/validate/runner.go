@@ -230,7 +230,7 @@ func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
 
 func (r Runner) workspace(ctx context.Context, req Request, class string) (string, func(), error) {
 	if class == ClassPooled {
-		dir := filepath.Join(r.Root, "pool", poolName(req.RunID))
+		dir := r.PoolDir(req.RunID)
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 				return "", nil, err
@@ -256,6 +256,19 @@ func (r Runner) workspace(ctx context.Context, req Request, class string) (strin
 		return "", nil, fmt.Errorf("%w: %v", ErrWorkspace, err)
 	}
 	return dir, func() { _ = gitx.WorktreeRemove(context.Background(), r.Git, r.Repo, dir) }, nil
+}
+
+// PoolDir is where the pooled work tree of a run is. It exists once a
+// pooled validation of the run ran, until RemovePool.
+func (r Runner) PoolDir(runID string) string {
+	return filepath.Join(r.Root, "pool", poolName(runID))
+}
+
+// RemovePool removes the pooled work tree of a run with its administrative
+// files. It holds a checkout of a commit of the run and what the checks
+// built, nothing else. The logs of the run's validations stay.
+func (r Runner) RemovePool(ctx context.Context, runID string) error {
+	return gitx.WorktreeRemove(ctx, r.Git, r.Repo, r.PoolDir(runID))
 }
 
 func poolName(run string) string {

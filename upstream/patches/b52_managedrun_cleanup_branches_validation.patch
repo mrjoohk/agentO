@@ -1,0 +1,519 @@
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 0267fd567..b3f2a1d65 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -244,7 +244,8 @@ func (a *Adapter) ensureBranch(ctx context.Context, branch, base string) error {
+ // finished run whose content the run's snapshots or a preserved ref hold, so
+ // what is still in the directory is dropped: the work tree is emptied to its
+ // HEAD first, because AO keeps the work tree of a session it ends when it
+-// holds changes. The attempt branch and the run's refs stay.
++// holds changes. The attempt branch and the run's refs stay here: the
++// engine's cleanup decides about the branch once the work tree is gone.
+ //
+ // It can be repeated: a session that already ended is left alone, and a
+ // work tree that is gone is not an error. A path that is not the work tree
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 00b6d9cc3..9b93d3f3e 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18403,8 +18403,9 @@ components:
+     ManagedRunCommandResponse:
+       properties:
+         cleanup:
+-          description: 'cleanup_run: what was done with each attempt work tree (dry_run,
+-            items). A dry run records no fact (seq 0).'
++          description: 'cleanup_run: what was done with each attempt work tree and
++            its branch (dry_run, items: action, branch_action) and with the run''s
++            validation work tree (validation). A dry run records no fact (seq 0).'
+         fact:
+           type: string
+         lint: {}
+@@ -18993,8 +18994,10 @@ components:
+       properties:
+         cleanup:
+           description: 'The last cleanup a finished run recorded: its fact sequence
+-            (seq), when (at) and what was done with each attempt work tree (items).
+-            It is the record of that cleanup, not the work trees as they are now.'
++            (seq), when (at) and what was done with each attempt work tree and its
++            branch (items: action, branch_action) and with the run''s validation work
++            tree (validation). It is the record of that cleanup, not the work trees
++            as they are now.'
+         hostRef:
+           type: string
+         hostWaits:
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 8e6742ce8..def7b0ef7 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3949,7 +3949,7 @@ type ManagedRunResponse struct {
+ 	HostWaits        []ManagedRunHostWait `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
+ 	LastSeq          int64                `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
+ 	HostRef          string               `json:"hostRef"`
+-	Cleanup          any                  `json:"cleanup,omitempty" description:"The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree (items). It is the record of that cleanup, not the work trees as they are now."`
++	Cleanup          any                  `json:"cleanup,omitempty" description:"The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now."`
+ }
+ 
+ // ManagedRunChangesQuery is the reconnecting client's cursor.
+@@ -4238,5 +4238,5 @@ type ManagedRunCommandResponse struct {
+ 	Seq     int64  `json:"seq"`
+ 	Fact    string `json:"fact"`
+ 	Lint    any    `json:"lint,omitempty"`
+-	Cleanup any    `json:"cleanup,omitempty" description:"cleanup_run: what was done with each attempt work tree (dry_run, items). A dry run records no fact (seq 0)."`
++	Cleanup any    `json:"cleanup,omitempty" description:"cleanup_run: what was done with each attempt work tree and its branch (dry_run, items: action, branch_action) and with the run's validation work tree (validation). A dry run records no fact (seq 0)."`
+ }
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 341f225b8..6ca48b929 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -65,12 +65,14 @@ type RunDetail struct {
+ }
+ 
+ // LastCleanup is the last cleanup a finished run recorded: what it did with
+-// each attempt work tree, and when. It is the record of that cleanup, not the
+-// work trees as they are now. A dry run records nothing and is not one.
++// each attempt work tree and its branch and with the run's validation work
++// tree, and when. It is the record of that cleanup, not the work trees as
++// they are now. A dry run records nothing and is not one.
+ type LastCleanup struct {
+-	Seq   int64              `json:"seq"`
+-	At    time.Time          `json:"at"`
+-	Items []fact.CleanupItem `json:"items"`
++	Seq        int64              `json:"seq"`
++	At         time.Time          `json:"at"`
++	Items      []fact.CleanupItem `json:"items"`
++	Validation []fact.CleanupTree `json:"validation,omitempty"`
+ }
+ 
+ // CreateInput creates a run.
+@@ -102,8 +104,8 @@ type Command struct {
+ 
+ // CommandResult is the fact a command recorded (or the one recorded the
+ // first time for a repeated command ID) and, for propose_plan, the report.
+-// cleanup_run returns what it did with each work tree; its dry run records
+-// no fact (Seq 0, Fact empty).
++// cleanup_run returns what it did with each work tree and attempt branch;
++// its dry run records no fact (Seq 0, Fact empty).
+ type CommandResult struct {
+ 	Seq     int64                 `json:"seq"`
+ 	Fact    string                `json:"fact"`
+@@ -123,7 +125,8 @@ const (
+ 	CmdCancel                = "cancel"
+ 	CmdApproveApply          = "approve_apply"
+ 	CmdResolveEffect         = "resolve_effect"
+-	// CmdCleanupRun removes the work trees of a finished run (B19).
++	// CmdCleanupRun removes the work trees of a finished run (B19), the
++	// branches of its attempts and its validation work tree.
+ 	CmdCleanupRun = "cleanup_run"
+ 	// CmdWithdrawPlan withdraws the plan version that waits for the owner
+ 	// (CL-103): the service proposes the plan in force again, as it is in the
+@@ -240,7 +243,7 @@ func (s *Service) lastCleanup(ctx context.Context, runID string) (*LastCleanup,
+ 		if items == nil {
+ 			items = []fact.CleanupItem{}
+ 		}
+-		return &LastCleanup{Seq: fs[i].Seq, At: fs[i].At, Items: items}, nil
++		return &LastCleanup{Seq: fs[i].Seq, At: fs[i].At, Items: items, Validation: pl.Validation}, nil
+ 	}
+ 	return nil, nil
+ }
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 6e6a25088..3b5e7ec67 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -370,6 +370,16 @@ func runToApplied(t *testing.T, f fixture) {
+ 	if _, err := os.Stat(ws); err != nil {
+ 		t.Fatalf("the dry run removed the work tree: %v", err)
+ 	}
++	// The attempt's branch and the run's validation work tree are part of it.
++	branch := "refs/heads/" + dry.Cleanup.Items[0].Branch
++	if dry.Cleanup.Items[0].BranchAction != fact.CleanupWouldRemove || git(t, f.g, f.repo, "rev-parse", "--verify", branch) == "" ||
++		len(dry.Cleanup.Validation) != 1 || dry.Cleanup.Validation[0].Action != fact.CleanupWouldRemove {
++		t.Fatalf("cleanup dry run of the branch and the validation work tree: %+v", dry.Cleanup)
++	}
++	pool := dry.Cleanup.Validation[0].Path
++	if _, err := os.Stat(pool); err != nil {
++		t.Fatalf("the dry run removed the validation work tree: %v", err)
++	}
+ 	if d, err := f.svc.Get(ctx, created.RunID); err != nil || d.Cleanup != nil {
+ 		t.Fatalf("a dry run is shown as the run's cleanup: %+v %v", d.Cleanup, err)
+ 	}
+@@ -381,9 +391,19 @@ func runToApplied(t *testing.T, f fixture) {
+ 	if _, err := os.Stat(ws); !errors.Is(err, os.ErrNotExist) {
+ 		t.Fatalf("the work tree is still there: %v", err)
+ 	}
++	if clean.Cleanup.Items[0].BranchAction != fact.CleanupRemoved || len(clean.Cleanup.Validation) != 1 || clean.Cleanup.Validation[0].Action != fact.CleanupRemoved {
++		t.Fatalf("cleanup of the branch and the validation work tree: %+v", clean.Cleanup)
++	}
++	if refs := git(t, f.g, f.repo, "for-each-ref", "--format=%(refname)", branch); refs != "" {
++		t.Fatalf("the attempt branch is still there: %s", refs)
++	}
++	if _, err := os.Stat(pool); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("the validation work tree is still there: %v", err)
++	}
+ 	// The run keeps what the cleanup did: a later read shows it (B10).
+ 	if d, err := f.svc.Get(ctx, created.RunID); err != nil || d.Cleanup == nil || d.Cleanup.Seq != clean.Seq || d.Cleanup.At.IsZero() ||
+-		len(d.Cleanup.Items) != 1 || d.Cleanup.Items[0].Action != fact.CleanupRemoved || d.Cleanup.Items[0].Path != ws || d.Cleanup.Items[0].AttemptID != clean.Cleanup.Items[0].AttemptID {
++		len(d.Cleanup.Items) != 1 || d.Cleanup.Items[0].Action != fact.CleanupRemoved || d.Cleanup.Items[0].Path != ws || d.Cleanup.Items[0].AttemptID != clean.Cleanup.Items[0].AttemptID ||
++		d.Cleanup.Items[0].BranchAction != fact.CleanupRemoved || len(d.Cleanup.Validation) != 1 || d.Cleanup.Validation[0].Path != pool {
+ 		t.Fatalf("the run's recorded cleanup: %+v %v", d.Cleanup, err)
+ 	}
+ 	repeat, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-clean", Type: CmdCleanupRun})
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 3209a149a..444f81fa6 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6335,7 +6335,7 @@ export interface components {
+             type: "propose_plan" | "withdraw_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run" | "repin_guidance";
+         };
+         ManagedRunCommandResponse: {
+-            /** @description cleanup_run: what was done with each attempt work tree (dry_run, items). A dry run records no fact (seq 0). */
++            /** @description cleanup_run: what was done with each attempt work tree and its branch (dry_run, items: action, branch_action) and with the run's validation work tree (validation). A dry run records no fact (seq 0). */
+             cleanup?: unknown;
+             fact: string;
+             lint?: unknown;
+@@ -6576,7 +6576,7 @@ export interface components {
+             revision: number;
+         };
+         ManagedRunResponse: {
+-            /** @description The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree (items). It is the record of that cleanup, not the work trees as they are now. */
++            /** @description The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now. */
+             cleanup?: unknown;
+             hostRef: string;
+             /** @description Capacity waits: observations beside the derived state, not recorded facts. */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index f7133891e..bfb74f11b 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -387,9 +387,48 @@ describe("ManagedRunsView", () => {
+ 		// It is a record, and says of when.
+ 		expect(result.querySelector("time")).toHaveAttribute("datetime", "2026-12-01T05:24:30Z");
+ 		expect(result).toHaveTextContent("the work trees may have changed since");
++		// A record from before branches were cleaned up says nothing of them.
++		expect(result).not.toHaveTextContent("Attempt branches");
++		expect(within(result).queryByRole("list", { name: "Branches that were kept" })).toBeNull();
+ 		expect(mocks.post).not.toHaveBeenCalled();
+ 	});
+ 
++	it("shows what a cleanup did with the attempt branches and the validation work tree", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "applied")];
++		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"], {}, { cleanup: { seq: 70, at: "2026-12-08T01:00:00Z", items: [
++			{ task_id: "T01", attempt_id: "a1", path: "/w/1", action: "removed", branch: "ao/mr/a1", branch_action: "removed" },
++			{ task_id: "T02", attempt_id: "a2", path: "/w/2", action: "gone", branch: "ao/mr/a2", branch_action: "kept", branch_reason: "commits that no ref of the run holds" },
++			{ task_id: "T03", attempt_id: "a3", path: "/w/3", action: "kept", reason: "changes that no snapshot of the run holds" },
++			{ task_id: "T04", attempt_id: "a4", path: "/w/4", action: "gone", branch: "ao/mr/a4", branch_action: "gone" },
++		], validation: [{ path: "/v/pool/run-a", action: "removed" }] } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const result = await screen.findByRole("status", { name: "Clean up work trees" });
++		expect(result).toHaveTextContent("Removed 1, kept 1.");
++		expect(result).toHaveTextContent("Attempt branches: removed 1, kept 1.");
++		expect(result).toHaveTextContent("The validation work tree was removed.");
++		// A kept branch is named with the reason; a kept work tree's branch is not listed.
++		const branches = within(result).getByRole("list", { name: "Branches that were kept" });
++		expect(within(branches).getAllByRole("listitem")).toHaveLength(1);
++		expect(branches).toHaveTextContent("T02 a2 — commits that no ref of the run holds");
++		expect(branches).toHaveTextContent("ao/mr/a2");
++		expect(within(result).getByRole("list", { name: "Work trees that were kept" })).toHaveTextContent("/w/3");
++	});
++
++	it("says when the validation work tree was kept", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "applied")];
++		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"], {}, { cleanup: { seq: 71, at: "2026-12-08T01:00:00Z", items: [],
++			validation: [{ path: "/v/pool/run-a", action: "kept", reason: "removing it failed: in use" }] } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const result = await screen.findByRole("status", { name: "Clean up work trees" });
++		expect(result).toHaveTextContent("The validation work tree was kept: removing it failed: in use");
++		expect(result).toHaveTextContent("/v/pool/run-a");
++		expect(result).not.toHaveTextContent("Attempt branches");
++	});
++
+ 	it("reads the runs at once when the window is shown again", async () => {
+ 		// As the app's query client is set up: nothing is read again on focus
+ 		// unless a query asks for it, and a read stays fresh for 10 s.
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 49373532d..04f46a047 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -241,7 +241,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 		command.mutate({ runId, command: commandForAction(action, current) }, {
+ 			onSuccess: (result) => {
+ 				setPending(null);
+-				if (result.cleanup) setCleanupResult({ seq: result.seq, items: result.cleanup.items });
++				if (result.cleanup) setCleanupResult({ seq: result.seq, items: result.cleanup.items, validation: result.cleanup.validation });
+ 			},
+ 		});
+ 	}
+@@ -479,9 +479,22 @@ function CleanupResult({ report }: { report: ManagedRunCleanup }) {
+ 	const { t } = useTranslation();
+ 	const removed = report.items.filter((entry) => entry.action === "removed").length;
+ 	const kept = report.items.filter((entry) => entry.action === "kept");
++	// An attempt's branch goes once its work tree is gone; one that holds
++	// commits of its own, or is checked out somewhere, is kept and named.
++	const branchesRemoved = report.items.filter((entry) => entry.branch_action === "removed").length;
++	const branchesKept = report.items.filter((entry) => entry.branch_action === "kept");
++	const validation = report.validation ?? [];
+ 	return (
+ 		<section role="status" aria-label={t("managedRuns.action.cleanup")} className="text-muted-foreground">
+ 			<p>{t("managedRuns.cleanup.result", { removed, kept: kept.length })}</p>
++			{branchesRemoved > 0 || branchesKept.length > 0 ? <p>{t("managedRuns.cleanup.branches", { removed: branchesRemoved, kept: branchesKept.length })}</p> : null}
++			{validation.map((tree) =>
++				tree.action === "removed" ? (
++					<p key={tree.path}>{t("managedRuns.cleanup.validationRemoved")}</p>
++				) : tree.action === "kept" ? (
++					<p key={tree.path}>{t("managedRuns.cleanup.validationKept", { reason: tree.reason ?? "" })}<span className="block break-all font-mono text-[11px]">{tree.path}</span></p>
++				) : null,
++			)}
+ 			{/* The record of a cleanup, not the work trees as they are now: say when it was. */}
+ 			{report.at ? <p className="text-[11px]"><time dateTime={report.at}>{t("managedRuns.cleanup.recordedAt", { time: new Date(report.at).toLocaleString() })}</time></p> : null}
+ 			{kept.length > 0 ? (
+@@ -495,6 +508,17 @@ function CleanupResult({ report }: { report: ManagedRunCleanup }) {
+ 					))}
+ 				</ul>
+ 			) : null}
++			{branchesKept.length > 0 ? (
++				<ul className="mt-1 list-none space-y-1 p-0" aria-label={t("managedRuns.cleanup.keptBranchesTitle")}>
++					{branchesKept.map((entry) => (
++						<li key={`${entry.task_id}-${entry.attempt_id}`}>
++							<span className="font-mono text-foreground">{entry.task_id}</span>{" "}<span className="font-mono">{entry.attempt_id}</span>
++							{entry.branch_reason ? <span className="text-foreground">{` — ${entry.branch_reason}`}</span> : null}
++							<span className="block break-all font-mono text-[11px]">{entry.branch}</span>
++						</li>
++					))}
++				</ul>
++			) : null}
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 876b9b4cc..4e4aa30cd 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -111,13 +111,31 @@ export type ManagedRunProjection = {
+ 	tasks?: ManagedRunTask[];
+ };
+ 
+-export type ManagedRunCleanupItem = { task_id: string; attempt_id: string; path: string; action: string; reason?: string };
+-export type ManagedRunCleanupReport = { dry_run: boolean; items: ManagedRunCleanupItem[] };
++/**
++ * What a cleanup did with one attempt: its work tree (action) and, once the
++ * work tree is gone, its branch (branch_action: removed, kept with
++ * branch_reason, gone). branch_ref names the ref that keeps a removed
++ * branch's own commits.
++ */
++export type ManagedRunCleanupItem = {
++	task_id: string;
++	attempt_id: string;
++	path: string;
++	action: string;
++	reason?: string;
++	branch?: string;
++	branch_action?: string;
++	branch_reason?: string;
++	branch_ref?: string;
++};
++/** What a cleanup did with a validation work tree of the run. */
++export type ManagedRunCleanupTree = { path: string; action: string; reason?: string };
++export type ManagedRunCleanupReport = { dry_run: boolean; items: ManagedRunCleanupItem[]; validation?: ManagedRunCleanupTree[] };
+ /**
+  * What a cleanup did, by the sequence number of the fact it recorded: the
+  * last one the run holds (with its time), or the one a command just returned.
+  */
+-export type ManagedRunCleanup = { seq: number; at?: string; items: ManagedRunCleanupItem[] };
++export type ManagedRunCleanup = { seq: number; at?: string; items: ManagedRunCleanupItem[]; validation?: ManagedRunCleanupTree[] };
+ 
+ /**
+  * What the owner can do with a run from this screen. withdraw_plan is not
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 4433b7129..b6cfc299f 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3618,6 +3618,10 @@
+ 	"managedRuns.action.cleanup": "Arbeitsverzeichnisse aufräumen",
+ 	"managedRuns.cleanup.result": "{{removed}} entfernt, {{kept}} behalten.",
+ 	"managedRuns.cleanup.keptTitle": "Behaltene Arbeitsverzeichnisse",
++	"managedRuns.cleanup.branches": "Branches der Versuche: {{removed}} entfernt, {{kept}} behalten.",
++	"managedRuns.cleanup.keptBranchesTitle": "Behaltene Branches",
++	"managedRuns.cleanup.validationRemoved": "Das Arbeitsverzeichnis der Validierung wurde entfernt.",
++	"managedRuns.cleanup.validationKept": "Das Arbeitsverzeichnis der Validierung wurde behalten: {{reason}}",
+ 	"managedRuns.action.withdrawPlan": "Planversion zurückziehen",
+ 	"managedRuns.confirm.withdrawPlan.title": "Diese Planversion zurückziehen?",
+ 	"managedRuns.confirm.withdrawPlan.description": "Die vorgeschlagene Version wird verworfen, und der Lauf geht mit dem gültigen Plan weiter; die pausierten Aufgaben nehmen die Arbeit wieder auf. Die Version kann später erneut vorgeschlagen werden.",
+@@ -3641,7 +3645,7 @@
+ 	"managedRuns.confirm.cancel.description": "Es beginnt keine neue Arbeit. Arbeitsverzeichnisse bleiben, bis sie aufgeräumt werden.",
+ 	"managedRuns.confirm.cancel.keep": "Weiterlaufen lassen",
+ 	"managedRuns.confirm.cleanup.title": "Arbeitsverzeichnisse dieses Laufs aufräumen?",
+-	"managedRuns.confirm.cleanup.description": "Arbeitsverzeichnisse, deren Änderungen in den Snapshots des Laufs gesichert sind, werden entfernt. Arbeitsverzeichnisse mit ungesicherten Änderungen bleiben.",
++	"managedRuns.confirm.cleanup.description": "Arbeitsverzeichnisse, deren Änderungen in den Snapshots des Laufs gesichert sind, werden entfernt. Arbeitsverzeichnisse mit ungesicherten Änderungen bleiben. Die Branches entfernter Arbeitsverzeichnisse und das Arbeitsverzeichnis der Validierung werden mit entfernt; ein Branch mit Commits, die der Lauf nicht hält, bleibt.",
+ 	"managedRuns.host.summary": "Worker {{workers}}/{{maxWorkers}} · Validierungen {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB frei",
+ 	"managedRuns.host.waiting": "Wartend: {{n}}",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index afcd26bb3..29567a048 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3599,6 +3599,10 @@
+ 	"managedRuns.action.cleanup": "Clean up work trees",
+ 	"managedRuns.cleanup.result": "Removed {{removed}}, kept {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Work trees that were kept",
++	"managedRuns.cleanup.branches": "Attempt branches: removed {{removed}}, kept {{kept}}.",
++	"managedRuns.cleanup.keptBranchesTitle": "Branches that were kept",
++	"managedRuns.cleanup.validationRemoved": "The validation work tree was removed.",
++	"managedRuns.cleanup.validationKept": "The validation work tree was kept: {{reason}}",
+ 	"managedRuns.action.withdrawPlan": "Withdraw plan version",
+ 	"managedRuns.confirm.withdrawPlan.title": "Withdraw this plan version?",
+ 	"managedRuns.confirm.withdrawPlan.description": "The proposed version is dropped and the run goes on under the plan in force; the paused tasks start work again. The version can be proposed again later.",
+@@ -3622,7 +3626,7 @@
+ 	"managedRuns.confirm.cancel.description": "No new work starts. Work trees stay until they are cleaned up.",
+ 	"managedRuns.confirm.cancel.keep": "Keep running",
+ 	"managedRuns.confirm.cleanup.title": "Clean up the work trees of this run?",
+-	"managedRuns.confirm.cleanup.description": "Work trees whose changes are saved in the run's snapshots are removed. Work trees with unsaved changes are kept.",
++	"managedRuns.confirm.cleanup.description": "Work trees whose changes are saved in the run's snapshots are removed. Work trees with unsaved changes are kept. The branches of removed work trees and the run's validation work tree go with them; a branch with commits the run does not hold is kept.",
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validations {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB free",
+ 	"managedRuns.host.waiting": "Waiting: {{n}}",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 758a9b3bd..e2ddc06aa 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3687,6 +3687,10 @@
+ 	"managedRuns.action.cleanup": "Limpiar árboles de trabajo",
+ 	"managedRuns.cleanup.result": "Eliminados: {{removed}}; conservados: {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Árboles de trabajo conservados",
++	"managedRuns.cleanup.branches": "Ramas de los intentos: eliminadas {{removed}}; conservadas {{kept}}.",
++	"managedRuns.cleanup.keptBranchesTitle": "Ramas conservadas",
++	"managedRuns.cleanup.validationRemoved": "Se eliminó el árbol de trabajo de validación.",
++	"managedRuns.cleanup.validationKept": "Se conservó el árbol de trabajo de validación: {{reason}}",
+ 	"managedRuns.action.withdrawPlan": "Retirar versión del plan",
+ 	"managedRuns.confirm.withdrawPlan.title": "¿Retirar esta versión del plan?",
+ 	"managedRuns.confirm.withdrawPlan.description": "La versión propuesta se descarta y la ejecución continúa con el plan vigente; las tareas en pausa vuelven a trabajar. La versión se puede proponer de nuevo más tarde.",
+@@ -3710,7 +3714,7 @@
+ 	"managedRuns.confirm.cancel.description": "No se inicia trabajo nuevo. Los árboles de trabajo permanecen hasta que se limpien.",
+ 	"managedRuns.confirm.cancel.keep": "Seguir ejecutando",
+ 	"managedRuns.confirm.cleanup.title": "¿Limpiar los árboles de trabajo de esta ejecución?",
+-	"managedRuns.confirm.cleanup.description": "Se eliminan los árboles de trabajo cuyos cambios están guardados en las instantáneas de la ejecución. Los que tienen cambios sin guardar se conservan.",
++	"managedRuns.confirm.cleanup.description": "Se eliminan los árboles de trabajo cuyos cambios están guardados en las instantáneas de la ejecución. Los que tienen cambios sin guardar se conservan. Las ramas de los árboles eliminados y el árbol de trabajo de validación de la ejecución también se eliminan; una rama con commits que la ejecución no guarda se conserva.",
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validaciones {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB libres",
+ 	"managedRuns.host.waiting": "En espera: {{n}}",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index b2a1945d4..cb525ec14 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3687,6 +3687,10 @@
+ 	"managedRuns.action.cleanup": "Nettoyer les arbres de travail",
+ 	"managedRuns.cleanup.result": "Supprimés : {{removed}} ; conservés : {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Arbres de travail conservés",
++	"managedRuns.cleanup.branches": "Branches des tentatives : supprimées {{removed}} ; conservées {{kept}}.",
++	"managedRuns.cleanup.keptBranchesTitle": "Branches conservées",
++	"managedRuns.cleanup.validationRemoved": "L'arbre de travail de validation a été supprimé.",
++	"managedRuns.cleanup.validationKept": "L'arbre de travail de validation a été conservé : {{reason}}",
+ 	"managedRuns.action.withdrawPlan": "Retirer la version du plan",
+ 	"managedRuns.confirm.withdrawPlan.title": "Retirer cette version du plan ?",
+ 	"managedRuns.confirm.withdrawPlan.description": "La version proposée est abandonnée et l’exécution continue avec le plan en vigueur ; les tâches en pause reprennent le travail. La version pourra être proposée à nouveau plus tard.",
+@@ -3710,7 +3714,7 @@
+ 	"managedRuns.confirm.cancel.description": "Aucun nouveau travail ne démarre. Les arbres de travail restent jusqu'à leur nettoyage.",
+ 	"managedRuns.confirm.cancel.keep": "Laisser tourner",
+ 	"managedRuns.confirm.cleanup.title": "Nettoyer les arbres de travail de cette exécution ?",
+-	"managedRuns.confirm.cleanup.description": "Les arbres de travail dont les modifications sont enregistrées dans les instantanés de l'exécution sont supprimés. Ceux qui ont des modifications non enregistrées sont conservés.",
++	"managedRuns.confirm.cleanup.description": "Les arbres de travail dont les modifications sont enregistrées dans les instantanés de l'exécution sont supprimés. Ceux qui ont des modifications non enregistrées sont conservés. Les branches des arbres supprimés et l'arbre de travail de validation de l'exécution sont supprimés avec eux ; une branche avec des commits que l'exécution ne détient pas est conservée.",
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validations {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} Mo libres",
+ 	"managedRuns.host.waiting": "En attente : {{n}}",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 7ad7dda36..fe479705a 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3618,6 +3618,10 @@
+ 	"managedRuns.action.cleanup": "作業ツリーを整理",
+ 	"managedRuns.cleanup.result": "削除 {{removed}}、保持 {{kept}}。",
+ 	"managedRuns.cleanup.keptTitle": "保持した作業ツリー",
++	"managedRuns.cleanup.branches": "試行ブランチ: 削除 {{removed}}、保持 {{kept}}。",
++	"managedRuns.cleanup.keptBranchesTitle": "保持したブランチ",
++	"managedRuns.cleanup.validationRemoved": "検証用の作業ツリーを削除しました。",
++	"managedRuns.cleanup.validationKept": "検証用の作業ツリーを残しました: {{reason}}",
+ 	"managedRuns.action.withdrawPlan": "計画バージョンを取り下げる",
+ 	"managedRuns.confirm.withdrawPlan.title": "この計画バージョンを取り下げますか?",
+ 	"managedRuns.confirm.withdrawPlan.description": "提案されたバージョンは破棄され、Run は現在有効な計画で続行します。一時停止中のタスクは作業を再開します。同じバージョンは後でもう一度提案できます。",
+@@ -3641,7 +3645,7 @@
+ 	"managedRuns.confirm.cancel.description": "新しい作業は開始されません。作業ツリーは整理するまで残ります。",
+ 	"managedRuns.confirm.cancel.keep": "実行を続ける",
+ 	"managedRuns.confirm.cleanup.title": "この実行の作業ツリーを整理しますか?",
+-	"managedRuns.confirm.cleanup.description": "変更が実行のスナップショットに保存されている作業ツリーを削除します。未保存の変更がある作業ツリーは残ります。",
++	"managedRuns.confirm.cleanup.description": "変更が実行のスナップショットに保存されている作業ツリーを削除します。未保存の変更がある作業ツリーは残ります。削除した作業ツリーのブランチと実行の検証用作業ツリーも一緒に削除します。実行が保持していないコミットを含むブランチは残ります。",
+ 	"managedRuns.host.summary": "ワーカー {{workers}}/{{maxWorkers}} · 検証 {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "空き {{available}} MB",
+ 	"managedRuns.host.waiting": "待機: {{n}}",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index a015b1647..b1ad4a890 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3618,6 +3618,10 @@
+ 	"managedRuns.action.cleanup": "작업 트리 정리",
+ 	"managedRuns.cleanup.result": "삭제 {{removed}}, 유지 {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "남긴 작업 트리",
++	"managedRuns.cleanup.branches": "시도 브랜치: 삭제 {{removed}}, 유지 {{kept}}.",
++	"managedRuns.cleanup.keptBranchesTitle": "남긴 브랜치",
++	"managedRuns.cleanup.validationRemoved": "검증용 작업 트리를 지웠습니다.",
++	"managedRuns.cleanup.validationKept": "검증용 작업 트리를 남겼습니다: {{reason}}",
+ 	"managedRuns.action.withdrawPlan": "계획 버전 거두기",
+ 	"managedRuns.confirm.withdrawPlan.title": "이 계획 버전을 거둘까요?",
+ 	"managedRuns.confirm.withdrawPlan.description": "제안된 버전을 버리고 Run은 지금 효력이 있는 계획으로 계속합니다. 멈춘 태스크가 다시 일을 시작합니다. 같은 버전은 나중에 다시 제안할 수 있습니다.",
+@@ -3641,7 +3645,7 @@
+ 	"managedRuns.confirm.cancel.description": "새 작업이 시작되지 않습니다. 작업 트리는 정리할 때까지 남습니다.",
+ 	"managedRuns.confirm.cancel.keep": "계속 실행",
+ 	"managedRuns.confirm.cleanup.title": "이 실행의 작업 트리를 정리할까요?",
+-	"managedRuns.confirm.cleanup.description": "변경이 실행의 스냅숏에 저장된 작업 트리를 지웁니다. 저장 안 된 변경이 있는 작업 트리는 남깁니다.",
++	"managedRuns.confirm.cleanup.description": "변경이 실행의 스냅숏에 저장된 작업 트리를 지웁니다. 저장 안 된 변경이 있는 작업 트리는 남깁니다. 지운 작업 트리의 브랜치와 실행의 검증용 작업 트리도 함께 지웁니다. 실행이 갖고 있지 않은 커밋이 있는 브랜치는 남깁니다.",
+ 	"managedRuns.host.summary": "worker {{workers}}/{{maxWorkers}} · 검증 {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "여유 {{available}} MB",
+ 	"managedRuns.host.waiting": "대기: {{n}}",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index cceb2ce5f..6acccb5e2 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3687,6 +3687,10 @@
+ 	"managedRuns.action.cleanup": "Limpar árvores de trabalho",
+ 	"managedRuns.cleanup.result": "Removidas: {{removed}}; mantidas: {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Árvores de trabalho mantidas",
++	"managedRuns.cleanup.branches": "Branches das tentativas: removidas {{removed}}; mantidas {{kept}}.",
++	"managedRuns.cleanup.keptBranchesTitle": "Branches mantidas",
++	"managedRuns.cleanup.validationRemoved": "A árvore de trabalho de validação foi removida.",
++	"managedRuns.cleanup.validationKept": "A árvore de trabalho de validação foi mantida: {{reason}}",
+ 	"managedRuns.action.withdrawPlan": "Retirar versão do plano",
+ 	"managedRuns.confirm.withdrawPlan.title": "Retirar esta versão do plano?",
+ 	"managedRuns.confirm.withdrawPlan.description": "A versão proposta é descartada e a execução continua com o plano em vigor; as tarefas pausadas voltam a trabalhar. A versão pode ser proposta de novo mais tarde.",
+@@ -3710,7 +3714,7 @@
+ 	"managedRuns.confirm.cancel.description": "Nenhum trabalho novo começa. As árvores de trabalho ficam até serem limpas.",
+ 	"managedRuns.confirm.cancel.keep": "Continuar executando",
+ 	"managedRuns.confirm.cleanup.title": "Limpar as árvores de trabalho desta execução?",
+-	"managedRuns.confirm.cleanup.description": "As árvores de trabalho cujas alterações estão salvas nos snapshots da execução são removidas. As que têm alterações não salvas são mantidas.",
++	"managedRuns.confirm.cleanup.description": "As árvores de trabalho cujas alterações estão salvas nos snapshots da execução são removidas. As que têm alterações não salvas são mantidas. As branches das árvores removidas e a árvore de trabalho de validação da execução também são removidas; uma branch com commits que a execução não guarda é mantida.",
+ 	"managedRuns.host.summary": "Workers {{workers}}/{{maxWorkers}} · validações {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "{{available}} MB livres",
+ 	"managedRuns.host.waiting": "Aguardando: {{n}}",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index af1fd6164..c46fd6963 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3600,6 +3600,10 @@
+ 	"managedRuns.action.cleanup": "清理工作树",
+ 	"managedRuns.cleanup.result": "已删除 {{removed}},保留 {{kept}}。",
+ 	"managedRuns.cleanup.keptTitle": "保留的工作树",
++	"managedRuns.cleanup.branches": "尝试分支：已删除 {{removed}}，保留 {{kept}}。",
++	"managedRuns.cleanup.keptBranchesTitle": "保留的分支",
++	"managedRuns.cleanup.validationRemoved": "验证工作树已删除。",
++	"managedRuns.cleanup.validationKept": "验证工作树已保留：{{reason}}",
+ 	"managedRuns.action.withdrawPlan": "撤回计划版本",
+ 	"managedRuns.confirm.withdrawPlan.title": "撤回此计划版本?",
+ 	"managedRuns.confirm.withdrawPlan.description": "提议的版本将被丢弃，此运行按当前生效的计划继续；已暂停的任务重新开始工作。之后可以再次提议该版本。",
+@@ -3623,7 +3627,7 @@
+ 	"managedRuns.confirm.cancel.description": "不会再开始新的工作。工作树会保留到清理为止。",
+ 	"managedRuns.confirm.cancel.keep": "继续运行",
+ 	"managedRuns.confirm.cleanup.title": "清理此运行的工作树?",
+-	"managedRuns.confirm.cleanup.description": "更改已保存在运行快照中的工作树会被删除。有未保存更改的工作树会保留。",
++	"managedRuns.confirm.cleanup.description": "更改已保存在运行快照中的工作树会被删除。有未保存更改的工作树会保留。被删除工作树的分支和运行的验证工作树也会一并删除；含有运行未保存提交的分支会保留。",
+ 	"managedRuns.host.summary": "工作进程 {{workers}}/{{maxWorkers}} · 验证 {{validations}}/{{maxValidations}}",
+ 	"managedRuns.host.memory": "可用 {{available}} MB",
+ 	"managedRuns.host.waiting": "等待: {{n}}",

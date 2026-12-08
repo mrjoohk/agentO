@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/envguard"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
@@ -24,12 +27,15 @@ const (
 )
 
 // CleanupCmd removes the attempt work trees of a finished run (B19, draft
-// 13.3). DryRun only reports what would happen.
+// 13.3), the branches of the attempts whose work tree is gone and the run's
+// validation work tree. DryRun only reports what would happen.
 type CleanupCmd struct {
 	ID     string `json:"-"`
 	RunID  string `json:"run_id"`
 	DryRun bool   `json:"dry_run,omitempty"`
-	// Dirty is DirtyKeep (default) or DirtyPreserve.
+	// Dirty is DirtyKeep (default) or DirtyPreserve. It decides about a work
+	// tree with changes no snapshot holds and about a branch with commits no
+	// ref of the run holds.
 	Dirty string `json:"dirty,omitempty"`
 }
 
@@ -37,14 +43,25 @@ type CleanupCmd struct {
 type CleanupReport struct {
 	DryRun bool               `json:"dry_run"`
 	Items  []fact.CleanupItem `json:"items"`
+	// Validation are the run's validation work trees that were on disk.
+	Validation []fact.CleanupTree `json:"validation,omitempty"`
 }
 
 // Cleanup removes the work trees of a finished run that hold nothing
 // beyond the run's snapshots. A work tree with other changes is kept, or
 // with Dirty "preserve" committed to refs/ao/runs/<run>/preserved/<attempt>
 // and then removed; paths the gate excludes (secrets, large files, build
-// output) are not preserved and keep the work tree. Nothing outside the
-// run's own work trees is touched. A dry run records nothing.
+// output) are not preserved and keep the work tree.
+//
+// The branch of an attempt goes once its work tree is gone, when it holds
+// no commit of its own: it sits on the attempt's base, a ref of the run
+// holds its commits, or its tree is the attempt's last snapshot. A branch
+// with other commits is kept, or with Dirty "preserve" kept as
+// refs/ao/runs/<run>/branches/<attempt> and then removed. The run's pooled
+// validation work tree (a checkout and what the checks built) is removed.
+//
+// Nothing else is touched: the target, the run's refs and the validation
+// logs stay. A dry run records nothing.
 func (c *Controller) Cleanup(ctx context.Context, principal string, cmd CleanupCmd) (fact.Fact, CleanupReport, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -61,7 +78,10 @@ func (c *Controller) Cleanup(ctx context.Context, principal string, cmd CleanupC
 			return fact.Fact{}, CleanupReport{}, err
 		}
 		items, err := c.cleanupItems(ctx, st, cmd)
-		return fact.Fact{}, CleanupReport{DryRun: true, Items: items}, err
+		if err != nil {
+			return fact.Fact{}, CleanupReport{DryRun: true, Items: items}, err
+		}
+		return fact.Fact{}, CleanupReport{DryRun: true, Items: items, Validation: c.cleanupValidation(ctx, st, cmd)}, nil
 	}
 	var rep CleanupReport
 	f, err := c.withReceipt(ctx, principal, "cleanup_run", cmd.ID, cmd, func() (fact.Fact, error) {
@@ -73,13 +93,14 @@ func (c *Controller) Cleanup(ctx context.Context, principal string, cmd CleanupC
 		if err != nil {
 			return fact.Fact{}, err
 		}
-		rep.Items = items
-		return c.recordCmd(ctx, st, cmd.ID, fact.WorkspacesCleaned, "", principal, fact.WorkspacesCleanedPayload{Dirty: cmd.Dirty, Items: items})
+		rep.Items, rep.Validation = items, c.cleanupValidation(ctx, st, cmd)
+		return c.recordCmd(ctx, st, cmd.ID, fact.WorkspacesCleaned, "", principal,
+			fact.WorkspacesCleanedPayload{Dirty: cmd.Dirty, Items: items, Validation: rep.Validation})
 	})
 	if err == nil && rep.Items == nil {
 		// A repeated command: the report is the recorded one.
 		if pl, derr := fact.Decode[fact.WorkspacesCleanedPayload](f); derr == nil {
-			rep.Items = pl.Items
+			rep.Items, rep.Validation = pl.Items, pl.Validation
 		}
 	}
 	return f, rep, err
@@ -99,7 +120,7 @@ func (c *Controller) cleanupState(ctx context.Context, runID string) (*runState,
 }
 
 type attemptTree struct {
-	task, attempt, path, base string
+	task, attempt, path, base, branch string
 	// tree is the tree of the attempt's last snapshot, "" when it has none.
 	tree string
 }
@@ -115,7 +136,7 @@ func attemptTrees(st *runState) []attemptTree {
 			if pl, err := fact.Decode[fact.DispatchReservedPayload](f); err == nil {
 				if _, ok := idx[pl.AttemptID]; !ok {
 					idx[pl.AttemptID] = len(out)
-					out = append(out, attemptTree{task: f.TaskID, attempt: pl.AttemptID, base: pl.BaseSHA})
+					out = append(out, attemptTree{task: f.TaskID, attempt: pl.AttemptID, base: pl.BaseSHA, branch: pl.Branch})
 				}
 			}
 		case fact.AttemptStarted:
@@ -142,6 +163,10 @@ func attemptTrees(st *runState) []attemptTree {
 }
 
 func preservedRef(run, attempt string) string { return runRefPrefix(run) + "preserved/" + attempt }
+
+// keptBranchRef is where a removed attempt branch's own commits stay when
+// the owner asked to preserve them.
+func keptBranchRef(run, attempt string) string { return runRefPrefix(run) + "branches/" + attempt }
 
 // definitionAt is the plan version an attempt was reserved under and the
 // task's definition in it. After a plan migration (AT45) a removed task is
@@ -173,16 +198,161 @@ func definitionAt(st *runState, at attemptTree) (*plan.Plan, *plan.Task, bool) {
 func (c *Controller) cleanupItems(ctx context.Context, st *runState, cmd CleanupCmd) ([]fact.CleanupItem, error) {
 	items := []fact.CleanupItem{}
 	for _, at := range attemptTrees(st) {
-		if at.path == "" {
-			continue // reserved, never started: no work tree
-		}
 		it := fact.CleanupItem{TaskID: at.task, AttemptID: at.attempt, Path: at.path}
-		if err := c.cleanupOne(ctx, st, cmd, at, &it); err != nil {
+		if at.path == "" {
+			// Reserved, never started: no work tree the run knows of. A start
+			// that was cut off can still have left the branch.
+			it.Action = fact.CleanupGone
+		} else if err := c.cleanupOne(ctx, st, cmd, at, &it); err != nil {
 			return items, err
+		}
+		if it.Action != fact.CleanupKept {
+			// The branch of a kept work tree is checked out there: it stays.
+			if err := c.cleanupBranch(ctx, st, cmd, at, &it); err != nil {
+				return items, err
+			}
+		}
+		if at.path == "" && (it.BranchAction == "" || it.BranchAction == fact.CleanupGone) {
+			continue // nothing of this attempt was ever there
 		}
 		items = append(items, it)
 	}
 	return items, nil
+}
+
+// cleanupBranch decides and, unless it is a dry run, acts on the branch of
+// an attempt whose work tree is gone or goes with this cleanup.
+func (c *Controller) cleanupBranch(ctx context.Context, st *runState, cmd CleanupCmd, at attemptTree, it *fact.CleanupItem) error {
+	if at.branch == "" {
+		return nil
+	}
+	ref := "refs/heads/" + at.branch
+	tip, ok, err := gitx.ResolveRef(ctx, c.d.Git, c.d.Repo, ref)
+	if err != nil {
+		return err
+	}
+	it.Branch = at.branch
+	if !ok {
+		it.BranchAction = fact.CleanupGone
+		return nil
+	}
+	keep := func(reason string) error {
+		it.BranchAction, it.BranchReason = fact.CleanupKept, reason
+		return nil
+	}
+	// update-ref would delete a branch under a work tree that has it checked
+	// out. The attempt's own work tree is gone by now (in a dry run: would
+	// be); an entry whose directory is missing is not a checkout.
+	wts, err := gitx.WorktreeList(ctx, c.d.Git, c.d.Repo)
+	if err != nil {
+		return keep("the work trees cannot be listed: " + err.Error())
+	}
+	for _, wt := range wts {
+		if wt.Branch != ref || (cmd.DryRun && at.path != "" && samePath(wt.Path, at.path)) {
+			continue
+		}
+		if _, err := os.Stat(wt.Path); err == nil {
+			return keep("checked out in " + filepath.FromSlash(wt.Path))
+		}
+	}
+	held, err := c.branchHeld(ctx, st, at, tip)
+	if err != nil {
+		return keep("the branch cannot be read: " + err.Error())
+	}
+	if !held {
+		if cmd.Dirty != DirtyPreserve {
+			return keep("commits that no ref of the run holds")
+		}
+		it.BranchRef, it.BranchCommit = keptBranchRef(st.runID, at.attempt), tip
+	}
+	if cmd.DryRun {
+		it.BranchAction = fact.CleanupWouldRemove
+		return nil
+	}
+	if it.BranchRef != "" {
+		cur, ok, err := gitx.ResolveRef(ctx, c.d.Git, c.d.Repo, it.BranchRef)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			cur = ""
+		}
+		if cur != tip {
+			if err := gitx.UpdateRef(ctx, c.d.Git, c.d.Repo, it.BranchRef, tip, cur); err != nil {
+				return err
+			}
+		}
+	}
+	// Only if it still points where it was looked at.
+	if err := gitx.DeleteRef(ctx, c.d.Git, c.d.Repo, ref, tip); err != nil {
+		return keep("removing it failed: " + err.Error())
+	}
+	it.BranchAction = fact.CleanupRemoved
+	return nil
+}
+
+// branchHeld reports whether an attempt branch holds nothing of its own:
+// it sits on the attempt's base, its tree is the attempt's last snapshot (a
+// worker that committed: the snapshot took the same content), or every
+// commit above the base is reachable from a ref of the run.
+func (c *Controller) branchHeld(ctx context.Context, st *runState, at attemptTree, tip string) (bool, error) {
+	if tip == at.base {
+		return true, nil
+	}
+	if at.tree != "" {
+		if tree, err := gitx.TreeOf(ctx, c.d.Git, c.d.Repo, tip); err == nil && tree == at.tree {
+			return true, nil
+		}
+	}
+	refs, err := gitx.ForEachRef(ctx, c.d.Git, c.d.Repo, runRefPrefix(st.runID))
+	if err != nil {
+		return false, err
+	}
+	args := []string{"rev-list", "--count", tip, "--not"}
+	if at.base != "" {
+		args = append(args, at.base)
+	}
+	oids := make([]string, 0, len(refs))
+	for _, oid := range refs {
+		oids = append(oids, oid)
+	}
+	sort.Strings(oids)
+	out, err := gitx.Out(ctx, c.d.Git, c.d.Repo, append(args, oids...)...)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) == "0", nil
+}
+
+// cleanupValidation removes the run's pooled validation work tree, when it
+// is on disk. No attempt works there and no validation of a finished run
+// runs; what it holds is a checkout and what the checks built.
+func (c *Controller) cleanupValidation(ctx context.Context, st *runState, cmd CleanupCmd) []fact.CleanupTree {
+	v := c.validator()
+	dir := v.PoolDir(st.runID)
+	if _, err := os.Stat(dir); err != nil {
+		return nil
+	}
+	tr := fact.CleanupTree{Path: dir, Action: fact.CleanupWouldRemove}
+	if !cmd.DryRun {
+		if err := v.RemovePool(ctx, st.runID); err != nil {
+			tr.Action, tr.Reason = fact.CleanupKept, "removing it failed: "+err.Error()
+		} else if _, err := os.Stat(dir); err == nil {
+			tr.Action, tr.Reason = fact.CleanupKept, "the directory is still there"
+		} else {
+			tr.Action = fact.CleanupRemoved
+		}
+	}
+	return []fact.CleanupTree{tr}
+}
+
+// samePath compares two paths of this machine (Windows: without case).
+func samePath(x, y string) bool {
+	x, y = filepath.Clean(x), filepath.Clean(y)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(x, y)
+	}
+	return x == y
 }
 
 // cleanupOne decides and, unless it is a dry run, acts on one work tree.

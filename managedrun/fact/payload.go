@@ -565,7 +565,8 @@ type EffectResolvedPayload struct {
 	Detail   string `json:"detail,omitempty"`
 }
 
-// Cleanup actions on one attempt work tree.
+// Cleanup actions on one attempt work tree, attempt branch or validation
+// work tree.
 const (
 	CleanupRemoved     = "removed"
 	CleanupKept        = "kept"
@@ -589,10 +590,32 @@ type CleanupItem struct {
 	// Excluded are files the gate leaves out of every commit (build
 	// output, local settings); they go with the work tree.
 	Excluded []string `json:"excluded,omitempty"`
+	// Branch is the attempt's branch and BranchAction what the cleanup did
+	// with it: removed, kept (with BranchReason), gone or, in a dry run,
+	// would_remove. Both are empty when the cleanup did not look at the
+	// branch: its work tree is kept, or the record is older than the
+	// cleanup of branches.
+	Branch       string `json:"branch,omitempty"`
+	BranchAction string `json:"branch_action,omitempty"`
+	BranchReason string `json:"branch_reason,omitempty"`
+	// BranchRef holds the branch's commits that no ref of the run had, at
+	// BranchCommit, when the owner asked to preserve them.
+	BranchRef    string `json:"branch_ref,omitempty"`
+	BranchCommit string `json:"branch_commit,omitempty"`
+}
+
+// CleanupTree is what a cleanup did with a validation work tree of the run:
+// removed, kept (with Reason) or, in a dry run, would_remove.
+type CleanupTree struct {
+	Path   string `json:"path"`
+	Action string `json:"action"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // WorkspacesCleanedPayload records a cleanup of a finished run (B19).
 type WorkspacesCleanedPayload struct {
 	Dirty string        `json:"dirty"`
 	Items []CleanupItem `json:"items"`
+	// Validation are the run's validation work trees that were on disk.
+	Validation []CleanupTree `json:"validation,omitempty"`
 }

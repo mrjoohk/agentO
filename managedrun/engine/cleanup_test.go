@@ -40,6 +40,25 @@ func exists(path string) bool {
 	return err == nil
 }
 
+// branchOf is the full ref of the branch of a task's current attempt.
+func branchOf(w *world, run, task string) string {
+	w.t.Helper()
+	pr, err := w.c.Projection(ctx, run)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return "refs/heads/ao/mr/" + pr.Task(task).Attempt
+}
+
+func (w *world) hasRef(ref string) bool {
+	w.t.Helper()
+	_, ok, err := gitx.ResolveRef(ctx, w.repo.Runner, w.repo.Dir, ref)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return ok
+}
+
 // TestCleanupRemovesSavedWorkTrees: after a run is applied its attempt work
 // trees hold nothing the snapshots do not; a dry run lists them, a cleanup
 // removes them and nothing else, and the evidence refs stay (AT20, draft
@@ -51,6 +70,18 @@ func TestCleanupRemovesSavedWorkTrees(t *testing.T) {
 		t.Fatalf("work trees %q %q", ws1, ws2)
 	}
 	head := w.repo.Head()
+	// T02's worker committed its work on the attempt branch: the snapshot
+	// took the same content, so the branch holds nothing of its own.
+	w.repo.GitIn(ws2, "add", "-A")
+	w.repo.GitIn(ws2, "commit", "-q", "-m", "worker commit")
+	b1, b2 := branchOf(w, run, "T01"), branchOf(w, run, "T02")
+	if !w.hasRef(b1) || !w.hasRef(b2) || w.repo.Git("rev-parse", b1) == w.repo.Git("rev-parse", b2) {
+		t.Fatalf("attempt branches %s %s", b1, b2)
+	}
+	pool := filepath.Join(w.dataDir, "validation", "pool", run)
+	if !exists(pool) {
+		t.Fatalf("no validation work tree at %s", pool)
+	}
 	_, rep, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{RunID: run, DryRun: true})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +89,11 @@ func TestCleanupRemovesSavedWorkTrees(t *testing.T) {
 	if !rep.DryRun || len(rep.Items) != 2 || rep.Items[0].Action != fact.CleanupWouldRemove || rep.Items[1].Action != fact.CleanupWouldRemove {
 		t.Fatalf("dry run %+v", rep)
 	}
-	if !exists(ws1) || len(w.factsOf(run, fact.WorkspacesCleaned)) != 0 {
+	if rep.Items[0].BranchAction != fact.CleanupWouldRemove || rep.Items[1].BranchAction != fact.CleanupWouldRemove || "refs/heads/"+rep.Items[0].Branch != b1 ||
+		len(rep.Validation) != 1 || rep.Validation[0].Action != fact.CleanupWouldRemove || rep.Validation[0].Path != pool {
+		t.Fatalf("dry run of branches and the validation work tree %+v", rep)
+	}
+	if !exists(ws1) || !exists(pool) || !w.hasRef(b1) || len(w.factsOf(run, fact.WorkspacesCleaned)) != 0 {
 		t.Fatal("a dry run changed something")
 	}
 	if _, _, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "c1", RunID: run, Dirty: "burn"}); !errors.Is(err, engine.ErrInvalidCommand) {
@@ -75,6 +110,17 @@ func TestCleanupRemovesSavedWorkTrees(t *testing.T) {
 	if exists(ws1) || exists(ws2) {
 		t.Fatal("work trees are still there")
 	}
+	// The attempt branches and the validation work tree go with them; the
+	// validation logs stay.
+	if rep.Items[0].BranchAction != fact.CleanupRemoved || rep.Items[1].BranchAction != fact.CleanupRemoved || rep.Items[1].BranchRef != "" || w.hasRef(b1) || w.hasRef(b2) {
+		t.Fatalf("attempt branches %+v", rep.Items)
+	}
+	if len(rep.Validation) != 1 || rep.Validation[0].Action != fact.CleanupRemoved || exists(pool) || !exists(filepath.Join(w.dataDir, "validation", "logs")) {
+		t.Fatalf("validation work tree %+v", rep.Validation)
+	}
+	if out := w.repo.Git("worktree", "list", "--porcelain"); strings.Count(out, "worktree ") != 1 {
+		t.Fatalf("work trees left registered:\n%s", out)
+	}
 	// The user's repository and the evidence are untouched.
 	if w.repo.Head() != head || !exists(filepath.Join(w.repo.Dir, "src", "t01.txt")) {
 		t.Fatal("cleanup touched the target")
@@ -86,11 +132,13 @@ func TestCleanupRemovesSavedWorkTrees(t *testing.T) {
 	}
 	// The same command again is the same fact; a new one finds nothing.
 	f2, rep2, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "c1", RunID: run})
-	if err != nil || f2.Seq != f.Seq || len(rep2.Items) != 2 || rep2.Items[0].Action != fact.CleanupRemoved {
+	if err != nil || f2.Seq != f.Seq || len(rep2.Items) != 2 || rep2.Items[0].Action != fact.CleanupRemoved ||
+		rep2.Items[0].BranchAction != fact.CleanupRemoved || len(rep2.Validation) != 1 {
 		t.Fatalf("repeat: %v %+v", err, rep2)
 	}
 	_, rep3, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "c2", RunID: run})
-	if err != nil || rep3.Items[0].Action != fact.CleanupGone || rep3.Items[1].Action != fact.CleanupGone {
+	if err != nil || rep3.Items[0].Action != fact.CleanupGone || rep3.Items[1].Action != fact.CleanupGone ||
+		rep3.Items[0].BranchAction != fact.CleanupGone || len(rep3.Validation) != 0 {
 		t.Fatalf("second cleanup: %v %+v", err, rep3)
 	}
 	if pr = w.settle(run); pr.Run.Phase != fact.PhaseApplied || strings.Join(pr.Run.AllowedActions, ",") != fact.ActionCleanupRun {
@@ -189,5 +237,71 @@ func TestCleanupCancelledRun(t *testing.T) {
 	_, rep, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "x3", RunID: run, Dirty: engine.DirtyPreserve})
 	if err != nil || rep.Items[0].Action != fact.CleanupRemoved || exists(ws) || w.file(rep.Items[0].PreservedRef, "src/t01.txt") != "half done" {
 		t.Fatalf("preserve: %v %+v", err, rep)
+	}
+}
+
+// TestCleanupKeepsOrPreservesABranchOfItsOwn: an attempt branch goes only
+// when its work tree is gone and it holds no commit of its own. A branch
+// with commits that no ref of the run holds is kept, or with "preserve" kept
+// as a ref of the run and then removed. A branch that is checked out
+// somewhere stays.
+func TestCleanupKeepsOrPreservesABranchOfItsOwn(t *testing.T) {
+	w, run, pr := appliedRun(t)
+	ws1 := pr.Task("T01").Workspace
+	b1, b2 := branchOf(w, run, "T01"), branchOf(w, run, "T02")
+	// The worker went on after its last snapshot and committed that.
+	if err := os.WriteFile(filepath.Join(ws1, "src", "t01.txt"), []byte("2+2=4\n3+3=6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.repo.GitIn(ws1, "add", "-A")
+	w.repo.GitIn(ws1, "commit", "-q", "-m", "after the snapshot")
+	tip := w.repo.Git("rev-parse", b1)
+	_, rep, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "b1", RunID: run})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The work tree is kept, so its branch is not looked at; T02 goes whole.
+	if rep.Items[0].Action != fact.CleanupKept || rep.Items[0].BranchAction != "" || !w.hasRef(b1) ||
+		rep.Items[1].Action != fact.CleanupRemoved || rep.Items[1].BranchAction != fact.CleanupRemoved || w.hasRef(b2) {
+		t.Fatalf("kept work tree: %+v", rep.Items)
+	}
+	// The work tree goes some other way: the branch alone is left.
+	w.repo.Git("worktree", "remove", "--force", ws1)
+	_, rep, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "b2", RunID: run})
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := rep.Items[0]
+	if it.Action != fact.CleanupGone || it.BranchAction != fact.CleanupKept || !strings.Contains(it.BranchReason, "no ref of the run") || !w.hasRef(b1) {
+		t.Fatalf("a branch of its own: %+v", it)
+	}
+	if rep.Items[1].BranchAction != fact.CleanupGone {
+		t.Fatalf("second item %+v", rep.Items[1])
+	}
+	// Checked out in another work tree: it stays whatever the owner asks.
+	other := filepath.Join(t.TempDir(), "other")
+	w.repo.Git("worktree", "add", "-q", other, strings.TrimPrefix(b1, "refs/heads/"))
+	_, rep, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "b3", RunID: run, Dirty: engine.DirtyPreserve})
+	if err != nil || rep.Items[0].BranchAction != fact.CleanupKept || !strings.Contains(rep.Items[0].BranchReason, "checked out in") || !w.hasRef(b1) {
+		t.Fatalf("checked out branch: %v %+v", err, rep.Items[0])
+	}
+	w.repo.Git("worktree", "remove", "--force", other)
+	_, dry, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{RunID: run, DryRun: true, Dirty: engine.DirtyPreserve})
+	if err != nil || dry.Items[0].BranchAction != fact.CleanupWouldRemove || dry.Items[0].BranchRef == "" || !w.hasRef(b1) || w.hasRef(dry.Items[0].BranchRef) {
+		t.Fatalf("dry preserve: %v %+v", err, dry.Items[0])
+	}
+	_, rep, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "b4", RunID: run, Dirty: engine.DirtyPreserve})
+	if err != nil {
+		t.Fatal(err)
+	}
+	it = rep.Items[0]
+	if it.BranchAction != fact.CleanupRemoved || it.BranchRef != "refs/ao/runs/"+run+"/branches/"+it.AttemptID || it.BranchCommit != tip || w.hasRef(b1) {
+		t.Fatalf("preserve: %+v", it)
+	}
+	if got := w.repo.Git("rev-parse", it.BranchRef); got != tip {
+		t.Fatalf("kept branch ref at %s, want %s", got, tip)
+	}
+	if got := w.file(it.BranchRef, "src/t01.txt"); got != "2+2=4\n3+3=6" {
+		t.Fatalf("kept branch content %q", got)
 	}
 }

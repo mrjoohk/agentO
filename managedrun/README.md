@@ -187,7 +187,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | 프로젝트 동시성(D22) | 같은 (project, target_ref)의 두 번째 Run은 `CreateRunInput.Queue`가 있으면 줄을 서고(단계 `queued`) 만든 순서대로 차례가 온다. 차례 때 대상이 계획의 기준에서 움직였으면 계획을 다시 제안해야 한다(CL-91). `Queue`가 없으면 `TargetBusyError{ActiveRun}`로 거부 | 차례 때 계획 에이전트 자동 재계획은 하지 않음 |
 | 실행 중 계획 변경(§7.5 이행) | 승인 전 `ProposePlan`만. 승인 뒤 계획 변경은 거부 | 계획 이행(B09) |
 | 취소 | 새 예약·효과를 막고 Run을 cancelled로. 작업 공간은 지우지 않는다(증거 ref 보존) | — |
-| 정리(B19) | `Controller.Cleanup`: 적용·취소된 Run의 attempt 작업 트리를 지운다. dry-run, 스냅숏에 없는 변경은 남기거나(`keep`) `refs/ao/runs/<run>/preserved/<attempt>`로 보존 뒤 삭제(`preserve`), 도는 세션은 남김. 사실 `WorkspacesCleaned`. AO 명령 `cleanup_run`, 드라이버 `b12.ps1 cleanup` | 검증용 작업 트리(`validation/pool`)와 attempt 브랜치 정리, 오래된 Run의 자동 정리 |
+| 정리(B19) | `Controller.Cleanup`: 적용·취소된 Run의 attempt 작업 트리를 지운다. dry-run, 스냅숏에 없는 변경은 남기거나(`keep`) `refs/ao/runs/<run>/preserved/<attempt>`로 보존 뒤 삭제(`preserve`), 도는 세션은 남김. 작업 트리가 없는 attempt의 브랜치(`ao/mr/<attempt>`)는 자기 커밋이 없으면 지우고, 있으면 남기거나 `refs/ao/runs/<run>/branches/<attempt>`로 보존 뒤 삭제. Run의 검증용 작업 트리(`validation/pool/<run>`)도 지운다(12-08, CL-119). 사실 `WorkspacesCleaned`. AO 명령 `cleanup_run`, 드라이버 `b12.ps1 cleanup` | 도중에 죽은 검증의 일회용 작업 트리(`validation/ws`), 검증 로그 정리, 오래된 Run의 자동 정리 |
 | 경로 비교 | 대소문자 무시만(`IgnoreCase`). NFC 정규화 없음 | NFC |
 | 재시작 뒤 적용 | 재조정으로 done 판정된 적용은 `Verified=false`로 기록 | 사후 대조 재실행 |
 | 통합·최종 검증 실패 | 통합 검증의 새 실패는 그 버전이 바꾼 태스크에 귀속하고 매니페스트를 이전 버전으로 되돌린다. 귀속할 수 없거나 blocked면 Run 보류, retry는 같은 버전을 다시 검증 | 여러 항목이 함께 일으킨 실패의 분석 |
