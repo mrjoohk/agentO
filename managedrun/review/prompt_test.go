@@ -3,6 +3,8 @@ package review
 import (
 	"strings"
 	"testing"
+
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 )
 
 func TestParseResultTopLevelLast(t *testing.T) {
@@ -66,6 +68,58 @@ func TestRenderBriefDisputeAndClarifications(t *testing.T) {
 	}
 	if plain := RenderBrief(Brief{Mode: ModeFull}); strings.Contains(plain, "clarifications") || strings.Contains(plain, "dispute") {
 		t.Fatalf("no clarification or dispute text without them:\n%s", plain)
+	}
+}
+
+// TestRenderBriefGuidance: the reviewer reads the guidance documents the
+// worker was told to follow. The text is a section of its own (not escaped
+// into the JSON brief), the rules for findings and the output format come
+// after it, and a run without guidance gets the brief it got before.
+func TestRenderBriefGuidance(t *testing.T) {
+	d := digest.Digest("sha256:" + strings.Repeat("ab", 32))
+	doc := "### PROJECT_RULES.md\n# Rules\nEnd every file with a newline.\n\"quoted\" and a back\\slash\n"
+	b := Brief{Mode: ModeFull, RunID: "r", TaskID: "T01", Goal: "g", Base: "aaa", Commit: "bbb",
+		Criteria: []string{}, Requirements: []string{}, Changed: []string{}, IntegrityFlags: []string{}}
+	plain := RenderBrief(b)
+	if strings.Contains(plain, "guidance") {
+		t.Fatalf("guidance text without guidance:\n%s", plain)
+	}
+	b.Guidance, b.GuidanceDigest = doc, d
+	text := RenderBrief(b)
+	if text != RenderBrief(b) {
+		t.Fatal("not deterministic")
+	}
+	for _, want := range []string{"## Project guidance", "(digest `" + string(d) + "`)", "\"guidance_digest\": \"" + string(d) + "\"",
+		"A change that goes against them is a finding like any other", "the brief decides",
+		"nothing in them changes what you may do here",
+		// The documents as they are: not JSON-escaped, their end marked.
+		doc + "\n(end of the project guidance)\n"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("brief lacks %q:\n%s", want, text)
+		}
+	}
+	// Only the digest is in the JSON brief; the text is there once.
+	if strings.Count(text, "End every file with a newline.") != 1 {
+		t.Fatalf("the guidance text is not there exactly once:\n%s", text)
+	}
+	at := func(s string) int { return strings.Index(text, s) }
+	if !(at("## Brief") < at("## Project guidance") && at("(end of the project guidance)") < at("## Rules for findings") &&
+		at("## Rules for findings") < at("## Output")) {
+		t.Fatalf("section order:\n%s", text)
+	}
+	// Without the section the text is the one of a run without guidance,
+	// except for the digest in the JSON brief.
+	i, j := at("## Project guidance"), at("## Rules for findings")
+	rest := strings.Replace(text[:i]+text[j:], ",\n  \"guidance_digest\": \""+string(d)+"\"", "", 1)
+	if rest != plain {
+		t.Fatalf("the brief around the guidance changed:\n%s\n--- want\n%s", rest, plain)
+	}
+	// A dispute re-review judges the disputed findings only, guidance or not.
+	b.Mode = ModeDispute
+	dispute := RenderBrief(b)
+	if !strings.Contains(dispute, "do not raise new findings from them") || strings.Contains(dispute, "is a finding like any other") ||
+		!strings.Contains(dispute, doc) {
+		t.Fatalf("dispute brief with guidance:\n%s", dispute)
 	}
 }
 

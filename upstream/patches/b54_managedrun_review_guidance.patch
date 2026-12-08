@@ -1,0 +1,93 @@
+diff --git a/backend/internal/service/managedrun/guidance_test.go b/backend/internal/service/managedrun/guidance_test.go
+index 07b28a501..74236528b 100644
+--- a/backend/internal/service/managedrun/guidance_test.go
++++ b/backend/internal/service/managedrun/guidance_test.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/review"
+ )
+ 
+ func writeDoc(t *testing.T, path, content string) {
+@@ -148,6 +149,21 @@ func (e echoWorker) Wait(ctx context.Context, attempt string) (engine.WorkerOutc
+ 	return out, err
+ }
+ 
++// briefReviewer approves like the fixture's reviewer and keeps the briefs it
++// was given, as the reviewer's command would read them.
++type briefReviewer struct {
++	engine.Reviewer
++	briefs chan review.Brief
++}
++
++func (r briefReviewer) Review(ctx context.Context, req engine.ReviewRequest) (review.Result, error) {
++	select {
++	case r.briefs <- req.Brief:
++	default:
++	}
++	return r.Reviewer.Review(ctx, req)
++}
++
+ // AT07 through the service: a project lists its guidance documents, both
+ // outside the repository and outside the work trees. A run pins them when
+ // it is created; the worker gets their text and the run is adopted on the
+@@ -166,11 +182,13 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 	}
+ 	f.svc.d.Config.Projects["mer"] = cfg
+ 	seen := make(chan string, 4)
++	briefs := make(chan review.Brief, 4)
+ 	agents := f.svc.d.Agents
+ 	f.svc.d.Agents = func(projectID, repo string, c ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
+ 		ws, w, r, err := agents(projectID, repo, c)
+ 		if err == nil {
+ 			w = echoWorker{worker: w.(*worker), seen: seen}
++			r = briefReviewer{Reviewer: r, briefs: briefs}
+ 		}
+ 		return ws, w, r, err
+ 	}
+@@ -196,6 +214,17 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 	default:
+ 		t.Fatal("the worker was not asked")
+ 	}
++	// The reviewer reads the same documents the worker was told to follow.
++	select {
++	case b := <-briefs:
++		if text := review.RenderBrief(b); b.GuidanceDigest != g.Digest || !strings.Contains(text, "## Project guidance") ||
++			!strings.Contains(text, "### GLOBAL_RULES.md\nNever push.\n") || !strings.Contains(text, "### PROJECT_RULES.md\nSums go in src/.\n") ||
++			strings.Contains(text, root) {
++			t.Fatalf("review brief:\n%s", text)
++		}
++	default:
++		t.Fatal("the reviewer was not asked")
++	}
+ 	if pr.Run.Guidance.Digest != g.Digest || pr.Task("T01").Adopted == nil {
+ 		t.Fatalf("the run was not adopted on its snapshot: %+v %+v", pr.Run.Guidance, pr.Task("T01"))
+ 	}
+@@ -242,6 +271,9 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 	for len(seen) > 0 {
+ 		<-seen
+ 	}
++	for len(briefs) > 0 {
++		<-briefs
++	}
+ 	res, err := f.svc.Command(ctx, run, Command{CommandID: "repin", Type: CmdRepinGuidance,
+ 		Payload: mustJSON(t, map[string]any{"guidance_digest": drift.Current, "impact_digest": drift.ImpactDigest})})
+ 	if err != nil || res.Fact != string(fact.GuidancePinned) {
+@@ -273,6 +305,16 @@ func TestRunPinsTheProjectGuidance(t *testing.T) {
+ 	default:
+ 		t.Fatal("the worker was not asked again")
+ 	}
++	// And the work done again is reviewed with the new documents.
++	select {
++	case b := <-briefs:
++		if text := review.RenderBrief(b); b.GuidanceDigest != drift.Current || !strings.Contains(text, "Sums go in lib/, one file per case.") ||
++			strings.Contains(text, "Sums go in src/.") || strings.Contains(text, string(g.Digest)) {
++			t.Fatalf("review brief after the re-pin:\n%s", text)
++		}
++	default:
++		t.Fatal("the work done again was not reviewed")
++	}
+ }
+ 
+ // packageGuidance is the guidance snapshot the run's final package names.

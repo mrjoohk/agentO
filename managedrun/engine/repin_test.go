@@ -118,6 +118,21 @@ func TestE2EGuidanceRepinStartsTheWorkOver(t *testing.T) {
 			t.Fatalf("the new attempt did not get the new guidance:\n%s", req.Instruction)
 		}
 	}
+	// Each review read what the worker of that attempt was given: the two
+	// before the re-pin the old documents, the two after it the new ones.
+	if len(w.reviewer.calls) != 4 {
+		t.Fatalf("reviews: %d", len(w.reviewer.calls))
+	}
+	for i, rv := range w.reviewer.calls {
+		wantDigest, wantNew := oldDigest, false
+		if i >= 2 {
+			wantDigest, wantNew = d.Current, true
+		}
+		if rv.Brief.GuidanceDigest != wantDigest || !strings.Contains(rv.Brief.Guidance, "Sums go in src/.") ||
+			strings.Contains(rv.Brief.Guidance, "End every file with a newline.") != wantNew {
+			t.Fatalf("review %d read guidance %s (want %s):\n%s", i, rv.Brief.GuidanceDigest, wantDigest, rv.Brief.Guidance)
+		}
+	}
 	if got := pr.Task("T01").Adopted; got == nil || got.Attempt == oldAttempt {
 		t.Fatalf("T01 adopted %+v, old attempt %s", got, oldAttempt)
 	}

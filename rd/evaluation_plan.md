@@ -62,7 +62,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT04 | 같은 spawn 재전송 | L1, L2 | `TestBeginIdempotent`, `TestE2ECrashAfterWorkspaceCreate` | 부분 | 효과 멱등과 작업 공간 1개는 확인. AO `clientRequestId` 멱등은 L3(SEAM-01) |
 | AT05 | 두 writer, 옛 generation 결과 | L1 | `TestDeriveFencing` | 부분 | 도출의 세대 차단은 확인. 작업 공간 단일 writer 잠금은 AO |
 | AT06 | 공유 파일 변경 태스크 | L1, L2 | `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestDeriveExclusiveResource`, `TestSelectResourceConflict`, `TestE2EIntegrationConflictResolved` | 통과 | 겹치는 범위를 병렬로 둔 두 태스크가 같은 줄을 바꾸면, 나중에 통합되는 쪽이 통합 tip 위의 새 attempt로 충돌을 푼다(CL-104, 6.46) |
-| AT07 | ROOT 밖 worktree의 지침 hash | L1, L2, L3 | `TestBuildRecordsEachDocumentAndOneDigest`, `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`, `TestE2EGuidanceDigestOfAnotherSnapshotIsNotAccepted`, `TestE2ERulesDigestNotEchoed`, `TestGuidanceResolverReadsTheListedDocuments`, `TestRunPinsTheProjectGuidance`(AO 서비스), `TestGuidanceDigestIsPartOfThePackage` | 통과 | Run 생성 때 지침 문서를 읽어 스냅숏으로 고정하고 worker에게 본문과 digest를 준다(CL-86). 최종 패키지가 그 스냅숏의 digest를 담는다(12-08 b53, CL-121, 6.64). 실제 daemon에서 고정·hash 일치 확인(6.25). 실제 Codex worker 둘이 완료 보고에 고정한 digest를 그대로 돌려줬다(B12 8차, 6.40) |
+| AT07 | ROOT 밖 worktree의 지침 hash | L1, L2, L3 | `TestBuildRecordsEachDocumentAndOneDigest`, `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`, `TestE2EGuidanceDigestOfAnotherSnapshotIsNotAccepted`, `TestE2ERulesDigestNotEchoed`, `TestGuidanceResolverReadsTheListedDocuments`, `TestRunPinsTheProjectGuidance`(AO 서비스), `TestGuidanceDigestIsPartOfThePackage`, `TestRenderBriefGuidance` | 통과 | Run 생성 때 지침 문서를 읽어 스냅숏으로 고정하고 worker에게 본문과 digest를 준다(CL-86). 최종 패키지가 그 스냅숏의 digest를 담는다(12-08 b53, CL-121, 6.64). 리뷰어도 같은 글과 digest를 받는다(12-08 b54, CL-122, 6.65). 실제 daemon에서 고정·hash 일치 확인(6.25). 실제 Codex worker 둘이 완료 보고에 고정한 digest를 그대로 돌려줬다(B12 8차, 6.40) |
 | AT08 | 지침 변경 중 실행 | L2, L3 | `TestE2EGuidanceChangeIsANoticeAndTheRunKeepsItsSnapshot`, `TestE2EGuidanceRepinStartsTheWorkOver`, `TestE2EGuidanceRepinWaitsForOpenTurn`, `TestGuidanceRepinBeforeApprovalAndRefusals`, `TestRunPinsTheProjectGuidance`, `ManagedRunsView.test.tsx` | 통과 | 변경 사실과 바뀐 문서를 Run에 남기고 화면에 알린다. Run은 고정한 스냅숏으로 계속한다(D18). 소유자가 다시 고정하면(`repin_guidance`, 12-07 b50, CL-117, 6.60) 영향(다시 시작하는 태스크, 끝나는 attempt, 매니페스트에서 빠지는 항목)을 먼저 보이고, 옛 스냅숏으로 한 일을 버리고 새 스냅숏으로 다시 해 증거·최종 패키지·적용 승인을 새로 만든다. 실제 worker로는 아직 |
 | AT09 | 실제 Windows build/test 실패 | L1, L4 | `TestRunPassFail`, `TestRunExitCodeWithPassingReport`, `TestParseJUnitEncodings` | 부분 | 로그 저장·실패 판정(JUnit이 통과여도 실패 종료면 실패), Windows 보고서 인코딩은 Linux에서 확인. 해당 시험은 Windows 실기 통과(2026-10-30). 실제 프로젝트의 Windows build 실패는 L5 |
 | AT10 | WSL 통과·Windows 미실행 | L1, L3 | `TestRunDoesNotReuseAcrossPlatforms`, `TestRunReuse`, `runToApplied`(AO 서비스: 근거의 플랫폼), `ManagedRunsView.test.tsx` | 통과 | 검증 결과에 검사를 돌린 플랫폼이 남고 근거 화면에 보인다. 다른 플랫폼의 runner는 그 결과를 재사용하지 않고 다시 돌린다(6.38). 실제 daemon의 기준선에서 `windows/amd64` 확인. WSL에서 검사를 돌리는 runner 자체는 없다(`Runner.Platform`으로 이름을 줄 수 있을 뿐) |
@@ -1241,3 +1241,19 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 지침이 있는 실제 Run에서 패키지의 새 값과 화면의 새 줄을 보는 것(새 Run이 최종 패키지까지 가야 하고 구독을 쓴다: 다음 실측에서), 리뷰어에게 지침 전달, 태스크별 근거의 의존 그래프 |
 
 진척: B02 95 → 96. 수용 시험의 상태는 바뀌지 않았다(AT07은 이미 통과).
+
+### 6.65 B02·B07: 리뷰어에게 Run의 지침 전달 (b54, 2026-12-08, 사용자 PC)
+
+결정은 CL-122. 리뷰어의 지시문이 Run이 고정한 지침 문서의 글과 digest를 싣는다. CL-117이 남긴 것이다. 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진: 리뷰 brief | `review.Brief`에 `guidance_digest`(JSON)와 지침 글(JSON 밖). `review.RenderBrief`가 글을 "## Project guidance" 절로 brief 뒤, 판정 규칙·출력 형식 앞에 싣고 끝을 표시한다. 값은 리뷰어를 부를 때 Run이 고정하고 있는 스냅숏(`engine` `reviewBrief`): worker 지시문과 같은 글, 같은 digest. 지침이 없는 Run의 지시문은 그대로다 |
+| 엔진 시험 | 새 `TestRenderBriefGuidance`: 절과 digest가 있고 글이 escape 없이 한 번만 실리며, 순서가 brief → 지침 → 판정 규칙 → 출력 형식이고, 절을 빼면 지침 없는 지시문과 글자까지 같고(JSON의 digest 한 줄 제외), 이의 재검토에서는 "새 finding을 내지 않는다"로 바뀐다. 넓힌 것: `TestE2EGuidancePinnedForAWorktreeOutsideTheRoot`(리뷰어가 받은 글·digest가 고정한 것과 같고, 리뷰 작업 트리에 문서가 복사되지 않는다), `TestE2EGuidanceRepinStartsTheWorkOver`(재고정 전 리뷰 둘은 옛 글·옛 digest, 뒤의 둘은 새 것), `TestE2ESingleTaskToApply`(지침 없는 Run의 리뷰 지시문에 지침이 없다). `review` 3.7초, 엔진 시험 6종 82.4초 |
+| 엔진 모듈 전체 | `go test ./... -count=1 -timeout 60m`: 24개 패키지 통과(`engine` 1,047.2초), `validate`의 `TestRunTimeoutKillsProcess` 1건 실패("grandchild pid missing"). 이번에는 다른 무거운 작업을 함께 돌리지 않았다(문서 편집과 검색만): 6.64에 적은 "함께 돌린 작업 때문"만으로는 설명되지 않고, 전체 실행 자체의 부하(패키지 병렬)에서도 난다. 바로 `go test -count=1 ./validate`만 다시 돌려 통과(29.1초). 이번 변경은 `validate`를 건드리지 않는다. `Test` 함수는 401개(시험 도우미 3개 제외) |
+| AO 시험 | `TestRunPinsTheProjectGuidance`(넓힘): 서비스가 조립한 Run에서 리뷰어가 받은 brief가 프로젝트 설정의 두 문서 글과 고정한 digest를 싣고 문서의 경로는 싣지 않는다. 재고정 뒤 다시 한 일의 리뷰는 새 글·새 digest이고 옛 글은 없다. 서비스 74.0초, `managedrunsession` 23.9초, `httpd` 7.2초 통과, `go vet` 통과. 처음에 `./internal/httpd/...`로 넓게 돌려 `httpd/controllers`의 알려진 무관 실패 4건(심볼릭 링크 권한·파일 이름 바꾸기 거부 등)이 나왔다: 관리 실행 시험이 아니고 수는 전과 같다 |
+| patch | `upstream/patches/b54_managedrun_review_guidance.patch`(b53 위 증분, 시험 파일 1개, +42). AO 쪽은 시험만 바뀐다: 리뷰 지시문은 엔진 모듈이 만들고 모듈은 patch에 들어가지 않는다. `package_check.sh e16e6f002 8bdbfde34`: patch 44개 적용, 트리 `46742d59…`가 작업 트리 HEAD와 같음, `ao.exe` 빌드, 서비스 시험 73.1초·`httpd` 7.2초, PACKAGE CHECK OK. 임시 worktree의 파일은 이번에는 지워져 있지 않았다 |
+| 실제 daemon | `ao.exe`를 b54로 다시 빌드해 시험 daemon을 다시 띄웠다(12-08 15:37, pid 39260). Run 목록 조회 200(12차 Run `run-5d960acc4bb8`, 적용됨). 열린 Run이 없어 리뷰는 일어나지 않았다: 새 지시문이 실제 daemon에서 쓰인 적은 아직 없다 |
+| 하지 않은 것 | 실제 리뷰어(Claude CLI)가 지침 위반을 finding으로 내는지 보는 것. 리뷰어 호출은 구독을 쓴다: 묻고 한다. 태스크별 근거의 의존 그래프 |
+
+진척: 값은 그대로 둔다(B02 96). 남은 것 목록에서 "리뷰어에게 지침 전달"이 빠지고 "실제 리뷰어로 확인"이 들어간다. 리뷰어가 글을 받는 것까지는 시험으로 보였으나, 그 글로 판정이 달라지는지는 모델의 행동이라 실제 리뷰어로 보기 전에는 올리지 않는다. 수용 시험의 상태는 바뀌지 않았다.

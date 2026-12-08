@@ -11,6 +11,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/envguard"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
+	"github.com/aoagents/agent-orchestrator/managedrun/review"
 )
 
 // TestE2ESingleTaskToApply is the first vertical slice of draft 18.3:
@@ -59,6 +60,10 @@ func TestE2ESingleTaskToApply(t *testing.T) {
 	if raw := string(w.factsOf(run, fact.FinalPackageBuilt)[0].Payload); pkg.GuidanceDigest != "" || strings.Contains(raw, "guidance_digest") ||
 		!strings.Contains(finalpkg.Render(pkg), "지침 스냅숏 없음") {
 		t.Fatalf("package of a run without guidance: %s", raw)
+	}
+	// Nor does the reviewer's brief.
+	if b := w.reviewer.calls[0].Brief; b.Guidance != "" || b.GuidanceDigest != "" || strings.Contains(review.RenderBrief(b), "guidance") {
+		t.Fatalf("review brief of a run without guidance:\n%s", review.RenderBrief(b))
 	}
 	// The integration tree equals the candidate tree, so its validation is
 	// reused; the final validation runs again in a clean work tree (AT46).

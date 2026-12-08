@@ -15,6 +15,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
 	"github.com/aoagents/agent-orchestrator/managedrun/guidance"
+	"github.com/aoagents/agent-orchestrator/managedrun/review"
 )
 
 // guidanceDocs keeps a project's guidance documents in a directory that is
@@ -129,6 +130,22 @@ func TestE2EGuidancePinnedForAWorktreeOutsideTheRoot(t *testing.T) {
 	if !strings.Contains(ins, "## 프로젝트 지침") || !strings.Contains(ins, "### GLOBAL_RULES.md\n# Common rules\nNever push.\n") ||
 		!strings.Contains(ins, "### PROJECT_RULES.md\n# Project rules\nSums go in src/.\n") || !strings.Contains(ins, `"rules_digest":"`+string(pin.Digest)+`"`) {
 		t.Fatalf("instruction without the pinned guidance:\n%s", ins)
+	}
+	// The reviewer judges the change with the documents the worker was told
+	// to follow: the same snapshot, text and digest. Its work tree does not
+	// hold them either.
+	if len(w.reviewer.calls) != 1 {
+		t.Fatalf("reviews: %d", len(w.reviewer.calls))
+	}
+	rv := w.reviewer.calls[0]
+	if rb := review.RenderBrief(rv.Brief); rv.Brief.Guidance != pin.Text || rv.Brief.GuidanceDigest != pin.Digest ||
+		!strings.Contains(rb, "## Project guidance") || !strings.Contains(rb, "(digest `"+string(pin.Digest)+"`)") ||
+		!strings.Contains(rb, "### GLOBAL_RULES.md\n# Common rules\nNever push.\n") ||
+		!strings.Contains(rb, "### PROJECT_RULES.md\n# Project rules\nSums go in src/.\n") {
+		t.Fatalf("review brief without the pinned guidance:\n%s", rb)
+	}
+	if _, err := os.Stat(filepath.Join(rv.Workspace, "GLOBAL_RULES.md")); err == nil {
+		t.Fatal("the guidance document was copied into the review work tree")
 	}
 	// The digest of the run, not the fixed one of the host, decided the adoption.
 	ad := w.factsOf(run, fact.AdoptionDecided)

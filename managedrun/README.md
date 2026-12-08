@@ -42,7 +42,7 @@ Step 반복 ─ ref 무결성 → 적용 효과(A1/A2/A3) ─ ApplyCompleted 또
 | `gate` | 후보 게이트(범위·보호 경로·skip 표식·비밀·크기·빌드 출력) | `Evaluate`, `DefaultPolicy` | UF-18 |
 | `testresult` | JUnit 해석과 기준선 비교 | `ParseJUnit`, `Compare` | UF-19, 20 |
 | `validate` | 실제 명령 실행, 시간 초과 시 프로세스 트리 종료, flaky 재실행, 판정, 재사용. 프로세스 생성 함수는 바꿀 수 있다(AO daemon: 창 숨김) | `Runner.Run`, `ReuseKey`, `PrepareTree`, `KillTree`, `SetCommandFactory` | UF-21, 22 |
-| `review` | 리뷰 triage(인용 대조), 사후 무결성, 이의 상태, 리뷰어 지시문과 결과 해석 | `Triage`, `CheckIntegrity`, `RenderBrief`, `ParseResult` | UF-23 |
+| `review` | 리뷰 triage(인용 대조), 사후 무결성, 이의 상태, 리뷰어 지시문과 결과 해석. 지시문은 Run이 고정한 지침의 글을 독립 절로 싣는다(CL-122) | `Triage`, `CheckIntegrity`, `RenderBrief`, `ParseResult` | UF-23 |
 | `clireview` | 리뷰어 port: binding별 CLI를 snapshot 작업 트리에서 관리 환경으로 한 번 실행(Claude `-p` 읽기 도구 허용·쓰기 거부, Codex `exec --sandbox read-only`), 시간 초과 시 프로세스 트리 종료 | `Reviewer`, `Claude`, `Codex` | UF-23(B15b) |
 | `semeval` | 의미 평가기 어댑터(근거 설계 AO-DEV-001 10장, P0 밖). 내부 요청·기록 계약과 두 backend. `CLI`(기본): Claude Code CLI를 구독 로그인으로, 빈 임시 폴더에서, 도구를 끄고 출력 schema를 강제해 한 번 실행한다. 라벨만 받고 확률은 없다. 실행이 스스로 보고한 값(도구·MCP·plugin·인증 출처·CLI 버전·모델)을 확인하고, 어긋나면 답을 버린다. 구독 한도·로그인 만료에서 API 키로 넘어가지 않는다. `Local`(선택): 이 PC의 Ollama `POST /v1/systemone`을 loopback으로만 부르고, 보내기 전 요청 검사와 받은 뒤 응답 검증을 한다. 확률 분포를 받는다. 엔진은 아직 어느 쪽도 부르지 않는다. 시험은 가짜 프로세스(시험 바이너리 자신)와 loopback의 가짜 서버로 한다. 실제 호출 시험은 `AO_SEMEVAL_LIVE_CLI=1`(구독 사용량을 씀)과 `AO_SEMEVAL_LIVE=1`(Ollama)일 때만 돈다 | `NewCLI`, `NewLocal`, `CLI.Evaluate`, `Local.Evaluate` | — |
 | `semeval/evalset` | 의미 평가기의 평가 세트와 채점(설계 18.1). `testdata/screening-v0.jsonl`은 8유형 × 8건 = 64건(한국어 원문 32, 영어 원문 32, 최소 변형 쌍 32묶음, 개발 32·보정 16·held-out 16). 라벨은 사례를 만든 방식으로 정했고 모델의 답으로 정하지 않았다. `Score`는 일치율·유형별·언어별·혼동표·macro-F1·잘못된 수용 비율·쌍 일치와, 분포가 있는 backend에 한해 Brier를 낸다. 세트를 돌리는 시험은 `AO_SEMEVAL_EVALSET=local` 또는 `cli`일 때만 돈다(기본 분할 dev) | `Load`, `Check`, `Score` | — |
@@ -127,9 +127,9 @@ Windows에서는 git 프로세스 시작이 느려(백신 실시간 검사 등) 
 | 항목 | 결과 |
 |---|---|
 | Windows 전체 시험(사용자 PC, Go 1.27.0, git 2.53.0.windows.1, 2026-12-08): `go test ./... -count=1 -cover -timeout 60m` | 통과. 패키지 26개 가운데 시험이 있는 25개 모두(`internal/gittest`는 시험용 도우미라 시험 파일이 없다). `engine` 988.3초, 패키지 시간 합 1428초. 기록은 `rd/evaluation_plan.md` 6.63 |
-| `Test` 함수 | 400개(시험 도우미 `TestHelperProcess` 3개 제외. 위 실행 때는 399개였고 b53에서 1개 늘었다). Windows 전용 1개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
+| `Test` 함수 | 401개(시험 도우미 `TestHelperProcess` 3개 제외. 위 실행 때는 399개였고 b53과 b54에서 1개씩 늘었다). Windows 전용 1개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
 | 문장 coverage(같은 실행) | 65.5%(`fact`) ~ 100.0%(`guidance`). `engine` 85.1% |
-| AO와 함께 | AO v0.14.7 위의 patch 43개(b01 … b53). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-08 통과, `rd/evaluation_plan.md` 6.64) |
+| AO와 함께 | AO v0.14.7 위의 patch 44개(b01 … b54). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-08 통과, `rd/evaluation_plan.md` 6.64) |
 | 실제 실행 | B12 실측 12회(실제 Codex worker, 실제 Claude 리뷰어. 1차는 계획 승인부터 로컬 적용까지: `rd/evaluation_plan.md` 6.7. 12차는 6.56. 절차는 `rd/b12_runbook.md`) |
 | 수용 시험 | 96개 가운데 통과 73, 부분 17, 후속 4, AO 2(`rd/evaluation_plan.md` 5절). P0 진척 93%(`rd/progress.md`) |
 | 다시 하지 않은 것 | Linux 실행, `go test -race`, `GOOS=darwin go vet`은 B15b(11-12) 뒤 다시 하지 않았다. 그 뒤에 더한 시험은 Windows에서만 돌렸다 |
@@ -171,7 +171,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 
 ## 6. AO 쪽 구현 (port와 접점)
 
-아래는 AO에 붙이며 구현한 것이다. 코드는 AO 체크아웃에 있고 `upstream/patches/`의 patch 43개(b01 … b53)가 그 기록이다. 이 표는 처음 붙인 단계(B01, B15a·B15b, B16)를 적은 것이고, 그 뒤에 더한 것은 표 아래에 설계 문서로 가리킨다.
+아래는 AO에 붙이며 구현한 것이다. 코드는 AO 체크아웃에 있고 `upstream/patches/`의 patch 44개(b01 … b54)가 그 기록이다. 이 표는 처음 붙인 단계(B01, B15a·B15b, B16)를 적은 것이고, 그 뒤에 더한 것은 표 아래에 설계 문서로 가리킨다.
 
 | port / 저장소 | AO 쪽 구현 | 접점 |
 |---|---|---|

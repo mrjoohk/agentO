@@ -473,6 +473,11 @@ func (c *Controller) reviewBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 	b := review.Brief{Mode: mode, RunID: st.runID, TaskID: pt.ID, Goal: pt.Goal, Criteria: criteriaText(pt),
 		Requirements: append([]string{}, pt.RequirementIDs...), Base: tv.SnapshotBase, Commit: tv.Snapshot,
 		Changed: []string{}, IntegrityFlags: []string{}, Prior: prior}
+	if g, text := st.proj.Run.Guidance, st.guidanceText(); g != nil && text != "" {
+		// What the worker of this attempt was given: a re-pin ends the attempts
+		// made under the earlier text, so none of them is reviewed under the new one.
+		b.Guidance, b.GuidanceDigest = text, g.Digest
+	}
 	for _, cl := range clarificationsOf(st, pt.ID) {
 		b.Clarifications = append(b.Clarifications, review.Clarification{Question: cl.Question, Answer: cl.Answer, RequestRevision: cl.RequestRevision})
 	}

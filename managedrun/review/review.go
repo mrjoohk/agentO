@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 )
 
@@ -95,6 +96,14 @@ type Brief struct {
 	// asked during the task. They are part of the requirement (B12 F9: a
 	// reviewer that saw only the goal flagged following an answer).
 	Clarifications []Clarification `json:"clarifications,omitempty"`
+	// Guidance is the text of the project's guidance documents as the task's
+	// worker got it, and GuidanceDigest the digest of that snapshot; both are
+	// empty for a run without guidance. The worker was told to follow the
+	// documents, so a reviewer that does not see them cannot tell a change
+	// that goes against them. The text is rendered as a section of its own,
+	// not inside the JSON brief.
+	GuidanceDigest digest.Digest `json:"guidance_digest,omitempty"`
+	Guidance       string        `json:"-"`
 }
 
 // Clarification is one answered question of the task.
