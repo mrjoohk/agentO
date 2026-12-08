@@ -1206,3 +1206,20 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 도중에 죽은 검증의 일회용 작업 트리(`validation/ws`), 검증 로그·리뷰 폴더 정리, 자기 커밋이 있는 브랜치의 `kept`·`preserve`를 실제 daemon에서 보기(시험으로만), 화면의 새 줄을 실제 daemon에 붙여 보기(origin 허용 필요), AO에서 끝난 세션을 되살릴 때 브랜치가 없는 경우 |
 
 진척: B09 96 → 97. 수용 시험의 상태는 바뀌지 않았다(AT20은 이미 통과).
+
+### 6.63 문서 정리: `managedrun/README.md`와 엔진 전체 시험·coverage (2026-12-08, 사용자 PC)
+
+결정은 CL-120. 코드는 바꾸지 않았다. `managedrun/README.md` 4절(검증 상태)이 2026-11-13의 값에 머물러 있어 지금 값으로 다시 쓰려고 엔진 모듈 전체를 coverage와 함께 한 번 돌렸다. 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 명령 | `managedrun`에서 `go test ./... -count=1 -cover -timeout 60m`(Go 1.27.0, git 2.53.0.windows.1). 다른 시험을 함께 돌리지 않았다. 시험 daemon(pid 22128)은 켜진 채였다 |
+| 결과 | 통과. 패키지 26개 가운데 시험이 있는 25개 모두(`internal/gittest`는 시험 파일이 없다). `engine` 988.3초, `validate` 65.3초(6.62에서 다른 시험과 함께 돌 때 한 번 실패한 `TestRunTimeoutKillsProcess`도 통과), 패키지 시간 합 1428초 |
+| 문장 coverage(%) | `apply` 74.3, `budget` 88.1, `clireview` 88.5, `digest` 83.5, `effect` 78.4, `engine` 85.1, `envguard` 94.3, `fact` 65.5, `finalpkg` 93.1, `gate` 93.3, `gitx` 80.7, `guidance` 100.0, `hostcap` 81.6, `manifest` 79.8, `pathglob` 88.6, `plan` 85.9, `planner` 94.9, `review` 93.5, `router` 87.4, `sched` 87.3, `semeval` 90.6, `semeval/evalset` 94.3, `storetest` 75.8, `testresult` 89.9, `validate` 82.0 |
+| `Test` 함수 | 399개(시험 도우미 `TestHelperProcess` 3개 제외, 11-13에는 254개). Windows 전용 1개, POSIX 전용 2개. Windows에서 건너뛰는 것: 셸을 쓰는 3개(`TestCredentialHelpersReset`, `TestExecRunnerIgnoresWorkerHooks`, `TestSafeArgsReachChildGit`), 환경 변수가 있어야 도는 실제 호출 시험 3개 |
+| README | 4절을 지금 값으로 다시 쓰고 처음 값은 "이전 기록"으로 줄였다. 머리말, 2절(`hostcap`, `engine` 명령 목록, `Applier.Recheck`), 3절(b17 뒤의 스크립트와 `package_check.sh`), 6절(제목, `Remove`, 결정 알림, 뒤에 더한 것의 표), 7절(통합 충돌, 실행 중 계획 변경, 재시작 뒤 적용, CLI 리뷰어, daemon 안의 관리 실행)의 낡은 문장을 고쳤다. 고친 문장은 결정(CL-93, CL-97~104, CL-118, CL-119)과 코드의 이름을 대조했다 |
+| "B13" 겹침 | 정리 전 저장소의 문서(`*.md`)에서 "B13"이 나오는 줄은 10곳이었다. 8곳은 원격 실제 활성화를 가리키고(`progress.md` 3, `b11_remote_contract_design.md`·`b16_daemon_api_design.md`·`clarification_log.md` 각 1, 초안 v0.1·v0.2 각 1), 2곳은 겹침을 적은 메모 자체였다(`progress.md` 3절, `HANDOFF.md` 4절 B). 대응표의 AT08·AT56 행에는 담당 번호가 없다(둘 다 통과). 그래서 메모 두 곳만 고쳤다 |
+| `progress.md` | 2절 제목의 날짜(12-01 → 12-08), B12 행의 실측 횟수(11회 → 12회). 진척 값은 그대로 |
+| 하지 않은 것 | Linux 실행, `go test -race`, `GOOS=darwin go vet`(B15b 뒤 다시 하지 않음), README 7절 나머지 행의 코드 대조, `uf_if_coverage_review.md`·`if_decomposition.md`를 지금 코드와 맞추는 일 |
+
+진척: 바뀌지 않았다(문서 정리는 진척에 세지 않는다). 수용 시험의 상태도 그대로다.

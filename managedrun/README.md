@@ -1,11 +1,11 @@
 # managedrun — 관리 실행 도메인 코어 0.1
 
-AgentO 설계 초안 v0.2(`reference/agent_orchestrator_design_draft_v0_2.md`)의 첫 수직 단면(§18.3)이다. 승인된 계획을 worker에게 나눠 맡기고, 실제 검증과 독립 리뷰를 거친 결과만 직렬로 통합한 뒤, 사용자의 최종 승인을 받아 로컬 브랜치에 적용하는 흐름을 AO와 분리된 Go 모듈로 구현했다. AO에 붙이는 adapter는 아직 없다.
+AgentO 설계 초안 v0.2(`reference/agent_orchestrator_design_draft_v0_2.md`)의 첫 수직 단면(§18.3)이다. 승인된 계획을 worker에게 나눠 맡기고, 실제 검증과 독립 리뷰를 거친 결과만 직렬로 통합한 뒤, 사용자의 최종 승인을 받아 로컬 브랜치에 적용하는 흐름을 AO와 분리된 Go 모듈로 구현했다. AO에 붙이는 adapter·서비스·API·화면은 AO 체크아웃(`upstream/agent-orchestrator`) 쪽 변경으로 있고, 이 저장소에는 `upstream/patches/`의 누적 patch로 남는다(6절).
 
 - 모듈 경로: `github.com/aoagents/agent-orchestrator/managedrun` (AO 저장소 루트의 `managedrun/`에 두는 것을 전제로 한다)
 - 의존: Go 표준 라이브러리만. 외부 모듈 없음
 - 요구 환경: Go 1.24 이상, **git 2.40 이상**(`merge-tree --write-tree --merge-base`). Windows는 Git for Windows 2.40 이상
-- 설계 문서: `rd/` (REQ → IF → UF → 시험 대응은 `rd/uf_if_coverage_review.md`, 수용 시험 대응은 `rd/evaluation_plan.md`)
+- 설계 문서: `rd/` (REQ → IF → UF → 시험 대응은 `rd/uf_if_coverage_review.md`, 수용 시험 대응은 `rd/evaluation_plan.md`, 진척은 `rd/progress.md`, 지금 상태와 다음 일은 `rd/HANDOFF.md`)
 
 ## 1. 흐름
 
@@ -44,15 +44,16 @@ Step 반복 ─ ref 무결성 → 적용 효과(A1/A2/A3) ─ ApplyCompleted 또
 | `validate` | 실제 명령 실행, 시간 초과 시 프로세스 트리 종료, flaky 재실행, 판정, 재사용. 프로세스 생성 함수는 바꿀 수 있다(AO daemon: 창 숨김) | `Runner.Run`, `ReuseKey`, `PrepareTree`, `KillTree`, `SetCommandFactory` | UF-21, 22 |
 | `review` | 리뷰 triage(인용 대조), 사후 무결성, 이의 상태, 리뷰어 지시문과 결과 해석 | `Triage`, `CheckIntegrity`, `RenderBrief`, `ParseResult` | UF-23 |
 | `clireview` | 리뷰어 port: binding별 CLI를 snapshot 작업 트리에서 관리 환경으로 한 번 실행(Claude `-p` 읽기 도구 허용·쓰기 거부, Codex `exec --sandbox read-only`), 시간 초과 시 프로세스 트리 종료 | `Reviewer`, `Claude`, `Codex` | UF-23(B15b) |
-| `semeval` | 의미 평가기 어댑터(근거 설계 AO-DEV-001 10장, P0 밖). 내부 요청·기록 계약과 두 backend. `CLI`(기본): Claude Code CLI를 구독 로그인으로, 빈 임시 폴더에서, 도구를 끄고 출력 schema를 강제해 한 번 실행한다. 라벨만 받고 확률은 없다. 실행이 스스로 보고한 값(도구·MCP·plugin·인증 출처·CLI 버전·모델)을 확인하고, 어긋나면 답을 버린다. 구독 한도·로그인 만료에서 API 키로 넘어가지 않는다. `Local`(선택): 이 PC의 Ollama `POST /v1/systemone`을 loopback으로만 부르고, 보내기 전 요청 검사와 받은 뒤 응답 검증을 한다. 확률 분포를 받는다. 엔진은 아직 어느 쪽도 부르지 않는다. 시험은 가짜 프로세스(시험 바이너리 자신)와 loopback의 가짜 서버로 한다. 실제 호출 시험은 `AO_SEMEVAL_LIVE_CLI=1`(구독 사용량을 씀)과 `AO_SEMEVAL_LIVE=1`(Ollama)일 때만 돈다 |
-| `semeval/evalset` | 의미 평가기의 평가 세트와 채점(설계 18.1). `testdata/screening-v0.jsonl`은 8유형 × 8건 = 64건(한국어 원문 32, 영어 원문 32, 최소 변형 쌍 32묶음, 개발 32·보정 16·held-out 16). 라벨은 사례를 만든 방식으로 정했고 모델의 답으로 정하지 않았다. `Score`는 일치율·유형별·언어별·혼동표·macro-F1·잘못된 수용 비율·쌍 일치와, 분포가 있는 backend에 한해 Brier를 낸다. 세트를 돌리는 시험은 `AO_SEMEVAL_EVALSET=local` 또는 `cli`일 때만 돈다(기본 분할 dev) |
+| `semeval` | 의미 평가기 어댑터(근거 설계 AO-DEV-001 10장, P0 밖). 내부 요청·기록 계약과 두 backend. `CLI`(기본): Claude Code CLI를 구독 로그인으로, 빈 임시 폴더에서, 도구를 끄고 출력 schema를 강제해 한 번 실행한다. 라벨만 받고 확률은 없다. 실행이 스스로 보고한 값(도구·MCP·plugin·인증 출처·CLI 버전·모델)을 확인하고, 어긋나면 답을 버린다. 구독 한도·로그인 만료에서 API 키로 넘어가지 않는다. `Local`(선택): 이 PC의 Ollama `POST /v1/systemone`을 loopback으로만 부르고, 보내기 전 요청 검사와 받은 뒤 응답 검증을 한다. 확률 분포를 받는다. 엔진은 아직 어느 쪽도 부르지 않는다. 시험은 가짜 프로세스(시험 바이너리 자신)와 loopback의 가짜 서버로 한다. 실제 호출 시험은 `AO_SEMEVAL_LIVE_CLI=1`(구독 사용량을 씀)과 `AO_SEMEVAL_LIVE=1`(Ollama)일 때만 돈다 | `NewCLI`, `NewLocal`, `CLI.Evaluate`, `Local.Evaluate` | — |
+| `semeval/evalset` | 의미 평가기의 평가 세트와 채점(설계 18.1). `testdata/screening-v0.jsonl`은 8유형 × 8건 = 64건(한국어 원문 32, 영어 원문 32, 최소 변형 쌍 32묶음, 개발 32·보정 16·held-out 16). 라벨은 사례를 만든 방식으로 정했고 모델의 답으로 정하지 않았다. `Score`는 일치율·유형별·언어별·혼동표·macro-F1·잘못된 수용 비율·쌍 일치와, 분포가 있는 backend에 한해 Brier를 낸다. 세트를 돌리는 시험은 `AO_SEMEVAL_EVALSET=local` 또는 `cli`일 때만 돈다(기본 분할 dev) | `Load`, `Check`, `Score` | — |
 | `planner` | 요청 패키지 검사, 계획 에이전트 지시문(결정적), 응답 해석, 소유자 값으로 계획 조립(B18) | `Request.Normalize`, `RenderBrief`, `ParseProposal`, `Assemble` | — |
+| `hostcap` | host 메모리 측정: 지금 쓸 수 있는 물리 메모리와 commit 여유. 측정값으로 새 worker·검증을 시작해도 되는지 정하는 것은 `engine`이다(B17, CL-65~69) | `System`, `Fixed`, `Snapshot` | — |
 | `guidance` | 지침 스냅숏: 문서별 hash·본문·전체 digest, 크기 상한에서 자르기, 스냅숏 사이에 바뀐 문서 찾기(CL-86) | `Build`, `Changed` | — |
 | `router` | 실패 분류·서명·경로 결정·RepairBrief·인계 결정 | `Classify`, `Decide`, `BuildRepairBrief`, `DecideHandoff` | UF-24~28 |
 | `manifest` | 통합 매니페스트(squash + trailer), 재구성, 계약 digest | `Integrator.Append/Remove/Replace/Rebase`, `ContractDigest` | UF-30, 32 |
 | `finalpkg` | 최종 패키지와 위험 요약 | `Build`, `Verify`, `Render` | UF-33 |
-| `apply` | 적용 모드 A1/A2/A3, 사전·사후 점검, 잠금 탐침 | `Applier.Apply` | UF-34 |
-| `engine` | Controller(명령, Step), port 정의(`SessionRotator`: 새 세션이 새 작업 트리를 받는 worker, `TurnPoller`: turn을 기다리지 않고 보는 worker) | `New`, `CreateRun`, `ProposePlan`, `ApprovePlan`, `GrantBudget`, `ApproveScopeExtension`, `ResolveHold`, `ReopenTask`, `Cancel`, `ApproveApply`, `ResolveEffect`, `Step`, `RunUntilQuiescent` | UF-35~37 |
+| `apply` | 적용 모드 A1/A2/A3, 사전·사후 점검, 잠금 탐침, 재시작 뒤 사후 대조 | `Applier.Apply`, `Applier.Recheck` | UF-34 |
+| `engine` | Controller(명령, Step), port 정의(`SessionRotator`: 새 세션이 새 작업 트리를 받는 worker, `TurnPoller`: turn을 기다리지 않고 보는 worker) | `New`, `CreateRun`, `ProposePlan`, `ApprovePlan`, `GrantBudget`, `ApproveScopeExtension`, `ResolveHold`, `ReopenTask`, `Cancel`, `ApproveApply`, `ResolveEffect`, `ReviseRequest`, `AnswerClarification`, `DraftPlan`, `RepinGuidance`, `Cleanup`, `Projection`, `Step`, `RunUntilQuiescent`. 승인된 Run의 계획 이행과 거두기는 `ProposePlan`·`ApprovePlan`으로 한다(CL-97, CL-103) | UF-35~37 |
 | `storetest` | 저장소 계약 시험(사실·효과·receipt). 메모리 저장소와 AO SQLite 저장소가 같은 계약을 통과한다 | `Facts`, `Effects`, `Receipts`, `NewClock` | UF-09, 14, 37 |
 | `internal/gittest` | 시험용 격리 git 저장소, 안전 인자 없는 runner(worker 자신의 git 흉내) | `New`, `Runner`, `PlainRunner` | — |
 
@@ -94,6 +95,8 @@ scripts\b15b_verify_windows.cmd
 scripts\b16_verify_windows.cmd
 ```
 
+같은 방식의 스크립트가 b17·b18·b19·b24·b36까지 있다(`scripts\b<번호>_verify_windows.cmd`, 로그는 같은 이름의 `.log`). 그 뒤의 AO patch는 스크립트를 따로 만들지 않고 바뀐 패키지의 시험을 직접 돌려 `rd/evaluation_plan.md` 6.x에 적는다. 누적 patch 전체는 Git Bash에서 `scripts/package_check.sh <기준 commit> <확인한 tree의 commit>`으로 확인한다: 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(약 10분).
+
 관리 실행 전체 흐름(E2E)만 자세히 보려면:
 
 ```bat
@@ -113,25 +116,35 @@ go test -race ./...
 gofmt -l .
 ```
 
-Windows에서는 git 프로세스 시작이 느려(백신 실시간 검사 등) 전체 시험이 Linux보다 수십 배 오래 걸릴 수 있다. 실측 PC에서 `engine` 패키지가 Go 기본 제한(10분)을 넘겼으므로 `go test`에 `-timeout 90m`을 준다(`verify_windows.cmd`는 이미 준다).
+Windows에서는 git 프로세스 시작이 느려(백신 실시간 검사 등) 전체 시험이 Linux보다 수십 배 오래 걸릴 수 있다. 실측 PC에서 `engine` 패키지가 Go 기본 제한(10분)을 넘겼으므로 `go test`에 `-timeout 90m`을 준다(`verify_windows.cmd`는 이미 준다). 2026-12-08에는 `engine` 패키지 하나가 두 번의 실행에서 16분 28초와 17분 43초 걸렸다. `validate`의 시간 초과 시험(`TestRunTimeoutKillsProcess`)은 검사의 시간 상한 1초 안에 손자 프로세스가 떠서 자기 pid를 적어야 해서, 다른 무거운 시험을 함께 돌리면 실패할 수 있다. 그때는 `go test -count=1 ./validate`로 따로 돌려 본다.
 
 `go version`이 1.24보다 낮거나 `git --version`이 2.40보다 낮으면 시험이 실패한다. git이 낮으면 `CreateRun`이 `gitx.ErrGitTooOld`로 거부한다.
 
-## 4. 검증 상태 (2026-11-12)
+## 4. 검증 상태 (2026-12-08)
+
+값의 정본은 `rd/evaluation_plan.md`(6.x)와 `rd/progress.md`다. 여기에는 지금 값과 이 모듈을 처음 만들 때의 기록을 둔다.
 
 | 항목 | 결과 |
 |---|---|
-| Linux, Go 1.24.7, git 2.43.0: `go vet`, `go test ./...`, `go test -race ./...`, `gofmt -l` | 통과. `Test` 함수 245개(시험 도우미 `TestHelperProcess` 2개 제외). Windows 전용 1개는 Linux에서 빌드되지 않는다. Windows에서는 POSIX 전용 2개가 빌드되지 않고(FIFO), 셸 스크립트를 쓰는 4개는 건너뛴다 |
-| `GOOS=windows go vet ./...`, `GOOS=darwin go vet ./...` | 통과(컴파일·정적 검사만) |
-| 독립 리뷰 3건(제어 로직, git·이식성, 그 수정에 대한 집중 리뷰) | 결함 32건(10 + 13 + 9)과 경미 항목. 모두 회귀 시험을 만들고 고쳤다. 막지 못하고 감지만 하는 것은 7절(`rd/uf_if_coverage_review.md` 6·7절) |
-| Windows 실제 실행(사용자 PC, Go 1.27.0, git 2.53.0.windows.1): `scripts\verify_windows.cmd` | 통과(2026-10-30). 18개 패키지 전체와 Windows 경로 시험 28개. race 검사는 하지 않았다. 결과는 `rd/evaluation_plan.md` 6.1절 |
-| AO backend와 함께 빌드·시험(사용자 PC, Go 1.27.1) | B00(10-30), B01(10-31), B15a(11-12 통과, `rd/evaluation_plan.md` 6.4절), B15b(11-12, 실패 1 미해결: AO의 100ms 기한 시험 하나가 스크립트의 부하 아래에서만 실패, 6.5절). 처음 이 문서를 쓸 때(클라우드)는 Go 모듈 프록시가 막혀 하지 못했다 |
-| B16(사용자 PC, 2026-11-13) | `scripts\b16_verify_windows.cmd` 실패 0(`rd/evaluation_plan.md` 6.6절). managedrun `Test` 함수는 254개(시험 도우미 3개 제외) |
-| B15b 추가분(managedrun) | `Test` 함수 252개(시험 도우미 3개 제외)로 늘었다. 새 시험(회전 port, 리뷰어 지시문·결과, CLI 리뷰어)은 Windows에서만 돌렸다. Linux·race·`GOOS=darwin` vet은 B15b 이후 다시 하지 않았다 |
+| Windows 전체 시험(사용자 PC, Go 1.27.0, git 2.53.0.windows.1, 2026-12-08): `go test ./... -count=1 -cover -timeout 60m` | 통과. 패키지 26개 가운데 시험이 있는 25개 모두(`internal/gittest`는 시험용 도우미라 시험 파일이 없다). `engine` 988.3초, 패키지 시간 합 1428초. 기록은 `rd/evaluation_plan.md` 6.63 |
+| `Test` 함수 | 399개(시험 도우미 `TestHelperProcess` 3개 제외). Windows 전용 1개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
+| 문장 coverage(같은 실행) | 65.5%(`fact`) ~ 100.0%(`guidance`). `engine` 85.1% |
+| AO와 함께 | AO v0.14.7 위의 patch 42개(b01 … b52). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-08 통과, `rd/evaluation_plan.md` 6.62) |
+| 실제 실행 | B12 실측 12회(실제 Codex worker, 실제 Claude 리뷰어. 1차는 계획 승인부터 로컬 적용까지: `rd/evaluation_plan.md` 6.7. 12차는 6.56. 절차는 `rd/b12_runbook.md`) |
+| 수용 시험 | 96개 가운데 통과 73, 부분 17, 후속 4, AO 2(`rd/evaluation_plan.md` 5절). P0 진척 93%(`rd/progress.md`) |
+| 다시 하지 않은 것 | Linux 실행, `go test -race`, `GOOS=darwin go vet`은 B15b(11-12) 뒤 다시 하지 않았다. 그 뒤에 더한 시험은 Windows에서만 돌렸다 |
 
-패키지별 문장 coverage는 77.7%(effect)~93.9%(envguard)다(`go test -cover ./...`).
+이전 기록(이 모듈을 처음 만들 때부터 B16까지):
 
-engine 시험(`e2e_test.go`, `scenarios_test.go`, `routing_test.go`, `recovery_test.go`, `commands_test.go`, `review_fixes_test.go`, `push_guard_test.go`, `portability_test.go`)은 fake worker·fake reviewer를 쓰지만 git, 검증 명령 실행, JUnit 해석, 통합, 적용은 모두 실제로 한다. 검증 명령은 시험 바이너리 자신(`TestHelperProcess`)이 `src/*.txt`의 `a+b=c` 줄을 검사해 JUnit을 쓰는 방식이다. `recovery_test.go`와 `review_fixes_test.go`는 git 명령 직후나 사실 기록 직전에 프로세스를 멈추는 runner·저장소로 장애를 주입하고, 같은 저장소 위에 새 Controller를 만들어 재시작을 흉내 낸다. `review_fixes_test.go`의 시험은 리뷰 지적(C1~C10)마다 하나씩이고, 고치기 전 코드에서 실패하는 것을 확인했다.
+| 날짜 | 항목 | 결과 |
+|---|---|---|
+| B15b 전 | Linux, Go 1.24.7, git 2.43.0: `go vet`, `go test ./...`, `go test -race ./...`, `gofmt -l`. `GOOS=windows`·`GOOS=darwin` `go vet` | 통과. `Test` 함수 245개(시험 도우미 2개 제외) |
+| B15b 전 | 독립 리뷰 3건(제어 로직, git·이식성, 그 수정에 대한 집중 리뷰) | 결함 32건(10 + 13 + 9)과 경미 항목. 모두 회귀 시험을 만들고 고쳤다. 막지 못하고 감지만 하는 것은 7절(`rd/uf_if_coverage_review.md` 6·7절) |
+| 2026-10-30 | Windows 실제 실행(사용자 PC): `scripts\verify_windows.cmd` | 통과. 18개 패키지 전체와 Windows 경로 시험 28개. race 검사는 하지 않았다(`rd/evaluation_plan.md` 6.1절) |
+| 2026-10-30 ~ 11-12 | AO backend와 함께 빌드·시험(사용자 PC, Go 1.27.1) | B00(10-30), B01(10-31), B15a(11-12 통과, 6.4절), B15b(11-12, 실패 1 미해결: AO의 100ms 기한 시험 하나가 스크립트의 부하 아래에서만 실패, 6.5절). `Test` 함수 252개 |
+| 2026-11-13 | B16: `scripts\b16_verify_windows.cmd` | 실패 0(6.6절). `Test` 함수 254개 |
+
+engine 시험(32개 파일)은 fake worker·fake reviewer를 쓰지만 git, 검증 명령 실행, JUnit 해석, 통합, 적용은 모두 실제로 한다. 검증 명령은 시험 바이너리 자신(`TestHelperProcess`)이 `src/*.txt`의 `a+b=c` 줄을 검사해 JUnit을 쓰는 방식이다. `recovery_test.go`와 `review_fixes_test.go`는 git 명령 직후나 사실 기록 직전에 프로세스를 멈추는 runner·저장소로 장애를 주입하고, 같은 저장소 위에 새 Controller를 만들어 재시작을 흉내 낸다. `review_fixes_test.go`의 시험은 리뷰 지적(C1~C10)마다 하나씩이고, 고치기 전 코드에서 실패하는 것을 확인했다. 처음의 여덟 파일(`e2e`, `scenarios`, `routing`, `recovery`, `commands`, `review_fixes`, `push_guard`, `portability`) 뒤에 기능마다 파일이 더해졌다: 계획 이행(`migrate`), daemon이 멈추는 도중의 처리(`stopping`), 통합 충돌 해결(`conflict`), 대상 이동 뒤 재구성(`rebase`), 정리(`cleanup`), 지침(`guidance`, `repin`), 정책(`policy`), 대기열(`queue`), host 게이트(`host`), 한도 인계(`handoff`), 회전(`rotation`), 재시작 뒤 적용 대조(`recheck`), 잃은 receipt(`receipt_lost`), 계획 에이전트(`draft`) 등.
 
 ## 5. 사용 예 (Go)
 
@@ -156,22 +169,36 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 
 `Deps.WorkerEnv`·`Deps.ValidationEnv`는 기본 환경(nil이면 `os.Environ()`)이고, 그 위에 관리 overlay(키·토큰 변수 공백, 프롬프트 없음, `GIT_CONFIG_PARAMETERS` 비움, git credential helper 목록 초기화, `gc.auto=0`, push 차단, Windows 긴 경로)가 항상 씌워진다. 검증 명령도 worker가 쓴 코드를 돌리기 때문에 같은 overlay를 쓴다. 검사에 꼭 필요한 변수는 validation profile의 `Env`에 둔다. 리뷰어(`ReviewRequest.Env`)와 회전·인계로 여는 새 세션(`WorkerRequest.Env`)에도 같은 방식으로 만든 환경을 넘긴다. 세션마다 감시 대상 git 설정의 기준을 사실(`AttemptStarted`·`RepairSent`의 `PushGuard`)에 남기는데, 원격 URL의 사용자 정보는 가린 줄과 digest만 남긴다.
 
-## 6. AO에 붙일 때 구현할 것
+## 6. AO 쪽 구현 (port와 접점)
+
+아래는 AO에 붙이며 구현한 것이다. 코드는 AO 체크아웃에 있고 `upstream/patches/`의 patch 42개(b01 … b52)가 그 기록이다. 이 표는 처음 붙인 단계(B01, B15a·B15b, B16)를 적은 것이고, 그 뒤에 더한 것은 표 아래에 설계 문서로 가리킨다.
 
 | port / 저장소 | AO 쪽 구현 | 접점 |
 |---|---|---|
 | `fact.Store`, `effect.Store`, `engine.ReceiptStore` | **B01에서 구현**: AO `backend/internal/storage/sqlite/store/managedrun_store.go`(`Store.ManagedRunFacts`·`ManagedRunEffects`·`ManagedRunReceipts`), 마이그레이션 `20261030071709410_managedrun_ledger.sql`(사실 표는 수정·삭제를 거부하는 트리거), 질의 `queries/managedrun.sql`. `storetest`의 계약과 엔진 시나리오(`TestManagedRunEngineOnSQLite`)를 Linux와 Windows(사용자 PC)에서 통과한다. 생성 코드는 sqlc v1.31.1 출력. patch는 `agentO\upstream\patches\b01_managedrun_sqlite.patch`, 확인 스크립트는 `scripts\b01_verify_windows.cmd`. 남은 것: CDC trigger로 `session_updated` + kind(B16), 한 명령의 사실과 receipt를 한 트랜잭션으로(지금은 사실의 명령 ID로 재시도를 멱등하게 만든다) | SEAM-08 |
 | `gitx.Runner` | `internal/process` `CommandContext`(backend lint가 `exec.Command`를 금지). `gitx.ExecRunner`처럼 모든 명령 앞에 `gitx.SafeArgs`(hook·fsmonitor 끔, 일반 push 차단 — git이 실행하는 filter·driver에도 넘어간다)를 붙이고, `gitx.SecretVars`를 비우고, 상속된 `GIT_DIR` 등을 뺀다(`gitx.WithoutRepoVars`) | SEAM-09 |
-| `engine.Workspace` | **B15a에서 구현**: AO `backend/internal/adapters/managedrunsession`. 기준 SHA에 `ao/mr/<attempt>` 브랜치를 먼저 만들고 `Branch`로 Chat 세션 spawn(프롬프트 없음, `ClientRequestID` = `managedrun:ws:<attempt>`). 경로는 Create 결과(만들기 전 `Path`는 ""). 첫 지시 전 작업 트리에 무시 규칙 밖의 변경(AO hook 파일 등)이 있으면 거부. 회전·인계(B15b)는 `Rotate`: 미커밋 상태를 `refs/managedrun/rotate/<attempt>/<seq>` commit으로 잡고, 옛 작업 트리를 비워 세션을 끝내 브랜치를 풀고, 같은 브랜치에 새 세션(`managedrun:ws:<attempt>:r<seq>`)을 띄워 되살린다(CL-54). `Remove`는 후속 | SEAM-01, SEAM-05 |
+| `engine.Workspace` | **B15a에서 구현**: AO `backend/internal/adapters/managedrunsession`. 기준 SHA에 `ao/mr/<attempt>` 브랜치를 먼저 만들고 `Branch`로 Chat 세션 spawn(프롬프트 없음, `ClientRequestID` = `managedrun:ws:<attempt>`). 경로는 Create 결과(만들기 전 `Path`는 ""). 첫 지시 전 작업 트리에 무시 규칙 밖의 변경(AO hook 파일 등)이 있으면 거부. 회전·인계(B15b)는 `Rotate`: 미커밋 상태를 `refs/managedrun/rotate/<attempt>/<seq>` commit으로 잡고, 옛 작업 트리를 비워 세션을 끝내 브랜치를 풀고, 같은 브랜치에 새 세션(`managedrun:ws:<attempt>:r<seq>`)을 띄워 되살린다(CL-54). `Remove`(B19)는 작업 트리를 HEAD로 비우고 세션을 끝내 작업 트리를 지운다. attempt 브랜치와 Run의 ref는 건드리지 않고, 브랜치는 엔진의 정리가 정한다(CL-78, CL-119) | SEAM-01, SEAM-05 |
 | `engine.Worker`, `engine.RequestWorker`, `engine.SessionRotator` | **B15a·B15b에서 구현**(같은 패키지): `Send` = `SendSemantic`(clientMessageID = `WorkerRequest.RequestID`: 시작은 `start:<attempt>`, 수리는 `<attempt>:<seq>`), `Delivered`·`WaitRequest` = 그 요청 ID의 turn, 완료 보고는 마지막 assistant 메시지에서 `ParseCompletionReport`, `State` = gone/busy/blocked/idle. 모두 attempt의 현재 세션(가장 큰 회전 ref의 세션)으로. 세션 환경은 `Overlay`(session manager `EnvOverlay`)가 AO의 모든 환경 계산에 씌운다: 관리 overlay + `GIT_ALLOW_PROTOCOL=ao-managed-none`(git 전송 전부 거부). 이 adapter는 `WorkerRequest.Env`를 쓰지 않는다. 다른 worker 구현에서 `Env`는 daemon 환경을 담으므로 저장·기록하지 않는다 | SEAM-01, SEAM-03, SEAM-12 |
 | `engine.Reviewer` | **B15b**: `clireview.Reviewer`(managedrun). AO 세션이 아니라 엔진의 snapshot 작업 트리에서 CLI를 한 번 실행한다(CL-55). **B16**: 소유자 설정의 `reviewers`로 daemon이 만든다 | SEAM-04 |
 | 단일 prompter | **B15b**: 관리 세션에 turn을 만드는 입력은 엔진 표시(`domain.WithManagedRunEngine`, adapter의 `AOSessions.Send`만 붙인다)가 있어야 한다. session manager `send`·`SendSemantic`, Chat 서비스의 보내기·steer·대기열·다시 시도·편집·되돌리기·fork·branch·곁가지·자동 재개, 인터페이스 전환이 거부하고 HTTP는 409 `MANAGED_RUN_SESSION`. 승인·입력 요청 답과 중단은 허용(CL-56) | SEAM-03 |
 | daemon 배선 | **B15b**: `startSession`이 `EnvOverlay`(`managedrunsession.Overlay`)를 등록. `AOSessions`·`AOConversations` wrapper. **B16**: `service/managedrun`(프로젝트별 Controller, Run마다 실행 루프, AO 시작 재조정 뒤 시작), `daemon/managedrun_wiring.go`. 설정은 `<AO_DATA_DIR>/managedrun/config.json`(CL-58) | SEAM-01, SEAM-11 |
 | `gitx.Runner`(daemon) | **B16**: `managedrunsession.ProcessGit`(AO `process`, `ExecRunner`와 같은 규칙). 검증 명령·리뷰 CLI도 `validate.SetCommandFactory(process.CommandContext)`로(CL-61) | SEAM-09 |
 | 상태 노출·명령 API | **B16**: `/api/v1/managed-runs`(목록, 생성, 조회 — 도출된 state·wait_reason·allowed_actions·blocked_reasons와 결정 대기 목록, 명령 envelope). 명령은 loopback만(CL-59). OpenAPI는 생성기로 | SEAM-06, SEAM-07 |
-| 결정 요청 알림 | **B16**: AO 세션이 있는 태스크 보류만 needs_input 알림(CL-60). Run 단위 결정은 조회 API로만 | SEAM-10 |
+| 결정 요청 알림 | **B16**: AO 세션이 있는 결정을 needs_input 알림으로 보낸다(CL-60). 태스크 보류는 그 태스크의 세션에, Run의 적용 승인·보류는 그 Run의 첫 태스크 세션에. 세션 없는 결정(계획 승인, 계획 새 버전 승인)은 AO 알림 표에 넣지 않고, Run 목록의 `decisions`와 사이드바의 기다리는 Run 수, OS 알림으로 알린다(b51, CL-118) | SEAM-10 |
 | 재조정 순서 | daemon 시작 때 AO 재조정 뒤에 managedrun 재조정 | SEAM-11 |
 | 상태 노출 | 관리 실행 상태를 별도 필드로(`pkg/contract`의 switch는 그대로) | SEAM-06, SEAM-07 |
+
+그 뒤에 더한 것(설계 문서는 `rd/`):
+
+| 단계 | 내용 | 문서 |
+|---|---|---|
+| B17 | host 동시성·메모리 게이트 | `b17_host_capacity_design.md` |
+| B18 | 계획 에이전트(`engine.DraftPlan`, `/api/v1/managed-run-plans`) | `b18_plan_agent_design.md` |
+| B19 | 끝난 Run의 정리(`cleanup_run`: 작업 트리, attempt 브랜치, 검증용 작업 트리) | `b19_cleanup_design.md` |
+| B10 | 화면(Run 목록·상세, 승인·결정, 계획 요청, 근거 보기, 정리 결과) | `b10_ui_design.md` |
+| B11 | 원격 권한·재연결 계약(기본 OFF, 원격 승인 불가) | `b11_remote_contract_design.md` |
+| B09 | 실행 중 계획 이행(AT45), 통합 충돌 해결 worker(CL-104), 지침 재고정(CL-117) | `at45_plan_migration_design.md`, `clarification_log.md` |
+| B15 | worker 읽기 격리 검토(F12), 권한 상승 막기(F14), sandbox 밖에서 허용받은 것의 기록(F15, CL-116) | `f12_worker_read_isolation.md`, `f14_escalation_review.md` |
 
 모듈 연결: backend가 managedrun을 import하는 시점에 `backend/go.mod`에 `require github.com/aoagents/agent-orchestrator/managedrun v0.0.0`과 `replace github.com/aoagents/agent-orchestrator/managedrun => ../managedrun`, `go.work`에 `./managedrun`, CI(`.github/workflows/go.yml`, `cli-e2e.yml`)의 경로 필터와 fmt/vet/test/lint 작업, `test/cli/Dockerfile`의 COPY를 추가한다. go.mod의 `go 1.24`는 AO의 1.27.1 이하라 그대로 둘 수 있다.
 
@@ -180,16 +207,16 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | 항목 | 지금 동작 | 후속 |
 |---|---|---|
 | 병렬 실행 | `TurnPoller` worker(AO 세션)면 독립 태스크의 turn이 함께 돈다(B16). 검증 명령과 리뷰 CLI는 아직 Step 안에서 동기로 돌아, 그동안 같은 프로젝트의 명령이 기다린다 | 검증·리뷰도 비동기로 |
-| 통합 충돌(F-MERGE) | 해결 worker가 없어 보류 | 충돌 해결 worker |
+| 통합 충돌(F-MERGE) | 채택된 변경이 통합 tip에 처음 덧붙을 때 충돌하면 그 태스크의 새 attempt가 tip 위에서 충돌을 푼다(Run당 기본 3회, integration 예산). 해결 결과는 gate·검증·리뷰를 다시 지난다(2026-11-28, CL-104) | 재작업한 항목의 교체 충돌, 대상 이동 뒤 재구성 충돌은 보류 |
 | 구독 한도(F-QUOTA) | 계정 회로를 열고 태스크를 `wait_quota`로 보류한다. 알린 재개 시각이 지나면(호출자가 Step을 다시 부를 때) 회로를 닫고 같은 Attempt로 이어 간다. 재개 시각이 없거나 이미 지났으면 소유자의 retry가 회로를 닫는다. 같은 태스크가 한도로 세 번 연달아 멈추면 보류. 재개 시각이 30분(`QuotaWaitLimit`) 안이 아니면 태스크의 다른 허용 binding으로 인계한다(2026-11-19, CL-84): 같은 Attempt·브랜치에서 새 세션, 저장 안 된 작업은 따라간다. 유료 binding, 한도에 걸린 binding, 리뷰어 binding(리뷰가 다른 provider여야 할 때)은 대상이 아니고 태스크당 1회(예산 `handoff`) | 인계 대상의 준비 상태(CLI 설치·로그인) 확인 |
 | 리뷰 이의·재리뷰 | worker 보고의 `contract_concerns`가 지적 ID를 가리키면 F-DISPUTE → 그 지적만 재리뷰 1회(B12 F10, 2026-11-16). 재리뷰가 판정한 지적(UNRESOLVED·RESOLVED)은 뒤의 리뷰가 새 ID로 다시 내도 같은 파일·같은 인용문이면 그 판정을 유지한다(`review.CarrySettled`, CL-89). 쓸 수 없는 리뷰(리뷰어 오류, 작업 공간 변경)는 F-REVIEW-VOID → 같은 후보를 한 번 더 리뷰, 두 번째면 보류(CL-88) | 인용문이 없는 지적의 재발 |
 | code 의존 소비자의 stale | 생산자 재채택 때 contract 소비자만 stale. code 소비자는 통합 검증으로만 확인 | 규칙 추가 |
 | 프로젝트 동시성(D22) | 같은 (project, target_ref)의 두 번째 Run은 `CreateRunInput.Queue`가 있으면 줄을 서고(단계 `queued`) 만든 순서대로 차례가 온다. 차례 때 대상이 계획의 기준에서 움직였으면 계획을 다시 제안해야 한다(CL-91). `Queue`가 없으면 `TargetBusyError{ActiveRun}`로 거부 | 차례 때 계획 에이전트 자동 재계획은 하지 않음 |
-| 실행 중 계획 변경(§7.5 이행) | 승인 전 `ProposePlan`만. 승인 뒤 계획 변경은 거부 | 계획 이행(B09) |
+| 실행 중 계획 변경(§7.5 이행) | 승인된 Run에 `ProposePlan`을 보내면 새 계획 버전(이행 제안)이 되고, 미리보기 digest를 붙인 `ApprovePlan`으로 승인한다. 바꿀 수 있는 것은 태스크·artifact·limits·request revision뿐이다. 제안 동안 영향받는 태스크는 멈추고, 승인 뒤 안전 지점에서 옛 작업을 끊고 다시 한다. 효력 계획을 다시 제안하면 제안을 거둔다(2026-11-28, CL-97~103, `rd/at45_plan_migration_design.md`) | base·정책·검증·적용 경로를 바꾸는 변경은 새 Run으로. 계획 에이전트가 실행 중 Run의 이행안을 만드는 경로 |
 | 취소 | 새 예약·효과를 막고 Run을 cancelled로. 작업 공간은 지우지 않는다(증거 ref 보존) | — |
 | 정리(B19) | `Controller.Cleanup`: 적용·취소된 Run의 attempt 작업 트리를 지운다. dry-run, 스냅숏에 없는 변경은 남기거나(`keep`) `refs/ao/runs/<run>/preserved/<attempt>`로 보존 뒤 삭제(`preserve`), 도는 세션은 남김. 작업 트리가 없는 attempt의 브랜치(`ao/mr/<attempt>`)는 자기 커밋이 없으면 지우고, 있으면 남기거나 `refs/ao/runs/<run>/branches/<attempt>`로 보존 뒤 삭제. Run의 검증용 작업 트리(`validation/pool/<run>`)도 지운다(12-08, CL-119). 사실 `WorkspacesCleaned`. AO 명령 `cleanup_run`, 드라이버 `b12.ps1 cleanup` | 도중에 죽은 검증의 일회용 작업 트리(`validation/ws`), 검증 로그 정리, 오래된 Run의 자동 정리 |
 | 경로 비교 | 대소문자 무시만(`IgnoreCase`). NFC 정규화 없음 | NFC |
-| 재시작 뒤 적용 | 재조정으로 done 판정된 적용은 `Verified=false`로 기록 | 사후 대조 재실행 |
+| 재시작 뒤 적용 | 적용은 끝났는데 기록 전에 멈춘 경우, 다시 시작하면 완료로 기록하면서 결과를 지금 있는 것으로 다시 대조한다(`apply.Applier.Recheck`, 아무것도 바꾸지 않음). 어긋나면 `verified: false`와 어긋난 점을 남긴다(2026-11-19, CL-93) | 적용 전에 더러웠던 작업 트리 파일은 판정하지 않고 목록에만 남긴다 |
 | 통합·최종 검증 실패 | 통합 검증의 새 실패는 그 버전이 바꾼 태스크에 귀속하고 매니페스트를 이전 버전으로 되돌린다. 귀속할 수 없거나 blocked면 Run 보류, retry는 같은 버전을 다시 검증 | 여러 항목이 함께 일으킨 실패의 분석 |
 | 검증 명령의 남은 자식 프로세스 | POSIX는 검사가 끝나면 프로세스 그룹을 끝낸다. Windows는 검사마다 Job Object(kill-on-close)에 넣고 검사가 끝나면 Job으로 끝낸다(PID로 죽이지 않는다, 2026-11-19). Job을 만들지 못하면 시간 초과 때만 `taskkill /T /F` | 검사가 Job에 들어가기 직전에 띄운 자식 |
 | push 차단 | URL 재작성과 git credential helper 초기화로 막고, 관리 실행 자신의 git에도 일반 차단을 넣는다. 새 세션(시작·회전·인계·리뷰어)마다 원격이 막히는지 확인하고, 감시 대상 git 설정(push 대상, git이 실행하는 filter·driver·helper 등의 키, `info/attributes`, hook, 옛 원격 파일)의 기준을 기록해 turn·리뷰 뒤 더해진 줄이 있으면 git 명령 전에 보류한다(더해진 것이 원격 url뿐이고 일반 차단이 막으면 통과). 그 보류를 retry하면 세션을 회전해 새 기준을 만든다. worker가 한 turn 안에서 설정을 바꾸고 바로 push하면 turn 뒤에 감지만 한다(HTTPS는 자격 정보가 없어 대개 실패). 원격 URL의 토큰은 환경·사실에 넣지 않는다. worker 명령 안의 `git -c`·환경 재설정, `send-pack`, SSH 키(ssh-agent), `gh` keyring 토큰의 API 게시, 같은 사용자 권한으로 하는 의도적 우회(PATH에 원격 helper 프로그램 두기 등)는 막지 못한다. helper 초기화 때문에 worker가 private 저장소를 HTTPS로 받는 것(부분 clone의 지연 fetch 포함)도 막히고, pushurl로 시작하는 다른 URL의 fetch도 막힌다 | 전송 제한을 선택 사항으로(OQ-08), 게시 CLI 거부 규칙(AO), worker 대기가 비동기가 되면 Step 시작마다 비교 |
@@ -198,8 +225,8 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | clean filter | 후보는 게이트가 읽은 바이트를 `git add`와 같은 변환으로 저장한다. filter(LFS 등)가 바꾼 저장 내용 자체는 검사하지 않는다 | — |
 | 불명 효과 | `recovering`에서 멈추고 `ResolveEffect`(done/not_done)를 기다린다 | — |
 | 회전(AO) | 미커밋 상태 가운데 무시 규칙 밖의 파일만 새 작업 트리로 옮긴다. 빌드 출력 같은 무시된 파일은 옮기지 않는다. 작업 트리 경로가 바뀐다(`RepairSent.Workspace`) | — |
-| CLI 리뷰어 | `clireview`의 기본 명령(Claude `-p` 허용·거부 목록, Codex `exec --sandbox read-only`)은 가짜 CLI로만 시험했다. 실제 CLI가 headless에서 쓰기를 거부하는지, 결과 형식은 실측 전. 막지 못해도 엔진이 리뷰 뒤 snapshot·설정을 비교해 리뷰를 무효로 한다 | B12 실측 |
-| daemon 안의 관리 실행 | 서비스·API(B16), 계획 에이전트(B18: `engine.DraftPlan`, `/api/v1/managed-run-plans`), 화면(B10: Run 목록·상세, 승인·결정, 계획 요청, 변경 내용·근거·지침 보기 — `rd/b10_ui_design.md`), Run 단위 결정 알림(적용 승인·Run 보류)이 있다. 계획 승인 대기 알림은 없다(세션 없는 알림 종류가 필요) | B12 실측, 계획 승인 알림 |
+| CLI 리뷰어 | `clireview`의 기본 명령(Claude `-p` 허용·거부 목록, Codex `exec --sandbox read-only`)가운데 Claude는 B12 실측에서 실제 `claude -p`로 리뷰했다(1차는 `rd/evaluation_plan.md` 6.7). Codex 리뷰어 명령은 가짜 CLI로만 시험했다. CLI가 쓰기를 막지 못해도 엔진이 리뷰 뒤 snapshot·설정을 비교해 리뷰를 무효로 한다 | Codex 리뷰어의 실측, 실제 리뷰어 오류에서의 재리뷰 확인 |
+| daemon 안의 관리 실행 | 서비스·API(B16), 계획 에이전트(B18: `engine.DraftPlan`, `/api/v1/managed-run-plans`), 화면(B10: Run 목록·상세, 승인·결정, 계획 요청, 변경 내용·근거·지침 보기 — `rd/b10_ui_design.md`), Run 단위 결정 알림(적용 승인·Run 보류), 세션 없는 결정(계획 승인·계획 새 버전 승인)의 알림(b51, CL-118: Run 목록의 `decisions`, 사이드바의 수, OS 알림)이 있다. 화면과 알림은 폴링이다 | 관리 실행 SSE, 계획 요청의 질문 알림, 실제 앱에서 OS 알림 확인 |
 | 시간 | 세션·검증 시간은 worker가 보고한 값과 측정값의 합. 실제 벽시계 대기 규칙(§11.3)은 adapter 몫 | — |
 
 ## 8. 실행 원칙
