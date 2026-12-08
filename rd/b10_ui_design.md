@@ -31,7 +31,7 @@
 | 상태 표시 | 화면은 엔진이 도출한 `phase`·`allowed_actions`·`blocked_reasons`만 쓴다. 화면이 상태를 추론하지 않는다 | 초안 §15(클라이언트가 같은 값을 본다, AT70) |
 | 승인의 전제 | 계획 승인은 본 계획의 `plan_digest`·`request_revision`·`owner_policy_version`을, 적용 승인은 본 최종 패키지의 `digest`·`expected_target_sha`를 보낸다 | 본 것과 다른 것을 승인하지 않게(REQ-006, AT22·AT71). 거부되면 대화상자에 이유를 보인다 |
 | command ID | 클릭마다 `crypto.randomUUID()` | 같은 요청의 재전송은 HTTP 계층이 하지 않는다. 사용자가 다시 누르면 새 명령이다 |
-| 갱신 | 5초 폴링 | 관리 실행 SSE 이벤트가 없다(B16 잔여) |
+| 갱신 | 5초 폴링 | 관리 실행 SSE 이벤트가 없다(B16 잔여). 알림용 목록 읽기는 shell이 15초마다(b51) |
 | 모르는 단계 | 번역이 없는 `phase`는 daemon이 준 이름 그대로 | daemon이 먼저 올라가도 화면이 깨지지 않게 |
 | 태스크 상태·위험 항목 이름 | 번역하지 않고 mono로 보인다 | 엔진 식별자다. 1단계에서 문자열 수를 줄인다 |
 | 텔레메트리 | 새 경로를 `ROUTE_TEMPLATES`와 `RESOURCE_SEGMENTS`에 넣었다 | Run·계획 ID가 오류 보고에 그대로 나가지 않게 |
@@ -75,6 +75,7 @@ Electron main, preload, daemon은 바꾸지 않았다.
 - 2026-12-01 12차 실측(`evaluation_plan.md` 6.56): b46과 b47을 실제 daemon에서 확인했다. 제안 4.7초 뒤 정의 구역에 T01(changed)·T05(new), 이행 4.7초 뒤 "Plan" 구역이 다시 읽지 않고 v2, 정리 결과에 남긴 작업 트리 2개의 이유와 경로. 찾은 것: Browser 창이 가려진 채 한동안 건드리지 않으면 주기 조회가 멈춘다(최종 패키지가 화면에 수 분 늦게, 페이지를 읽자 2초 뒤 갱신). 닫힌 대화상자가 `closed` 상태로 남아 있을 때 다음 동작 버튼의 첫 클릭에 대화상자가 열리지 않았다(둘 다 원인 미확인). 정리 명령이 도는 22초 동안 대화상자에 진행 표시가 없다.
 - 2026-12-02 추가(b49, CL-116, `evaluation_plan.md` 6.59): Run의 메모를 두 구역으로 나눠 보인다. "Activity outside this run"은 Run이 쓰지 않는 변경(대상 브랜치의 Run 밖 commit, 관리 밖 세션)이고, "What this run's workers did outside the sandbox"는 Run이 쓰는 작업에 대한 것(묶이지 않은 harness의 worker, 그 승인 요청과 답: 종류 `worker_boundary`, `worker_approval`)이다. 화면이 모르는 종류는 앞 구역에 남는다.
 - 2026-12-07 추가(b50, CL-117, `evaluation_plan.md` 6.60): 지침 구역에 재고정을 넣었다. 문서가 바뀌었고 Run이 허용할 때(`allowed_actions`의 `repin_guidance`) 영향 목록(다시 시작 `stale`, 끝나는 attempt `stop`, 버리는 결과 `manifest_remove`, 아직 시작 안 함 `carried`)과 "Pin guidance again" 버튼이 나온다. 버튼은 Run 동작 줄이 아니라 바뀐 문서 옆에 있고, 확인 창을 거친다(구독 사용량이 다시 들고 적용 승인을 다시 받는다고 말한다). 명령은 화면에 보인 문서 digest와 영향 digest만 보낸다. 시작한 태스크가 없으면 목록 없이 "본문만 바뀐다"고 말한다. 다시 하는 동안의 안내 구역은 계획 새 버전의 것을 쓰되 제목과 문구가 다르다("The guidance was pinned again: the run starts its work over"). 다시 고정한 스냅숏에는 앞의 digest가 보인다. 실제 daemon에 붙여 보지는 않았다.
+- 2026-12-08 추가(b51, CL-118, `evaluation_plan.md` 6.61): 세션 없는 결정의 알림. 사이드바의 "Managed runs" 줄 옆에 소유자를 기다리는 Run의 수가 나온다(결정이 하나라도 열린 Run, Artifacts 줄의 수와 같은 자리). shell에 붙는 `ManagedRunNoticeRuntime`이 Run 목록을 15초마다 읽고(가려진 창에서도), 계획 승인 대기와 계획 새 버전 승인 대기가 새로 열리면 AO의 알림 통로로 OS 알림을 한 번 낸다(창을 보고 있으면 뜨지 않는다: AO의 규칙). 누르면 그 프로젝트의 관리 실행 화면으로 간다. 처음 읽은 것은 알리지 않는다. 적용 승인·보류는 세션의 AO 알림이 이미 가므로 OS 알림을 또 내지 않는다. AO 알림 창(종 모양)의 이력에는 남지 않는다. 실제 앱에서 알림이 뜨는 것은 보지 않았다(개발 서버의 웹 화면에는 알림 통로가 없다).
 - 2026-12-01 추가(b48, CL-115, `evaluation_plan.md` 6.57): 새 버전 구역에 "Withdraw plan version"(제안 상태일 때만, 확인 뒤 명령 `withdraw_plan`에 그 버전의 digest만 보낸다. 효력 계획의 재제안은 daemon이 원장에서 한다). 정리 결과는 Run 상세의 `cleanup`(마지막 정리의 기록)에서 읽어 다시 읽은 뒤에도 보이고, 기록 시각을 함께 보인다. 명령이 도는 동안 확인 대화상자에 진행 표시. 목록·상세·host·계획 요청 조회는 창이 다시 보일 때 바로 읽는다(`useManagedRuns.ts`의 `readWhenShown`). 화면 시험 43건. 12차의 두 현상은 원인을 확인했다: 문서가 `hidden`이면 조회 라이브러리가 주기 조회를 멈추고(Browser 창은 건드린 30초쯤 뒤 `hidden`), 보이지 않는 창은 프레임을 그리지 않아 닫힌 대화상자의 덮개가 남아 클릭을 받는다. 화면을 실제 daemon에 붙여 보지는 않았다. 화면에서 새 버전을 제안하는 길은 없다.
 
 ## 6. 2단계에서 할 것

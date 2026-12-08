@@ -1170,3 +1170,21 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 worker·실제 daemon에서의 재고정(다시 하기는 구독 사용), 화면의 새 버튼을 실제 daemon에 붙여 보기(origin 허용 필요), 최종 패키지에 지침 digest, 태스크별 의존 그래프, 리뷰어에게 지침 전달 |
 
 수용 시험: AT08 부분 → 통과(영향 표시, 다시 하기로 증거·승인을 새로 만든다). 통과 73, 부분 17 → (73 + 8.5) ÷ 96 = 85%.
+
+### 6.61 B16: 세션 없는 결정의 알림 (b51, 2026-12-07 ~ 12-08, 사용자 PC)
+
+결정은 CL-118. B16의 남은 것 가운데 "계획 승인 대기 알림"이다. AO의 알림은 세션에 붙어서(CL-60) 계획 승인을 기다리는 Run은 목록에만 보였고, 계획 새 버전의 제안은 결정 목록에도 없었다. 엔진은 바꾸지 않았다. 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| AO: 결정 | `PendingDecisions`에 `plan_version_approval`(범위 `run`): 승인된 Run에 계획 새 버전이 제안돼 있으면 Run의 단계 옆에 따로 나온다. 끝난 Run·적용 중·효과 판정 대기에는 내지 않는다 |
+| AO: 목록 | Run 목록의 각 Run에 `decisions`(열린 결정의 종류, 각 한 번). 응답 형식·API 명세·프런트 타입은 생성기로 다시 만듦(`cmd/genspec`, `npm run api:ts`: 앞의 것과 다른 곳은 이 칸뿐) |
+| 화면: 사이드바 | "Managed runs" 줄 옆에 소유자를 기다리는 Run의 수. 목록을 읽기만 한다(daemon을 따로 부르지 않는다) |
+| 화면: OS 알림 | shell에 붙는 `ManagedRunNoticeRuntime`: 목록을 15초마다 읽고(가려진 창에서도) `plan_approval`·`plan_version_approval`이 새로 열리면 AO의 알림 통로로 OS 알림 하나(`needs_input` 종류). 처음 읽은 것은 알리지 않는다. 누르면 그 프로젝트의 관리 실행 화면 |
+| AO 시험 | `TestServiceWithdrawPlanVersion`에 이어 붙임: 승인 전 목록의 종류는 `plan_approval` 하나, 새 버전을 제안하면 `plan_version_approval`이 더해지고(범위 `run`, 승인 동작, 이유에 새 버전의 digest) 거두면 사라진다. controller 목록 시험에 `decisions`. 서비스 패키지 72.3초, `httpd` 6.7초, `apispec` 0.1초, `specgen` 5.3초, `httpd/controllers`의 관리 실행 시험 통과, `go vet` 통과 |
+| 화면 시험 | 새 시험 8건: `managed-run-notices.test.ts` 4(기다리는 Run 수, 세션 없는 결정만 알림, `decisions`가 없으면 단계로 읽기, 처음 읽은 것은 알리지 않고 새로 열린 것만), `ManagedRunNoticeRuntime.test.tsx` 2(이미 기다리던 것은 다시 알리지 않고 새 결정마다 한 번·같은 목록에는 다시 안 냄·새 버전 제안은 따로, 누르면 그 프로젝트의 관리 실행 화면이고 다른 알림의 클릭은 건드리지 않음), `Sidebar.test.tsx` 2(수 표시와 daemon을 부르지 않음, 기다리는 Run이 없으면 수 없음). shell을 그리는 시험 2개 파일 78건 통과(`shell-new-session-shortcut.test.tsx`는 알림 runtime처럼 이 runtime도 대역으로 둠). `Sidebar`·`ManagedRunsView`·번역 포함 6개 파일 231건, `npm run typecheck` 통과. 프런트 전체: 9,602개 중 통과 9,416, 실패 173(30개 파일), 건너뜀 13 — 실패 수와 파일 수가 6.53의 기준(173, 30개 파일)과 같다(출력의 끝만 남겨 파일 이름은 대조하지 못함. 바꾼 파일의 시험은 위에서 따로 통과) |
+| patch | `upstream/patches/b51_managedrun_decision_notices.patch`(파일 23개, +458 −10, 누적 41개). `package_check.sh e16e6f002 d0233045e`: 41개 적용, tree `915129508d76ee2973b09f7f8dc95e432c8caf84`가 worktree HEAD `d0233045e`와 같음, `ao.exe` 빌드, 서비스 72.4초·`httpd` 6.7초 통과, PACKAGE CHECK OK |
+| 실제 daemon | `b12ino.exe`를 b51까지로 다시 빌드(12-08 00:08)해 시험 daemon을 다시 띄움(pid 24696, port 3911, 기본 origin: `http://localhost:5199`는 403). 목록 응답에 `decisions`가 실린다: 12차 Run `run-5d960acc4bb8`은 `"pendingDecisions":0,"decisions":[]`(적용됨, 결정 없음), 상세도 앞과 같음. 지금 데이터에는 결정을 기다리는 Run이 없어 `plan_approval`이 실린 응답은 실제 daemon에서 보지 않았다(12차 데이터를 보관하기 전이라 새 Run을 만들지 않았다) |
+| 하지 않은 것 | AO 알림 창의 이력·모바일 알림(세션 없는 종류를 AO의 표에 넣지 않음, CL-118), 계획 요청의 질문 알림, 관리 실행 SSE, 실제 Electron 앱에서 OS 알림이 뜨는 것(개발 서버의 웹 화면에서는 알림 통로가 비어 있다), 사이드바의 수를 실제 daemon에 붙여 보기(origin 허용 필요) |
+
+진척: B16 92 → 94. 수용 시험의 상태는 바뀌지 않았다.

@@ -1,0 +1,797 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 0966e0801..00b6d9cc3 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -19031,6 +19031,12 @@ components:
+           items:
+             type: string
+           type: array
++        decisions:
++          description: 'Kinds of the run''s open decisions, each once: plan_approval,
++            plan_version_approval, apply_approval, hold, unknown_effect, clarification.'
++          items:
++            type: string
++          type: array
+         hostRef:
+           description: The host the run executes on; local is this daemon's.
+           type: string
+@@ -19060,6 +19066,7 @@ components:
+       - allowedActions
+       - blockedReasons
+       - pendingDecisions
++      - decisions
+       - hostWaits
+       - lastSeq
+       - hostRef
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index d5415512a..8e6742ce8 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3898,6 +3898,7 @@ type ManagedRunSummary struct {
+ 	AllowedActions   []string `json:"allowedActions"`
+ 	BlockedReasons   []string `json:"blockedReasons"`
+ 	PendingDecisions int      `json:"pendingDecisions"`
++	Decisions        []string `json:"decisions" description:"Kinds of the run's open decisions, each once: plan_approval, plan_version_approval, apply_approval, hold, unknown_effect, clarification."`
+ 	HostWaits        int      `json:"hostWaits" description:"Tasks of the run waiting for host or run capacity."`
+ 	LastSeq          int64    `json:"lastSeq"`
+ 	HostRef          string   `json:"hostRef" description:"The host the run executes on; local is this daemon's."`
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index c384ab526..62d8eee92 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -36,7 +36,7 @@ type fakeManagedRuns struct {
+ func (f *fakeManagedRuns) List(_ context.Context, projectID string) ([]managedrunsvc.RunSummary, error) {
+ 	f.projects = append(f.projects, projectID)
+ 	return []managedrunsvc.RunSummary{{ID: "run-1", ProjectID: "mer", Phase: "awaiting_plan_approval",
+-		AllowedActions: []string{"approve_plan"}, BlockedReasons: []string{}, PendingDecisions: 1}}, nil
++		AllowedActions: []string{"approve_plan"}, BlockedReasons: []string{}, PendingDecisions: 1, Decisions: []string{"plan_approval"}}}, nil
+ }
+ 
+ func (f *fakeManagedRuns) Create(ctx context.Context, in managedrunsvc.CreateInput) (managedrunsvc.CreateResult, error) {
+@@ -245,7 +245,8 @@ func TestManagedRunsRoutes(t *testing.T) {
+ 
+ 	w := serve(h, http.MethodGet, "/api/v1/managed-runs?projectId=mer", "", true)
+ 	var list ListManagedRunsResponse
+-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Runs) != 1 || list.Runs[0].PendingDecisions != 1 || f.projects[0] != "mer" {
++	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &list) != nil || len(list.Runs) != 1 || list.Runs[0].PendingDecisions != 1 ||
++		len(list.Runs[0].Decisions) != 1 || list.Runs[0].Decisions[0] != "plan_approval" || f.projects[0] != "mer" {
+ 		t.Fatalf("list over LAN: %d %s", w.Code, w.Body)
+ 	}
+ 
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index ee5b292ed..341f225b8 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -25,6 +25,11 @@ type RunSummary struct {
+ 	AllowedActions   []string `json:"allowedActions"`
+ 	BlockedReasons   []string `json:"blockedReasons"`
+ 	PendingDecisions int      `json:"pendingDecisions"`
++	// Decisions are the kinds of the open decisions, each once, the run's
++	// first. A client tells from them what a run waits for without reading
++	// the run: plan_approval and plan_version_approval have no AO session to
++	// carry a notification, so the list is where they show (B16).
++	Decisions []string `json:"decisions"`
+ 	// HostWaits counts the run's tasks waiting for capacity (B17).
+ 	HostWaits int   `json:"hostWaits"`
+ 	LastSeq   int64 `json:"lastSeq"`
+@@ -155,9 +160,10 @@ func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, err
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		decisions := PendingDecisions(pr)
+ 		out = append(out, RunSummary{ID: rv.ID, ProjectID: rv.ProjectID, TargetRef: rv.TargetRef, Phase: pr.Run.Phase,
+ 			WaitReason: pr.Run.WaitReason, AllowedActions: nonNil(pr.Run.AllowedActions), BlockedReasons: nonNil(pr.Run.BlockedReasons),
+-			PendingDecisions: len(PendingDecisions(pr)), HostWaits: len(pc.c.HostWaits(rv.ID, pr)), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal})
++			PendingDecisions: len(decisions), Decisions: decisionKinds(decisions), HostWaits: len(pc.c.HostWaits(rv.ID, pr)), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal})
+ 	}
+ 	return out, nil
+ }
+@@ -560,6 +566,17 @@ func PendingDecisions(pr fact.Projection) []Decision {
+ 	case fact.PhaseRecovering:
+ 		out = append(out, Decision{Scope: "run", Kind: "unknown_effect", Reason: r.WaitReason, AllowedActions: nonNil(r.AllowedActions)})
+ 	}
++	// A new plan version proposed for the approved run waits for the owner
++	// beside whatever the run's phase is (AT45): the run goes on with the tasks
++	// the version does not change, so the phase does not say it.
++	if m := r.Migration; m != nil && m.State == fact.MigrationStateProposed {
++		switch r.Phase {
++		case fact.PhaseApplied, fact.PhaseCancelled, fact.PhaseApplying, fact.PhaseRecovering:
++		default:
++			out = append(out, Decision{Scope: "run", Kind: DecisionPlanVersionApproval,
++				Reason: "plan version " + string(m.PlanDigest) + " is proposed", AllowedActions: nonNil(r.AllowedActions)})
++		}
++	}
+ 	for _, tv := range pr.Tasks {
+ 		switch tv.State {
+ 		case fact.StateHeld:
+@@ -571,6 +588,23 @@ func PendingDecisions(pr fact.Projection) []Decision {
+ 	return out
+ }
+ 
++// DecisionPlanVersionApproval is the decision kind of a proposed plan
++// version of an approved run.
++const DecisionPlanVersionApproval = "plan_version_approval"
++
++// decisionKinds is the kinds of ds, each once, in their order.
++func decisionKinds(ds []Decision) []string {
++	out := []string{}
++	seen := map[string]bool{}
++	for _, d := range ds {
++		if !seen[d.Kind] {
++			seen[d.Kind] = true
++			out = append(out, d.Kind)
++		}
++	}
++	return out
++}
++
+ func nonNil(xs []string) []string {
+ 	if xs == nil {
+ 		return []string{}
+diff --git a/backend/internal/service/managedrun/migration_test.go b/backend/internal/service/managedrun/migration_test.go
+index ee83b596b..6ed9c8f4b 100644
+--- a/backend/internal/service/managedrun/migration_test.go
++++ b/backend/internal/service/managedrun/migration_test.go
+@@ -3,6 +3,7 @@ package managedrun
+ import (
+ 	"context"
+ 	"encoding/json"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+@@ -115,6 +116,11 @@ func TestServiceWithdrawPlanVersion(t *testing.T) {
+ 	}
+ 	job = f.waitPlan(t, "ask-w", PlanCreated, PlanFailed)
+ 	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	// The list says what the run waits for: no AO session carries a
++	// notification for the plan approval (B16).
++	if got := f.decisionKinds(t, job.RunID); len(got) != 1 || got[0] != "plan_approval" {
++		t.Fatalf("decisions before the plan approval: %v", got)
++	}
+ 	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "ap", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
+ 		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); err != nil {
+ 		t.Fatal(err)
+@@ -147,6 +153,23 @@ func TestServiceWithdrawPlanVersion(t *testing.T) {
+ 		t.Fatalf("no proposal: %+v %v", pr.Run.Migration, err)
+ 	}
+ 	v2 := pr.Run.Migration.PlanDigest
++	// The proposed version is a decision of its own beside the run's phase.
++	if got := f.decisionKinds(t, job.RunID); !contains(got, DecisionPlanVersionApproval) || contains(got, "plan_approval") {
++		t.Fatalf("decisions with a proposed version: %v", got)
++	}
++	d, err := f.svc.Get(ctx, job.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var version *Decision
++	for i := range d.PendingDecisions {
++		if d.PendingDecisions[i].Kind == DecisionPlanVersionApproval {
++			version = &d.PendingDecisions[i]
++		}
++	}
++	if version == nil || version.Scope != "run" || !contains(version.AllowedActions, fact.ActionApprovePlan) || !strings.Contains(version.Reason, string(v2)) {
++		t.Fatalf("plan version decision: %+v in %+v", version, d.PendingDecisions)
++	}
+ 	if _, err := withdraw("w-none", ""); apiCode(err) != "MANAGED_RUN_INVALID" {
+ 		t.Fatalf("withdraw without a digest: %v", err)
+ 	}
+@@ -164,6 +187,9 @@ func TestServiceWithdrawPlanVersion(t *testing.T) {
+ 	if pr, err = f.svc.projection(ctx, job.RunID); err != nil || pr.Run.Migration != nil || pr.Run.PlanDigest != v1 || len(pr.Run.Migrations) != 0 {
+ 		t.Fatalf("after the withdrawal: migration %+v plan %s %v", pr.Run.Migration, pr.Run.PlanDigest.Short(), err)
+ 	}
++	if got := f.decisionKinds(t, job.RunID); contains(got, DecisionPlanVersionApproval) {
++		t.Fatalf("decisions after the withdrawal: %v", got)
++	}
+ 	fs, err := f.svc.d.Facts.List(ctx, job.RunID, 0)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -216,3 +242,22 @@ func contains(xs []string, x string) bool {
+ 	}
+ 	return false
+ }
++
++// decisionKinds is the decision kinds the run list gives for a run.
++func (f *fixture) decisionKinds(t *testing.T, runID string) []string {
++	t.Helper()
++	runs, err := f.svc.List(context.Background(), "")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, r := range runs {
++		if r.ID == runID {
++			if r.PendingDecisions < len(r.Decisions) {
++				t.Fatalf("run %s: %d decisions, kinds %v", runID, r.PendingDecisions, r.Decisions)
++			}
++			return r.Decisions
++		}
++	}
++	t.Fatalf("run %s is not in the list", runID)
++	return nil
++}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index c9be453ac..3209a149a 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6593,6 +6593,8 @@ export interface components {
+         ManagedRunSummary: {
+             allowedActions: string[];
+             blockedReasons: string[];
++            /** @description Kinds of the run's open decisions, each once: plan_approval, plan_version_approval, apply_approval, hold, unknown_effect, clarification. */
++            decisions: string[];
+             /** @description The host the run executes on; local is this daemon's. */
+             hostRef: string;
+             /** @description Tasks of the run waiting for host or run capacity. */
+diff --git a/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx b/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
+new file mode 100644
+index 000000000..5a2a93bcc
+--- /dev/null
++++ b/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
+@@ -0,0 +1,118 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, render, waitFor } from "@testing-library/react";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { managedRunsQueryKey, useManagedRunsWaiting } from "../hooks/useManagedRuns";
++import { ManagedRunNoticeRuntime } from "./ManagedRunNoticeRuntime";
++
++const mocks = vi.hoisted(() => ({
++	get: vi.fn(),
++	show: vi.fn(async () => undefined),
++	navigate: vi.fn(),
++	click: undefined as ((id: string) => void) | undefined,
++	runs: [] as Array<Record<string, unknown>>,
++}));
++
++vi.mock("../lib/api-client", () => ({
++	apiClient: { GET: mocks.get },
++	apiErrorMessage: (error: unknown) => String(error),
++}));
++vi.mock("../lib/bridge", () => ({
++	aoBridge: {
++		notifications: {
++			show: mocks.show,
++			onClick: (listener: (id: string) => void) => {
++				mocks.click = listener;
++				return () => {
++					if (mocks.click === listener) mocks.click = undefined;
++				};
++			},
++		},
++	},
++}));
++vi.mock("@tanstack/react-router", () => ({ useNavigate: () => mocks.navigate }));
++
++function summary(id: string, phase: string, decisions: string[], projectId = "demo") {
++	return { id, projectId, targetRef: "refs/heads/main", phase, allowedActions: [], blockedReasons: [], pendingDecisions: decisions.length, decisions, hostWaits: 0, lastSeq: 1, hostRef: "local" };
++}
++
++function Waiting() {
++	return <output data-testid="waiting">{useManagedRunsWaiting()}</output>;
++}
++
++function renderRuntime() {
++	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++	const view = render(
++		<QueryClientProvider client={client}>
++			<ManagedRunNoticeRuntime />
++			<Waiting />
++		</QueryClientProvider>,
++	);
++	return { client, ...view };
++}
++
++beforeEach(() => {
++	mocks.get.mockReset();
++	mocks.show.mockClear();
++	mocks.navigate.mockReset();
++	mocks.click = undefined;
++	mocks.runs = [];
++	mocks.get.mockImplementation(async (path: string) => {
++		if (path === "/api/v1/managed-runs") return { data: { runs: mocks.runs } };
++		return { data: undefined };
++	});
++});
++
++describe("ManagedRunNoticeRuntime", () => {
++	it("does not replay what already waited, then tells each new session-less decision once (B16)", async () => {
++		mocks.runs = [summary("run-old", "awaiting_plan_approval", ["plan_approval"])];
++		const { client, getByTestId } = renderRuntime();
++		// The count beside the sidebar's row comes from the list this runtime reads.
++		await waitFor(() => expect(getByTestId("waiting")).toHaveTextContent("1"));
++		expect(mocks.show).not.toHaveBeenCalled();
++
++		// A second run starts to wait for its plan approval; a held run has a session notification already.
++		mocks.runs = [
++			summary("run-old", "awaiting_plan_approval", ["plan_approval"]),
++			summary("run-new", "awaiting_plan_approval", ["plan_approval"], "other"),
++			summary("run-held", "held", ["hold"]),
++		];
++		await act(() => client.invalidateQueries({ queryKey: managedRunsQueryKey }));
++		await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(1));
++		expect(mocks.show).toHaveBeenCalledWith({
++			id: "managed-run:run-new:plan_approval",
++			title: "A managed run waits for your plan approval",
++			body: "run-new → refs/heads/main",
++			type: "needs_input",
++		});
++		expect(getByTestId("waiting")).toHaveTextContent("3");
++
++		// The same list again shows nothing more.
++		await act(() => client.invalidateQueries({ queryKey: managedRunsQueryKey }));
++		await waitFor(() => expect(mocks.get.mock.calls.length).toBeGreaterThanOrEqual(3));
++		expect(mocks.show).toHaveBeenCalledTimes(1);
++
++		// A plan version proposed for the approved run is a decision of its own.
++		mocks.runs = [summary("run-old", "awaiting_apply_approval", ["apply_approval", "plan_version_approval"])];
++		await act(() => client.invalidateQueries({ queryKey: managedRunsQueryKey }));
++		await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(2));
++		expect(mocks.show).toHaveBeenLastCalledWith(expect.objectContaining({
++			id: "managed-run:run-old:plan_version_approval",
++			title: "A managed run waits for your approval of a new plan version",
++		}));
++	});
++
++	it("opens the managed runs of the notice's project on a click, and leaves other notifications alone", async () => {
++		mocks.runs = [];
++		const { client } = renderRuntime();
++		// The first read has arrived: what comes after it is new.
++		await waitFor(() => expect(client.getQueryData(managedRunsQueryKey)).toEqual([]));
++		mocks.runs = [summary("run-new", "awaiting_plan_approval", ["plan_approval"], "other")];
++		await act(() => client.invalidateQueries({ queryKey: managedRunsQueryKey }));
++		await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(1));
++
++		mocks.click?.("ntf_some-session-notification");
++		expect(mocks.navigate).not.toHaveBeenCalled();
++		mocks.click?.("managed-run:run-new:plan_approval");
++		expect(mocks.navigate).toHaveBeenCalledWith({ to: "/managed-runs", search: { project: "other" } });
++	});
++});
+diff --git a/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx b/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
+new file mode 100644
+index 000000000..cb2064267
+--- /dev/null
++++ b/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
+@@ -0,0 +1,57 @@
++import { useNavigate } from "@tanstack/react-router";
++import { useEffect, useRef } from "react";
++import { useTranslation } from "react-i18next";
++import { useManagedRuns } from "../hooks/useManagedRuns";
++import { aoBridge } from "../lib/bridge";
++import { MANAGED_RUN_NOTICE_PREFIX, type ManagedRunNotice, newNotices, openNotices } from "../lib/managed-run-notices";
++
++/** How often the shell reads the run list for notices, on any screen and while the window is hidden. */
++export const MANAGED_RUN_NOTICE_INTERVAL_MS = 15_000;
++
++const TITLE_KEYS = {
++	plan_approval: "managedRuns.notice.planApproval.title",
++	plan_version_approval: "managedRuns.notice.planVersionApproval.title",
++} as const;
++
++/**
++ * Tells the owner about run decisions that have no AO session to carry a
++ * notification: a run that starts to wait for its plan approval, and a plan
++ * version proposed for an approved run (B16). It is mounted in the shell, so
++ * it works on every screen: it keeps the run list current (the sidebar's
++ * count reads the same list) and shows an OS notification once per decision.
++ * A click opens the managed runs of that project.
++ */
++export function ManagedRunNoticeRuntime() {
++	const { t } = useTranslation();
++	const navigate = useNavigate();
++	const { data: runs } = useManagedRuns({ interval: MANAGED_RUN_NOTICE_INTERVAL_MS, background: true });
++	const seen = useRef<Set<string> | null>(null);
++	const shown = useRef(new Map<string, ManagedRunNotice>());
++
++	useEffect(() => {
++		if (!runs) return;
++		const open = openNotices(runs);
++		for (const notice of newNotices(seen.current, open)) {
++			shown.current.set(notice.id, notice);
++			if (shown.current.size > 64) shown.current.delete(shown.current.keys().next().value!);
++			void aoBridge.notifications.show({
++				id: notice.id,
++				title: t(TITLE_KEYS[notice.kind]),
++				body: t("managedRuns.notice.body", { run: notice.runId, target: notice.targetRef }),
++				// The run waits on the owner like a blocked agent does.
++				type: "needs_input",
++			});
++		}
++		seen.current = new Set(open.map((notice) => notice.id));
++	}, [runs, t]);
++
++	useEffect(() => {
++		return aoBridge.notifications.onClick((id) => {
++			if (!id.startsWith(MANAGED_RUN_NOTICE_PREFIX)) return;
++			const notice = shown.current.get(id);
++			void navigate({ to: "/managed-runs", search: notice ? { project: notice.projectId } : {} });
++		});
++	}, [navigate]);
++
++	return null;
++}
+diff --git a/frontend/src/renderer/components/Sidebar.test.tsx b/frontend/src/renderer/components/Sidebar.test.tsx
+index 8dbd68eef..b571a3729 100644
+--- a/frontend/src/renderer/components/Sidebar.test.tsx
++++ b/frontend/src/renderer/components/Sidebar.test.tsx
+@@ -368,6 +368,24 @@ function renderSidebar({
+ 	return onRemoveProject;
+ }
+ 
++it("shows how many managed runs wait for the owner beside the Managed runs row (B16)", () => {
++	const run = (id: string, decisions: string[]) => ({
++		id, projectId: "proj-1", targetRef: "refs/heads/main", phase: "running", allowedActions: [], blockedReasons: [],
++		pendingDecisions: decisions.length, decisions, hostWaits: 0, lastSeq: 1, hostRef: "local",
++	});
++	// The shell's notice runtime keeps this list current; the sidebar only shows it and reads nothing itself.
++	renderSidebar({
++		seed: (client) => client.setQueryData(["managed-runs"], [run("run-a", ["plan_approval"]), run("run-b", []), run("run-c", ["apply_approval"])]),
++	});
++	expect(screen.getByRole("button", { name: "Managed runs" })).toHaveTextContent("2");
++	expect(getMock).not.toHaveBeenCalledWith("/api/v1/managed-runs", expect.anything());
++});
++
++it("shows no count beside the Managed runs row when no run waits", () => {
++	renderSidebar();
++	expect(screen.getByRole("button", { name: "Managed runs" }).textContent).toBe("Managed runs");
++});
++
+ it("keeps new projects at the top across refreshes and restores the order after restart", () => {
+ 	const alpha = { ...workspace, id: "alpha", name: "Alpha", sessions: [] };
+ 	const beta = { ...workspace, id: "beta", name: "Beta", sessions: [] };
+diff --git a/frontend/src/renderer/components/Sidebar.tsx b/frontend/src/renderer/components/Sidebar.tsx
+index f24a06d0f..35623999d 100644
+--- a/frontend/src/renderer/components/Sidebar.tsx
++++ b/frontend/src/renderer/components/Sidebar.tsx
+@@ -82,6 +82,7 @@ import { useCommandPaletteEnabled } from "../hooks/useCommandPaletteEnabled";
+ import { canResumeAgent, resumeAgentOnOpen, useCanResumeAgent } from "../hooks/useCanResumeAgent";
+ import { cloudSessionsQueryKey, workspaceQueryKey, workspaceQueryKeyForHost } from "../hooks/useWorkspaceQuery";
+ import { useCloudOffering } from "../hooks/useCloudOffering";
++import { useManagedRunsWaiting } from "../hooks/useManagedRuns";
+ import { conversationQueryKey, conversationQueryOptions } from "../hooks/useConversation";
+ import { usePinSession, useUnpinSession } from "../hooks/usePinSession";
+ import { spawnCloudOrchestrator } from "../lib/cloud-orchestrator";
+@@ -645,6 +646,8 @@ export function Sidebar({
+ 		() => artifactCount(groupArtifactsByProject(cloudArtifacts ? workspaces : workspaces.filter((workspace) => workspace.kind !== "cloud"))),
+ 		[cloudArtifacts, workspaces],
+ 	);
++	// Runs that wait for the owner (B16). The shell's notice runtime reads the list; this only shows it.
++	const managedRunsWaiting = useManagedRunsWaiting();
+ 	const existingProjectPaths = useMemo(
+ 		() => workspaces
+ 			.filter((workspace) => workspace.kind !== STANDALONE_PROJECT_KIND)
+@@ -1038,6 +1041,7 @@ export function Sidebar({
+ 							label={t("managedRuns.title")}
+ 							onClick={() => selection.goManagedRuns()}
+ 							tooltip={isCollapsed ? t("managedRuns.title") : undefined}
++							trailing={managedRunsWaiting > 0 ? String(managedRunsWaiting) : undefined}
+ 						/>
+ 					</SidebarMenuItem>
+ 				</SidebarMenu>
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 8caed53b6..876b9b4cc 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -1,6 +1,7 @@
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import type { components } from "../../api/schema";
+ import { apiClient, apiErrorMessage } from "../lib/api-client";
++import { waitingRunCount } from "../lib/managed-run-notices";
+ 
+ export type ManagedRunSummary = components["schemas"]["ManagedRunSummary"];
+ export type ManagedRunDetail = components["schemas"]["ManagedRunResponse"];
+@@ -145,19 +146,37 @@ export function lastCleanupOf(detail: ManagedRunDetail | undefined): ManagedRunC
+ // once, not at the next interval: what the owner looks at first is current.
+ const readWhenShown = { refetchOnWindowFocus: "always" } as const;
+ 
+-export function useManagedRuns() {
++async function fetchManagedRuns(): Promise<ManagedRunSummary[]> {
++	const { data, error } = await apiClient.GET("/api/v1/managed-runs", { params: { query: {} } });
++	if (error) throw new Error(apiErrorMessage(error));
++	return data?.runs ?? [];
++}
++
++/**
++ * The run list. The screen reads it every 5 seconds while it is shown. The
++ * shell's notice runtime reads it less often but also while the window is
++ * hidden (background): a notice is for the owner who is not looking.
++ */
++export function useManagedRuns(options: { interval?: number; background?: boolean } = {}) {
+ 	return useQuery({
+ 		queryKey: managedRunsQueryKey,
+-		queryFn: async () => {
+-			const { data, error } = await apiClient.GET("/api/v1/managed-runs", { params: { query: {} } });
+-			if (error) throw new Error(apiErrorMessage(error));
+-			return data?.runs ?? [];
+-		},
+-		refetchInterval: 5_000,
++		queryFn: fetchManagedRuns,
++		refetchInterval: options.interval ?? 5_000,
++		refetchIntervalInBackground: options.background ?? false,
+ 		...readWhenShown,
+ 	});
+ }
+ 
++/**
++ * How many runs wait for a decision of the owner, from the list another
++ * reader keeps current (the shell's notice runtime). It does not read the
++ * daemon itself: without that reader it is 0.
++ */
++export function useManagedRunsWaiting(): number {
++	const { data } = useQuery({ queryKey: managedRunsQueryKey, queryFn: fetchManagedRuns, enabled: false });
++	return waitingRunCount(data);
++}
++
+ export function useManagedRun(runId: string | null) {
+ 	return useQuery({
+ 		queryKey: managedRunQueryKey(runId),
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 22d5e071e..4433b7129 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3582,6 +3582,9 @@
+ 	"board.shared.working": "{{name}} arbeitet",
+ 	"managedRuns.title": "Verwaltete Läufe",
+ 	"managedRuns.description": "Pläne, Freigaben und Aufgabenstatus verwalteter Läufe.",
++	"managedRuns.notice.planApproval.title": "Ein verwalteter Lauf wartet auf Ihre Plangenehmigung",
++	"managedRuns.notice.planVersionApproval.title": "Ein verwalteter Lauf wartet auf Ihre Genehmigung einer neuen Planversion",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "Verwaltete Läufe werden geladen…",
+ 	"managedRuns.empty.title": "Noch keine verwalteten Läufe",
+ 	"managedRuns.empty.description": "Ein Lauf erscheint hier, sobald für ein Projekt ein Plan angefordert wurde.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index aee501ca1..afcd26bb3 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3563,6 +3563,9 @@
+ 	"board.shared.working": "{{name}} working",
+ 	"managedRuns.title": "Managed runs",
+ 	"managedRuns.description": "Plans, approvals and task state of managed runs.",
++	"managedRuns.notice.planApproval.title": "A managed run waits for your plan approval",
++	"managedRuns.notice.planVersionApproval.title": "A managed run waits for your approval of a new plan version",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "Loading managed runs…",
+ 	"managedRuns.empty.title": "No managed runs yet",
+ 	"managedRuns.empty.description": "A run shows up here once a plan has been requested for a project.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 737c8ad66..758a9b3bd 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3651,6 +3651,9 @@
+ 	"board.shared.working": "{{name}} trabajando",
+ 	"managedRuns.title": "Ejecuciones gestionadas",
+ 	"managedRuns.description": "Planes, aprobaciones y estado de las tareas de las ejecuciones gestionadas.",
++	"managedRuns.notice.planApproval.title": "Una ejecución gestionada espera tu aprobación del plan",
++	"managedRuns.notice.planVersionApproval.title": "Una ejecución gestionada espera tu aprobación de una nueva versión del plan",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "Cargando ejecuciones gestionadas…",
+ 	"managedRuns.empty.title": "Aún no hay ejecuciones gestionadas",
+ 	"managedRuns.empty.description": "Una ejecución aparece aquí cuando se solicita un plan para un proyecto.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index f6bd425dd..b2a1945d4 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3651,6 +3651,9 @@
+ 	"board.shared.working": "{{name}} au travail",
+ 	"managedRuns.title": "Exécutions gérées",
+ 	"managedRuns.description": "Plans, approbations et état des tâches des exécutions gérées.",
++	"managedRuns.notice.planApproval.title": "Une exécution gérée attend votre approbation du plan",
++	"managedRuns.notice.planVersionApproval.title": "Une exécution gérée attend votre approbation d’une nouvelle version du plan",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "Chargement des exécutions gérées…",
+ 	"managedRuns.empty.title": "Aucune exécution gérée pour l'instant",
+ 	"managedRuns.empty.description": "Une exécution apparaît ici dès qu'un plan a été demandé pour un projet.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 27ca043df..7ad7dda36 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3582,6 +3582,9 @@
+ 	"board.shared.working": "{{name}} が作業中",
+ 	"managedRuns.title": "管理実行",
+ 	"managedRuns.description": "管理実行の計画、承認、タスクの状態。",
++	"managedRuns.notice.planApproval.title": "管理実行が計画の承認を待っています",
++	"managedRuns.notice.planVersionApproval.title": "管理実行が計画の新しいバージョンの承認を待っています",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "管理実行を読み込んでいます…",
+ 	"managedRuns.empty.title": "管理実行はまだありません",
+ 	"managedRuns.empty.description": "プロジェクトに計画を依頼すると、ここに実行が表示されます。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index b6baddd14..a015b1647 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3582,6 +3582,9 @@
+ 	"board.shared.working": "{{name}} 작업 중",
+ 	"managedRuns.title": "관리 실행",
+ 	"managedRuns.description": "관리 실행의 계획, 승인, 태스크 상태.",
++	"managedRuns.notice.planApproval.title": "관리 실행이 계획 승인을 기다립니다",
++	"managedRuns.notice.planVersionApproval.title": "관리 실행이 계획 새 버전의 승인을 기다립니다",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "관리 실행을 불러오는 중…",
+ 	"managedRuns.empty.title": "아직 관리 실행이 없습니다",
+ 	"managedRuns.empty.description": "프로젝트에 계획을 요청하면 실행이 여기에 나타납니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 1c7149033..cceb2ce5f 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3651,6 +3651,9 @@
+ 	"board.shared.working": "{{name}} trabalhando",
+ 	"managedRuns.title": "Execuções gerenciadas",
+ 	"managedRuns.description": "Planos, aprovações e estado das tarefas das execuções gerenciadas.",
++	"managedRuns.notice.planApproval.title": "Uma execução gerenciada aguarda sua aprovação do plano",
++	"managedRuns.notice.planVersionApproval.title": "Uma execução gerenciada aguarda sua aprovação de uma nova versão do plano",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "Carregando execuções gerenciadas…",
+ 	"managedRuns.empty.title": "Ainda não há execuções gerenciadas",
+ 	"managedRuns.empty.description": "Uma execução aparece aqui quando um plano é solicitado para um projeto.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index eab5a8aa7..af1fd6164 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3564,6 +3564,9 @@
+ 	"board.shared.working": "{{name}} 工作中",
+ 	"managedRuns.title": "托管运行",
+ 	"managedRuns.description": "托管运行的计划、审批和任务状态。",
++	"managedRuns.notice.planApproval.title": "托管运行正在等待您批准计划",
++	"managedRuns.notice.planVersionApproval.title": "托管运行正在等待您批准新的计划版本",
++	"managedRuns.notice.body": "{{run}} → {{target}}",
+ 	"managedRuns.loading": "正在加载托管运行…",
+ 	"managedRuns.empty.title": "还没有托管运行",
+ 	"managedRuns.empty.description": "为项目请求计划后,运行会显示在这里。",
+diff --git a/frontend/src/renderer/lib/managed-run-notices.test.ts b/frontend/src/renderer/lib/managed-run-notices.test.ts
+new file mode 100644
+index 000000000..65554603c
+--- /dev/null
++++ b/frontend/src/renderer/lib/managed-run-notices.test.ts
+@@ -0,0 +1,53 @@
++import { describe, expect, it } from "vitest";
++import type { ManagedRunSummary } from "../hooks/useManagedRuns";
++import { decisionKinds, newNotices, openNotices, waitingRunCount } from "./managed-run-notices";
++
++function run(id: string, phase: string, decisions?: string[], extra: Partial<ManagedRunSummary> = {}): ManagedRunSummary {
++	return {
++		id, projectId: "demo", targetRef: "refs/heads/main", phase, allowedActions: [], blockedReasons: [],
++		pendingDecisions: decisions?.length ?? 0, hostWaits: 0, lastSeq: 1, hostRef: "local",
++		...(decisions ? { decisions } : {}),
++		...extra,
++	} as ManagedRunSummary;
++}
++
++describe("managed run notices", () => {
++	it("counts the runs that wait for the owner, whatever the decision", () => {
++		expect(waitingRunCount(undefined)).toBe(0);
++		expect(waitingRunCount([
++			run("run-a", "awaiting_plan_approval", ["plan_approval"]),
++			run("run-b", "running", []),
++			run("run-c", "awaiting_apply_approval", ["apply_approval", "plan_version_approval"]),
++			run("run-d", "applied", []),
++		])).toBe(2);
++	});
++
++	it("gives one notice for each decision without a session, not for the others", () => {
++		const notices = openNotices([
++			run("run-a", "awaiting_plan_approval", ["plan_approval"]),
++			run("run-b", "held", ["hold"]),
++			run("run-c", "awaiting_apply_approval", ["apply_approval", "plan_version_approval"]),
++		]);
++		expect(notices.map((notice) => notice.id)).toEqual(["managed-run:run-a:plan_approval", "managed-run:run-c:plan_version_approval"]);
++		expect(notices[0]).toMatchObject({ runId: "run-a", projectId: "demo", targetRef: "refs/heads/main", kind: "plan_approval" });
++	});
++
++	it("reads the plan approval from the phase when the daemon sends no decision kinds", () => {
++		expect(decisionKinds(run("run-a", "awaiting_plan_approval", undefined, { pendingDecisions: 1 }))).toEqual(["plan_approval"]);
++		expect(decisionKinds(run("run-b", "running"))).toEqual([]);
++		expect(waitingRunCount([run("run-a", "awaiting_plan_approval", undefined, { pendingDecisions: 1 })])).toBe(1);
++	});
++
++	it("shows nothing at the first read, then only what started to wait since the read before", () => {
++		const first = openNotices([run("run-a", "awaiting_plan_approval", ["plan_approval"])]);
++		expect(newNotices(null, first)).toEqual([]);
++		const seen = new Set(first.map((notice) => notice.id));
++		const second = openNotices([
++			run("run-a", "awaiting_plan_approval", ["plan_approval"]),
++			run("run-b", "awaiting_plan_approval", ["plan_approval"]),
++		]);
++		expect(newNotices(seen, second).map((notice) => notice.runId)).toEqual(["run-b"]);
++		// Decided and asked again later: new again.
++		expect(newNotices(new Set(), first).map((notice) => notice.runId)).toEqual(["run-a"]);
++	});
++});
+diff --git a/frontend/src/renderer/lib/managed-run-notices.ts b/frontend/src/renderer/lib/managed-run-notices.ts
+new file mode 100644
+index 000000000..975c1f1ad
+--- /dev/null
++++ b/frontend/src/renderer/lib/managed-run-notices.ts
+@@ -0,0 +1,62 @@
++import type { ManagedRunSummary } from "../hooks/useManagedRuns";
++
++/**
++ * Decisions that no AO session carries a notification for (B16): a run that
++ * waits for its plan approval has no session yet, and a proposed plan version
++ * is not about one. AO's notifications belong to a session, so these two are
++ * told from the run list instead: a count on the sidebar's row and an OS
++ * notification. The other decisions (apply approval, holds) already raise a
++ * needs-input notification on a session of the run.
++ */
++export const SESSIONLESS_DECISIONS = ["plan_approval", "plan_version_approval"] as const;
++export type SessionlessDecision = (typeof SESSIONLESS_DECISIONS)[number];
++
++/** One decision of a run to tell the owner about. id is also the OS notification's id. */
++export type ManagedRunNotice = {
++	id: string;
++	runId: string;
++	projectId: string;
++	targetRef: string;
++	kind: SessionlessDecision;
++};
++
++export const MANAGED_RUN_NOTICE_PREFIX = "managed-run:";
++
++/**
++ * The kinds of a run's open decisions. A daemon older than the field (a
++ * remote host's) sends none: the phase still tells the plan approval.
++ */
++export function decisionKinds(run: ManagedRunSummary): string[] {
++	const kinds = (run as { decisions?: string[] | null }).decisions;
++	if (Array.isArray(kinds)) return kinds;
++	return run.phase === "awaiting_plan_approval" ? ["plan_approval"] : [];
++}
++
++/** How many runs wait for a decision of the owner, of any kind. */
++export function waitingRunCount(runs: ManagedRunSummary[] | undefined): number {
++	return (runs ?? []).filter((run) => run.pendingDecisions > 0 || decisionKinds(run).length > 0).length;
++}
++
++/** The session-less decisions open now, one notice each. */
++export function openNotices(runs: ManagedRunSummary[] | undefined): ManagedRunNotice[] {
++	const out: ManagedRunNotice[] = [];
++	for (const run of runs ?? []) {
++		const kinds = decisionKinds(run);
++		for (const kind of SESSIONLESS_DECISIONS) {
++			if (!kinds.includes(kind)) continue;
++			out.push({ id: `${MANAGED_RUN_NOTICE_PREFIX}${run.id}:${kind}`, runId: run.id, projectId: run.projectId, targetRef: run.targetRef, kind });
++		}
++	}
++	return out;
++}
++
++/**
++ * The notices to show: open now and not open at the read before. The first
++ * read shows nothing (seen is null): what already waited when the app
++ * started is on the sidebar's count, not replayed as new. A decision that
++ * was made and is asked again later (another plan version) is new again.
++ */
++export function newNotices(seen: ReadonlySet<string> | null, open: ManagedRunNotice[]): ManagedRunNotice[] {
++	if (seen === null) return [];
++	return open.filter((notice) => !seen.has(notice.id));
++}
+diff --git a/frontend/src/renderer/routes/_shell.tsx b/frontend/src/renderer/routes/_shell.tsx
+index 35776d9ba..fadcb0cbb 100644
+--- a/frontend/src/renderer/routes/_shell.tsx
++++ b/frontend/src/renderer/routes/_shell.tsx
+@@ -12,6 +12,7 @@ import { CommandPalette } from "../components/CommandPalette";
+ import { CenterPanelShell } from "../components/CenterPanelShell";
+ import { DaemonFailureBanner } from "../components/DaemonFailureBanner";
+ import { DaemonStartupLoader } from "../components/DaemonStartupLoader";
++import { ManagedRunNoticeRuntime } from "../components/ManagedRunNoticeRuntime";
+ import { NotificationRuntime } from "../components/NotificationCenter";
+ import { HarnessUpdateNotice } from "../components/HarnessUpdateNotice";
+ import { TrayRuntime } from "../components/TrayRuntime";
+@@ -1453,6 +1454,7 @@ const replacementErrorCount = Object.keys(orchestratorReplacementErrors).length;
+ 			<AppBrowserLinkContext.Provider value={canOpenBrowserLink ? openBrowserLink : undefined}>
+ 			<SessionTopbarProvider>
+ 				<NotificationRuntime />
++				<ManagedRunNoticeRuntime />
+ 				<HarnessUpdateNotice enabled={daemonStatus.state === "ready"} />
+ 				<TrayRuntime />
+ 				{isDragActive ? (
+diff --git a/frontend/src/renderer/test/shell-new-session-shortcut.test.tsx b/frontend/src/renderer/test/shell-new-session-shortcut.test.tsx
+index 195965dea..cd13bb2b9 100644
+--- a/frontend/src/renderer/test/shell-new-session-shortcut.test.tsx
++++ b/frontend/src/renderer/test/shell-new-session-shortcut.test.tsx
+@@ -252,6 +252,7 @@ vi.mock("../hooks/useAgentReadinessQuery", () => ({
+ }));
+ 
+ vi.mock("../components/NotificationCenter", () => ({ NotificationRuntime: () => null }));
++vi.mock("../components/ManagedRunNoticeRuntime", () => ({ ManagedRunNoticeRuntime: () => null }));
+ vi.mock("../components/HarnessUpdateNotice", () => ({ HarnessUpdateNotice: () => null }));
+ vi.mock("../components/DaemonStartupLoader", () => ({
+ 	DaemonStartupLoader: () => <div data-testid="daemon-startup-loader" />,
