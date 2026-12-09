@@ -218,36 +218,45 @@ func TestRunPassFail(t *testing.T) {
 // tree (process group on POSIX, the check's job object on Windows).
 //
 // The check has to get as far as starting its child before the timeout ends
-// it, and how long that takes is the machine's business: starting the helper
-// takes about 0.4 s on a quiet Windows machine and seconds when every core is
-// busy. A timeout that fired before the child existed says nothing about the
-// tree, so the check is then run again with more time. Every run still has
-// to end in a timeout, promptly.
+// it, and how long that takes is the machine's business. The timeout runs
+// from before the check's process is created, and creating one process takes
+// about 0.35 s on a quiet Windows machine (the helper needs two: 0.66 s),
+// 0.8 s with every core busy, and now and then 10 s and more (measured:
+// 15 s; one check with a timeout of 1 s ended after 27.6 s). A timeout that
+// fired before the child existed says nothing about the tree, so the check
+// is then run again with more time. Every run still has to end in a timeout.
+// How soon after the timeout the check ended is judged in the run that had
+// its child: there the check was running when the timeout came, so what is
+// over the timeout is the time it took to end it.
 func TestRunTimeoutKillsProcess(t *testing.T) {
 	f := newFixture(t)
-	for i, sec := range []int{1, 5, 25} {
+	for i, sec := range []int{1, 5, 25, 100} {
 		pidFile := filepath.Join(t.TempDir(), "pid")
-		// The sleep outlasts the longest timeout and the wait below: a
+		// The sleep outlasts the longest timeout and the waits below: a
 		// grandchild that is gone was ended, it did not finish.
-		c := check("slow", true, helperArgv("sleep", "120", pidFile)...)
+		c := check("slow", true, helperArgv("sleep", "600", pidFile)...)
 		c.TimeoutSec = sec
+		began := time.Now()
 		res := f.run(t, fmt.Sprintf("v%d", i+1), validate.Profile{ID: "p", Checks: []validate.Check{c}}, nil)
 		if res.Outcome != validate.Blocked || res.Checks[0].Status != validate.StatusTimeout {
 			t.Fatalf("timeout of %d s: %+v", sec, res)
 		}
-		// The check's own time, from its start to the end of its tree: the
-		// run around it (a clean work tree made with git) is not the timeout's.
-		if took := time.Duration(res.Checks[0].DurationMS) * time.Millisecond; took > time.Duration(sec)*time.Second+15*time.Second {
-			t.Fatalf("a timeout of %d s stopped the check after %s", sec, took)
-		}
+		// Shown with -v and when the test fails: where the time of a slow
+		// machine went (the check, the validation around it, its work tree).
+		t.Logf("timeout of %d s: the check ran %d ms, the validation %d ms, with its work tree %d ms; output %q",
+			sec, res.Checks[0].DurationMS, res.DurationMS, time.Since(began).Milliseconds(), res.Checks[0].LogTail)
 		// No file, or one the helper was ended in the middle of writing:
 		// the child was not there yet.
 		b, _ := os.ReadFile(pidFile)
 		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
 		if err != nil || pid <= 0 {
-			t.Logf("the check had not started its child within %d s (it ran %d ms, output %q); again with more time",
-				sec, res.Checks[0].DurationMS, res.Checks[0].LogTail)
+			t.Logf("the check had not started its child within %d s; again with more time", sec)
 			continue
+		}
+		// The check's own time, not the run around it (a clean work tree
+		// made with git).
+		if took := time.Duration(res.Checks[0].DurationMS) * time.Millisecond; took > time.Duration(sec)*time.Second+15*time.Second {
+			t.Fatalf("a timeout of %d s stopped the running check after %s", sec, took)
 		}
 		deadline := time.Now().Add(5 * time.Second)
 		for alive(pid) && time.Now().Before(deadline) {
