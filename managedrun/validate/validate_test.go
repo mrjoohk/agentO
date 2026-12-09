@@ -52,10 +52,17 @@ func helper(args []string) int {
 	case "sleep":
 		secs, _ := strconv.Atoi(args[1])
 		if len(args) > 2 {
+			// What is printed is the check's output: a test that finds no
+			// pid file reads there how far the helper got.
+			fmt.Println("helper: running")
 			child := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$", "--", "sleep", args[1])
 			child.Env = os.Environ()
-			if err := child.Start(); err == nil {
-				_ = os.WriteFile(args[2], []byte(strconv.Itoa(child.Process.Pid)), 0o644)
+			if err := child.Start(); err != nil {
+				fmt.Println("helper: child not started:", err)
+			} else if err := os.WriteFile(args[2], []byte(strconv.Itoa(child.Process.Pid)), 0o644); err != nil {
+				fmt.Println("helper: pid file not written:", err)
+			} else {
+				fmt.Println("helper: child", child.Process.Pid)
 			}
 		}
 		time.Sleep(time.Duration(secs) * time.Second)
@@ -208,32 +215,50 @@ func TestRunPassFail(t *testing.T) {
 }
 
 // TestRunTimeoutKillsProcess: a timed-out check loses its whole process
-// tree (process group on POSIX, taskkill /T /F on Windows).
+// tree (process group on POSIX, the check's job object on Windows).
+//
+// The check has to get as far as starting its child before the timeout ends
+// it, and how long that takes is the machine's business: starting the helper
+// takes about 0.4 s on a quiet Windows machine and seconds when every core is
+// busy. A timeout that fired before the child existed says nothing about the
+// tree, so the check is then run again with more time. Every run still has
+// to end in a timeout, promptly.
 func TestRunTimeoutKillsProcess(t *testing.T) {
 	f := newFixture(t)
-	pidFile := filepath.Join(t.TempDir(), "pid")
-	c := check("slow", true, helperArgv("sleep", "30", pidFile)...)
-	c.TimeoutSec = 1
-	start := time.Now()
-	res := f.run(t, "v1", validate.Profile{ID: "p", Checks: []validate.Check{c}}, nil)
-	if res.Outcome != validate.Blocked || res.Checks[0].Status != validate.StatusTimeout {
-		t.Fatalf("timeout: %+v", res)
+	for i, sec := range []int{1, 5, 25} {
+		pidFile := filepath.Join(t.TempDir(), "pid")
+		// The sleep outlasts the longest timeout and the wait below: a
+		// grandchild that is gone was ended, it did not finish.
+		c := check("slow", true, helperArgv("sleep", "120", pidFile)...)
+		c.TimeoutSec = sec
+		res := f.run(t, fmt.Sprintf("v%d", i+1), validate.Profile{ID: "p", Checks: []validate.Check{c}}, nil)
+		if res.Outcome != validate.Blocked || res.Checks[0].Status != validate.StatusTimeout {
+			t.Fatalf("timeout of %d s: %+v", sec, res)
+		}
+		// The check's own time, from its start to the end of its tree: the
+		// run around it (a clean work tree made with git) is not the timeout's.
+		if took := time.Duration(res.Checks[0].DurationMS) * time.Millisecond; took > time.Duration(sec)*time.Second+15*time.Second {
+			t.Fatalf("a timeout of %d s stopped the check after %s", sec, took)
+		}
+		// No file, or one the helper was ended in the middle of writing:
+		// the child was not there yet.
+		b, _ := os.ReadFile(pidFile)
+		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil || pid <= 0 {
+			t.Logf("the check had not started its child within %d s (it ran %d ms, output %q); again with more time",
+				sec, res.Checks[0].DurationMS, res.Checks[0].LogTail)
+			continue
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for alive(pid) && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if alive(pid) {
+			t.Fatalf("grandchild %d survived the timeout", pid)
+		}
+		return
 	}
-	if time.Since(start) > 15*time.Second {
-		t.Fatal("timeout did not stop the check promptly")
-	}
-	b, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal("grandchild pid missing")
-	}
-	pid, _ := strconv.Atoi(string(b))
-	deadline := time.Now().Add(5 * time.Second)
-	for alive(pid) && time.Now().Before(deadline) {
-		time.Sleep(100 * time.Millisecond)
-	}
-	if alive(pid) {
-		t.Fatalf("grandchild %d survived the timeout", pid)
-	}
+	t.Fatal("the check never got as far as starting its child before the timeout")
 }
 
 func TestRunFlakyRequiredBlocked(t *testing.T) {
