@@ -31,6 +31,10 @@ var (
 
 	// jobs holds the job handle of each running check.
 	jobs sync.Map // *exec.Cmd -> syscall.Handle
+
+	// pending holds, for each check that is being started, a channel that is
+	// closed once it is settled whether the check has a job.
+	pending sync.Map // *exec.Cmd -> chan struct{}
 )
 
 const (
@@ -72,6 +76,14 @@ func prepareTree(cmd *exec.Cmd) {
 		if cmd.Process == nil {
 			return nil
 		}
+		// A check gets its job right after its start. A cancel that comes
+		// in between waits for that: creating the process can take longer
+		// than the check's timeout on a loaded machine, the cancel then
+		// comes the moment the start returns, and taskkill, a process of
+		// its own, would be as slow to start while the check keeps running.
+		if settled, ok := pending.Load(cmd); ok {
+			<-settled.(chan struct{})
+		}
 		if endJob(cmd) {
 			return nil
 		}
@@ -83,11 +95,28 @@ func prepareTree(cmd *exec.Cmd) {
 	}
 }
 
+// prepareCheck is prepareTree for a check: one that gets a job with
+// afterStart. A cancel waits until afterStart or killTree is through, so one
+// of the two has to follow, whether the start worked or not.
+func prepareCheck(cmd *exec.Cmd) {
+	pending.Store(cmd, make(chan struct{}))
+	prepareTree(cmd)
+}
+
+// settle lets a waiting cancel go on: the check has its job, or will not
+// get one.
+func settle(cmd *exec.Cmd) {
+	if settled, ok := pending.LoadAndDelete(cmd); ok {
+		close(settled.(chan struct{}))
+	}
+}
+
 // afterStart puts the started check into a job object. A child the check
 // started in the instant before this is not in the job; everything it starts
 // afterwards is. When the job cannot be made (the call fails), the check
 // runs as before: the timeout path still ends its live tree.
 func afterStart(cmd *exec.Cmd) {
+	defer settle(cmd)
 	if cmd.Process == nil {
 		return
 	}
@@ -131,4 +160,7 @@ func endJob(cmd *exec.Cmd) bool {
 // killTree ends what the check left running after it exited (servers or
 // watchers it started in the background), through its job. Without a job
 // nothing is killed: the check's PID may belong to another program by now.
-func killTree(cmd *exec.Cmd) { endJob(cmd) }
+func killTree(cmd *exec.Cmd) {
+	settle(cmd) // a check that did not start never reached afterStart
+	endJob(cmd)
+}

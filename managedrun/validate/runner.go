@@ -310,7 +310,7 @@ func (r Runner) runCheck(ctx context.Context, ws, logDir, tmp string, base []str
 	cmd.Stdout = multi(logf, &tail)
 	cmd.Stderr = cmd.Stdout
 	cmd.WaitDelay = 5 * time.Second
-	prepareTree(cmd)
+	prepareCheck(cmd)
 	start := r.now()
 	if err = cmd.Start(); err == nil {
 		// The check's own process tree (a job object on Windows).

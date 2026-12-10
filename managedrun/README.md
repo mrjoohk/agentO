@@ -127,7 +127,7 @@ Windows에서는 git 프로세스 시작이 느려(백신 실시간 검사 등) 
 | 항목 | 결과 |
 |---|---|
 | Windows 전체 시험(사용자 PC, Go 1.27.0, git 2.53.0.windows.1, 2026-12-08): `go test ./... -count=1 -cover -timeout 60m` | 통과. 패키지 26개 가운데 시험이 있는 25개 모두(`internal/gittest`는 시험용 도우미라 시험 파일이 없다). `engine` 988.3초, 패키지 시간 합 1428초. 기록은 `rd/evaluation_plan.md` 6.63 |
-| `Test` 함수 | 401개(시험 도우미 `TestHelperProcess` 3개 제외. 위 실행 때는 399개였고 b53과 b54에서 1개씩 늘었다). Windows 전용 1개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
+| `Test` 함수 | 404개(시험 도우미 `TestHelperProcess` 3개 제외. 위 실행 때는 399개였고 b53과 b54에서 1개씩, 12-10에 `validate`의 Windows 전용 3개가 늘었다). Windows 전용 4개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
 | 문장 coverage(같은 실행) | 65.5%(`fact`) ~ 100.0%(`guidance`). `engine` 85.1% |
 | AO와 함께 | AO v0.14.7 위의 patch 44개(b01 … b54). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-08 통과, `rd/evaluation_plan.md` 6.64) |
 | 실제 실행 | B12 실측 12회(실제 Codex worker, 실제 Claude 리뷰어. 1차는 계획 승인부터 로컬 적용까지: `rd/evaluation_plan.md` 6.7. 12차는 6.56. 절차는 `rd/b12_runbook.md`) |

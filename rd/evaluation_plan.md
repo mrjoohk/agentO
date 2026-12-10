@@ -1305,3 +1305,21 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 제품의 job 경합 고치기(사용자 결정 대기), 어느 보안 프로그램이 실행을 늦추는지 확인, 12-08의 "25초에서도 손자 없음" 재현, 포화에서 엔진 모듈 전체 실행, `validate` 밖의 시험이 같은 지연에 얼마나 민감한지 |
 
 진척: 값은 그대로. 수용 시험의 상태는 바뀌지 않았다.
+
+### 6.68 Windows에서 검사의 취소가 job 등록을 기다림 (2026-12-10, 사용자 PC)
+
+결정은 CL-125. 6.67에서 찾은 제품의 경합(늦게 돌아온 `Start` 뒤의 취소가 job 등록보다 먼저 오면 `taskkill`로 돌아감)을 고쳤다. 엔진 모듈만 바뀌었다(AO 쪽 patch 없음). 구독 사용 없음, CPU 포화 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 바꾼 것 | `validate/proc_windows.go`: 검사마다 "job이 정해졌는가"의 채널(`pending`), 검사용 준비 `prepareCheck`, 취소는 그 채널을 기다린 뒤 job으로 끝냄, `afterStart`가 끝나면(job을 만들지 못해도) 채널을 닫음, `killTree`도 닫음(뜨지 못한 검사). `validate/proc_unix.go`: `prepareCheck`는 `prepareTree`와 같다. `validate/runner.go`: `prepareTree` → `prepareCheck` 한 줄. 리뷰 CLI·의미 평가기 CLI가 쓰는 `PrepareTree`는 그대로 |
+| 새 시험(`validate/proc_windows_test.go`, Windows 전용 3개) | 통과. ① 시작 뒤·job 등록 전에 취소를 부르면 0.5초 동안 돌아오지 않고, `afterStart` 뒤에 돌아오며, 프로세스가 끝나고, `taskkill`은 0번 뜨고, job 핸들은 남지 않는다(0.89초). ② job 없는 프로세스(`PrepareTree`만)의 취소는 기다리지 않고 `taskkill`을 1번 띄워 끝낸다(0.45초). ③ 없는 프로그램으로 시작에 실패한 검사는 `killTree` 뒤 `pending`에 남지 않고 채널이 닫혀 있다. `taskkill` 수는 `SetCommandFactory`로 센다 |
+| 새 시험이 결함을 잡는가 | 취소의 기다림 세 줄을 잠시 빼면 ①이 "the cancel did not wait for the job (<nil>, taskkill started 1 times)"로 실패. 확인 뒤 되돌렸다(파일 비교로 확인, 남은 도우미 프로세스 없음) |
+| 반복 | 새 시험 3개와 `TestRunTimeoutKillsProcess`를 10회: 모두 통과(3.2~3.5초, 부하 없음) |
+| os/exec 확인 | Go 1.27의 `exec.go`: 취소를 지켜보는 goroutine(`watchCtx`)은 `os.StartProcess`가 성공한 뒤에만 시작된다. 시작에 실패한 검사의 취소는 불리지 않는다 |
+| 엔진 모듈 전체 | `go test ./... -count=1 -timeout 60m`(부하 없음): 25개 패키지 모두 통과(`engine` 932.8초, `validate` 75.2초). `go vet ./validate` 통과(`GOOS=windows`·`linux`·`darwin`), `gofmt -l` 없음. `Test` 함수 401 → 404개 |
+| Linux | WSL2 Ubuntu 24.04에서 `GOOS=linux`로 빌드한 `validate` 시험 바이너리: 17개 모두 통과(`TestRunTimeoutKillsProcess` 1.02초). 새 시험 3개는 Windows 전용이라 없다 |
+| AO 쪽 | 엔진 모듈 사본을 다시 맞췄다(robocopy, 4개 파일). `backend/internal/service/managedrun` 시험 통과(83.7초). `ao.exe`를 12-10 00:27에 다시 빌드, 시험 daemon을 멈추고(pid 39260) 다시 띄움(pid 35532, 00:29, port 3911): `status`가 12차 Run을 그대로 읽는다 |
+| 하지 않은 것 | CPU 포화에서의 재측정(12-09의 `taskkill` 8/29회와 21.7초가 없어지는지: 허락을 다시 받아야 한다). 실제 daemon에서 시간 초과하는 검사를 돌려 보는 것(Run이 있어야 하고 구독을 쓴다). 프로세스 생성과 job 등록 사이의 틈(CL-125의 5), 리뷰 CLI 쪽의 `taskkill` 경로 |
+
+진척: 값은 그대로. 수용 시험의 상태는 바뀌지 않았다.

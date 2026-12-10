@@ -26,6 +26,10 @@ func prepareTree(cmd *exec.Cmd) {
 	}
 }
 
+// prepareCheck is prepareTree for a check. Here the two are the same: the
+// process group exists from the start, there is nothing to wait for.
+func prepareCheck(cmd *exec.Cmd) { prepareTree(cmd) }
+
 // afterStart has nothing to do here: the process group was set before the
 // start.
 func afterStart(*exec.Cmd) {}
