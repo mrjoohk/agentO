@@ -91,7 +91,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT33 | 미저장 editor buffer | L1, L2, L4 | `TestApplyDirtyOverlap`, `TestApplyLocked`, `TestDefaultLockProbeSharingViolation`(Windows 전용), `TestE2EApplyDirtyOverlapThenA3` | 부분 | 디스크에 없는 편집기 버퍼는 알 수 없다. 공유 모드 0 핸들 잠금 탐침은 Windows 실기 통과(2026-10-30) |
 | AT34 | 새 hook/plugin/CLI 업데이트 | — | — | AO | — |
 | AT35 | 원본 앱과 fork 동시 실행 | — | — | AO | — |
-| AT36 | 기존 단일 작업·PR 회귀 | L3 | `b36_verify_windows.cmd`의 AO 전체 suite 단계(lifecycle, session manager, Chat, domain, HTTP, daemon, 저장소) | 부분 | 관리 실행이 건드린 AO 패키지의 기존 시험 전체가 최종 트리에서 통과(6.35). 알려진 Windows 실패 18건은 기준 commit에서도 실패함을 같은 실행에서 확인. AO의 나머지 패키지 전체와 실제 단일 작업·PR 흐름의 실기 확인은 하지 않음 |
+| AT36 | 기존 단일 작업·PR 회귀 | L3 | `b54_verify_windows.cmd`의 AO 전체 suite 단계(lifecycle, session manager, Chat, domain, HTTP, daemon, 저장소) | 부분 | 관리 실행이 건드린 AO 패키지의 기존 시험 전체가 최종 트리에서 통과: 12-11에는 엔진·화면까지 한 번의 실행으로 실패 0(6.70, 그 앞은 6.35). 알려진 Windows 실패 18건은 기준 commit에서도 실패함을 같은 실행에서 확인. AO의 나머지 패키지 전체와 실제 단일 작업·PR 흐름의 실기 확인은 하지 않음 |
 | AT37 | 기준선에서 이미 실패하는 시험 | L2, L3 | `TestE2EPreexistingFailureIsNotTaskFailure`, `TestE2EBaselineRunsBeforeThePlanApproval`, `TestE2EBaselineFollowsTheBaseOfTheProposedPlan`, `TestBaselineIsInTheEvidenceBeforeThePlanApproval`(AO 서비스), `ManagedRunsView.test.tsx` | 통과 | 기준선이 계획 승인 전에 돌아 승인 화면의 근거 구역에 기존 실패가 이름과 함께 보인다(CL-87). 태스크 실패로 세지 않고 최종 패키지의 위험 요약에도 남는다 |
 | AT38 | flaky 시험 | L1 | `TestRunFlakyRequiredBlocked`, `TestRunFlakyQuarantined`, `TestRunFlakyNextToPreexisting`, `TestFlaky`, `TestDecideTable` | 통과 | E2E 없음 |
 | AT39 | 시험·스크립트 변경, 시험 수 감소, skip 표식 | L1 | `TestEvaluateProtected`, `TestEvaluateSkipMarkers`, `TestEvaluateCRLFNotAdded`, `TestRunCountDecrease`, `TestBuildDeterministic` | 통과 | CRLF 작업 트리의 기존 표식은 추가로 보지 않음. E2E 없음 |
@@ -1340,3 +1340,22 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제로 검증 도중에 daemon을 죽여 보는 것(Run이 있어야 하고 구독을 쓴다: 위는 그 결과를 손으로 만든 것이다). 화면에서 정리 결과 보기(origin 허용이 필요하다). 검증 로그·리뷰 폴더의 보존 기간. 옛 자리(`ws/<검증 ID>`)의 남은 것 찾기 |
 
 진척: 값은 그대로(B09 97). B09의 남은 것에서 "도중에 죽은 검증의 일회용 작업 트리"가 빠졌다.
+
+### 6.70 실패 0 전체 회귀 (2026-12-10 23:32 ~ 12-11 00:32, 사용자 PC)
+
+결정은 CL-127(사용자: 목표는 실패 0 전체 회귀, V3는 보안 설정을 그대로 두고 회귀를 다시 돌려 확인). `managedrun\scripts\b54_verify_windows.cmd`를 `Start-Process`로 분리 실행했다. 로그: `b54_verify_windows.log`. 도는 동안 소스를 건드리지 않았다. 구독 사용 없음, 보안 설정 변경 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 실행 전 확인(12-10 17:48) | AO 사본에서 `go test -run TestCleanup ./engine`: 41.1초에 통과(막히지 않음). 프런트 typecheck 통과, 관리 실행 화면 쪽 시험 5개 파일 288개 통과 |
+| 스크립트 | b36 스크립트(11-19)에 더한 것: AO 쪽 b37~b54의 이름 붙인 단계 2개, 화면 단계 2개(typecheck, 화면·알림·사이드바 시험 5개 파일), 엔진의 이름 붙인 단계 2개, `validate` 패키지 전체. b36의 단계, 알려진 Windows 실패 18건의 목록, 기준 commit(`e16e6f002`) 확인은 그대로 |
+| 결과 | **52단계 모두 통과, 실패 0, 재시도 0**(`--- summary: 0 failed`, `PASS`). 59분 46초. 한 번의 스크립트 실행으로 전부 통과한 첫 기록이다 |
+| AO 쪽 | 빌드 2종, vet, 이름 붙인 단계 18개, lifecycle·session manager·Chat·domain·HTTP·daemon·저장소 전체(모두 첫 실행에 통과, 시간 민감 시험 2개도 1번째 시도에 통과), 알려진 Windows 실패 18건이 기준 commit에서도 실패(7·2·4·4·1, 재시도 없이) |
+| 화면 | typecheck 통과, 5개 파일 288개 통과 |
+| 엔진(AO 사본) | vet, 이름 붙인 단계 12개, `validate` 21개, 모듈 전체 25개 패키지 통과(`engine` 1631.5초, `validate` 107.7초, `gitx` 117.7초). 새 단계가 실제로 시험을 돌렸는지 로그에서 셌다: b37~b54 서비스 6개, worker 경계 2개, 계획 이행·재구성·재고정·충돌 20개, 죽은 검증이 남긴 것 2개 |
+| V3 | 엔진 시험 실행 파일은 한 번도 막히지 않았다. 로그의 "Access is denied"는 한 줄이고 알려진 HTTP 실패(`TestBridgeStatusConcurrentSecurePairing`의 파일 이름 바꾸기)가 기준 commit에서 실패하는 자리다. 11-19의 두 번(6.19, 6.35)은 다시 나오지 않았다: 한 번의 실행이므로 없어졌다고 할 수는 없다 |
+| 그때와 다른 것 | 12-09에 사용자가 다른 프로세스를 대부분 끝낸 상태다. 12-10에 Windows에서 검사의 취소가 job 등록을 기다리게 했다(CL-125). 11-19의 막힘이 이 둘과 관계가 있는지는 확인하지 않았다 |
+| 뒤처리 | 기준 commit의 임시 작업 트리(`%TEMP%\ao-b54-base`)는 스크립트가 지웠다(AO 체크아웃의 작업 트리 목록에 없음). 시험 daemon은 그대로 떠 있었다(pid 38120) |
+| 하지 않은 것 | 두 번째 실행(반복해도 실패 0인지). AO의 나머지 패키지 전체(`codexappserver` 등 관리 실행이 건드리지 않은 것)와 프런트 전체 vitest(무관한 실패 173건). 실제 단일 작업·PR 흐름의 실기 확인(AT36의 남은 것) |
+
+진척: B12 73 → 78(구현자 판단: B12의 남은 여섯 가지 가운데 첫째가 끝났다). Σ 2990 → 3000, 93.44 → 93.75%(94%). 수용 시험: AT36은 부분 그대로(근거를 이 실행으로 바꿈), 85% 그대로.

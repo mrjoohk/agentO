@@ -300,7 +300,7 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 ### 17.6 빌드를 다시 만들 때
 
 - `managedrun/scripts/package_check.sh`(Git Bash): AO 기준 commit의 깨끗한 작업 트리에 `upstream/patches`를 순서대로 적용하고 모듈을 붙여 `ao.exe`를 빌드·시험한다. 지금의 patch 묶음이 검증한 트리를 그대로 다시 만드는지 해시로 확인한다(6.33).
-- 회귀: `managedrun\scripts\b36_verify_windows.cmd`를 새 cmd 창에서 돌린다(약 45분). 도는 동안 소스를 고치지 않는다. 이 PC에서는 AO 사본의 엔진 시험이 백신에 막히는 일이 있다(6.19, 6.35): 그 구간은 `agentO\managedrun`에서 `go test ./engine/`를 따로 돌려 확인한다(엔진 외 → `-skip '^TestE2E'` → `-run '^TestE2E[A-M]'` → `-run '^TestE2E[N-Z]'`).
+- 회귀: `managedrun\scripts\b54_verify_windows.cmd`를 새 cmd 창에서 돌린다(약 60분. 12-11에 52단계 실패 0: 6.70). 도는 동안 소스를 고치지 않는다. 이 PC에서는 AO 사본의 엔진 시험이 백신에 막히는 일이 있었다(11-19의 6.19, 6.35. 12-11에는 막히지 않았다). 막히면 그 구간은 `agentO\managedrun`에서 `go test ./engine/`를 따로 돌려 확인한다(엔진 외 → `-skip '^TestE2E'` → `-run '^TestE2E[A-M]'` → `-run '^TestE2E[N-Z]'`).
 
 ### 17.7 멈춰 있을 때 보는 곳
 
