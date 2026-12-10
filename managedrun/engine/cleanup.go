@@ -325,25 +325,43 @@ func (c *Controller) branchHeld(ctx context.Context, st *runState, at attemptTre
 }
 
 // cleanupValidation removes the run's pooled validation work tree, when it
-// is on disk. No attempt works there and no validation of a finished run
-// runs; what it holds is a checkout and what the checks built.
+// is on disk, and what validations of the run that did not end left behind
+// (the host died while they ran). No attempt works there and no validation
+// of a finished run runs; what they hold is a checkout and what the checks
+// built.
 func (c *Controller) cleanupValidation(ctx context.Context, st *runState, cmd CleanupCmd) []fact.CleanupTree {
 	v := c.validator()
-	dir := v.PoolDir(st.runID)
-	if _, err := os.Stat(dir); err != nil {
-		return nil
-	}
-	tr := fact.CleanupTree{Path: dir, Action: fact.CleanupWouldRemove}
-	if !cmd.DryRun {
-		if err := v.RemovePool(ctx, st.runID); err != nil {
-			tr.Action, tr.Reason = fact.CleanupKept, "removing it failed: "+err.Error()
-		} else if _, err := os.Stat(dir); err == nil {
-			tr.Action, tr.Reason = fact.CleanupKept, "the directory is still there"
-		} else {
-			tr.Action = fact.CleanupRemoved
+	var out []fact.CleanupTree
+	if dir := v.PoolDir(st.runID); onDisk(dir) {
+		tr := fact.CleanupTree{Path: dir, Action: fact.CleanupWouldRemove}
+		if !cmd.DryRun {
+			if err := v.RemovePool(ctx, st.runID); err != nil {
+				tr.Action, tr.Reason = fact.CleanupKept, "removing it failed: "+err.Error()
+			} else if onDisk(dir) {
+				tr.Action, tr.Reason = fact.CleanupKept, "the directory is still there"
+			} else {
+				tr.Action = fact.CleanupRemoved
+			}
 		}
+		out = append(out, tr)
 	}
-	return []fact.CleanupTree{tr}
+	for _, l := range v.Leftovers(st.runID) {
+		tr := fact.CleanupTree{Path: l.Path(), Action: fact.CleanupWouldRemove}
+		if !cmd.DryRun {
+			if err := v.RemoveLeftover(ctx, l); err != nil {
+				tr.Action, tr.Reason = fact.CleanupKept, "removing it failed: "+err.Error()
+			} else {
+				tr.Action = fact.CleanupRemoved
+			}
+		}
+		out = append(out, tr)
+	}
+	return out
+}
+
+func onDisk(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // samePath compares two paths of this machine (Windows: without case).

@@ -79,4 +79,6 @@ Windows 전체 회귀: `managedrun\scripts\b19_verify_windows.cmd`(`evaluation_p
 
 시험: `TestCleanupRemovesSavedWorkTrees`(브랜치·검증용 작업 트리의 dry-run과 삭제, worker가 commit한 브랜치도 스냅숏과 같은 내용이면 삭제, 등록된 작업 트리가 대상 하나만 남음, 반복·재정리), `TestCleanupKeepsOrPreservesABranchOfItsOwn`(남긴 작업 트리의 브랜치는 보지 않음, 자기 커밋이 있는 브랜치는 남김, 체크아웃된 브랜치는 남김, `preserve`는 ref로 옮기고 삭제), AO `TestServiceRunsFromCreateToApplied`·`TestServiceRunsOnSQLiteLedger`(명령과 기록), 화면 시험 2건. 결과는 `evaluation_plan.md` 6.62.
 
-한계: 도중에 죽은 검증이 남긴 일회용 작업 트리(`validation/ws/<검증 ID>`)는 어느 Run의 것인지 사실에 없어 지우지 않는다. 검증 로그와 리뷰 폴더는 남는다. AO에서 끝난 세션을 되살릴 때 브랜치가 없는 경우의 동작은 확인하지 않았다.
+도중에 죽은 검증이 남긴 일회용 작업 트리와 임시 폴더는 12-10부터 Run별 폴더(`validation/ws/<Run>/<검증 ID>`, `validation/tmp/<Run>/<검증 ID>`)에 있어 정리가 함께 지우고 한 줄씩 보고한다(CL-126). 같은 Run의 다음 검증 직전에도 지운다.
+
+한계: 검증 로그와 리뷰 폴더는 남는다. 옛 자리(`validation/ws/<검증 ID>`)에 남아 있던 것은 찾지 않는다. AO에서 끝난 세션을 되살릴 때 브랜치가 없는 경우의 동작은 확인하지 않았다.

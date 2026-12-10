@@ -1323,3 +1323,20 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | CPU 포화에서의 재측정(12-09의 `taskkill` 8/29회와 21.7초가 없어지는지: 허락을 다시 받아야 한다). 실제 daemon에서 시간 초과하는 검사를 돌려 보는 것(Run이 있어야 하고 구독을 쓴다). 프로세스 생성과 job 등록 사이의 틈(CL-125의 5), 리뷰 CLI 쪽의 `taskkill` 경로 |
 
 진척: 값은 그대로. 수용 시험의 상태는 바뀌지 않았다.
+
+### 6.69 도중에 죽은 검증이 남긴 작업 트리 정리 (2026-12-10, 사용자 PC)
+
+결정은 CL-126. host가 검증 도중에 죽으면 남는 일회용 작업 트리와 임시 폴더를 Run별 폴더에 두고, 끝난 Run의 정리와 그 Run의 다음 검증 직전에 지운다. 엔진 모듈만 바뀌었다(AO 쪽 patch 없음). 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 바꾼 것 | `validate/runner.go`: 일회용 작업 트리 `ws/<Run>/<검증 ID>`·임시 폴더 `tmp/<Run>/<검증 ID>`(전에는 `ws/<검증 ID>`·`tmp/<검증 ID>`), 검증 뒤 빈 Run 폴더 삭제, 이 프로세스에서 도는 검증의 목록(`live`), `Leftover`·`Runner.Leftovers`·`Runner.RemoveLeftover`. `engine/cleanup.go`: `cleanup_run`이 pool 다음에 남은 것마다 한 줄을 보고·삭제. `engine/step.go`: 검증을 시작하기 전에 같은 Run의 남은 것을 지움 |
+| 새 시험 4개 | `validate`: ① 죽은 검증이 남긴 것(작업 트리 + 임시 폴더, git이 만들다 만 폴더, pool 검증의 임시 폴더만)이 Run별로 찾아지고 지워지며 대상 저장소의 작업 트리 등록도 없어진다. 다른 Run의 것은 그대로다. ② 검사가 파일을 기다리며 도는 동안 그 검증의 것은 남은 것으로 나오지 않는다. `engine`: ③ 끝난 Run의 정리가 dry-run에서 pool과 남은 것을 `would_remove`로 보이고, 실제 정리에서 지우고 원장(`WorkspacesCleaned`)에 남긴다. 다른 Run의 것과 로그는 그대로, 두 번째 정리는 찾는 것이 없다. ④ 남은 것이 있는 Run이 이어 가면 다음 검증 뒤에는 없다(다른 Run의 것은 그대로). 기존 `TestRunPassFail`은 검증 뒤 `ws/<Run>`·`tmp/<Run>`이 없는 것을 본다 |
+| 새 시험이 결함을 잡는가 | 네 곳을 하나씩 뺐다가 되돌림(파일 비교로 확인). 도는 검증의 등록을 빼면 ②가 "a running validation is listed as a leftover", 검증 전 삭제를 빼면 ④가 "… val-dead is still there after the run's validations", 정리의 Run을 틀리게 하면 ③이 dry-run에서 pool 한 줄만, 빈 Run 폴더 삭제를 빼면 `TestRunPassFail`이 "ws\r1 not removed after the validation"으로 실패 |
+| 엔진 모듈 전체 | `go test ./... -count=1 -timeout 60m`(부하 없음): 25개 패키지 모두 통과(`engine` 1071.9초, `validate` 98.1초). `go vet ./validate ./engine` 통과(`GOOS=windows`·`linux`·`darwin`), `gofmt -l` 없음. `Test` 함수 404 → 408개 |
+| Linux | WSL2 Ubuntu 24.04에서 `GOOS=linux`로 빌드한 `validate` 시험 바이너리: 19개 모두 통과(새 시험 ①·② 포함) |
+| AO 쪽 | 엔진 모듈 사본을 다시 맞췄다(robocopy, 5개 파일). `backend/internal/service/managedrun` 시험 통과(75.3초). `ao.exe`를 12-10 17:31에 다시 빌드, 시험 daemon을 멈추고(pid 35532) 다시 띄움(pid 38120, port 3911) |
+| 실제 daemon | 12차 Run(`run-5d960acc4bb8`, 적용됨)의 자리에 죽은 검증이 남긴 것을 손으로 만들었다: `validation\ws\run-5d960acc4bb8\val-dead`(sample 저장소의 `11fef1d`를 `git worktree add --detach`, `build\out.o` 추가), `validation\tmp\run-5d960acc4bb8\val-dead`, `validation\ws\run-5d960acc4bb8\val-half`(작업 트리가 아닌 폴더). `b12.ps1 cleanup -DryRun`: 두 줄이 `would_remove`, 바뀐 것 없음. `b12.ps1 cleanup`: 두 줄이 `removed`, 원장 seq 69(`WorkspacesCleaned`). 그 뒤 `ws\run-5d960acc4bb8`·`tmp\run-5d960acc4bb8` 없음, sample 저장소의 작업 트리 등록은 전과 같이 3개(자기 것과 남긴 작업 트리 2개), 검증 로그 10개 그대로, sample 저장소의 작업 폴더에 변경 없음 |
+| 하지 않은 것 | 실제로 검증 도중에 daemon을 죽여 보는 것(Run이 있어야 하고 구독을 쓴다: 위는 그 결과를 손으로 만든 것이다). 화면에서 정리 결과 보기(origin 허용이 필요하다). 검증 로그·리뷰 폴더의 보존 기간. 옛 자리(`ws/<검증 ID>`)의 남은 것 찾기 |
+
+진척: 값은 그대로(B09 97). B09의 남은 것에서 "도중에 죽은 검증의 일회용 작업 트리"가 빠졌다.

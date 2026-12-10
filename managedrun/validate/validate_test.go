@@ -29,6 +29,7 @@ var ctx = context.Background()
 //	                                with COUNTER, the second call writes CASES2 from env
 //	flaky COUNTER                   fail on the first call, pass afterwards
 //	count COUNTER                   append a line to COUNTER and exit 0
+//	wait FILE                       exit 0 once FILE exists (1 after two minutes)
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		return
@@ -67,6 +68,14 @@ func helper(args []string) int {
 		}
 		time.Sleep(time.Duration(secs) * time.Second)
 		return 0
+	case "wait":
+		for i := 0; i < 1200; i++ {
+			if _, err := os.Stat(args[1]); err == nil {
+				return 0
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return 1
 	case "junit":
 		cases := args[2]
 		if len(args) > 3 && bump(args[3]) > 1 {
@@ -205,8 +214,12 @@ func TestRunPassFail(t *testing.T) {
 	if res.Outcome != validate.Fail || res.Reason != validate.ReasonRequiredFailed || len(res.Checks[0].Reruns) != 1 {
 		t.Fatalf("required failure: %+v", res)
 	}
-	if _, err := os.Stat(filepath.Join(f.runner.Root, "ws", "v2")); !os.IsNotExist(err) {
-		t.Fatal("clean work tree not removed")
+	// The work tree was in the directory of its run; both are gone, and so
+	// is the temporary directory of the checks.
+	for _, dir := range []string{filepath.Join("ws", "r1"), filepath.Join("tmp", "r1")} {
+		if _, err := os.Stat(filepath.Join(f.runner.Root, dir)); !os.IsNotExist(err) {
+			t.Fatalf("%s not removed after the validation (%v)", dir, err)
+		}
 	}
 	res = f.run(t, "v3", validate.Profile{ID: "p", Checks: []validate.Check{check("tool", true, "definitely-not-a-command-xyz")}}, nil)
 	if res.Outcome != validate.Blocked || res.Reason != validate.ReasonInfra {
@@ -489,5 +502,117 @@ func TestRunDoesNotReuseAcrossPlatforms(t *testing.T) {
 	againThere := wsl.run(t, "v-wsl-2", p, prior)
 	if againThere.ReusedFrom != "v-wsl" || againThere.Platform != "linux/amd64 (wsl)" || runs() != 2 {
 		t.Fatalf("reuse on the other platform: %+v, %d executions", againThere, runs())
+	}
+}
+
+// TestLeftoversOfAValidationThatDidNotEnd: when the process that ran a
+// validation dies, the validation's own cleanup does not happen. What it had
+// on disk is found by run and removed: its one-off work tree with the
+// registration in the repository, a directory git had not made a work tree
+// yet, and the temporary directory of the checks. Other runs are not
+// touched.
+func TestLeftoversOfAValidationThatDidNotEnd(t *testing.T) {
+	f := newFixture(t)
+	root := f.runner.Root
+	mkdir := func(parts ...string) string {
+		dir := filepath.Join(append([]string{root}, parts...)...)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gittest.WriteFile(t, dir, "out.txt", "written by a check\n")
+		return dir
+	}
+	// As Run makes them: a work tree of the commit, with what the checks built.
+	dead := filepath.Join(root, "ws", "r1", "v-dead")
+	f.repo.Git("worktree", "add", "-q", "--detach", dead, f.commit)
+	gittest.WriteFile(t, dead, "build/out.o", "x")
+	deadTmp := mkdir("tmp", "r1", "v-dead")
+	half := mkdir("ws", "r1", "v-half")       // died while git was creating the work tree
+	pooledTmp := mkdir("tmp", "r1", "v-pool") // a pooled validation has no work tree of its own
+	other := filepath.Join(root, "ws", "r2", "v-other")
+	f.repo.Git("worktree", "add", "-q", "--detach", other, f.commit)
+
+	got := f.runner.Leftovers("r1")
+	want := []validate.Leftover{{ID: "v-dead", Dir: dead, Temp: deadTmp}, {ID: "v-half", Dir: half}, {ID: "v-pool", Temp: pooledTmp}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("leftovers of r1:\n got %+v\nwant %+v", got, want)
+	}
+	if got[0].Path() != dead || got[2].Path() != pooledTmp {
+		t.Fatalf("paths %q %q", got[0].Path(), got[2].Path())
+	}
+	for _, l := range got {
+		if err := f.runner.RemoveLeftover(ctx, l); err != nil {
+			t.Fatalf("removing %+v: %v", l, err)
+		}
+	}
+	for _, dir := range []string{dead, deadTmp, half, pooledTmp, filepath.Join(root, "ws", "r1"), filepath.Join(root, "tmp", "r1")} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("%s is still there (%v)", dir, err)
+		}
+	}
+	if len(f.runner.Leftovers("r1")) != 0 {
+		t.Fatalf("leftovers after the removal: %+v", f.runner.Leftovers("r1"))
+	}
+	// The other run's is where it was, and it is the only work tree the
+	// repository still knows besides its own.
+	if l := f.runner.Leftovers("r2"); len(l) != 1 || l[0].Dir != other {
+		t.Fatalf("leftovers of r2: %+v", l)
+	}
+	if _, err := os.Stat(filepath.Join(other, ".gitignore")); err != nil {
+		t.Fatalf("the other run's work tree: %v", err)
+	}
+	if out := f.repo.Git("worktree", "list", "--porcelain"); strings.Count(out, "worktree ") != 2 {
+		t.Fatalf("work trees the repository knows:\n%s", out)
+	}
+}
+
+// TestRunningValidationIsNotALeftover: what a validation has on disk while
+// it runs in this process is not a leftover; nothing takes its work tree
+// away under its checks.
+func TestRunningValidationIsNotALeftover(t *testing.T) {
+	f := newFixture(t)
+	release := filepath.Join(t.TempDir(), "release")
+	p := validate.Profile{ID: "p", Env: []string{"GO_WANT_HELPER_PROCESS=1"},
+		Checks: []validate.Check{check("held", true, helperArgv("wait", release)...)}}
+	type outcome struct {
+		res validate.Result
+		err error
+	}
+	ended := make(chan outcome, 1)
+	go func() {
+		res, err := f.runner.Run(ctx, validate.Request{ID: "v1", Kind: validate.KindCandidate, RunID: "r1", Commit: f.commit, Tree: f.tree, Profile: p})
+		ended <- outcome{res, err}
+	}()
+	// The check waits for the file, so the validation is running from the
+	// moment its temporary directory is there until the file is written.
+	tmp := filepath.Join(f.runner.Root, "tmp", "r1", "v1")
+	for began := time.Now(); ; time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(tmp); err == nil {
+			break
+		}
+		select {
+		case o := <-ended:
+			t.Fatalf("the validation ended before its check was released: %+v %v", o.res, o.err)
+		default:
+		}
+		if time.Since(began) > 2*time.Minute {
+			t.Fatal("the validation did not get as far as its checks")
+		}
+	}
+	if l := f.runner.Leftovers("r1"); len(l) != 0 {
+		t.Fatalf("a running validation is listed as a leftover: %+v", l)
+	}
+	if _, err := os.Stat(filepath.Join(f.runner.Root, "ws", "r1", "v1", ".gitignore")); err != nil {
+		t.Fatalf("the running validation's work tree: %v", err)
+	}
+	if err := os.WriteFile(release, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o := <-ended
+	if o.err != nil || o.res.Outcome != validate.Pass {
+		t.Fatalf("validation: %+v %v", o.res, o.err)
+	}
+	if l := f.runner.Leftovers("r1"); len(l) != 0 {
+		t.Fatalf("leftovers after the validation ended: %+v", l)
 	}
 }

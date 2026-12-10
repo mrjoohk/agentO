@@ -693,7 +693,15 @@ func (c *Controller) runChecks(ctx context.Context, req validate.Request) (valid
 	if vs := envguard.Verify(req.Env); len(vs) > 0 {
 		return validate.Result{}, fmt.Errorf("engine: validation environment fails verification: %+v", vs)
 	}
-	return c.validator().Run(ctx, req)
+	v := c.validator()
+	// What an earlier validation of the run left behind when the host died
+	// goes before the next one starts, so that a run that is restarted many
+	// times does not pile up work trees. One that cannot be removed now is
+	// left for the cleanup of the finished run, which reports it.
+	for _, l := range v.Leftovers(req.RunID) {
+		_ = v.RemoveLeftover(ctx, l)
+	}
+	return v.Run(ctx, req)
 }
 
 // checkPushBlock holds the task when env does not block a push to every

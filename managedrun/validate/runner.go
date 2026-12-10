@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
@@ -169,16 +170,21 @@ func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
 	res := Result{ID: req.ID, Kind: req.Kind, Commit: req.Commit, Tree: req.Tree, ProfileDigest: pd,
 		EnvFingerprint: fp, ReuseKey: key, WorkspaceClass: class, Checks: []CheckResult{}, Warnings: []string{}, Platform: r.platform()}
 	start := r.now()
+	// From here to the end of the cleanup below, what this validation has on
+	// disk is not a leftover.
+	lk := r.liveKey(req.RunID, req.ID)
+	live.Store(lk, struct{}{})
+	defer live.Delete(lk)
 	ws, cleanup, err := r.workspace(ctx, req, class)
 	if err != nil {
 		return res, err
 	}
 	defer cleanup()
-	tmp := filepath.Join(r.Root, "tmp", req.ID)
+	tmp := r.tmpDir(req.RunID, req.ID)
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return res, err
 	}
-	defer os.RemoveAll(tmp)
+	defer removeWithEmptyParent(tmp)
 	logDir := filepath.Join(r.Root, "logs", req.ID)
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return res, err
@@ -248,14 +254,121 @@ func (r Runner) workspace(ctx context.Context, req Request, class string) (strin
 		}
 		return dir, func() {}, nil
 	}
-	dir := filepath.Join(r.Root, "ws", req.ID)
+	dir := r.wsDir(req.RunID, req.ID)
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return "", nil, err
 	}
 	if err := gitx.WorktreeAdd(ctx, r.Git, r.Repo, dir, req.Commit, ""); err != nil {
 		return "", nil, fmt.Errorf("%w: %v", ErrWorkspace, err)
 	}
-	return dir, func() { _ = gitx.WorktreeRemove(context.Background(), r.Git, r.Repo, dir) }, nil
+	return dir, func() {
+		_ = gitx.WorktreeRemove(context.Background(), r.Git, r.Repo, dir)
+		_ = os.Remove(filepath.Dir(dir)) // the run's directory, when this was its last
+	}, nil
+}
+
+// A one-off work tree and the temporary directory of a validation are in a
+// directory of their run, so that what a validation left behind can be told
+// from the run it belongs to.
+func (r Runner) wsDir(runID, id string) string {
+	return filepath.Join(r.Root, "ws", poolName(runID), id)
+}
+
+func (r Runner) tmpDir(runID, id string) string {
+	return filepath.Join(r.Root, "tmp", poolName(runID), id)
+}
+
+func removeWithEmptyParent(dir string) {
+	_ = os.RemoveAll(dir)
+	_ = os.Remove(filepath.Dir(dir))
+}
+
+// live holds the validations that are running in this process.
+var live sync.Map // liveKey -> struct{}
+
+func (r Runner) liveKey(runID, id string) string {
+	return filepath.Join(filepath.Clean(r.Root), poolName(runID), id)
+}
+
+// Leftover is what a validation that did not end left on disk: the process
+// that ran it died before the validation's own cleanup. It holds a checkout
+// of a commit of the run and what the checks wrote, nothing else.
+type Leftover struct {
+	// ID is the validation's ID.
+	ID string
+	// Dir is its one-off work tree, "" when there is none on disk (a pooled
+	// validation has none).
+	Dir string
+	// Temp is the temporary directory of its checks, "" when there is none.
+	Temp string
+}
+
+// Path names the leftover: its work tree, else its temporary directory.
+func (l Leftover) Path() string {
+	if l.Dir != "" {
+		return l.Dir
+	}
+	return l.Temp
+}
+
+// Leftovers lists what validations of the run left behind, by ID. A
+// validation that is running in this process is not listed. One that
+// another process is running would be: a data directory has one host.
+func (r Runner) Leftovers(runID string) []Leftover {
+	byID := map[string]*Leftover{}
+	collect := func(parent string, set func(*Leftover, string)) {
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if _, ok := live.Load(r.liveKey(runID, e.Name())); ok {
+				continue
+			}
+			l := byID[e.Name()]
+			if l == nil {
+				l = &Leftover{ID: e.Name()}
+				byID[e.Name()] = l
+			}
+			set(l, filepath.Join(parent, e.Name()))
+		}
+	}
+	collect(filepath.Dir(r.wsDir(runID, "x")), func(l *Leftover, p string) { l.Dir = p })
+	collect(filepath.Dir(r.tmpDir(runID, "x")), func(l *Leftover, p string) { l.Temp = p })
+	out := make([]Leftover, 0, len(byID))
+	for _, l := range byID {
+		out = append(out, *l)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// RemoveLeftover removes a leftover: the work tree with its administrative
+// files, and the temporary directory. A directory that never became a work
+// tree (the process died while git was creating it) is removed as a
+// directory. The logs of the validation stay.
+func (r Runner) RemoveLeftover(ctx context.Context, l Leftover) error {
+	if l.Dir != "" {
+		if err := gitx.WorktreeRemove(ctx, r.Git, r.Repo, l.Dir); err != nil {
+			if rerr := os.RemoveAll(l.Dir); rerr != nil {
+				return rerr
+			}
+		}
+		if _, err := os.Stat(l.Dir); err == nil {
+			return fmt.Errorf("the directory is still there")
+		}
+		_ = os.Remove(filepath.Dir(l.Dir))
+	}
+	if l.Temp != "" {
+		if err := os.RemoveAll(l.Temp); err != nil {
+			return err
+		}
+		_ = os.Remove(filepath.Dir(l.Temp))
+	}
+	return nil
 }
 
 // PoolDir is where the pooled work tree of a run is. It exists once a
