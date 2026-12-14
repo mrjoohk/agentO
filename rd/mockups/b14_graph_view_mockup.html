@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentO knowledge graph view — mockup</title>
+<!--
+  Mockup for rd/b14_graph_view_design.md 0.1.0 (proposal). Sample data only, no daemon.
+  layoutKnowledgeGraph() and subgraph() follow sections 6.1 and 6.2 of that document so the
+  layout rules can be judged on screen. Colors are the AO dark theme tokens (tokens.css).
+-->
+<style>
+:root{
+  --bg:oklch(0.210 0.002 250);--fg:oklch(0.970 0.002 250);--card:oklch(0.250 0.002 250);
+  --muted:oklch(0.295 0.002 250);--mfg:oklch(0.720 0.002 250);--border:oklch(1 0 0 / 7%);
+  --ring:oklch(0.620 0.002 250);--sidebar:oklch(0.180 0.002 250);--line:oklch(0.520 0.002 250);
+  --working:#60a5fa;--needs:#f06445;--review:#f59e0b;--ready:#4ade80;
+  --row:28px;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-size:13px}
+.mock{padding:6px 12px;background:var(--muted);color:var(--mfg);font-size:12px;border-bottom:1px solid var(--border)}
+.app{display:grid;grid-template-columns:168px 1fr 300px;height:calc(100vh - 29px)}
+.sidebar{background:var(--sidebar);padding:10px 6px;border-right:1px solid var(--border)}
+.navrow{display:flex;justify-content:space-between;padding:6px 10px;border-radius:6px;color:var(--mfg)}
+.navrow.on{background:var(--muted);color:var(--fg)}
+.count{color:var(--needs);font-variant-numeric:tabular-nums}
+.center{display:flex;flex-direction:column;min-width:0}
+.topbar{display:flex;align-items:center;gap:12px;padding:8px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+.topbar .title{font-weight:600}
+.summary{color:var(--mfg);overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1 1 auto}
+.topbar > :not(.summary){flex:none}
+.summary a{color:var(--mfg);text-decoration:underline dotted}
+.spacer{flex:1}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.seg button{background:none;border:0;color:var(--mfg);padding:4px 10px;font:inherit;cursor:pointer}
+.seg button.on{background:var(--muted);color:var(--fg)}
+input.search{background:var(--card);border:1px solid var(--border);color:var(--fg);border-radius:6px;padding:4px 8px;width:150px;font:inherit}
+.split{display:grid;grid-template-columns:230px 1fr;flex:1;min-height:0}
+.list{border-right:1px solid var(--border);overflow:auto;padding:8px 0}
+.group{padding:6px 12px 2px;color:var(--mfg);font-size:12px}
+.item{display:grid;grid-template-columns:14px 1fr;column-gap:8px;align-items:center;padding:5px 12px;cursor:pointer;min-height:28px}
+.item:hover,.item:focus-visible{background:var(--muted);outline:none}
+.item .sub{grid-column:2;color:var(--mfg);font-size:11px}
+.filters{padding:8px 12px;color:var(--mfg);font-size:12px;line-height:1.9;border-top:1px solid var(--border);margin-top:8px}
+.canvas{position:relative;overflow:auto;min-width:0}
+.laneheads{position:sticky;top:0;display:grid;background:var(--bg);color:var(--mfg);font-size:12px;padding:8px 0 6px;z-index:2;border-bottom:1px solid var(--border)}
+.laneheads div{padding-left:16px}
+.graph{position:relative}
+svg.edges{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+.node{position:absolute;height:24px;display:flex;align-items:center;gap:6px;padding:0 8px;border-radius:6px;
+  background:var(--card);border:1px solid var(--border);color:var(--fg);font:inherit;font-size:12px;cursor:pointer;
+  text-align:left;white-space:nowrap;overflow:hidden;transition:opacity 120ms ease-out}
+.node:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
+.node.code{background:transparent;border-color:transparent;color:var(--mfg)}
+.node.focus{border-color:var(--ring);font-weight:600}
+.node.sel{box-shadow:inset 0 0 0 1px var(--working)}
+.node.candidate{border-style:dashed;border-color:var(--needs)}
+.node.retired{color:var(--mfg);text-decoration:line-through}
+.node.dim{opacity:.35}
+.node .lbl{overflow:hidden;text-overflow:ellipsis}
+.node.collapsed{background:transparent;border:1px dashed var(--border);color:var(--mfg)}
+.badge{flex:none;width:16px;height:16px;border-radius:4px;background:var(--muted);color:var(--mfg);font-size:10px;display:grid;place-items:center;font-weight:600}
+.st{flex:none;margin-left:auto;font-size:11px}
+.st.stale{color:var(--review)} .st.cand{color:var(--needs)} .st.warn{color:var(--mfg)}
+#table{display:none;padding:8px 12px}
+table{border-collapse:collapse;width:100%;font-size:12px}
+th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--border)} th{color:var(--mfg);font-weight:500}
+.inspector{border-left:1px solid var(--border);overflow:auto;padding:12px 14px}
+.inspector h2{font-size:14px;margin:4px 0 2px} .meta{color:var(--mfg);font-size:12px}
+.sec{margin-top:14px} .sec h3{font-size:12px;color:var(--mfg);font-weight:500;margin:0 0 6px}
+.decide{border:1px solid var(--border);border-radius:8px;padding:10px;margin-top:12px;background:var(--card)}
+.decide .why{color:var(--mfg);font-size:12px;margin:4px 0 8px}
+.btn{background:var(--muted);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 10px;font:inherit;font-size:12px;margin-right:6px;cursor:pointer}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 10px;font-size:12px} .kv span{min-width:0;overflow-wrap:anywhere} .kv span:nth-child(odd){color:var(--mfg)}
+.body{font-size:12px;line-height:1.55;background:var(--card);border-radius:8px;padding:8px 10px}
+.body h4{margin:6px 0 2px;font-size:12px} .body .unv{color:var(--review);font-size:11px}
+.body .wl{color:var(--working);text-decoration:underline dotted;cursor:pointer} .body .wl.bad{color:var(--mfg);text-decoration:line-through dotted}
+.mono{font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:11px}
+.banner{display:none;gap:10px;align-items:center;padding:6px 12px;border-bottom:1px solid var(--border);color:var(--review);font-size:12px}
+.legend{display:none;position:absolute;right:12px;top:44px;z-index:5;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.8}
+@media (prefers-reduced-motion:reduce){.node{transition:none}}
+</style>
+</head>
+<body>
+<div class="mock">목업 · <span class="mono">rd/b14_graph_view_design.md</span> 0.1.0 · 샘플 데이터(daemon 없음) · 노드를 누르면 상세, 더블클릭·Enter로 초점 이동, ←↑↓→ 이동, Backspace 이전 초점 · 아이콘 자리는 lucide로 바꿀 곳</div>
+<div class="app">
+  <nav class="sidebar" aria-label="Sidebar">
+    <div class="navrow"><span>Home</span></div>
+    <div class="navrow"><span>Managed runs</span><span class="count">2</span></div>
+    <div class="navrow on"><span>Knowledge</span><span class="count" title="Needs you">3</span></div>
+    <div class="navrow"><span>Automations</span></div>
+    <div class="navrow"><span>Artifacts</span></div>
+  </nav>
+  <main class="center">
+    <div class="topbar">
+      <span class="title">Knowledge</span>
+      <span class="mono" id="scope">sample</span>
+      <span class="summary" id="summary"></span>
+      <span class="seg" role="group" aria-label="Mode"><button id="mProject" class="on">Project</button><button id="mRun">Run</button></span>
+      <span class="seg" role="group" aria-label="View"><button id="vGraph" class="on">Graph</button><button id="vTable">Table</button></span>
+      <button class="btn" id="legendBtn" aria-expanded="false">Legend</button>
+      <input class="search" placeholder="Search notes, paths" aria-label="Search">
+    </div>
+    <div class="banner" id="banner"><span>Pinned knowledge differs from the folder: 2 notes</span><button class="btn">Pin again…</button></div>
+    <div class="legend" id="legend"></div>
+    <div class="split">
+      <aside class="list" id="list" aria-label="Inbox and filters"></aside>
+      <section class="canvas" id="canvas" aria-label="Knowledge graph">
+        <div class="laneheads" id="laneheads"></div>
+        <div class="graph" id="graph"><svg class="edges" id="edges" aria-hidden="true"></svg><div id="nodes" role="list"></div></div>
+        <div id="table"></div>
+      </section>
+    </div>
+  </main>
+  <aside class="inspector" id="insp" aria-label="Inspector"></aside>
+</div>
+<script>
+"use strict";
+// ---------- sample index (what the daemon's knowledge index would hold) ----------
+const N = {};
+const E = [];
+const note = (id, type, status, title, extra = {}) => (N["note:" + id] = { ref: "note:" + id, kind: "note", id, type, status, title, label: id, ...extra });
+const code = (ref, label) => (N[ref] = { ref, kind: ref.split(":")[0], label });
+const run = (id) => (N["run:" + id] = { ref: "run:" + id, kind: "run", label: id.slice(0, 8) });
+const edge = (from, to, kind, weight, origin = "frontmatter") => E.push({ from, to, kind, weight, origin });
+
+["tests/", "tests/conftest.py", "tests/test_calc.py", "calc/", "calc/core.py", "pytest.ini"].forEach((p) => code("path:" + p, p));
+code("check:pytest", "pytest");
+code("sig:pytest/collect/ImportError", "pytest/collect/ImportError");
+code("sig:pytest/assert/float", "pytest/assert/float");
+code("req:REQ-006", "REQ-006");
+run("run-5d960acc4bb8"); run("run-2eaad30ee01c"); run("run-9b31c07a12fe");
+
+note("L-sample-0007", "lesson", "active", "pytest collection fails on conftest import order", { verified: "Ledger evidence", rev: "3f2a9c1", obs: "Check <code>pytest</code> failed at collection with ImportError (seq 41). The next attempt moved the import in <code>tests/conftest.py</code> and passed (seq 57).", anchors: [["tests/conftest.py", "3f2a9c1", "3f2a9c1"], ["check pytest", "", ""]] });
+note("L-sample-0003", "lesson", "retired", "Collection error after adding fixtures", { verified: "Ledger evidence", rev: "77d01b2", superseded: true });
+note("H-sample-tests", "hub", "active", "Test suite hub", { verified: "Ledger evidence", rev: "0c1e9aa" });
+note("F-sample-0002", "fact", "needs_revalidation", "test_divide is flaky on Windows timers", { verified: "Ledger evidence", rev: "9c1d4e0", obs: "<code>test_divide</code> failed 1 of 3 reruns on Windows in run-2eaa (seq 12) and was quarantined.", anchors: [["tests/test_calc.py", "51be0f3", "a90c2d7"]] });
+note("F-sample-0005", "fact", "active", "Baseline: test_sqrt fails before any change", { verified: "Ledger evidence", rev: "2b7f9e1" });
+note("L-sample-0009", "lesson", "active", "Compare floats with approx in assertions", { verified: "Ledger evidence", rev: "e4a8812", broken: "L-sample-0099" });
+note("D-sample-0004", "decision", "active", "Owner prefers no new test dependencies", { verified: "Ledger evidence", rev: "5a33c0d" });
+note("L-sample-0012", "lesson", "candidate", "Use pytest-xdist to speed up the suite", { verified: "Not verified", rev: "b02e7c4", llm: true, obs: "The suite took 41 s in run-9b31 (seq 88)." });
+note("I-sample-0001", "interface", "active", "calc.divide raises ZeroDivisionError", { verified: "Ledger evidence", rev: "1f0a3b9" });
+
+// contains (Path -> child Path): drawn as indentation, not as a line
+edge("path:tests/", "path:tests/conftest.py", "contains", 0.5, "path");
+edge("path:tests/", "path:tests/test_calc.py", "contains", 0.5, "path");
+edge("path:calc/", "path:calc/core.py", "contains", 0.5, "path");
+// L-0007
+edge("note:L-sample-0007", "path:tests/conftest.py", "anchors", 1.0);
+edge("note:L-sample-0007", "check:pytest", "anchors", 1.0);
+edge("note:L-sample-0007", "sig:pytest/collect/ImportError", "signature", 1.0);
+edge("note:L-sample-0007", "note:L-sample-0003", "supersedes", 0.0);
+edge("note:L-sample-0007", "note:H-sample-tests", "relates", 0.4);
+edge("note:L-sample-0007", "run:run-5d960acc4bb8", "source", 0.6, "ledger");
+edge("note:L-sample-0003", "sig:pytest/collect/ImportError", "signature", 1.0);
+edge("note:L-sample-0003", "run:run-2eaad30ee01c", "source", 0.6, "ledger");
+edge("note:H-sample-tests", "path:tests/", "anchors", 1.0);
+edge("note:F-sample-0002", "path:tests/test_calc.py", "anchors", 1.0);
+edge("note:F-sample-0002", "check:pytest", "anchors", 1.0);
+edge("note:F-sample-0002", "run:run-2eaad30ee01c", "source", 0.6, "ledger");
+edge("note:F-sample-0005", "check:pytest", "anchors", 1.0);
+edge("note:F-sample-0005", "path:tests/test_calc.py", "anchors", 1.0);
+edge("note:F-sample-0005", "run:run-5d960acc4bb8", "source", 0.6, "ledger");
+edge("note:L-sample-0009", "path:tests/test_calc.py", "anchors", 1.0);
+edge("note:L-sample-0009", "sig:pytest/assert/float", "signature", 1.0);
+edge("note:L-sample-0009", "note:F-sample-0005", "relates", 0.4, "body");
+edge("note:L-sample-0009", "run:run-9b31c07a12fe", "source", 0.6, "ledger");
+edge("note:D-sample-0004", "req:REQ-006", "anchors", 1.0);
+edge("note:D-sample-0004", "note:L-sample-0012", "contradicts", 0.0);
+edge("note:L-sample-0012", "path:pytest.ini", "anchors", 1.0);
+edge("note:L-sample-0012", "run:run-9b31c07a12fe", "source", 0.6, "ledger");
+edge("note:I-sample-0001", "path:calc/core.py", "anchors", 1.0);
+edge("note:I-sample-0001", "run:run-5d960acc4bb8", "source", 0.6, "ledger");
+
+// Run mode: what KnowledgeInjected recorded for run-5d960acc4bb8 (seeds, path, score breakdown)
+const RUN = {
+  id: "run-5d960acc4bb8", pin: "sha256:3f2a9c1e7b0d",
+  attempts: [
+    { ref: "attempt:T01-r1", label: "T01 worker r1", inj: [
+      { note: "F-sample-0002", path: ["check:pytest", "note:F-sample-0002"], score: [0.58, 0.22, 0.5, 1, 0.20], bytes: 0.9 },
+      { note: "I-sample-0001", path: ["path:calc/core.py", "note:I-sample-0001"], score: [0.70, 0.40, 1, 1, 0.58], bytes: 0.6 } ] },
+    { ref: "attempt:T01-r2", label: "T01 worker r2", inj: [
+      { note: "L-sample-0007", path: ["sig:pytest/collect/ImportError", "note:L-sample-0007"], score: [1.00, 0.35, 1, 1, 0.74], bytes: 1.1 },
+      { note: "H-sample-tests", path: ["path:tests/conftest.py", "path:tests/", "note:H-sample-tests"], score: [0.45, 0.10, 1, 1, 0.31], bytes: 0.4 },
+      { note: "F-sample-0005", path: ["check:pytest", "note:F-sample-0005"], score: [0.58, 0.18, 1, 1, 0.42], bytes: 0.5 } ] },
+    { ref: "attempt:planner", label: "planner", inj: [
+      { note: "D-sample-0004", path: ["req:REQ-006", "note:D-sample-0004"], score: [0.70, 0.30, 1, 1, 0.54], bytes: 0.7 } ] },
+  ],
+  leftOut: [["L-sample-0012", "0.48", "status ×0 (candidate)"], ["L-sample-0003", "0.40", "superseded"], ["L-sample-0009", "0.21", "worker budget 4 KB"]],
+};
+
+// ---------- 6.2 subgraph (daemon side, deterministic) ----------
+const KIND_ORDER = ["anchors", "signature", "supersedes", "fixed_by", "contradicts", "relates", "source", "contains"];
+function subgraph(focus, depth, opt = {}) {
+  const perGroup = opt.perGroup ?? 8, total = opt.total ?? 60;
+  const hop = { [focus]: 0 }, via = {}, order = [focus], collapsed = [];
+  let frontier = [focus];
+  const hidden = (ref) => !opt.showRetired && N[ref].status === "retired" && !(N[focus].superseded || ref === focus || isChain(focus, ref));
+  for (let h = 1; h <= depth; h++) {
+    const next = [];
+    for (const p of frontier) {
+      const nb = E.filter((e) => e.from === p || e.to === p).map((e) => ({ e, o: e.from === p ? e.to : e.from }))
+        .sort((a, b) => KIND_ORDER.indexOf(a.e.kind) - KIND_ORDER.indexOf(b.e.kind) || b.e.weight - a.e.weight || a.o.localeCompare(b.o));
+      const groups = {};
+      for (const { e, o } of nb) {
+        if (o in hop || hidden(o)) continue;
+        const g = (groups[e.kind] = groups[e.kind] || []);
+        g.push(o);
+      }
+      for (const [kind, refs] of Object.entries(groups)) {
+        const keep = refs.slice(0, perGroup);
+        for (const o of keep) {
+          if (order.length >= total) { collapsed.push({ parent: p, kind, count: 1, lane: laneOf(N[o]) }); continue; }
+          hop[o] = h; via[o] = { parent: p, kind }; order.push(o); next.push(o);
+        }
+        if (refs.length > keep.length) collapsed.push({ parent: p, kind, count: refs.length - keep.length, lane: laneOf(N[refs[keep.length]]) });
+      }
+    }
+    frontier = next;
+  }
+  const inSet = new Set(order);
+  return { focus, nodes: order.map((r) => ({ ...N[r], hop: hop[r], via: via[r] })), edges: E.filter((e) => inSet.has(e.from) && inSet.has(e.to)), collapsed };
+}
+function isChain(a, b) { return E.some((e) => e.kind === "supersedes" && ((e.from === a && e.to === b) || (e.from === b && e.to === a))); }
+
+// ---------- 6.1 layout (renderer side, pure) ----------
+const TYPE_ORDER = ["lesson", "fact", "decision", "interface", "hub", "run"];
+const CODE_ORDER = ["path", "check", "sig", "req"];
+const laneOf = (n) => (CODE_ORDER.includes(n.kind) ? 0 : n.kind === "note" ? 1 : 2);
+function layoutKnowledgeGraph(g, width) {
+  const ROW = 28, TOP = 8, ratios = [0.28, 0.44, 0.28], GUTTER = 48, CHANNEL = 56;
+  const lanes = [[], [], []];
+  g.nodes.forEach((n) => lanes[laneOf(n)].push(n));
+  const byHopId = (a, b) => a.hop - b.hop || a.ref.localeCompare(b.ref);
+  lanes[0].sort((a, b) => CODE_ORDER.indexOf(a.kind) - CODE_ORDER.indexOf(b.kind) || (a.kind === "path" ? a.label.localeCompare(b.label) : byHopId(a, b)));
+  lanes[1].sort((a, b) => (b.ref === g.focus) - (a.ref === g.focus) || a.hop - b.hop || TYPE_ORDER.indexOf(a.type) - TYPE_ORDER.indexOf(b.type) || a.ref.localeCompare(b.ref));
+  lanes[2].sort((a, b) => (b.ref === g.focus) - (a.ref === g.focus) || byHopId(a, b));
+  const xs = [0, ratios[0] * width, (ratios[0] + ratios[1]) * width];
+  const ws = ratios.map((r) => r * width);
+  const pos = {}, rows = [];
+  const paths = lanes[0].filter((n) => n.kind === "path").map((n) => n.label);
+  const minDepth = Math.min(...paths.map(depthOf), 99);
+  lanes.forEach((lane, li) => {
+    let r = 0;
+    for (const n of lane) {
+      const indent = n.kind === "path" ? (depthOf(n.label) - minDepth) * 12 : 0;
+      const x = xs[li] + 12 + indent, w = ws[li] - 12 - indent - (li < 2 ? CHANNEL : 12) - (li === 1 ? GUTTER : 0);
+      const y = TOP + r * ROW;
+      pos[n.ref] = { x, y, w, lane: li };
+      rows.push({ node: n, x, y, w, lane: li, row: r });
+      r++;
+    }
+    for (const c of g.collapsed.filter((c) => c.lane === li)) {
+      const x = xs[li] + 12, w = ws[li] - 12 - (li < 2 ? CHANNEL : 12) - (li === 1 ? GUTTER : 0);
+      rows.push({ collapsed: c, x, y: TOP + r * ROW, w, lane: li, row: r }); r++;
+    }
+  });
+  const edges = [];
+  for (const e of g.edges) {
+    if (e.kind === "contains") continue; // indentation, not a line
+    const a = pos[e.from], b = pos[e.to];
+    if (!a || !b) continue;
+    const ya = a.y + 12, yb = b.y + 12;
+    let d;
+    if (a.lane === b.lane) {
+      const x = a.x + a.w, bulge = Math.max(12, Math.min(44, 6 * Math.abs(b.y - a.y) / ROW + 8));
+      d = `M${x},${ya} C${x + bulge},${ya} ${x + bulge},${yb} ${x},${yb}`;
+    } else {
+      const [l, r] = a.lane < b.lane ? [a, b] : [b, a];
+      const yl = l === a ? ya : yb, yr = l === a ? yb : ya;
+      const x1 = l.x + l.w, x2 = r.x, mx = (x1 + x2) / 2;
+      d = `M${x1},${yl} C${mx},${yl} ${mx},${yr} ${x2},${yr}`;
+    }
+    edges.push({ ...e, d });
+  }
+  return { rows, edges, height: TOP + Math.max(...[0, 1, 2].map((i) => rows.filter((r) => r.lane === i).length)) * ROW + 8 };
+}
+const depthOf = (p) => p.replace(/\/$/, "").split("/").length - 1;
+
+// ---------- rendering ----------
+const S = { mode: "project", view: "graph", focus: "note:L-sample-0007", sel: "note:L-sample-0007", history: [], attempt: "attempt:T01-r2" };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const STYLE = {
+  anchors: ["var(--line)", 1, ""], signature: ["var(--line)", 1.5, ""], relates: ["var(--line)", 1, "2 3"],
+  supersedes: ["var(--line)", 1, ""], fixed_by: ["var(--line)", 1, "5 3"], contradicts: ["var(--needs)", 1.2, "5 3"],
+  source: ["var(--line)", 1, ""], received: ["var(--line)", 1, ""], step: ["var(--line)", 1, ""],
+};
+const BADGE = { lesson: "L", fact: "F", decision: "D", interface: "I", hub: "H", run: "R", path: "/", check: "✓", sig: "#", req: "≡", attempt: "A" };
+const STATUS = {
+  needs_revalidation: ['<span class="st stale" title="Needs revalidation">↻ stale</span>', "Needs revalidation"],
+  candidate: ['<span class="st cand" title="Candidate">○ candidate</span>', "Candidate"],
+  retired: ['<span class="st warn" title="Superseded">superseded</span>', "Superseded"],
+};
+
+function currentGraph() {
+  if (S.mode === "project") return subgraph(S.focus, 2);
+  // run mode: built only from recorded injection reasons (no recomputation)
+  const nodes = {}, edges = [];
+  const add = (ref, hop) => {
+    if (nodes[ref]) return;
+    const att = RUN.attempts.find((a) => a.ref === ref);
+    nodes[ref] = att ? { ref, kind: "attempt", label: att.label, hop } : { ...N[ref], hop };
+  };
+  for (const a of RUN.attempts) {
+    add(a.ref, 2);
+    for (const i of a.inj) {
+      i.path.forEach((r, k) => { add(r, k === 0 ? 0 : 1); if (k) edges.push({ from: i.path[k - 1], to: r, kind: "step", weight: 1, att: a.ref }); });
+      edges.push({ from: "note:" + i.note, to: a.ref, kind: "received", weight: 1, att: a.ref });
+    }
+  }
+  return { focus: null, nodes: Object.values(nodes), edges, collapsed: [] };
+}
+
+function render() {
+  const g = currentGraph();
+  $("mProject").classList.toggle("on", S.mode === "project"); $("mRun").classList.toggle("on", S.mode === "run");
+  $("vGraph").classList.toggle("on", S.view === "graph"); $("vTable").classList.toggle("on", S.view === "table");
+  $("banner").style.display = S.mode === "run" ? "flex" : "none";
+  $("scope").textContent = S.mode === "run" ? `${RUN.id} · pinned ${RUN.pin}` : "sample";
+  $("summary").innerHTML = S.mode === "run" ? "" : '11 notes · <a href="#">3 need you</a> · <a href="#">1 stale</a> · <a href="#">1 broken link</a> · index 12-14 10:03';
+  const width = Math.max(640, $("canvas").clientWidth - 4);
+  const heads = S.mode === "run" ? ["Seeds", "Knowledge", "Received by"] : ["Code", "Knowledge", "Evidence"];
+  $("laneheads").style.gridTemplateColumns = `${0.28 * width}px ${0.44 * width}px ${0.28 * width}px`;
+  $("laneheads").innerHTML = heads.map((h) => `<div>${h}</div>`).join("");
+  renderList();
+  const L = layoutKnowledgeGraph(g, width);
+  const active = activeSet(g);
+  $("graph").style.height = L.height + "px";
+  $("graph").style.display = S.view === "graph" ? "block" : "none";
+  $("laneheads").style.display = S.view === "graph" ? "grid" : "none";
+  const svg = $("edges"); svg.setAttribute("width", width); svg.setAttribute("height", L.height);
+  svg.innerHTML = L.edges.map((e) => {
+    const [c, w, dash] = STYLE[e.kind] || STYLE.relates;
+    const on = active.edges(e);
+    const hl = S.mode === "run" && on;
+    return `<path data-from="${e.from}" data-to="${e.to}" d="${e.d}" fill="none" stroke="${hl ? "var(--working)" : c}" stroke-width="${hl ? 2 : w}" stroke-dasharray="${dash}" opacity="${on ? 1 : 0.25}" ${e.kind === "supersedes" || e.kind === "fixed_by" ? 'marker-end="url(#arrow)"' : ""}/>`;
+  }).join("") + '<defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--line)"/></marker></defs>';
+  $("nodes").innerHTML = L.rows.map((r) => {
+    if (r.collapsed) return `<button class="node collapsed" style="left:${r.x}px;top:${r.y}px;width:${r.w}px">+${r.collapsed.count} more · ${r.collapsed.kind} of ${esc(N[r.collapsed.parent].label)}</button>`;
+    const n = r.node, isNote = n.kind === "note";
+    const cls = ["node", isNote || n.kind === "attempt" || n.kind === "run" ? "" : "code", n.ref === S.focus && S.mode === "project" ? "focus" : "", n.ref === S.sel ? "sel" : "",
+      isNote && n.status === "candidate" ? "candidate" : "", isNote && n.status === "retired" ? "retired" : "", active.nodes(n.ref) ? "" : "dim"].join(" ");
+    const st = isNote && STATUS[n.status] ? STATUS[n.status][0] : isNote && n.broken ? '<span class="st warn" title="Broken link">⚠ link</span>' : "";
+    const name = `${isNote ? n.type : n.kind} ${n.label}${isNote && STATUS[n.status] ? ", " + STATUS[n.status][1] : ""}`;
+    const text = isNote ? `${n.id}  <span style="color:var(--mfg)">${esc(n.title)}</span>` : esc(n.label);
+    return `<button role="listitem" class="${cls}" data-ref="${n.ref}" aria-label="${esc(name)}" title="${esc(isNote ? n.id + " " + n.title : n.label)}" style="left:${r.x}px;top:${r.y}px;width:${r.w}px"><span class="badge">${BADGE[isNote ? n.type : n.kind] || "?"}</span><span class="lbl">${text}</span>${st}</button>`;
+  }).join("");
+  $("table").style.display = S.view === "table" ? "block" : "none";
+  if (S.view === "table") renderTable(g);
+  renderInspector();
+}
+
+function activeSet(g) {
+  if (S.mode !== "run") return { nodes: () => true, edges: () => true };
+  const es = g.edges.filter((e) => e.att === S.attempt);
+  const ns = new Set(es.flatMap((e) => [e.from, e.to]));
+  return { nodes: (r) => ns.has(r), edges: (e) => e.att === S.attempt };
+}
+
+function renderList() {
+  const el = $("list");
+  if (S.mode === "run") {
+    el.innerHTML = '<div class="group">Attempts</div>' + RUN.attempts.map((a) =>
+      `<div class="item" tabindex="0" data-att="${a.ref}" style="${a.ref === S.attempt ? "background:var(--muted)" : ""}"><span>${a.ref === S.attempt ? "›" : ""}</span><span>${a.label}</span><span class="sub">${a.inj.length} notes received</span></div>`).join("") +
+      '<div class="group" style="margin-top:10px">Left out</div>' + RUN.leftOut.map(([id, s, why]) =>
+      `<div class="item" tabindex="0" data-ref="note:${id}"><span></span><span class="mono">${id}</span><span class="sub">${s} · ${why}</span></div>`).join("");
+    return;
+  }
+  const g = (t, rows) => `<div class="group">${t} (${rows.length})</div>` + rows.map(([ref, sub, mark]) =>
+    `<div class="item" tabindex="0" data-ref="${ref}"><span style="color:${mark[1]}">${mark[0]}</span><span class="mono">${N[ref].id}</span><span class="sub">${sub}</span></div>`).join("");
+  el.innerHTML = '<div class="group" style="color:var(--fg)">Needs you</div>' +
+    g("Candidates", [["note:L-sample-0012", "LLM text · run-9b31", ["○", "var(--needs)"]]]) +
+    g("Needs revalidation", [["note:F-sample-0002", "1 anchor changed", ["↻", "var(--review)"]]]) +
+    g("Conflicts", [["note:D-sample-0004", "contradicts L-0012", ["×", "var(--needs)"]]]) +
+    g("Broken links", [["note:L-sample-0009", "[[L-sample-0099]]", ["⚠", "var(--mfg)"]]]) +
+    '<div class="filters">Type: all<br>Status: active, stale, candidate<br>Scope: project<br>Depth: 1 · <b>2</b><br>Edges: all</div>';
+}
+
+function renderTable(g) {
+  $("table").innerHTML = "<table><thead><tr><th>Node</th><th>Kind</th><th>Status</th><th>Hop</th><th>Via</th></tr></thead><tbody>" +
+    g.nodes.map((n) => `<tr><td class="mono">${esc(n.kind === "note" ? n.id : n.label)}</td><td>${n.kind === "note" ? n.type : n.kind}</td><td>${n.status || ""}</td><td>${n.hop}</td><td>${n.via ? esc(n.via.kind + " ← " + (N[n.via.parent]?.label || "")) : n.ref === g.focus ? "focus" : ""}</td></tr>`).join("") + "</tbody></table>";
+}
+
+function renderInspector() {
+  const n = N[S.sel] || RUN.attempts.find((a) => a.ref === S.sel);
+  const el = $("insp");
+  if (!n) { el.innerHTML = '<div class="meta">Select a node</div>'; return; }
+  if (!n.kind) {
+    el.innerHTML = `<div class="meta">attempt</div><h2>${esc(n.label)}</h2><div class="sec"><h3>Received</h3><div class="kv">${n.inj.map((i) => `<span class="mono">${i.note}</span><span>${i.score[4].toFixed(2)} · ${i.bytes} KB</span>`).join("")}</div></div>`;
+    return;
+  }
+  if (n.kind !== "note") {
+    const rel = E.filter((e) => (e.from === n.ref || e.to === n.ref) && e.kind !== "contains").length;
+    el.innerHTML = `<div class="meta">${n.kind}</div><h2 class="mono">${esc(n.label)}</h2><div class="meta">${rel} ${rel === 1 ? "note points" : "notes point"} here</div>${S.mode === "project" && n.ref !== S.focus ? `<div class="sec"><button class="btn" onclick="refocus('${n.ref}')">Focus here</button></div>` : ""}`;
+    return;
+  }
+  let why = "";
+  if (S.mode === "run") {
+    const inj = RUN.attempts.find((a) => a.ref === S.attempt).inj.find((i) => "note:" + i.note === n.ref);
+    if (inj) {
+      const [gr, bm, st, ro, tot] = inj.score;
+      why = `<div class="sec"><h3>Why this note (recorded at injection)</h3><div class="kv"><span>seed</span><span class="mono">${esc(N[inj.path[0]].label)}</span><span>path</span><span class="mono">${inj.path.map((r) => esc(N[r].label)).join(" › ")}</span><span>graph</span><span>${gr.toFixed(2)}</span><span>bm25</span><span>${bm.toFixed(2)}</span><span>status</span><span>×${st}</span><span>role</span><span>×${ro}</span><span>total</span><span>${tot.toFixed(2)}</span><span>included</span><span>${inj.bytes} KB of 4 KB</span></div></div>`;
+    } else {
+      const lo = RUN.leftOut.find(([id]) => "note:" + id === n.ref);
+      if (lo) why = `<div class="sec"><h3>Left out of this attempt</h3><div class="kv"><span>score</span><span>${lo[1]}</span><span>reason</span><span>${lo[2]}</span></div></div>`;
+    }
+  }
+  const decide = n.status === "candidate"
+    ? `<div class="decide"><b>Needs your decision</b><div class="why">Written by a model, not verified against the ledger. Contradicts D-sample-0004.</div><button class="btn">Accept…</button><button class="btn">Reject…</button></div>`
+    : n.status === "needs_revalidation"
+    ? `<div class="decide"><b>Needs revalidation</b><div class="why">tests/test_calc.py changed: 51be0f3 → a90c2d7 (target main@11fef1d)</div><button class="btn">Confirm…</button><button class="btn">Retire…</button></div>` : "";
+  const anchors = (n.anchors || []).map(([p, a, b]) => `<span class="mono">${esc(p)}</span><span>${a ? (a === b ? "same" : `<span style="color:var(--review)">changed</span> ${a}→${b}`) : "check"}</span>`).join("");
+  const rels = E.filter((e) => (e.from === n.ref || e.to === n.ref) && e.to.startsWith("note:") && e.from.startsWith("note:"))
+    .map((e) => `<span>${e.kind}</span><span class="mono">${esc(N[e.from === n.ref ? e.to : e.from].id)}</span>`).join("");
+  const src = E.filter((e) => e.from === n.ref && e.kind === "source").map((e) => `<span class="mono">${N[e.to].label}…</span>`).join(", ");
+  el.innerHTML = `<div class="meta">${n.type} · ${n.status.replace("_", " ")} · project · ${n.verified}</div>
+    <h2><span class="mono">${n.id}</span></h2><div>${esc(n.title)}</div>${S.mode === "project" && n.ref !== S.focus ? `<div class="sec"><button class="btn" onclick="refocus('${n.ref}')">Focus here</button></div>` : ""}${decide}${why}
+    <div class="sec"><h3>Body</h3><div class="body"><h4>${n.verified === "Ledger evidence" ? "Observed (ledger)" : "Observed"}</h4>${n.obs || esc(n.title) + "."}
+    ${n.llm ? '<h4>Inferred <span class="unv">not verified</span></h4>Parallel runs would cut the suite time.' : ""}
+    ${n.broken ? '<h4>Related</h4><span class="wl bad" title="No note has this ID">[[L-sample-0099]]</span>' : '<h4>Related</h4><span class="wl" onclick="refocus(\'note:H-sample-tests\')">[[H-sample-tests]]</span>'}</div></div>
+    <div class="sec"><h3>Sources</h3>${src || '<span class="meta">none</span>'}</div>
+    ${anchors ? `<div class="sec"><h3>Anchors</h3><div class="kv">${anchors}</div></div>` : ""}
+    ${rels ? `<div class="sec"><h3>Relations</h3><div class="kv">${rels}</div></div>` : ""}
+    <div class="sec"><h3>Received</h3><div class="meta">4 attempts in 2 runs</div></div>
+    <div class="sec"><h3>File</h3><div class="kv"><span>path</span><span class="mono">projects/sample/lessons/${n.id}.md</span><span>revision</span><span class="mono">${n.rev}</span></div></div>`;
+}
+
+function refocus(ref) { if (S.mode !== "project" || ref === S.focus) return; S.history.push(S.focus); S.focus = ref; S.sel = ref; render(); }
+window.refocus = refocus;
+document.addEventListener("click", (ev) => {
+  const t = ev.target.closest("[data-ref],[data-att]");
+  if (!t) return;
+  if (t.dataset.att) { S.attempt = t.dataset.att; render(); return; }
+  S.sel = t.dataset.ref;
+  // second click of a double click: the first click re-rendered, so use ev.detail, not a dblclick listener
+  if ((ev.detail === 2 || t.closest(".list")) && S.mode === "project") { refocus(t.dataset.ref); return; }
+  render();
+});
+// hover or keyboard focus: highlight incident edges by toggling classes; nothing is rebuilt or moved
+function applyHover(ref) {
+  if (S.mode !== "project") return;
+  const paths = [...document.querySelectorAll("#edges path[data-from]")];
+  const inc = ref ? paths.filter((p) => p.dataset.from === ref || p.dataset.to === ref) : paths;
+  const ns = new Set(ref ? [ref, ...inc.flatMap((p) => [p.dataset.from, p.dataset.to])] : []);
+  paths.forEach((p) => p.setAttribute("opacity", !ref || inc.includes(p) ? 1 : 0.25));
+  document.querySelectorAll(".node[data-ref]").forEach((b) => b.classList.toggle("dim", !!ref && !ns.has(b.dataset.ref)));
+}
+document.addEventListener("mouseover", (ev) => { const t = ev.target.closest(".node[data-ref]"); applyHover(t ? t.dataset.ref : null); });
+document.addEventListener("focusin", (ev) => { const t = ev.target.closest?.(".node[data-ref]"); applyHover(t ? t.dataset.ref : null); });
+document.addEventListener("keydown", (ev) => {
+  const cur = document.activeElement?.closest?.(".node[data-ref]");
+  if (ev.key === "Backspace" && S.history.length && S.mode === "project") { S.focus = S.history.pop(); S.sel = S.focus; render(); ev.preventDefault(); return; }
+  if (!cur) return;
+  const ref = cur.dataset.ref;
+  const all = [...document.querySelectorAll(".node[data-ref]")];
+  const me = all.find((b) => b.dataset.ref === ref), lane = laneOf(N[ref] || { kind: "attempt" });
+  const same = all.filter((b) => laneOf(N[b.dataset.ref] || { kind: "attempt" }) === lane);
+  let target;
+  if (ev.key === "ArrowDown" || ev.key === "ArrowUp") target = same[same.indexOf(me) + (ev.key === "ArrowDown" ? 1 : -1)];
+  if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+    const want = lane + (ev.key === "ArrowRight" ? 1 : -1);
+    const linked = E.filter((e) => e.from === ref || e.to === ref).map((e) => (e.from === ref ? e.to : e.from));
+    target = all.find((b) => linked.includes(b.dataset.ref) && laneOf(N[b.dataset.ref] || { kind: "attempt" }) === want);
+  }
+  if (ev.key === "Enter") { refocus(ref); ev.preventDefault(); return; }
+  if (ev.key === " ") { S.sel = ref; render(); document.querySelector(`.node[data-ref="${CSS.escape(ref)}"]`)?.focus(); ev.preventDefault(); return; }
+  if (target) { target.focus(); ev.preventDefault(); }
+});
+$("mProject").onclick = () => { S.mode = "project"; S.sel = S.focus; render(); };
+$("mRun").onclick = () => { S.mode = "run"; S.sel = "note:L-sample-0007"; render(); };
+$("vGraph").onclick = () => { S.view = "graph"; render(); };
+$("vTable").onclick = () => { S.view = "table"; render(); };
+$("legendBtn").onclick = () => { const l = $("legend"), open = l.style.display !== "block"; l.style.display = open ? "block" : "none"; $("legendBtn").setAttribute("aria-expanded", open); };
+$("legend").innerHTML = [["anchors", "solid 1px"], ["signature", "solid 1.5px"], ["relates", "dotted"], ["supersedes", "arrow"], ["fixed_by", "dashed arrow"], ["contradicts", "dashed, needs-you"]]
+  .map(([k, d]) => { const [c, w, dash] = STYLE[k]; return `<svg width="40" height="8"><path d="M0,4 L40,4" stroke="${c}" stroke-width="${w}" stroke-dasharray="${dash}"/></svg> ${k} — ${d}`; }).join("<br>") +
+  '<br><span style="color:var(--review)">↻</span> needs revalidation · <span style="color:var(--needs)">○</span> candidate · strike = superseded';
+window.addEventListener("resize", render);
+render();
+</script>
+</body>
+</html>
