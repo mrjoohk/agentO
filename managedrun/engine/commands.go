@@ -793,7 +793,12 @@ func (c *Controller) Cancel(ctx context.Context, principal string, cmd CancelCmd
 		if st.proj.Run.Applied {
 			return fact.Fact{}, fmt.Errorf("%w: run is applied", ErrInvalidState)
 		}
-		return c.recordCmd(ctx, st, cmd.ID, fact.CancelRequested, "", principal, fact.CancelRequestedPayload{Reason: cmd.Reason})
+		f, err := c.recordCmd(ctx, st, cmd.ID, fact.CancelRequested, "", principal, fact.CancelRequestedPayload{Reason: cmd.Reason})
+		if err == nil {
+			// Checks of a cancelled run are stopped now, not at its next step.
+			c.stopChecks(ctx, cmd.RunID, false)
+		}
+		return f, err
 	})
 }
 

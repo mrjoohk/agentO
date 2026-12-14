@@ -201,7 +201,7 @@ func TestE2ERestartAfterStartKeepsWorker(t *testing.T) {
 	cf := &crashFacts{MemStore: w.facts, when: func(f fact.Fact) bool { return f.Type == fact.AttemptStarted }}
 	w.c = w.controllerWith(w.repo.Runner, cf, nil)
 	run := w.start(w.plan(task("T01", "add the 2+2 case", "src/t01.txt")))
-	if !crashOnce(func() { _, _ = w.c.RunUntilQuiescent(ctx, run, 50) }) {
+	if !crashOnce(func() { _, _ = w.c.RunUntilSettled(ctx, run, 50) }) {
 		t.Fatal("no crash")
 	}
 	// Meanwhile a rule that ties with the exact remote rule (so a check

@@ -232,7 +232,7 @@ func TestE2ERestartKeepsBudget(t *testing.T) {
 	run := w.start(w.plan(task("T01", "add", "src/t01.txt")))
 	// Run until the first repair was sent, then "restart".
 	for i := 0; i < 50 && len(w.factsOf(run, fact.RepairSent)) == 0; i++ {
-		if _, err := w.c.Step(ctx, run); err != nil {
+		if _, err := w.step(ctx, run); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -272,7 +272,7 @@ func TestE2ECancel(t *testing.T) {
 	t2.DependsOn = []plan.Dependency{{Task: "T01", Kind: plan.DepCode}}
 	run := w.start(w.plan(task("T01", "first", "src/t01.txt"), t2))
 	for i := 0; i < 4; i++ {
-		w.c.Step(ctx, run)
+		w.step(ctx, run)
 	}
 	if _, err := w.c.Cancel(ctx, "owner", engine.CancelCmd{ID: "c1", RunID: run, Reason: "changed my mind"}); err != nil {
 		t.Fatal(err)
@@ -300,7 +300,7 @@ func TestE2EDeferredRepairOnBlockedSession(t *testing.T) {
 	}
 	run := w.start(w.plan(task("T01", "add", "src/t01.txt")))
 	for i := 0; i < 60 && len(w.factsOf(run, fact.RouteDecided)) == 0; i++ {
-		w.c.Step(ctx, run)
+		w.step(ctx, run)
 	}
 	attempt := w.factsOf(run, fact.DispatchReserved)[0].AttemptID
 	w.worker.state[attempt] = engine.SessionBlocked
@@ -322,7 +322,7 @@ func TestE2ERefTamperHolds(t *testing.T) {
 	w.worker.scripts["T02"] = done(writes(map[string]string{"src/t02.txt": "3+3=6\n"}))
 	run := w.start(w.plan(task("T01", "one", "src/t01.txt"), task("T02", "two", "src/t02.txt")))
 	for i := 0; i < 80 && len(w.factsOf(run, fact.IntegrationItemApplied)) == 0; i++ {
-		w.c.Step(ctx, run)
+		w.step(ctx, run)
 	}
 	ref := "refs/ao/runs/" + run + "/integration"
 	good := w.repo.Git("rev-parse", ref)

@@ -12,7 +12,7 @@ import (
 func (w *world) stepUntil(run string, typ fact.Type) fact.Projection {
 	w.t.Helper()
 	for i := 0; i < 20 && len(w.factsOf(run, typ)) == 0; i++ {
-		if _, err := w.c.Step(ctx, run); err != nil {
+		if _, err := w.step(ctx, run); err != nil {
 			w.t.Fatal(err)
 		}
 	}

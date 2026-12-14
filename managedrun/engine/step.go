@@ -39,6 +39,7 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	c.sweepChecks(st)
 	if progressed, err := c.reconcile(ctx, st); err != nil || progressed {
 		return progressed, err
 	}
@@ -62,7 +63,7 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 		return false, nil
 	}
 	run := func(what string, progressed bool, err error) (bool, error) {
-		if errors.Is(err, errHostWait) {
+		if errors.Is(err, errHostWait) || errors.Is(err, errChecksRunning) {
 			return false, nil
 		}
 		if err == nil || ctx.Err() != nil || errors.Is(err, errStore) {
@@ -142,8 +143,9 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 			continue
 		}
 		progressed, err := c.advance(ctx, st, tv.ID)
-		if errors.Is(err, errHostWait) {
-			// The host gate keeps this task waiting; others may move.
+		if errors.Is(err, errHostWait) || errors.Is(err, errChecksRunning) {
+			// The host gate keeps this task waiting, or its validation runs
+			// in the background; others may move.
 			continue
 		}
 		if err != nil && ctx.Err() == nil && !errors.Is(err, errStore) {
@@ -440,13 +442,12 @@ func (c *Controller) baselines(ctx context.Context, st *runState) (bool, error) 
 		if err != nil {
 			return false, err
 		}
-		release, err := c.admitValidation(ctx, st, "", pid)
-		if err != nil {
-			return false, err
-		}
-		res, err := c.runChecks(ctx, validate.Request{ID: c.d.NewID("val"), Kind: validate.KindBaseline, RunID: st.runID,
-			Commit: base, Tree: tree, Profile: profile, WorkspaceClass: validate.ClassClean})
-		release()
+		res, err := c.check(ctx, st, "", pid, "baseline/"+pid+"/"+base,
+			func(s *runState) bool { return s.base() == base },
+			func() validate.Request {
+				return validate.Request{ID: c.d.NewID("val"), Kind: validate.KindBaseline, RunID: st.runID,
+					Commit: base, Tree: tree, Profile: profile, WorkspaceClass: validate.ClassClean}
+			})
 		if err != nil {
 			return false, err
 		}

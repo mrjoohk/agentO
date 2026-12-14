@@ -130,7 +130,7 @@ func TestE2EWorkspacePathFromCreate(t *testing.T) {
 	cf := &crashFacts{MemStore: w2.facts, when: func(f fact.Fact) bool { return f.Type == fact.AttemptStarted }}
 	w2.c = w2.controllerWith(w2.repo.Runner, cf, nil)
 	run2 := w2.start(w2.plan(task("T01", "add", "src/t01.txt")))
-	if !crashOnce(func() { _, _ = w2.c.RunUntilQuiescent(ctx, run2, 400) }) {
+	if !crashOnce(func() { _, _ = w2.c.RunUntilSettled(ctx, run2, 400) }) {
 		t.Fatal("no crash")
 	}
 	w2.c = w2.controller(w2.repo.Runner)
@@ -151,7 +151,7 @@ func TestE2EWorkspacePathFromCreate(t *testing.T) {
 	w3.c = w3.controller(w3.repo.Runner)
 	w3.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
 	run3 := w3.start(w3.plan(task("T01", "add", "src/t01.txt")))
-	if !crashOnce(func() { _, _ = w3.c.RunUntilQuiescent(ctx, run3, 400) }) {
+	if !crashOnce(func() { _, _ = w3.c.RunUntilSettled(ctx, run3, 400) }) {
 		t.Fatal("no crash in Create")
 	}
 	w3.c = w3.controller(w3.repo.Runner)

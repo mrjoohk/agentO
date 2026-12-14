@@ -204,7 +204,7 @@ func TestCleanupCancelledRun(t *testing.T) {
 	run := w.start(w.plan(task("T01", "add", "src/t01.txt")))
 	var ws string
 	for i := 0; i < 50 && ws == ""; i++ {
-		if _, err := w.c.Step(ctx, run); err != nil {
+		if _, err := w.step(ctx, run); err != nil {
 			t.Fatal(err)
 		}
 		pr, _ := w.c.Projection(ctx, run)

@@ -81,7 +81,7 @@ func TestE2EPollingWorkerRunsTurnsSideBySide(t *testing.T) {
 	// without it having ended (the step did not wait).
 	sawOpen := false
 	for i := 0; i < 400; i++ {
-		progressed, err := w.c.Step(ctx, run)
+		progressed, err := w.step(ctx, run)
 		if err != nil {
 			t.Fatal(err)
 		}

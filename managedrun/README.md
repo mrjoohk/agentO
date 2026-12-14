@@ -53,7 +53,7 @@ Step 반복 ─ ref 무결성 → 적용 효과(A1/A2/A3) ─ ApplyCompleted 또
 | `manifest` | 통합 매니페스트(squash + trailer), 재구성, 계약 digest | `Integrator.Append/Remove/Replace/Rebase`, `ContractDigest` | UF-30, 32 |
 | `finalpkg` | 최종 패키지와 위험 요약. 패키지는 계획 digest와, 지침이 있으면 그 일을 한 지침 스냅숏의 digest를 담는다(CL-121) | `Build`, `Verify`, `Render` | UF-33 |
 | `apply` | 적용 모드 A1/A2/A3, 사전·사후 점검, 잠금 탐침, 재시작 뒤 사후 대조 | `Applier.Apply`, `Applier.Recheck` | UF-34 |
-| `engine` | Controller(명령, Step), port 정의(`SessionRotator`: 새 세션이 새 작업 트리를 받는 worker, `TurnPoller`: turn을 기다리지 않고 보는 worker) | `New`, `CreateRun`, `ProposePlan`, `ApprovePlan`, `GrantBudget`, `ApproveScopeExtension`, `ResolveHold`, `ReopenTask`, `Cancel`, `ApproveApply`, `ResolveEffect`, `ReviseRequest`, `AnswerClarification`, `DraftPlan`, `RepinGuidance`, `Cleanup`, `Projection`, `Step`, `RunUntilQuiescent`. 승인된 Run의 계획 이행과 거두기는 `ProposePlan`·`ApprovePlan`으로 한다(CL-97, CL-103) | UF-35~37 |
+| `engine` | Controller(명령, Step), port 정의(`SessionRotator`: 새 세션이 새 작업 트리를 받는 worker, `TurnPoller`: turn을 기다리지 않고 보는 worker) | `New`, `CreateRun`, `ProposePlan`, `ApprovePlan`, `GrantBudget`, `ApproveScopeExtension`, `ResolveHold`, `ReopenTask`, `Cancel`, `ApproveApply`, `ResolveEffect`, `ReviseRequest`, `AnswerClarification`, `DraftPlan`, `RepinGuidance`, `Cleanup`, `Projection`, `Step`, `RunUntilQuiescent`, `RunUntilSettled`. `Deps.AsyncChecks`를 켜면 검증이 Step 밖에서 돈다(`ChecksRunning`, `WaitChecks`, `Drain`, CL-128). 승인된 Run의 계획 이행과 거두기는 `ProposePlan`·`ApprovePlan`으로 한다(CL-97, CL-103) | UF-35~37 |
 | `storetest` | 저장소 계약 시험(사실·효과·receipt). 메모리 저장소와 AO SQLite 저장소가 같은 계약을 통과한다 | `Facts`, `Effects`, `Receipts`, `NewClock` | UF-09, 14, 37 |
 | `internal/gittest` | 시험용 격리 git 저장소, 안전 인자 없는 runner(worker 자신의 git 흉내) | `New`, `Runner`, `PlainRunner` | — |
 
@@ -127,9 +127,9 @@ Windows에서는 git 프로세스 시작이 느려(백신 실시간 검사 등) 
 | 항목 | 결과 |
 |---|---|
 | Windows 전체 시험(사용자 PC, Go 1.27.0, git 2.53.0.windows.1, 2026-12-08): `go test ./... -count=1 -cover -timeout 60m` | 통과. 패키지 26개 가운데 시험이 있는 25개 모두(`internal/gittest`는 시험용 도우미라 시험 파일이 없다). `engine` 988.3초, 패키지 시간 합 1428초. 기록은 `rd/evaluation_plan.md` 6.63 |
-| `Test` 함수 | 408개(시험 도우미 `TestHelperProcess` 3개 제외. 위 실행 때는 399개였고 b53과 b54에서 1개씩, 12-10에 `validate`의 Windows 전용 3개와 남은 검증 작업 트리 정리의 4개(`validate` 2, `engine` 2)가 늘었다). Windows 전용 4개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
+| `Test` 함수 | 414개(시험 도우미 `TestHelperProcess` 3개 제외. 위 실행 때는 399개였고 b53과 b54에서 1개씩, 12-10에 `validate`의 Windows 전용 3개와 남은 검증 작업 트리 정리의 4개(`validate` 2, `engine` 2), 12-11에 백그라운드 검증의 6개(`engine`)가 늘었다). Windows 전용 4개, POSIX 전용 2개(FIFO). Windows에서는 셸을 쓰는 3개와, 환경 변수가 있어야 도는 실제 호출 시험 3개(`AO_SEMEVAL_LIVE`, `AO_SEMEVAL_LIVE_CLI`, `AO_SEMEVAL_EVALSET`)를 건너뛴다. `engine`의 시험 파일은 32개 |
 | 문장 coverage(같은 실행) | 65.5%(`fact`) ~ 100.0%(`guidance`). `engine` 85.1% |
-| AO와 함께 | AO v0.14.7 위의 patch 44개(b01 … b54). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-08 통과, `rd/evaluation_plan.md` 6.64) |
+| AO와 함께 | AO v0.14.7 위의 patch 45개(b01 … b55). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-11 통과, `rd/evaluation_plan.md` 6.71) |
 | 실제 실행 | B12 실측 12회(실제 Codex worker, 실제 Claude 리뷰어. 1차는 계획 승인부터 로컬 적용까지: `rd/evaluation_plan.md` 6.7. 12차는 6.56. 절차는 `rd/b12_runbook.md`) |
 | 수용 시험 | 96개 가운데 통과 73, 부분 17, 후속 4, AO 2(`rd/evaluation_plan.md` 5절). P0 진척 93%(`rd/progress.md`) |
 | 다시 하지 않은 것 | Linux 실행, `go test -race`, `GOOS=darwin go vet`은 B15b(11-12) 뒤 다시 하지 않았다. 그 뒤에 더한 시험은 Windows에서만 돌렸다 |
@@ -165,13 +165,15 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 // pr.Run.Phase, pr.Run.WaitReason, pr.Run.AllowedActions를 보고 다음 명령을 고른다.
 ```
 
+`Deps.AsyncChecks`를 켠 controller에서는 `RunUntilQuiescent`가 검증을 기다리지 않고 돌아온다(host가 `Deps.ChecksDone`이나 자기 주기로 다시 부른다). 끝 상태가 필요하면 `RunUntilSettled`를 쓴다.
+
 `principal`은 서버가 인증한 주체다. 명령 본문에서 받지 않는다. 명령 `ID`가 같으면 저장된 결과를 돌려주고, 같은 ID에 다른 내용이면 `ErrReceiptConflict`다. 저장소 오류로 실패한 명령은 같은 ID로 다시 보내면 된다(이미 기록된 사실은 다시 쓰지 않는다).
 
 `Deps.WorkerEnv`·`Deps.ValidationEnv`는 기본 환경(nil이면 `os.Environ()`)이고, 그 위에 관리 overlay(키·토큰 변수 공백, 프롬프트 없음, `GIT_CONFIG_PARAMETERS` 비움, git credential helper 목록 초기화, `gc.auto=0`, push 차단, Windows 긴 경로)가 항상 씌워진다. 검증 명령도 worker가 쓴 코드를 돌리기 때문에 같은 overlay를 쓴다. 검사에 꼭 필요한 변수는 validation profile의 `Env`에 둔다. 리뷰어(`ReviewRequest.Env`)와 회전·인계로 여는 새 세션(`WorkerRequest.Env`)에도 같은 방식으로 만든 환경을 넘긴다. 세션마다 감시 대상 git 설정의 기준을 사실(`AttemptStarted`·`RepairSent`의 `PushGuard`)에 남기는데, 원격 URL의 사용자 정보는 가린 줄과 digest만 남긴다.
 
 ## 6. AO 쪽 구현 (port와 접점)
 
-아래는 AO에 붙이며 구현한 것이다. 코드는 AO 체크아웃에 있고 `upstream/patches/`의 patch 44개(b01 … b54)가 그 기록이다. 이 표는 처음 붙인 단계(B01, B15a·B15b, B16)를 적은 것이고, 그 뒤에 더한 것은 표 아래에 설계 문서로 가리킨다.
+아래는 AO에 붙이며 구현한 것이다. 코드는 AO 체크아웃에 있고 `upstream/patches/`의 patch 45개(b01 … b55)가 그 기록이다. 이 표는 처음 붙인 단계(B01, B15a·B15b, B16)를 적은 것이고, 그 뒤에 더한 것은 표 아래에 설계 문서로 가리킨다.
 
 | port / 저장소 | AO 쪽 구현 | 접점 |
 |---|---|---|
@@ -206,7 +208,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 
 | 항목 | 지금 동작 | 후속 |
 |---|---|---|
-| 병렬 실행 | `TurnPoller` worker(AO 세션)면 독립 태스크의 turn이 함께 돈다(B16). 검증 명령과 리뷰 CLI는 아직 Step 안에서 동기로 돌아, 그동안 같은 프로젝트의 명령이 기다린다 | 검증·리뷰도 비동기로 |
+| 병렬 실행 | `TurnPoller` worker(AO 세션)면 독립 태스크의 turn이 함께 돈다(B16). `Deps.AsyncChecks`를 켜면(AO daemon은 켠다) 검증이 Step 밖에서 돌아, 검사가 도는 동안 명령·같은 프로젝트의 다른 Run·같은 Run의 다른 태스크가 기다리지 않는다(CL-128). 한 Run의 검증은 한 번에 하나다. 리뷰 CLI는 아직 Step 안에서 동기로 돈다 | 리뷰도 비동기로, 한 Run 안의 검증 병렬 |
 | 통합 충돌(F-MERGE) | 채택된 변경이 통합 tip에 처음 덧붙을 때 충돌하면 그 태스크의 새 attempt가 tip 위에서 충돌을 푼다(Run당 기본 3회, integration 예산). 해결 결과는 gate·검증·리뷰를 다시 지난다(2026-11-28, CL-104) | 재작업한 항목의 교체 충돌, 대상 이동 뒤 재구성 충돌은 보류 |
 | 구독 한도(F-QUOTA) | 계정 회로를 열고 태스크를 `wait_quota`로 보류한다. 알린 재개 시각이 지나면(호출자가 Step을 다시 부를 때) 회로를 닫고 같은 Attempt로 이어 간다. 재개 시각이 없거나 이미 지났으면 소유자의 retry가 회로를 닫는다. 같은 태스크가 한도로 세 번 연달아 멈추면 보류. 재개 시각이 30분(`QuotaWaitLimit`) 안이 아니면 태스크의 다른 허용 binding으로 인계한다(2026-11-19, CL-84): 같은 Attempt·브랜치에서 새 세션, 저장 안 된 작업은 따라간다. 유료 binding, 한도에 걸린 binding, 리뷰어 binding(리뷰가 다른 provider여야 할 때)은 대상이 아니고 태스크당 1회(예산 `handoff`) | 인계 대상의 준비 상태(CLI 설치·로그인) 확인 |
 | 리뷰 이의·재리뷰 | worker 보고의 `contract_concerns`가 지적 ID를 가리키면 F-DISPUTE → 그 지적만 재리뷰 1회(B12 F10, 2026-11-16). 재리뷰가 판정한 지적(UNRESOLVED·RESOLVED)은 뒤의 리뷰가 새 ID로 다시 내도 같은 파일·같은 인용문이면 그 판정을 유지한다(`review.CarrySettled`, CL-89). 쓸 수 없는 리뷰(리뷰어 오류, 작업 공간 변경)는 F-REVIEW-VOID → 같은 후보를 한 번 더 리뷰, 두 번째면 보류(CL-88) | 인용문이 없는 지적의 재발 |

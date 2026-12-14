@@ -1359,3 +1359,24 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 두 번째 실행(반복해도 실패 0인지). AO의 나머지 패키지 전체(`codexappserver` 등 관리 실행이 건드리지 않은 것)와 프런트 전체 vitest(무관한 실패 173건). 실제 단일 작업·PR 흐름의 실기 확인(AT36의 남은 것) |
 
 진척: B12 73 → 78(구현자 판단: B12의 남은 여섯 가지 가운데 첫째가 끝났다). Σ 2990 → 3000, 93.44 → 93.75%(94%). 수용 시험: AT36은 부분 그대로(근거를 이 실행으로 바꿈), 85% 그대로.
+
+### 6.71 백그라운드 검증 (2026-12-11, 사용자 PC)
+
+결정은 CL-128. 엔진 모듈(`engine/checks.go` 신규, `step.go`, `task.go`, `integrate.go`, `commands.go`, `cleanup.go`, `controller.go`)과 AO patch b55(`service/managedrun/service.go`, 시험 1개). 구독 사용 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 새 엔진 시험 6개(`engine/checks_test.go`) | 통과(34.5초). 검사가 도는 동안 Step이 끝나고 같은 Run의 명령이 답함, 기준선 전에는 태스크를 시작하지 않음 / 한 Run의 검증은 한 번에 하나(둘째 후보는 host 게이트에 묻지도 않음) / 취소한 Run의 검사는 바로 멈추고 아무것도 적지 않으며 작업 트리를 남기지 않음 / 아무도 묻지 않게 된 검증(다른 기준으로 다시 제안)은 다음 Step이 멈추고 새 기준의 기준선만 적힘 / host가 멈추면 검사도 멈추고 사실 0건, 다음 시작에서 다시 돌아 기준선 1건·보류 0건 / 같은 계획이 두 방식에서 같은 사실 종류별 건수와 같은 최종 tree, 검증마다 host에 알림 |
+| 변이 확인(엔진 6건) | 모두 시험이 잡음: 한 번에 하나 규칙 제거, Step 처음의 정리 제거, 취소의 멈춤 제거, 멈춘 검증을 판정으로 씀(보류 1건이 생김), Step 안 실행으로 고정, 기준선 대기를 실패로 다룸(보류 1건) |
+| 엔진 패키지 전체, Step 안의 검증(기본) | 통과: 989.5초(시험 도우미를 고치기 전), 모듈 전체 `go test ./... -count=1`에서 25개 패키지 통과(`engine` 1074.0초, `validate` 80.1초) |
+| 엔진 패키지 전체, 백그라운드 검증(`MANAGEDRUN_ASYNC_CHECKS=1`) | 처음에는 10개 실패(876.9초). 모두 시험이 `Step`·`RunUntilQuiescent`를 직접 부르며 한 번의 호출에 검증이 끝난다고 본 자리였다(제품 쪽 원인은 없었다). 시험 도우미 `world.step`(검증만 기다리는 Step은 검증이 끝난 뒤 다시)과 `RunUntilSettled`로 바꾼 뒤 그 10개 통과(79.2초), 전체 통과(899.0초) |
+| Linux(WSL Ubuntu 24.04, 교차 빌드한 시험 실행 파일) | 새 시험 6개 통과 |
+| AO 서비스 시험 1개(`TestServiceAnswersCommandsWhileAValidationRuns`) | 통과: 기준선 검사가 멈춰 있는 동안 계획 승인과 취소가 답하고, 취소 뒤 host의 검증 자리가 0으로 돌아옴. 변이(옵션 끔)에서는 60초 뒤 실패 |
+| AO 패키지 | `service/managedrun` 전체 통과(148.5초), `adapters/managedrunsession`·`storage/sqlite/...` 통과, `daemon`·`httpd`·`httpd/controllers`의 관리 실행 시험 통과 |
+| patch | `b55_managedrun_async_checks.patch`(파일 2개, 133줄). patch 45개. `package_check.sh`: 기준 commit에 45개를 적용한 tree가 임시 작업 트리(`b7be07310`)와 같고, `ao.exe` 빌드와 서비스(125.6초)·HTTP 시험 통과 |
+| 실제 daemon(`ao.exe` 12-11 13:43 빌드, pid 5232) | 계획 승인 없이 `create`만 쓴다(기준선 검증은 승인 전에 돈다). Run A: 기준선 pytest가 1,172ms에 통과해 적힘. 검증이 없을 때의 취소 응답 2ms. Run B: 검증이 도는 것을 host 상태로 본 직후 취소 → **2ms에 답함**, 90ms 뒤 host의 검증 자리 0, 단계 `cancelled`, 적힌 검증 0건. `validation/ws`·`validation/tmp`는 비어 있고 검사 프로세스도 남지 않았다 |
+| 하지 않은 것 | 이전 `ao.exe`에서의 같은 측정(코드로는 검증이 끝날 때까지 취소가 기다렸다). worker가 도는 실제 Run에서의 확인(구독 사용). 전체 회귀 스크립트 재실행(AO에서 바뀐 것은 `service.go` 하나다). race detector(이 PC의 Windows에서는 돌리지 못한다) |
+
+그 밖에: patch용 임시 작업 트리에서 추적 파일 7개가 지워져 있었다(TEMP 정리로 보인다: HANDOFF 1절의 같은 일). 그 작업 트리의 commit에서 되살렸고 AO 체크아웃의 파일과 같음을 확인했다. 시험 daemon에는 이 확인으로 취소된 Run 3개(`run-60cd4050e53f`, `run-0c7009e42efa`, `run-9dd999b09f3a`)가 더 있다.
+
+진척: B06 91 → 95(구현자 판단: 남은 것 가운데 가장 큰 비동기 검증이 끝났다). Σ 3000 → 3008, 93.75 → 94.00%. 수용 시험은 그대로(85%).

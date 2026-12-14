@@ -138,6 +138,17 @@ type Deps struct {
 	// Host admits worker starts and resumes, validations and reviews
 	// against host-wide limits (B17). nil admits everything.
 	Host HostGate
+	// AsyncChecks runs validations in the background instead of inside the
+	// step that needs them: a step that waits for one ends without progress
+	// and a later step takes the result. Commands, other runs and other
+	// tasks do not wait for checks then. A host that sets it steps the run
+	// again on its own schedule (and at ChecksDone); a caller that wants the
+	// end state uses RunUntilSettled.
+	AsyncChecks bool
+	// ChecksDone is called, when set, after a background validation of the
+	// run ended, from the validation's own goroutine: the host steps the
+	// run soon.
+	ChecksDone func(runID string)
 	// Planner is the planning agent of DraftPlan (B18; optional), run on
 	// PlannerBinding.
 	Planner        Planner
@@ -155,6 +166,8 @@ type Controller struct {
 	recon       effect.Reconciler
 	gate        gate.Policy
 	waits       waitBook
+	// checks are the validations that run in the background (AsyncChecks).
+	checks checkBook
 }
 
 // New validates the dependencies and fills defaults.
