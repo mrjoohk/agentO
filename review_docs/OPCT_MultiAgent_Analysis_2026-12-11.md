@@ -441,6 +441,7 @@ AgentO에 주는 의미는 두 가지다.
 **P-5 메모리(B14): OPCT 방식과 AgentO 규칙의 결합**
 
 > 2026-12-14: Obsidian 볼트와 지식 그래프를 쓰는 구체 설계안을 `rd/b14_second_brain_design.md`(제안)로 냈다. OPCT의 Obsidian·AKAR 연동 확인 결과도 그 문서 2절에 있다.
+> 같은 날 사용자 결정으로 Obsidian은 쓰지 않는다. B14는 0.2.0에서 소유자가 정한 Markdown 지식 폴더와 AgentO 화면의 지식 그래프 뷰(`rd/b14_graph_view_design.md`, 제안)로 바뀌었다.
 
 | 요소 | OPCT 방식 | AgentO 규칙(§12) | 결합안 |
 |---|---|---|---|
