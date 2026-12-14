@@ -203,5 +203,6 @@ GitHub의 main(`https://github.com/mrjoohk/agentO`)만 받아 다른 PC에서 �
 - 확인: `managedrun`에서 `go vet ./...` 깨끗, `go test ./... -count=1 -timeout 60m` 25개 패키지 모두 통과(engine 566초, 전체 약 10분. 기본 방식만: `MANAGEDRUN_ASYNC_CHECKS=1`은 돌리지 않았다). `KEEP=1 package_check.sh` 통과(6분: patch마다 commit 45개, tree 일치, 빌드, AO `service/managedrun`·`httpd` 시험 ok). 남긴 작업 트리 `%TEMP%\ao-pkg-check-20261214-164315`(HEAD `60e3114b66`)가 이 PC의 5절 임시 worktree다(1절의 `ao-b18-base-005645` 자리).
 - 도구: Go 1.27.4(winget), Python 3.15.0과 pytest 9.2.0(`pip --user`), Node 24.22·npm 12.2, Claude Code CLI 2.1.346(`~/.local/bin`, 사용자 PATH에 더함), Codex CLI 0.177.4(npm, ChatGPT 로그인됨), Codex 앱의 codex 0.166.0-alpha.6(b12가 쓰는 것, 9.3의 7번). Ollama는 없다.
 - 실측 환경: `b12.ps1 setup`(B12_CODEX_DIR = Codex 앱 bin) → `isolation-check` 5개 모두 OK → `start`, healthz ok, Run 목록 빈 것 확인 → `stop`. daemon은 꺼 두었다. 새 원장은 비어 있다.
-- 남은 것: Claude Code CLI 로그인(사용자가 직접, 계획 에이전트·리뷰어가 쓴다). 의미 평가기 `cli` 어댑터의 승인 버전은 2.1.138이므로 2.1.346으로 실제 호출하기 전에 격리 확인(설계 10.10)을 다시 한다. 프런트 `npm ci`·typecheck(9.3의 6번)와 전체 회귀 `b54_verify_windows.cmd`는 이 PC에서 아직 돌리지 않았다.
+- Claude Code CLI는 같은 날 사용자가 로그인했다(`claude auth status`: claude.ai 구독 로그인. 계획 에이전트·리뷰어가 쓴다).
+- 남은 것: 의미 평가기 `cli` 어댑터의 승인 버전은 2.1.138이므로 2.1.346으로 실제 호출하기 전에 격리 확인(설계 10.10)을 다시 한다. 프런트 `npm ci`·typecheck(9.3의 6번)와 전체 회귀 `b54_verify_windows.cmd`는 이 PC에서 아직 돌리지 않았다.
 - 이 PC는 다른 세션·프로젝트와 함께 쓴다: 1분 넘는 무거운 작업(엔진 전체 시험, 회귀, `package_check.sh`)은 작업공간의 자원 예약(resource-lease)을 거친다. 위의 `go test`는 그것을 알기 전에 예약 없이 돌렸고, `package_check.sh`는 CPU 4 예약(`GOFLAGS=-p=4`)으로 돌렸다.
