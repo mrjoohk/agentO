@@ -208,7 +208,7 @@ func TestHostWaitsShowRunLimits(t *testing.T) {
 	run := w.start(p)
 	var seen bool
 	for i := 0; i < 200 && !seen; i++ {
-		progressed, err := w.c.Step(ctx, run)
+		progressed, err := w.step(ctx, run)
 		if err != nil {
 			t.Fatal(err)
 		}

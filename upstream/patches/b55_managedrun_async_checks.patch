@@ -1,0 +1,162 @@
+diff --git a/backend/internal/service/managedrun/async_checks_test.go b/backend/internal/service/managedrun/async_checks_test.go
+new file mode 100644
+index 000000000..f586219c2
+--- /dev/null
++++ b/backend/internal/service/managedrun/async_checks_test.go
+@@ -0,0 +1,104 @@
++package managedrun
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// TestHelperWaitCheck is a validation check that runs until the file named
++// by AO_WAIT_CHECK exists: a check that takes as long as the test wants.
++func TestHelperWaitCheck(t *testing.T) {
++	gate := os.Getenv("AO_WAIT_CHECK")
++	if gate == "" {
++		return
++	}
++	for {
++		if _, err := os.Stat(gate); err == nil {
++			os.Exit(0)
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
++
++// The daemon's validations run in the background of the run's controller
++// (B06): while the checks of a run are running, a command of that run is
++// answered, and a cancel stops the checks and gives the host's validation
++// slot back.
++func TestServiceAnswersCommandsWhileAValidationRuns(t *testing.T) {
++	f := newFixture(t)
++	gate := filepath.Join(t.TempDir(), "open")
++	f.svc.d.Config.Projects["mer"].ValidationProfiles["native"] = validate.Profile{ID: "native", Env: []string{"AO_WAIT_CHECK=" + gate},
++		Checks: []validate.Check{{ID: "unit", Required: true, TimeoutSec: 600, Argv: []string{os.Args[0], "-test.run=^TestHelperWaitCheck$"}}}}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++
++	created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: f.plan(t),
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pr := f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	validations := func() int {
++		st, err := f.svc.HostStatus(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return st.ValidationsInUse
++	}
++	wait := func(what string, ok func() bool) {
++		t.Helper()
++		deadline := time.Now().Add(2 * time.Minute)
++		for !ok() {
++			if time.Now().After(deadline) {
++				t.Fatalf("timed out: %s", what)
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	}
++	// The baseline of the plan that waits for its approval: its check runs
++	// until the gate is open, and the gate stays shut.
++	wait("the baseline validation runs", func() bool { return validations() == 1 })
++
++	command := func(c Command) CommandResult {
++		t.Helper()
++		type out struct {
++			res CommandResult
++			err error
++		}
++		ch := make(chan out, 1)
++		go func() {
++			res, err := f.svc.Command(ctx, created.RunID, c)
++			ch <- out{res, err}
++		}()
++		select {
++		case o := <-ch:
++			if o.err != nil {
++				t.Fatalf("%s: %v", c.Type, o.err)
++			}
++			return o.res
++		case <-time.After(time.Minute):
++			t.Fatalf("%s waited for the running validation", c.Type)
++		}
++		return CommandResult{}
++	}
++	res := command(Command{CommandID: "c-approve", Type: CmdApprovePlan, Payload: mustJSON(t, map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion})})
++	if res.Fact != string(fact.PlanApproved) || validations() != 1 {
++		t.Fatalf("approve: %+v, validations running %d", res, validations())
++	}
++
++	command(Command{CommandID: "c-cancel", Type: CmdCancel, Payload: mustJSON(t, map[string]any{"reason": "not needed"})})
++	wait("the cancelled run's validation is stopped", func() bool { return validations() == 0 })
++	f.waitPhase(t, created.RunID, fact.PhaseCancelled)
++	if _, err := os.Stat(gate); err == nil {
++		t.Fatal("the gate was opened")
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index cfc2a7ad6..dc87adad7 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -233,6 +233,10 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
++		// Validations run in the background of the controller: a command, or
++		// another run of the project, does not wait for checks (B06). The
++		// run is stepped again when its validation ended.
++		AsyncChecks: true, ChecksDone: s.wake,
+ 		Planner: s.d.Planners(cfg), PlannerBinding: PlannerBinding,
+ 		PaidBindings: paid, QuotaWaitLimit: time.Duration(cfg.QuotaWaitMinutes) * time.Minute,
+ 		BindingReady: func(binding string) bool { return s.bindingReady(cfg, binding) },
+@@ -280,11 +284,36 @@ func (s *Service) Start(ctx context.Context) <-chan struct{} {
+ 	go func() {
+ 		<-ctx.Done()
+ 		s.wg.Wait()
++		s.drainChecks()
+ 		close(done)
+ 	}()
+ 	return done
+ }
+ 
++// drainTimeout is how long a stopping daemon waits for the checks of the
++// validations that ran in the background to end.
++const drainTimeout = 15 * time.Second
++
++// drainChecks waits until the background validations of every controller
++// have ended. They are stopped with the context of the steps; the daemon
++// does not exit while their checks are being stopped.
++func (s *Service) drainChecks() {
++	s.mu.Lock()
++	pcs := make([]*projectController, 0, len(s.controllers))
++	for _, pc := range s.controllers {
++		pcs = append(pcs, pc)
++	}
++	s.mu.Unlock()
++	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
++	defer cancel()
++	for _, pc := range pcs {
++		if err := pc.c.Drain(ctx); err != nil {
++			s.d.Logger.Warn("managedrun: validations still stopping at shutdown", "error", err)
++			return
++		}
++	}
++}
++
+ func finished(phase string) bool { return phase == fact.PhaseApplied || phase == fact.PhaseCancelled }
+ 
+ // wake steps the run soon, starting its loop if none runs.

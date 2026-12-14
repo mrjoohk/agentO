@@ -51,7 +51,7 @@ func TestE2EIntegrationBlockedRetry(t *testing.T) {
 	_ = os.WriteFile(marker, nil, 0o644) // the baseline runs with the tool present
 	run := w.start(p)
 	for i := 0; i < 50 && len(w.factsOf(run, fact.BaselineCompleted)) < 2; i++ {
-		w.c.Step(ctx, run)
+		w.step(ctx, run)
 	}
 	_ = os.Remove(marker) // then the tool breaks
 	pr := w.settle(run)
@@ -373,7 +373,7 @@ func TestE2EQuotaPastResetDoesNotLoop(t *testing.T) {
 		return engine.WorkerOutcome{Status: fact.ReportBlocked, Signal: "quota", ResetAt: &past}
 	}
 	run := w.start(w.plan(task("T01", "add", "src/t01.txt")))
-	pr, err := w.c.RunUntilQuiescent(ctx, run, 300)
+	pr, err := w.c.RunUntilSettled(ctx, run, 300)
 	if err != nil {
 		t.Fatal(err)
 	}

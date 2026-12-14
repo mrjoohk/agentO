@@ -29,6 +29,10 @@ var ctx = context.Background()
 
 const rulesDigest = "sha256:guidance-snapshot-for-tests"
 
+// asyncSuite runs every test of the package with validations in the
+// background (Deps.AsyncChecks): the same scenarios must reach the same end.
+var asyncSuite = os.Getenv("MANAGEDRUN_ASYNC_CHECKS") != ""
+
 // TestHelperProcess is the real validation command of the end-to-end
 // tests: it re-executes the test binary as a "test suite" that checks the
 // arithmetic in src/*.txt of the snapshot work tree and writes a JUnit
@@ -43,6 +47,22 @@ func TestHelperProcess(t *testing.T) {
 		if fh, err := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 			fmt.Fprintf(fh, "OPENAI_API_KEY=%q GIT_CONFIG_COUNT=%q\n", os.Getenv("OPENAI_API_KEY"), os.Getenv("GIT_CONFIG_COUNT"))
 			fh.Close()
+		}
+	}
+	if log := os.Getenv("CHECK_STARTED_LOG"); log != "" {
+		// One line for every check that started.
+		if fh, err := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+			fmt.Fprintln(fh, "started")
+			fh.Close()
+		}
+	}
+	if gate := os.Getenv("CHECK_WAIT_FOR"); gate != "" {
+		// A check that takes as long as the test wants: until the file is there.
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
 	if marker := os.Getenv("CHECK_BROKEN_UNTIL"); marker != "" {
@@ -262,6 +282,10 @@ type world struct {
 	policy engine.PolicyRef
 	// guidance resolves the project's guidance documents when set.
 	guidance func(ctx context.Context) (guidance.Snapshot, bool, error)
+	// async runs the controller's validations in the background.
+	async bool
+	// checksDone is the controller's hook for a background validation's end.
+	checksDone func(runID string)
 }
 
 func newWorld(t *testing.T, limit int, files map[string]string) *world {
@@ -320,6 +344,7 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 		Facts: facts, Effects: w.effects, Receipts: receipts, Git: git, Repo: w.repo.Dir, DataDir: w.dataDir, Workspaces: w.workspaces,
 		Worker: worker, Reviewer: w.reviewer, Profiles: profiles,
 		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", Clock: w.clock, Host: w.host,
+		AsyncChecks: w.async || asyncSuite, ChecksDone: w.checksDone,
 		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
 		NewID: func(prefix string) string { *w.ids++; return fmt.Sprintf("%s-%03d", prefix, *w.ids) },
 	})
@@ -375,11 +400,40 @@ func (w *world) start(p *plan.Plan) string {
 
 func (w *world) settle(run string) fact.Projection {
 	w.t.Helper()
-	pr, err := w.c.RunUntilQuiescent(ctx, run, 400)
+	// With validations in the background this waits for them and steps on;
+	// without, it is RunUntilQuiescent.
+	pr, err := w.c.RunUntilSettled(ctx, run, 400)
 	if err != nil {
 		w.t.Fatalf("run: %v (phase %s)", err, pr.Run.Phase)
 	}
 	return pr
+}
+
+// step takes one step of the run the way a test that drives the steps
+// itself expects it. With validations in the background, a step that only
+// waits for a validation is taken again once that validation has ended;
+// without, it is Controller.Step.
+func (w *world) step(c context.Context, run string) (bool, error) {
+	idle := false
+	for {
+		progressed, err := w.c.Step(c, run)
+		if err != nil || progressed || !(w.async || asyncSuite) {
+			return progressed, err
+		}
+		if !w.c.ChecksRunning(run) {
+			// The validation may have ended after the step looked: one more
+			// step takes its result.
+			if idle {
+				return false, nil
+			}
+			idle = true
+			continue
+		}
+		idle = false
+		if err := w.c.WaitChecks(c, run); err != nil {
+			return false, err
+		}
+	}
 }
 
 func (w *world) factsOf(run string, typ fact.Type) []fact.Fact {

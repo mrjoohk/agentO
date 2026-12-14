@@ -136,7 +136,7 @@ func TestE2ERequestWorkerStartAndWait(t *testing.T) {
 	w2.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
 	rw2.crashStart = true
 	run2 := w2.start(w2.plan(task("T01", "add", "src/t01.txt")))
-	if !crashOnce(func() { _, _ = w2.c.RunUntilQuiescent(ctx, run2, 400) }) {
+	if !crashOnce(func() { _, _ = w2.c.RunUntilSettled(ctx, run2, 400) }) {
 		t.Fatal("no crash")
 	}
 	w2.c = w2.controller(w2.repo.Runner)

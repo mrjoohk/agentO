@@ -194,14 +194,16 @@ func (c *Controller) validateIntegration(ctx context.Context, st *runState) (boo
 	if st.led.RunRemaining(budget.ValidationMinutes) <= 0 {
 		return c.runBudgetHold(ctx, st, budget.ValidationMinutes)
 	}
-	release, err := c.admitValidation(ctx, st, "", pid)
-	if err != nil {
-		return false, err
-	}
-	res, err := c.runChecks(ctx, validate.Request{ID: c.d.NewID("val"), Kind: validate.KindIntegration, RunID: st.runID,
-		Commit: m.CurrentTip(), Tree: m.Tree, Profile: profile, WorkspaceClass: validate.ClassPooled, Baseline: c.baselineResult(st, pid),
-		Quarantine: st.plan.Validation.QuarantinedTests, Prior: priorPasses(st)})
-	release()
+	version, tip := m.Version, m.CurrentTip()
+	res, err := c.check(ctx, st, "", pid, fmt.Sprintf("integration/%d/%s", version, tip),
+		func(s *runState) bool {
+			return s.manifest.Version == version && s.manifest.CurrentTip() == tip && s.proj.Run.Manifest.ValidatedVersion < version
+		},
+		func() validate.Request {
+			return validate.Request{ID: c.d.NewID("val"), Kind: validate.KindIntegration, RunID: st.runID,
+				Commit: tip, Tree: m.Tree, Profile: profile, WorkspaceClass: validate.ClassPooled, Baseline: c.baselineResult(st, pid),
+				Quarantine: st.plan.Validation.QuarantinedTests, Prior: priorPasses(st)}
+		})
 	if err != nil {
 		return false, err
 	}
@@ -343,9 +345,9 @@ func (c *Controller) settleIntegration(ctx context.Context, st *runState) (bool,
 	return true, err
 }
 
-// finalize runs the final validation and builds the final package once
-// every task is integrated and the manifest passed integration validation.
-func (c *Controller) finalize(ctx context.Context, st *runState) (bool, error) {
+// allIntegrated reports whether every task of the run is integrated (a task
+// the owner gave up does not count) and at least one is.
+func allIntegrated(st *runState) bool {
 	integrated := 0
 	for _, tv := range st.proj.Tasks {
 		switch {
@@ -353,10 +355,16 @@ func (c *Controller) finalize(ctx context.Context, st *runState) (bool, error) {
 			integrated++
 		case tv.State == fact.StateCancelled && tv.Abandoned:
 		default:
-			return false, nil
+			return false
 		}
 	}
-	if integrated == 0 {
+	return integrated > 0
+}
+
+// finalize runs the final validation and builds the final package once
+// every task is integrated and the manifest passed integration validation.
+func (c *Controller) finalize(ctx context.Context, st *runState) (bool, error) {
+	if !allIntegrated(st) {
 		return false, nil
 	}
 	r := st.proj.Run
@@ -389,14 +397,17 @@ func (c *Controller) finalize(ctx context.Context, st *runState) (bool, error) {
 		if class == "" {
 			class = validate.ClassClean
 		}
-		release, err := c.admitValidation(ctx, st, "", pid)
-		if err != nil {
-			return false, err
-		}
-		res, err := c.runChecks(ctx, validate.Request{ID: c.d.NewID("val"), Kind: validate.KindFinal, RunID: st.runID,
-			Commit: m.CurrentTip(), Tree: m.Tree, Profile: profile, WorkspaceClass: class, Baseline: c.baselineResult(st, pid),
-			Quarantine: st.plan.Validation.QuarantinedTests})
-		release()
+		version, tip := m.Version, m.CurrentTip()
+		res, err := c.check(ctx, st, "", pid, fmt.Sprintf("final/%d/%s", version, tip),
+			func(s *runState) bool {
+				return s.manifest.Version == version && s.manifest.CurrentTip() == tip &&
+					s.proj.Run.Manifest.FinalVersion != version && allIntegrated(s)
+			},
+			func() validate.Request {
+				return validate.Request{ID: c.d.NewID("val"), Kind: validate.KindFinal, RunID: st.runID,
+					Commit: tip, Tree: m.Tree, Profile: profile, WorkspaceClass: class, Baseline: c.baselineResult(st, pid),
+					Quarantine: st.plan.Validation.QuarantinedTests}
+			})
 		if err != nil {
 			return false, err
 		}

@@ -89,6 +89,9 @@ func (c *Controller) Cleanup(ctx context.Context, principal string, cmd CleanupC
 		if err != nil {
 			return fact.Fact{}, err
 		}
+		// A validation of the finished run that is still being stopped holds
+		// the validation work tree: it has ended before that is removed.
+		c.stopChecks(ctx, cmd.RunID, true)
 		items, err := c.cleanupItems(ctx, st, cmd)
 		if err != nil {
 			return fact.Fact{}, err

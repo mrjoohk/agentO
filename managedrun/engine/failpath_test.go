@@ -243,7 +243,7 @@ func TestE2EResumeWaitsForWorkerSlot(t *testing.T) {
 	var pr fact.Projection
 	// Step until T01 waits for its answer and T03 has its slot.
 	for i := 0; ; i++ {
-		if _, err := w.c.Step(ctx, run); err != nil {
+		if _, err := w.step(ctx, run); err != nil {
 			t.Fatal(err)
 		}
 		pr, _ = w.c.Projection(ctx, run)
@@ -264,7 +264,7 @@ func TestE2EResumeWaitsForWorkerSlot(t *testing.T) {
 	}
 	sendsBefore := len(w.worker.sends("T01"))
 	for i := 0; i < 400; i++ {
-		progressed, err := w.c.Step(ctx, run)
+		progressed, err := w.step(ctx, run)
 		if err != nil {
 			t.Fatal(err)
 		}

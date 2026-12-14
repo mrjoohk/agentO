@@ -493,15 +493,18 @@ func (c *Controller) validateCandidate(ctx context.Context, st *runState, pt *pl
 	if st.led.RunRemaining(budget.ValidationMinutes) <= 0 {
 		return c.runBudgetHold(ctx, st, budget.ValidationMinutes)
 	}
-	release, err := c.admitValidation(ctx, st, pt.ID, pt.ValidationProfileID)
-	if err != nil {
-		return false, err
-	}
-	res, err := c.runChecks(ctx, validate.Request{ID: c.d.NewID("val"), Kind: validate.KindCandidate, RunID: st.runID,
-		Commit: tv.Snapshot, Tree: tv.SnapshotTree, Profile: profile, WorkspaceClass: validate.ClassPooled,
-		Baseline: c.baselineResult(st, pt.ValidationProfileID), Quarantine: st.plan.Validation.QuarantinedTests,
-		Prior: priorPasses(st)})
-	release()
+	id, attempt, snapshot := pt.ID, tv.Attempt, tv.Snapshot
+	res, err := c.check(ctx, st, pt.ID, pt.ValidationProfileID, "candidate/"+id+"/"+attempt+"/"+snapshot,
+		func(s *runState) bool {
+			t := s.proj.Task(id)
+			return t != nil && t.State == fact.StateValidating && t.Attempt == attempt && t.Snapshot == snapshot
+		},
+		func() validate.Request {
+			return validate.Request{ID: c.d.NewID("val"), Kind: validate.KindCandidate, RunID: st.runID,
+				Commit: tv.Snapshot, Tree: tv.SnapshotTree, Profile: profile, WorkspaceClass: validate.ClassPooled,
+				Baseline: c.baselineResult(st, pt.ValidationProfileID), Quarantine: st.plan.Validation.QuarantinedTests,
+				Prior: priorPasses(st)}
+		})
 	if err != nil {
 		return false, err
 	}

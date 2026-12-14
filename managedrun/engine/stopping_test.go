@@ -60,7 +60,7 @@ func (s *stoppingWorker) Send(ctx context.Context, req engine.WorkerRequest) err
 func stepUntilStopped(t *testing.T, w *world, stopCtx context.Context, run string) {
 	t.Helper()
 	for i := 0; i < 100; i++ {
-		progressed, err := w.c.Step(stopCtx, run)
+		progressed, err := w.step(stopCtx, run)
 		// The Step that was cut off returns the cancellation, sometimes
 		// wrapped as text by the layer that saw it.
 		if err != nil && (errors.Is(err, context.Canceled) || stopCtx.Err() != nil) {

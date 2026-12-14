@@ -394,7 +394,7 @@ func TestE2EPlanMigrationCrashRecovers(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.c = w.controllerWith(w.repo.Runner, &crashFacts{MemStore: w.facts, when: tc.facts}, nil)
-			if !crashOnce(func() { _, _ = w.c.RunUntilQuiescent(ctx, run, 50) }) {
+			if !crashOnce(func() { _, _ = w.c.RunUntilSettled(ctx, run, 50) }) {
 				t.Fatal("no crash")
 			}
 			w.c = w.controller(w.repo.Runner)

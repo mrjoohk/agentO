@@ -34,7 +34,8 @@ B15b까지는 엔진을 daemon 안에서 만들 곳도, Run을 시작할 경로�
 - 엔진 선택 interface `TurnPoller.PollRequest(attempt, request) (outcome, done, err)`. worker가 구현하면 `waitTurn`은 한 번 보고, 끝나지 않았으면 진행 없음으로 돌아간다. `advance`는 다음 태스크로 가므로 독립 태스크의 turn이 함께 돈다. AO adapter가 구현한다(`WaitRequest`의 한 번 보기를 나눔).
 - 이로써 생기는 틈(B15 7절의 남은 빈틈): 한 worker의 turn 중에 Step이 다른 일(후보 고정, 검증 checkout, 통합)로 git을 돌리면 그 worker가 공유 `.git`에 막 넣은 filter·driver가 실행될 수 있다. 막음: Step마다 처음에, 아직 도는 turn(한 번 보아 끝나지 않은 것)의 작업 트리에서 감시 대상 설정을 그 세션 기준과 비교해 더해진 줄이 있으면 **Run 전체를 보류**한다(`push guard: git configuration added while a turn ran`, 세부에 태스크). 소유자가 줄을 지우고 Run을 retry하면 이어 간다. 이미 끝난 turn은 원래의 turn 뒤 확인(태스크 보류, retry 때 세션 회전)에 맡긴다.
 - 남는 것: 한 Step 안의 확인과 git 명령 사이의 틈(수 초). 검증·관리 git은 push 차단과 키 공백 환경으로 돈다.
-- 검증 명령과 리뷰어 CLI는 여전히 Step 안에서 동기로 돈다(수 분). 그동안 같은 프로젝트의 명령은 기다린다(HTTP 시간 상한 안에서). 후속.
+- 리뷰어 CLI는 여전히 Step 안에서 동기로 돈다(수 분). 그동안 같은 프로젝트의 명령은 기다린다(HTTP 시간 상한 안에서). 후속.
+- 검증 명령은 12-11부터 Step 밖에서 돈다(CL-128, `Deps.AsyncChecks`, 6.71). 검증을 시작한 Step은 진행 없이 끝나고, 검증이 끝나면 엔진이 서비스에 알려(`ChecksDone` → `wake`) 다음 Step이 결과를 적는다. 한 Run의 검증은 한 번에 하나이고, 기준선·통합·최종 검증이 도는 동안 그 Run은 나아가지 않는다(순서는 그대로). 취소와 daemon 종료는 검사를 멈춘다: 멈춘 검증은 적지 않고 다시 돌린다.
 
 ## 4. AO 서비스 `service/managedrun`
 
