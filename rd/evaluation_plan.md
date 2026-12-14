@@ -1380,3 +1380,36 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 그 밖에: patch용 임시 작업 트리에서 추적 파일 7개가 지워져 있었다(TEMP 정리로 보인다: HANDOFF 1절의 같은 일). 그 작업 트리의 commit에서 되살렸고 AO 체크아웃의 파일과 같음을 확인했다. 시험 daemon에는 이 확인으로 취소된 Run 3개(`run-60cd4050e53f`, `run-0c7009e42efa`, `run-9dd999b09f3a`)가 더 있다.
 
 진척: B06 91 → 95(구현자 판단: 남은 것 가운데 가장 큰 비동기 검증이 끝났다). Σ 3000 → 3008, 93.75 → 94.00%. 수용 시험은 그대로(85%).
+
+### 6.72 새 PC의 전체 회귀, b55 뒤 처음 (2026-12-14 18:02 ~ 18:38, 새 PC)
+
+사용자 요청 "전체 회귀 돌려줘". 새 PC로 옮긴 날이다(HANDOFF 9.6). 6.70과 같은 `managedrun\scripts\b54_verify_windows.cmd`를 `Start-Process`로 분리 실행했고, b55(6.71: 서비스가 백그라운드 검증을 켬) 뒤 처음 돈 전체 회귀다. 도는 동안 소스를 건드리지 않았다. 구독 사용 없음, 보안 설정 변경 없음.
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | AO `frontend`의 `npm ci`(npm 12.2는 git 의존성이 기본으로 막혀 `--allow-git=all`: `@electron/node-gyp` 하나), `packages\product-ui`의 `npm ci`(없으면 typecheck가 `react`·`clsx`를 못 찾는다). 실행 전 typecheck 통과(24초) |
+| 실행 조건 | 이 PC를 다른 세션과 함께 쓴다: 작업공간의 자원 예약으로 CPU 6을 잡고 `GOFLAGS=-p=6`, `GOMAXPROCS=6`(논리 CPU 12). 다른 세션의 GPU 작업(CPU 3 예약)이 함께 돌았다 |
+| 결과 | **52단계 중 51 통과, 실패 1, 재시도 0**(`--- summary: 1 failed`, `FAIL`). 35분 18초(6.70은 59분 46초) |
+| 실패 | B17 단계(`-run "TestHost|TestServiceWaitsForHostMemory"`)의 `TestServiceWaitsForHostMemory`(0.54초): Run 상세에는 host 대기(검증, 메모리)가 보였는데 바로 뒤의 `HostStatus`에서 `Waiting`이 비어 있었다(`service_test.go:575`). 같은 실행의 B16 단계(서비스 전체)에서는 같은 시험이 통과했다(3.73초) |
+| 실패 뒤 반복 | CPU 4 예약(GPU 작업은 끝났고 다른 세션의 CPU 2 예약이 있던 때): 단독 40회 모두 통과(73.6초), B17 단계의 묶음 5회 모두 통과(41.2초). 그날 `package_check.sh`(HANDOFF 9.6)와 B16 단계까지 합쳐 이 시험은 48회에 1회 실패 |
+| 원인(코드로 본 것, 재현 못 함) | 시험 fixture의 `Interval`이 20ms이고, host 게이트는 주기의 2배(40ms) 안에 다시 묻지 않은 대기를 지운다(`hostgate.go`의 `prune`, `status`도 먼저 지움). Run 상세의 대기는 컨트롤러가 기억한 것이라 남는다. 두 번 읽는 사이에 다시 묻기가 40ms 넘게 늦으면 이 실패가 난다: 부하에서 흔들리는 시험이고 제품 결함으로 보지 않았다. b55와의 관계는 확인하지 않았다 |
+| AO 쪽 | 빌드 2종, vet, 이름 붙인 단계, lifecycle·session manager·Chat·domain·HTTP·daemon·저장소 전체 통과(시간 민감 시험 2개는 1번째 시도). 알려진 Windows 실패 18건이 기준 commit에서도 실패(7·2·4·4·1). "Access is denied"는 1줄이고 6.70과 같은 자리(`TestBridgeStatusConcurrentSecurePairing`, 기준 commit) |
+| 화면 | typecheck 통과, 5개 파일 288개 통과 |
+| 엔진(AO 사본) | vet, 이름 붙인 단계, `validate`, 모듈 전체 25개 패키지 통과(`engine` 722.4초, `gitx` 28.0초, `validate` 22.5초) |
+| 하지 않은 것 | 시험 고침: 사용자 결정 "고쳐줘"로 같은 날 6.73(b56)에서 했다. 부하를 일부러 걸어 실패를 재현하는 것 |
+
+진척: 변화 없음. B12의 남은 것 "전체 회귀의 반복 확인"은 실패 0이 아니므로 채우지 않았다.
+
+### 6.73 흔들리는 host 대기 시험 고침 b56 (2026-12-14, 새 PC)
+
+결정은 CL-129(사용자: "고쳐줘"). AO 서비스 시험 두 개만 바뀐다. 제품 변경 없음, `ao.exe` 재빌드 없음, 구독 사용 없음. 모두 작업공간 자원 예약 CPU 4(`GOFLAGS=-p=4`, `GOMAXPROCS=4`)로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 원인 확인(변이) | `hostGate.prune`의 창을 주기의 2배(40ms)에서 1/4(5ms)로 좁힌 변이(확인 뒤 되돌림, 백업과 해시 같음): 고치기 전 시험이 `TestServiceWaitsForHostMemory` 5회에 1회, `TestHostWorkerLimitAcrossProjects` 5회에 3회 실패. 증상은 6.72와 같다(`Waiting:[]`) |
+| 고친 시험, 변이 아래 | 두 시험 각 10회 모두 통과(52.2초) |
+| 고친 시험, 제품 그대로 | 두 시험 각 20회 통과(102.1초), B17 단계 묶음 3회 통과(25.8초), `service/managedrun` 전체 통과(44.2초). `gofmt`·`go vet` 깨끗 |
+| patch | `b56_managedrun_host_wait_tests.patch`(시험 파일 2개, 27줄 추가·4줄 삭제). patch 46개. 작업 트리 HEAD `bdedb2cbbe`, tree `f658a7f1…`(AO 체크아웃의 index와 같다). `package_check.sh e16e6f002 bdedb2cbbe`: 46개 적용, 같은 tree, 빌드, 서비스(49.5초)·HTTP 시험 통과 |
+| 하지 않은 것 | 전체 회귀 재실행(바뀐 것은 서비스 시험 두 개이고 그 패키지 전체를 돌렸다), 부하를 일부러 걸어 원래 실패를 재현하는 것 |
+
+진척: 변화 없음(시험 안정화, 기능 변화 없음).

@@ -474,6 +474,22 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험·실제 daemon 확인 끝. 12-14에 커밋·push(제목 "engine: validations can run in the background of the controller").
 
+### CL-129 흔들리는 host 대기 시험 고침 (2026-12-14)
+
+사용자 결정(12-14): 새 PC의 전체 회귀(`evaluation_plan.md` 6.72)에서 실패한 AO 서비스 시험 `TestServiceWaitsForHostMemory`를 "고쳐줘". 아래는 구현자가 정한 것이다.
+
+원인: Run 상세의 host 대기는 컨트롤러가 기억한 것(`engine/host.go`의 `waitBook`)이라 승인될 때까지 남는다. host 상태의 대기 목록(`hostGate.waiting`)은 주기의 2배 안에 다시 묻지 않은 대기를 지운다(`hostGate.prune`, `status`도 먼저 지움). 기다리는 Run은 Step마다 다시 묻는다. 시험 fixture의 주기는 20ms라서 Step이 한 번 40ms 넘게 늦으면, 그 사이에 읽은 host 상태에는 대기가 없다. 시험은 Run 상세에서 대기를 본 뒤 host 상태를 한 번만 읽고 대기가 하나라고 단정했다. 지우는 창을 5ms로 좁힌 변이에서 같은 증상이 재현됐다: `TestServiceWaitsForHostMemory` 5회에 1회, 같은 꼴의 `TestHostWorkerLimitAcrossProjects` 5회에 3회.
+
+1. 시험만 고친다. 시험 도우미 `fixture.hostStatusWhen`이 host 상태를 조건이 맞을 때까지(대기가 하나라도 보일 때까지, 1분 상한, 5ms 간격) 다시 읽고, 그 뒤의 단정은 그대로 한다(대기 수 1, Run ID, 메모리, 압박, 슬롯 수). 대기가 끝내 보이지 않으면 전과 같이 실패한다.
+2. 같은 꼴인 `TestHostWorkerLimitAcrossProjects`(`host_projects_test.go`)도 같은 도우미로 고친다. 한 번 읽고 "대기 없음"을 단정하는 다른 자리(Run이 끝난 뒤)는 지우기가 그 단정을 돕는 쪽이라 그대로 둔다.
+3. 제품의 대기 지우기는 바꾸지 않는다. 멈추거나 취소된 Run의 대기가 남아 다른 Run의 차례를 막지 않게 하려는 것이다(B17 설계 6.4). daemon의 주기는 3초라 창은 6초다. 다만 Step 하나가 6초를 넘기면 그 Run의 대기가 잠시 사라지고 "먼저 기다린 차례"(`first`)를 잃을 수 있다: 실측에서 본 적은 없고 이번 범위가 아니다.
+
+- AO patch: `b56_managedrun_host_wait_tests.patch`(시험 파일 2개, 제품 변경 없음, `ao.exe` 재빌드 불필요). patch 46개.
+- 확인: `evaluation_plan.md` 6.73.
+- 남긴 것: 3의 차례 잃음(긴 Step에서), 다른 서비스 시험의 같은 꼴(찾아본 범위에서는 이 둘뿐이다: host 상태를 읽는 서비스 시험 전부를 봤다).
+
+상태: 고침(시험만).
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

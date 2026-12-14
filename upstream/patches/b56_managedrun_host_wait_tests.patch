@@ -1,0 +1,60 @@
+diff --git a/backend/internal/service/managedrun/host_projects_test.go b/backend/internal/service/managedrun/host_projects_test.go
+index c834670886..fc1213435a 100644
+--- a/backend/internal/service/managedrun/host_projects_test.go
++++ b/backend/internal/service/managedrun/host_projects_test.go
+@@ -88,9 +88,9 @@ func TestHostWorkerLimitAcrossProjects(t *testing.T) {
+ 	if w := waits[0]; w.Reason != ReasonHostWorkers || w.Scope != engine.WaitScopeHost || w.TaskID != "T01" {
+ 		t.Fatalf("wait %+v", waits)
+ 	}
+-	st, err := f.svc.HostStatus(ctx)
+-	if err != nil || st.MaxWorkers != 1 || st.WorkersInUse != 1 || len(st.Waiting) != 1 || st.Waiting[0].RunID != oth {
+-		t.Fatalf("host status %+v %v", st, err)
++	st := f.hostStatusWhen(t, "oth's wait for the slot", func(st HostStatus) bool { return len(st.Waiting) > 0 })
++	if st.MaxWorkers != 1 || st.WorkersInUse != 1 || len(st.Waiting) != 1 || st.Waiting[0].RunID != oth {
++		t.Fatalf("host status %+v", st)
+ 	}
+ 	// Waiting for the host is not a hold: nothing for the owner to decide.
+ 	if d, _ := f.svc.Get(ctx, oth); len(d.PendingDecisions) != 0 {
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 3b5e7ec671..a1ebf30365 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -230,6 +230,29 @@ func (f fixture) waitPhase(t *testing.T, run, phase string) fact.Projection {
+ 	}
+ }
+ 
++// hostStatusWhen reads the host status until ok holds and returns it. The
++// gate forgets a waiter that has not asked again for two step intervals
++// (hostGate.prune), and a waiting run asks again at each of its steps: a step
++// that comes late on a loaded PC leaves a moment in which the status lists no
++// waiter while the run detail still shows its wait. One read can fall in it.
++func (f fixture) hostStatusWhen(t *testing.T, what string, ok func(HostStatus) bool) HostStatus {
++	t.Helper()
++	deadline := time.Now().Add(time.Minute)
++	for {
++		st, err := f.svc.HostStatus(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		if ok(st) {
++			return st
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("%s: host status %+v", what, st)
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++}
++
+ func apiCode(err error) string {
+ 	var e *apierr.Error
+ 	if errors.As(err, &e) {
+@@ -570,7 +593,7 @@ func TestServiceWaitsForHostMemory(t *testing.T) {
+ 	if strings.Contains(string(d.Projection), `"phase":"held"`) {
+ 		t.Fatalf("a host wait held the run: %s", d.Projection)
+ 	}
+-	st, _ := f.svc.HostStatus(ctx)
++	st := f.hostStatusWhen(t, "the waiting validation", func(st HostStatus) bool { return len(st.Waiting) > 0 })
+ 	if st.Memory == nil || st.Memory.AvailableMB != 1500 || len(st.Waiting) != 1 || st.Waiting[0].RunID != created.RunID || !st.Pressure {
+ 		t.Fatalf("host status %+v", st)
+ 	}
