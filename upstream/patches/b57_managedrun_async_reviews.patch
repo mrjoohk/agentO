@@ -1,0 +1,129 @@
+diff --git a/backend/internal/service/managedrun/async_reviews_test.go b/backend/internal/service/managedrun/async_reviews_test.go
+new file mode 100644
+index 0000000000..2845223ac4
+--- /dev/null
++++ b/backend/internal/service/managedrun/async_reviews_test.go
+@@ -0,0 +1,103 @@
++package managedrun
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/review"
++)
++
++// gatedReviewer does not answer until released or until its context ends.
++type gatedReviewer struct {
++	release chan struct{}
++	mu      sync.Mutex
++	starts  int
++	stops   int
++}
++
++func (g *gatedReviewer) Review(ctx context.Context, req engine.ReviewRequest) (review.Result, error) {
++	g.mu.Lock()
++	g.starts++
++	g.mu.Unlock()
++	select {
++	case <-g.release:
++		return approve{}.Review(ctx, req)
++	case <-ctx.Done():
++		g.mu.Lock()
++		g.stops++
++		g.mu.Unlock()
++		return review.Result{}, ctx.Err()
++	}
++}
++
++func (g *gatedReviewer) counts() (starts, stops int) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return g.starts, g.stops
++}
++
++// The daemon's reviews run in the background of the run's controller (B07):
++// while the reviewer of a run works, a cancel of that run is answered at
++// once and stops the reviewer; no review is recorded.
++func TestServiceAnswersCommandsWhileAReviewRuns(t *testing.T) {
++	f := newFixture(t)
++	g := &gatedReviewer{release: make(chan struct{})}
++	agents := f.svc.d.Agents
++	f.svc.d.Agents = func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++		ws, w, _, err := agents(projectID, repo, cfg)
++		return ws, w, g, err
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++
++	created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: f.plan(t),
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pr := f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-approve", Type: CmdApprovePlan, Payload: mustJSON(t, map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	wait := func(what string, ok func() bool) {
++		t.Helper()
++		deadline := time.Now().Add(2 * time.Minute)
++		for !ok() {
++			if time.Now().After(deadline) {
++				t.Fatalf("timed out: %s", what)
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	}
++	wait("the reviewer works", func() bool { s, _ := g.counts(); return s == 1 })
++
++	// The reviewer stays shut: a cancel that waited for it would not come back.
++	answered := make(chan error, 1)
++	go func() {
++		_, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-cancel", Type: CmdCancel, Payload: mustJSON(t, map[string]any{"reason": "not needed"})})
++		answered <- err
++	}()
++	select {
++	case err := <-answered:
++		if err != nil {
++			t.Fatalf("cancel: %v", err)
++		}
++	case <-time.After(time.Minute):
++		t.Fatal("the cancel waited for the running review")
++	}
++	wait("the cancelled run's reviewer is stopped", func() bool { _, s := g.counts(); return s == 1 })
++	f.waitPhase(t, created.RunID, fact.PhaseCancelled)
++	fs, _ := f.svc.d.Facts.List(ctx, created.RunID, 0)
++	for _, x := range fs {
++		if x.Type == fact.ReviewCompleted {
++			t.Fatalf("a review was recorded for the cancelled run (seq %d)", x.Seq)
++		}
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index dc87adad7b..14efa62a22 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -233,10 +233,11 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+-		// Validations run in the background of the controller: a command, or
+-		// another run of the project, does not wait for checks (B06). The
+-		// run is stepped again when its validation ended.
+-		AsyncChecks: true, ChecksDone: s.wake,
++		// Validations and reviews run in the background of the controller: a
++		// command, or another run of the project, does not wait for checks
++		// (B06) or for the reviewer (B07). The run is stepped again when its
++		// validation or review ended.
++		AsyncChecks: true, AsyncReviews: true, ChecksDone: s.wake,
+ 		Planner: s.d.Planners(cfg), PlannerBinding: PlannerBinding,
+ 		PaidBindings: paid, QuotaWaitLimit: time.Duration(cfg.QuotaWaitMinutes) * time.Minute,
+ 		BindingReady: func(binding string) bool { return s.bindingReady(cfg, binding) },

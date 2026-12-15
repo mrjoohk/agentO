@@ -29,8 +29,9 @@ var ctx = context.Background()
 
 const rulesDigest = "sha256:guidance-snapshot-for-tests"
 
-// asyncSuite runs every test of the package with validations in the
-// background (Deps.AsyncChecks): the same scenarios must reach the same end.
+// asyncSuite runs every test of the package with validations and reviews in
+// the background (Deps.AsyncChecks, Deps.AsyncReviews), as the AO daemon
+// does: the same scenarios must reach the same end.
 var asyncSuite = os.Getenv("MANAGEDRUN_ASYNC_CHECKS") != ""
 
 // TestHelperProcess is the real validation command of the end-to-end
@@ -264,6 +265,8 @@ type world struct {
 	workspaces engine.Workspace
 	// workerPort replaces the fake worker as the controller's worker when set.
 	workerPort engine.Worker
+	// reviewerPort replaces the fake reviewer as the controller's reviewer when set.
+	reviewerPort engine.Reviewer
 	// host is the controller's host gate (B17) when set.
 	host engine.HostGate
 	// planner is the controller's planning agent (B18) when set.
@@ -284,7 +287,10 @@ type world struct {
 	guidance func(ctx context.Context) (guidance.Snapshot, bool, error)
 	// async runs the controller's validations in the background.
 	async bool
-	// checksDone is the controller's hook for a background validation's end.
+	// asyncReviews runs the controller's reviews in the background.
+	asyncReviews bool
+	// checksDone is the controller's hook for the end of a background
+	// validation or review.
 	checksDone func(runID string)
 }
 
@@ -336,15 +342,19 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 	if w.workerPort != nil {
 		worker = w.workerPort
 	}
+	var reviewer engine.Reviewer = w.reviewer
+	if w.reviewerPort != nil {
+		reviewer = w.reviewerPort
+	}
 	var receipts engine.ReceiptStore = w.receipts
 	if w.receiptStore != nil {
 		receipts = w.receiptStore
 	}
 	c, err := engine.New(engine.Deps{
 		Facts: facts, Effects: w.effects, Receipts: receipts, Git: git, Repo: w.repo.Dir, DataDir: w.dataDir, Workspaces: w.workspaces,
-		Worker: worker, Reviewer: w.reviewer, Profiles: profiles,
+		Worker: worker, Reviewer: reviewer, Profiles: profiles,
 		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", Clock: w.clock, Host: w.host,
-		AsyncChecks: w.async || asyncSuite, ChecksDone: w.checksDone,
+		AsyncChecks: w.async || asyncSuite, AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone,
 		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
 		NewID: func(prefix string) string { *w.ids++; return fmt.Sprintf("%s-%03d", prefix, *w.ids) },
 	})
@@ -410,14 +420,14 @@ func (w *world) settle(run string) fact.Projection {
 }
 
 // step takes one step of the run the way a test that drives the steps
-// itself expects it. With validations in the background, a step that only
-// waits for a validation is taken again once that validation has ended;
-// without, it is Controller.Step.
+// itself expects it. With validations or reviews in the background, a step
+// that only waits for one is taken again once it has ended; without, it is
+// Controller.Step.
 func (w *world) step(c context.Context, run string) (bool, error) {
 	idle := false
 	for {
 		progressed, err := w.c.Step(c, run)
-		if err != nil || progressed || !(w.async || asyncSuite) {
+		if err != nil || progressed || !(w.async || w.asyncReviews || asyncSuite) {
 			return progressed, err
 		}
 		if !w.c.ChecksRunning(run) {

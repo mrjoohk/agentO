@@ -144,8 +144,8 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 		}
 		progressed, err := c.advance(ctx, st, tv.ID)
 		if errors.Is(err, errHostWait) || errors.Is(err, errChecksRunning) {
-			// The host gate keeps this task waiting, or its validation runs
-			// in the background; others may move.
+			// The host gate keeps this task waiting, or its validation or
+			// review runs in the background; others may move.
 			continue
 		}
 		if err != nil && ctx.Err() == nil && !errors.Is(err, errStore) {

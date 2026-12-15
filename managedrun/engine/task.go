@@ -513,20 +513,130 @@ func (c *Controller) validateCandidate(ctx context.Context, st *runState, pt *pl
 }
 
 // review runs an independent review in its own snapshot work tree (IF-08).
+// With Deps.AsyncReviews the reviewer runs in the background
+// (reviewInBackground); otherwise inside this call.
 func (c *Controller) review(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	if c.d.AsyncReviews {
+		return c.reviewInBackground(ctx, st, pt, tv)
+	}
+	prep, held, err := c.prepareReview(ctx, st, pt, tv)
+	if prep == nil {
+		return held, err
+	}
+	defer c.removeReviewTree(prep.ws)
+	res, rerr := c.d.Reviewer.Review(ctx, prep.req)
+	if rerr != nil && stopping(ctx) {
+		// The stop cut the reviewer off: that is not a review of any kind.
+		return false, ctx.Err()
+	}
+	return c.finishReview(ctx, st, pt, tv, prep, res, rerr)
+}
+
+// reviewInBackground is review with the reviewer outside the step
+// (Deps.AsyncReviews). The call that starts the review, and every call for
+// the same task, attempt and snapshot until it has ended, returns
+// errChecksRunning; the first call after its end checks and records what the
+// reviewer returned. A run has one review running at a time: the review of
+// another task waits for it, other work of the run goes on. A review that is
+// stopped (the run is cancelled, the task left its review, the host stops)
+// is no review of any kind: nothing is recorded and it starts again when it
+// is asked for.
+func (c *Controller) reviewInBackground(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
+	id, attempt, snapshot := pt.ID, tv.Attempt, tv.Snapshot
+	slot := "review/" + id + "/" + attempt + "/" + snapshot
+	busy := false
+	for _, r := range c.checks.list(st.runID) {
+		if r.rev == nil {
+			continue
+		}
+		switch {
+		case !r.ended():
+			busy = true
+		case r.slot == slot:
+			if r.ctx.Err() == nil {
+				// The work tree goes once the result is checked and recorded.
+				defer c.forget(st.runID, r)
+				return c.finishReview(ctx, st, pt, tv, r.rev.prep, r.rev.res, r.rev.err)
+			}
+			// Stopped before its end: no verdict, it starts again below.
+			c.forget(st.runID, r)
+		}
+	}
+	if busy {
+		return false, errChecksRunning
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	prep, held, err := c.prepareReview(ctx, st, pt, tv)
+	if prep == nil {
+		return held, err
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	rr := &reviewRun{prep: prep}
+	r := &checkRun{slot: slot, ctx: cctx, cancel: cancel, done: make(chan struct{}), rev: rr,
+		wanted: func(s *runState) bool {
+			t := s.proj.Task(id)
+			return t != nil && t.State == fact.StateReviewing && !t.ReviewOK && t.Attempt == attempt && t.Snapshot == snapshot
+		},
+		dispose: func() { c.removeReviewTree(prep.ws) }}
+	c.checks.add(st.runID, r)
+	run := st.runID
+	go func() {
+		rr.res, rr.err = c.d.Reviewer.Review(cctx, prep.req)
+		if cctx.Err() != nil {
+			// Stopped: no review of any kind, and no step may come to forget
+			// it (the run is over, or the host stops).
+			c.forget(run, r)
+		}
+		close(r.done)
+		if c.d.ChecksDone != nil {
+			c.d.ChecksDone(run)
+		}
+	}()
+	return false, errChecksRunning
+}
+
+// reviewRun is a review in the background: what its start prepared and what
+// the reviewer returned.
+type reviewRun struct {
+	prep *reviewPrep
+	res  review.Result
+	err  error
+}
+
+// reviewPrep is what a review needs from its start to its record: its ID and
+// snapshot work tree, the mode and prior dispositions its brief was made
+// with, the git configuration its session started from and the request.
+type reviewPrep struct {
+	id    string
+	ws    string
+	mode  string
+	prior []review.Disposition
+	pf    envguard.Preflight
+	req   ReviewRequest
+}
+
+func (c *Controller) removeReviewTree(ws string) {
+	_ = gitx.WorktreeRemove(context.Background(), c.d.Git, c.d.Repo, ws)
+}
+
+// prepareReview admits the review on the host, makes its snapshot work tree,
+// its brief and its session environment. Without a prep (a host wait, a
+// hold, an error) no work tree is left.
+func (c *Controller) prepareReview(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (*reviewPrep, bool, error) {
 	if d := c.admit(ctx, st, HostRequest{TaskID: pt.ID, Kind: WorkReview, Binding: c.d.ReviewerBinding, Run: runCount(st.proj, 0)}); !d.OK {
-		return false, errHostWait
+		return nil, false, errHostWait
 	}
 	id := c.d.NewID("rev")
 	root, err := c.dir("review")
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	ws := filepath.Join(root, id)
 	if err := gitx.WorktreeAdd(ctx, c.d.Git, c.d.Repo, ws, tv.Snapshot, ""); err != nil {
-		return false, err
+		return nil, false, err
 	}
-	defer func() { _ = gitx.WorktreeRemove(context.Background(), c.d.Git, c.d.Repo, ws) }()
 	mode := review.ModeFull
 	prior := []review.Disposition{}
 	// A review that could not be used is not a prior review: the next one
@@ -558,21 +668,25 @@ func (c *Controller) review(ctx context.Context, st *runState, pt *plan.Task, tv
 	// before, and the git configuration compared after.
 	env, pf, held, err := c.sessionEnv(ctx, st, pt.ID, tv.Attempt, ws, c.d.WorkerEnv)
 	if held || err != nil {
-		return held, err
+		c.removeReviewTree(ws)
+		return nil, held, err
 	}
-	res, rerr := c.d.Reviewer.Review(ctx, ReviewRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: ws,
-		Binding: c.d.ReviewerBinding, Brief: brief, Env: env})
-	if rerr != nil && stopping(ctx) {
-		// The stop cut the reviewer off: that is not a review of any kind.
-		return false, ctx.Err()
-	}
+	return &reviewPrep{id: id, ws: ws, mode: mode, prior: prior, pf: pf,
+		req: ReviewRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: ws,
+			Binding: c.d.ReviewerBinding, Brief: brief, Env: env}}, false, nil
+}
+
+// finishReview checks what the reviewer returned in the review's work tree
+// (the git configuration, the snapshot's integrity) and records the review.
+func (c *Controller) finishReview(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView, prep *reviewPrep, res review.Result, rerr error) (bool, error) {
+	id, ws, mode, prior := prep.id, prep.ws, prep.mode, prep.prior
 	after, err := envguard.RunPreflight(ctx, c.d.Git, ws)
 	if err != nil {
 		return false, err
 	}
 	// A change voids the review, and the worker's session needs a new
 	// environment before it runs again (retry rotates it).
-	if held, err := c.checkAdded(ctx, st, pt.ID, tv.Attempt, ws, guardRecord(pf), after, holdGuardReview); held || err != nil {
+	if held, err := c.checkAdded(ctx, st, pt.ID, tv.Attempt, ws, guardRecord(prep.pf), after, holdGuardReview); held || err != nil {
 		return held, err
 	}
 	pl := fact.ReviewCompletedPayload{AttemptID: tv.Attempt, Snapshot: tv.Snapshot, ReviewID: id, Mode: mode, Valid: rerr == nil}

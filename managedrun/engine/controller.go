@@ -145,8 +145,15 @@ type Deps struct {
 	// again on its own schedule (and at ChecksDone); a caller that wants the
 	// end state uses RunUntilSettled.
 	AsyncChecks bool
-	// ChecksDone is called, when set, after a background validation of the
-	// run ended, from the validation's own goroutine: the host steps the
+	// AsyncReviews does the same for the independent review: the reviewer
+	// (Reviewer.Review) runs in the background, a run has one review running
+	// at a time, and a later step checks and records what it returned. The
+	// review's work tree, brief and environment are made by the step that
+	// starts it. ChecksRunning, WaitChecks, Drain and RunUntilSettled cover
+	// background reviews too.
+	AsyncReviews bool
+	// ChecksDone is called, when set, after a background validation or
+	// review of the run ended, from its own goroutine: the host steps the
 	// run soon.
 	ChecksDone func(runID string)
 	// Planner is the planning agent of DraftPlan (B18; optional), run on
@@ -166,7 +173,8 @@ type Controller struct {
 	recon       effect.Reconciler
 	gate        gate.Policy
 	waits       waitBook
-	// checks are the validations that run in the background (AsyncChecks).
+	// checks are the validations and reviews that run in the background
+	// (AsyncChecks, AsyncReviews).
 	checks checkBook
 }
 

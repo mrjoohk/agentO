@@ -9,25 +9,45 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
 )
 
-// errChecksRunning is returned by a step that waits for a validation that
-// runs in the background (Deps.AsyncChecks). Like a host wait it is no
-// failure and no progress: the step is taken again later.
-var errChecksRunning = errors.New("engine: a validation of the run is running")
+// errChecksRunning is returned by a step that waits for a validation or a
+// review that runs in the background (Deps.AsyncChecks, Deps.AsyncReviews).
+// Like a host wait it is no failure and no progress: the step is taken again
+// later.
+var errChecksRunning = errors.New("engine: a validation or review of the run is running")
 
-// checkRun is one validation that runs, or ran, in the background.
+// checkRun is one validation or review that runs, or ran, in the background.
 type checkRun struct {
 	// slot names what is validated (kind, profile, commit, manifest
-	// version): only a call for the same slot gets the result.
+	// version) or reviewed (task, attempt, snapshot): only a call for the
+	// same slot gets the result.
 	slot string
 	// wanted says, for a later state of the run, whether that state still
 	// asks for the result.
 	wanted func(*runState) bool
 	ctx    context.Context
 	cancel context.CancelFunc
-	// done is closed when the validation ended; res and err are set before.
+	// done is closed when the validation or review ended; res and err (or
+	// rev) are set before.
 	done chan struct{}
 	res  validate.Result
 	err  error
+	// rev is set for a review: what its start prepared and what the
+	// reviewer returned.
+	rev *reviewRun
+	// dispose removes what the entry has on disk (a review's work tree),
+	// once, when the entry is forgotten.
+	dispose  func()
+	disposed sync.Once
+}
+
+// forget removes what the entry has on disk and then drops it from the book:
+// WaitChecks and Drain, which wait for the entries in the book, return only
+// once that is gone. A result that is forgotten is not taken by any step.
+func (c *Controller) forget(run string, r *checkRun) {
+	if r.dispose != nil {
+		r.disposed.Do(r.dispose)
+	}
+	c.checks.drop(run, r)
 }
 
 func (r *checkRun) ended() bool {
@@ -79,6 +99,21 @@ func (b *checkBook) drop(run string, r *checkRun) {
 	b.runs[run] = rs
 }
 
+// stopped returns the entries whose context has ended, with their runs.
+func (b *checkBook) stopped() map[*checkRun]string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := map[*checkRun]string{}
+	for run, rs := range b.runs {
+		for _, r := range rs {
+			if r.ctx.Err() != nil {
+				out[r] = run
+			}
+		}
+	}
+	return out
+}
+
 func (b *checkBook) all() []*checkRun {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -116,11 +151,15 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 	}
 	busy := false
 	for _, r := range c.checks.list(st.runID) {
+		if r.rev != nil {
+			// A review has its own work tree: it does not hold validations.
+			continue
+		}
 		switch {
 		case !r.ended():
 			busy = true
 		case r.slot == slot:
-			c.checks.drop(st.runID, r)
+			c.forget(st.runID, r)
 			if r.ctx.Err() == nil {
 				return r.res, r.err
 			}
@@ -148,7 +187,7 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 		if cctx.Err() != nil {
 			// Stopped: no verdict, and no step may come to forget it (the
 			// run is over, or the host stops).
-			c.checks.drop(run, r)
+			c.forget(run, r)
 		}
 		close(r.done)
 		// After done is closed: a caller that waits for the validation while
@@ -160,11 +199,11 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 	return validate.Result{}, errChecksRunning
 }
 
-// sweepChecks stops the background validations the run's state does not ask
-// for any more (the run was cancelled, the candidate was replaced, the
-// manifest moved on) and forgets those that ended. A step calls it first, so
-// that a validation nobody will ask for does not keep the run's next one
-// waiting until its checks have run out.
+// sweepChecks stops the background validations and reviews the run's state
+// does not ask for any more (the run was cancelled, the candidate was
+// replaced, the manifest moved on, the task left its review) and forgets
+// those that ended. A step calls it first, so that one nobody will ask for
+// does not keep the run's next one waiting until it has run out.
 func (c *Controller) sweepChecks(st *runState) {
 	over := false
 	switch st.proj.Run.Phase {
@@ -178,13 +217,13 @@ func (c *Controller) sweepChecks(st *runState) {
 		// Not asked for, or stopped before its end (no verdict either way).
 		r.cancel()
 		if r.ended() {
-			c.checks.drop(st.runID, r)
+			c.forget(st.runID, r)
 		}
 	}
 }
 
-// stopChecks stops every background validation of the run. With wait it
-// returns once they have ended (or ctx did).
+// stopChecks stops every background validation and review of the run. With
+// wait it returns once they have ended (or ctx did).
 func (c *Controller) stopChecks(ctx context.Context, runID string, wait bool) {
 	for _, r := range c.checks.list(runID) {
 		r.cancel()
@@ -193,15 +232,15 @@ func (c *Controller) stopChecks(ctx context.Context, runID string, wait bool) {
 		}
 		select {
 		case <-r.done:
-			c.checks.drop(runID, r)
+			c.forget(runID, r)
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-// ChecksRunning reports whether a validation of the run is running in the
-// background (Deps.AsyncChecks).
+// ChecksRunning reports whether a validation or review of the run is running
+// in the background (Deps.AsyncChecks, Deps.AsyncReviews).
 func (c *Controller) ChecksRunning(runID string) bool {
 	for _, r := range c.checks.list(runID) {
 		if !r.ended() {
@@ -211,8 +250,8 @@ func (c *Controller) ChecksRunning(runID string) bool {
 	return false
 }
 
-// WaitChecks returns when no validation of the run is running in the
-// background, or when ctx ends. The results are taken by the next steps.
+// WaitChecks returns when no validation or review of the run is running in
+// the background, or when ctx ends. The results are taken by the next steps.
 func (c *Controller) WaitChecks(ctx context.Context, runID string) error {
 	for _, r := range c.checks.list(runID) {
 		select {
@@ -224,9 +263,12 @@ func (c *Controller) WaitChecks(ctx context.Context, runID string) error {
 	return nil
 }
 
-// Drain returns when every background validation of every run has ended, or
-// when ctx ends. A host that stops calls it after it cancelled the context
-// of its steps, so that it does not exit while checks are being stopped.
+// Drain returns when every background validation and review of every run has
+// ended, or when ctx ends. A host that stops calls it after it cancelled the
+// context of its steps, so that it does not exit while they are being
+// stopped. An entry whose context has ended can give no verdict any more:
+// Drain forgets it, with what it has on disk (a review's work tree), also
+// when it had ended before the stop and no step took its result.
 func (c *Controller) Drain(ctx context.Context) error {
 	for _, r := range c.checks.all() {
 		select {
@@ -234,6 +276,9 @@ func (c *Controller) Drain(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+	for r, run := range c.checks.stopped() {
+		c.forget(run, r)
 	}
 	return nil
 }
