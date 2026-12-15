@@ -113,6 +113,10 @@ func TestAsyncChecksLeaveTheControllerFree(t *testing.T) {
 	if !w.c.ChecksRunning(run) || len(w.factsOf(run, fact.BaselineCompleted)) != 0 {
 		t.Fatalf("running %v, baselines %d", w.c.ChecksRunning(run), len(w.factsOf(run, fact.BaselineCompleted)))
 	}
+	// The running baseline is listed: a validation of the run, no task.
+	if acts := w.c.Activities(run); len(acts) != 1 || acts[0].Kind != validate.KindBaseline || acts[0].TaskID != "" || acts[0].Started.IsZero() {
+		t.Fatalf("activities while the baseline runs: %+v", acts)
+	}
 	// A command of the same run while its check runs.
 	within(t, "the command", func() {
 		if _, err := w.c.ApprovePlan(ctx, "owner", approveCmd("approve", run, pr.Run)); err != nil {
@@ -131,8 +135,8 @@ func TestAsyncChecksLeaveTheControllerFree(t *testing.T) {
 	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval || len(base) != 1 || len(reserved) != 1 || base[0].Seq > reserved[0].Seq {
 		t.Fatalf("run %s %s, baselines %d, reserved %d", pr.Run.Phase, pr.Run.WaitReason, len(base), len(reserved))
 	}
-	if w.c.ChecksRunning(run) {
-		t.Fatal("a validation is still running after the run settled")
+	if w.c.ChecksRunning(run) || len(w.c.Activities(run)) != 0 {
+		t.Fatalf("after the run settled: running %v, activities %+v", w.c.ChecksRunning(run), w.c.Activities(run))
 	}
 }
 
@@ -173,6 +177,11 @@ func TestAsyncChecksOneAtATimeInARun(t *testing.T) {
 		t.Fatalf("checks started %d (baseline + one candidate), slots held %d, validations admitted %d",
 			g.started(), open, len(host.of(engine.WorkValidation)))
 	}
+	// Both tasks are validating, but only the candidate that runs is listed:
+	// the other waits for its turn.
+	if acts := w.c.Activities(run); len(acts) != 1 || acts[0].Kind != validate.KindCandidate || (acts[0].TaskID != "T01" && acts[0].TaskID != "T02") {
+		t.Fatalf("activities while one candidate runs: %+v", acts)
+	}
 
 	g.open()
 	pr = w.settle(run)
@@ -199,6 +208,10 @@ func TestAsyncCheckOfACancelledRunIsStopped(t *testing.T) {
 			t.Errorf("cancel: %v", err)
 		}
 	})
+	// A check that is being stopped is not listed, also before it has ended.
+	if acts := w.c.Activities(run); len(acts) != 0 {
+		t.Fatalf("activities after the cancel: %+v", acts)
+	}
 	// The gate stays shut: the check ends because it was stopped.
 	wctx, stop := context.WithTimeout(ctx, 60*time.Second)
 	defer stop()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
@@ -34,6 +35,12 @@ type checkRun struct {
 	// rev is set for a review: what its start prepared and what the
 	// reviewer returned.
 	rev *reviewRun
+	// kind, task and started say what runs, for Activities: the validation
+	// kind or ActivityReview, the task (none for a run-wide validation) and
+	// when it started.
+	kind    string
+	task    string
+	started time.Time
 	// dispose removes what the entry has on disk (a review's work tree),
 	// once, when the entry is forgotten.
 	dispose  func()
@@ -178,7 +185,8 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 	}
 	req := build()
 	cctx, cancel := context.WithCancel(ctx)
-	r := &checkRun{slot: slot, wanted: wanted, ctx: cctx, cancel: cancel, done: make(chan struct{})}
+	r := &checkRun{slot: slot, wanted: wanted, ctx: cctx, cancel: cancel, done: make(chan struct{}),
+		kind: req.Kind, task: task, started: c.now()}
 	c.checks.add(st.runID, r)
 	run := st.runID
 	go func() {
@@ -248,6 +256,42 @@ func (c *Controller) ChecksRunning(runID string) bool {
 		}
 	}
 	return false
+}
+
+// ActivityReview is the kind of an Activity that is a review. The other kinds
+// are the validation kinds (validate.KindBaseline, KindCandidate,
+// KindIntegration, KindFinal).
+const ActivityReview = "review"
+
+// Activity is a validation or review of the run that runs in the background
+// now (Deps.AsyncChecks, Deps.AsyncReviews). Like a capacity wait it is an
+// observation beside the derived state, not a fact (CL-68): it is kept in
+// memory only. A task's state says "validating" or "reviewing" also while it
+// waits for its turn or for capacity, or while its ended validation or review
+// waits for the step that records it: such a task is not listed. Without the
+// options a validation or review runs inside a step and is never listed.
+type Activity struct {
+	// Kind is the validation kind (baseline, candidate, integration, final)
+	// or "review".
+	Kind string `json:"kind"`
+	// TaskID is the task validated or reviewed; empty for a validation of the
+	// run (baseline, integration, final).
+	TaskID  string    `json:"task_id,omitempty"`
+	Started time.Time `json:"started"`
+}
+
+// Activities lists the validations and reviews of the run that run in the
+// background now, oldest first. One that ended and waits for a step to take
+// its result is not listed, nor one that is being stopped.
+func (c *Controller) Activities(runID string) []Activity {
+	var out []Activity
+	for _, r := range c.checks.list(runID) {
+		if r.ended() || r.ctx.Err() != nil {
+			continue
+		}
+		out = append(out, Activity{Kind: r.kind, TaskID: r.task, Started: r.started})
+	}
+	return out
 }
 
 // WaitChecks returns when no validation or review of the run is running in

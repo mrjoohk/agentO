@@ -575,6 +575,7 @@ func (c *Controller) reviewInBackground(ctx context.Context, st *runState, pt *p
 	cctx, cancel := context.WithCancel(ctx)
 	rr := &reviewRun{prep: prep}
 	r := &checkRun{slot: slot, ctx: cctx, cancel: cancel, done: make(chan struct{}), rev: rr,
+		kind: ActivityReview, task: id, started: c.now(),
 		wanted: func(s *runState) bool {
 			t := s.proj.Task(id)
 			return t != nil && t.State == fact.StateReviewing && !t.ReviewOK && t.Attempt == attempt && t.Snapshot == snapshot

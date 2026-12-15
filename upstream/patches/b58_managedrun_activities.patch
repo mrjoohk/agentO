@@ -1,0 +1,657 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 9b93d3f3ee..e869c6807e 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18319,6 +18319,27 @@ components:
+       - entries
+       - truncated
+       type: object
++    ManagedRunActivity:
++      properties:
++        kind:
++          enum:
++          - baseline
++          - candidate
++          - integration
++          - final
++          - review
++          type: string
++        started:
++          format: date-time
++          type: string
++        taskId:
++          description: The task validated or reviewed; absent for a validation of
++            the whole run (baseline, integration, final).
++          type: string
++      required:
++      - kind
++      - started
++      type: object
+     ManagedRunBindingReadiness:
+       properties:
+         binding:
+@@ -18992,6 +19013,14 @@ components:
+       type: object
+     ManagedRunResponse:
+       properties:
++        activities:
++          description: 'Validations and reviews of the run running in the background
++            now, the oldest first: observations beside the derived state, not recorded
++            facts. A task that is validating or reviewing and is not listed is waiting:
++            for its turn, for capacity, or for its ended check or review to be recorded.'
++          items:
++            $ref: '#/components/schemas/ManagedRunActivity'
++          type: array
+         cleanup:
+           description: 'The last cleanup a finished run recorded: its fact sequence
+             (seq), when (at) and what was done with each attempt work tree and its
+@@ -19021,11 +19050,19 @@ components:
+       - projection
+       - pendingDecisions
+       - hostWaits
++      - activities
+       - lastSeq
+       - hostRef
+       type: object
+     ManagedRunSummary:
+       properties:
++        activities:
++          description: 'Kinds of the run''s validations and reviews running in the
++            background now, each once, the oldest first: baseline, candidate, integration,
++            final, review.'
++          items:
++            type: string
++          type: array
+         allowedActions:
+           items:
+             type: string
+@@ -19071,6 +19108,7 @@ components:
+       - pendingDecisions
+       - decisions
+       - hostWaits
++      - activities
+       - lastSeq
+       - hostRef
+       type: object
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index bbb4d9c07e..af4d98d5d8 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -323,6 +323,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+ 	"ControllersManagedRunHostWait":                        "ManagedRunHostWait",
++	"ControllersManagedRunActivity":                        "ManagedRunActivity",
+ 	"ControllersManagedRunHostMemory":                      "ManagedRunHostMemory",
+ 	"ControllersManagedRunHostWaiting":                     "ManagedRunHostWaiting",
+ 	"ControllersManagedRunHostResponse":                    "ManagedRunHostResponse",
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index def7b0ef7c..8ff59616cb 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3900,6 +3900,7 @@ type ManagedRunSummary struct {
+ 	PendingDecisions int      `json:"pendingDecisions"`
+ 	Decisions        []string `json:"decisions" description:"Kinds of the run's open decisions, each once: plan_approval, plan_version_approval, apply_approval, hold, unknown_effect, clarification."`
+ 	HostWaits        int      `json:"hostWaits" description:"Tasks of the run waiting for host or run capacity."`
++	Activities       []string `json:"activities" description:"Kinds of the run's validations and reviews running in the background now, each once, the oldest first: baseline, candidate, integration, final, review."`
+ 	LastSeq          int64    `json:"lastSeq"`
+ 	HostRef          string   `json:"hostRef" description:"The host the run executes on; local is this daemon's."`
+ }
+@@ -3947,6 +3948,7 @@ type ManagedRunResponse struct {
+ 	Projection       any                  `json:"projection" description:"Derived run and task state."`
+ 	PendingDecisions []ManagedRunDecision `json:"pendingDecisions"`
+ 	HostWaits        []ManagedRunHostWait `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
++	Activities       []ManagedRunActivity `json:"activities" description:"Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded."`
+ 	LastSeq          int64                `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
+ 	HostRef          string               `json:"hostRef"`
+ 	Cleanup          any                  `json:"cleanup,omitempty" description:"The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now."`
+@@ -4111,6 +4113,14 @@ type ManagedRunHostWait struct {
+ 	Seen   time.Time `json:"seen"`
+ }
+ 
++// ManagedRunActivity is a validation or review of the run that runs in the
++// background now.
++type ManagedRunActivity struct {
++	Kind    string    `json:"kind" enum:"baseline,candidate,integration,final,review"`
++	TaskID  string    `json:"taskId,omitempty" description:"The task validated or reviewed; absent for a validation of the whole run (baseline, integration, final)."`
++	Started time.Time `json:"started"`
++}
++
+ // ManagedRunHostMemory is one memory measurement of the host, in MiB.
+ type ManagedRunHostMemory struct {
+ 	AvailableMB   int64     `json:"availableMb"`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 58c463dd02..2039d7a91d 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -138,7 +138,11 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 		waits = append(waits, ManagedRunHostWait{TaskID: x.TaskID, Kind: string(x.Kind), Scope: x.Scope, Reason: x.Reason,
+ 			Detail: x.Detail, Since: x.Since, Seen: x.Seen})
+ 	}
+-	out := ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, LastSeq: d.LastSeq, HostRef: d.HostRef}
++	acts := make([]ManagedRunActivity, 0, len(d.Activities))
++	for _, x := range d.Activities {
++		acts = append(acts, ManagedRunActivity{Kind: x.Kind, TaskID: x.TaskID, Started: x.Started})
++	}
++	out := ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, Activities: acts, LastSeq: d.LastSeq, HostRef: d.HostRef}
+ 	if d.Cleanup != nil {
+ 		out.Cleanup = d.Cleanup
+ 	}
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 6ca48b9292..ab3fb284f6 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -31,8 +31,13 @@ type RunSummary struct {
+ 	// carry a notification, so the list is where they show (B16).
+ 	Decisions []string `json:"decisions"`
+ 	// HostWaits counts the run's tasks waiting for capacity (B17).
+-	HostWaits int   `json:"hostWaits"`
+-	LastSeq   int64 `json:"lastSeq"`
++	HostWaits int `json:"hostWaits"`
++	// Activities are the kinds of the validations and reviews of the run
++	// that run in the background now, each once, the oldest first
++	// (engine.Activities): a list row tells "validating" or "reviewing"
++	// from them without reading the run.
++	Activities []string `json:"activities"`
++	LastSeq    int64    `json:"lastSeq"`
+ 	// HostRef is the host the run executes on (B11): this daemon's.
+ 	HostRef string `json:"hostRef"`
+ }
+@@ -55,6 +60,12 @@ type RunDetail struct {
+ 	// HostWaits are the run's capacity waits: observations beside the
+ 	// derived state, not facts (B17, CL-68).
+ 	HostWaits []engine.HostWait `json:"hostWaits"`
++	// Activities are the validations and reviews of the run that run in the
++	// background now: like the capacity waits, observations beside the
++	// derived state, not facts. A task that is validating or reviewing and
++	// is not listed is waiting: for its turn, for capacity, or for its ended
++	// check or review to be recorded.
++	Activities []engine.Activity `json:"activities"`
+ 	// LastSeq is the run's last fact: a client that holds it asks Changes
+ 	// whether anything moved (B11).
+ 	LastSeq int64  `json:"lastSeq"`
+@@ -166,7 +177,8 @@ func (s *Service) List(ctx context.Context, projectID string) ([]RunSummary, err
+ 		decisions := PendingDecisions(pr)
+ 		out = append(out, RunSummary{ID: rv.ID, ProjectID: rv.ProjectID, TargetRef: rv.TargetRef, Phase: pr.Run.Phase,
+ 			WaitReason: pr.Run.WaitReason, AllowedActions: nonNil(pr.Run.AllowedActions), BlockedReasons: nonNil(pr.Run.BlockedReasons),
+-			PendingDecisions: len(decisions), Decisions: decisionKinds(decisions), HostWaits: len(pc.c.HostWaits(rv.ID, pr)), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal})
++			PendingDecisions: len(decisions), Decisions: decisionKinds(decisions), HostWaits: len(pc.c.HostWaits(rv.ID, pr)),
++			Activities: activityKinds(pc.c.Activities(rv.ID)), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal})
+ 	}
+ 	return out, nil
+ }
+@@ -214,6 +226,10 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 	if waits == nil {
+ 		waits = []engine.HostWait{}
+ 	}
++	acts := pc.c.Activities(runID)
++	if acts == nil {
++		acts = []engine.Activity{}
++	}
+ 	// Only a finished run is cleaned up, so only it has a cleanup to read.
+ 	var cleanup *LastCleanup
+ 	if pr.Run.Phase == fact.PhaseApplied || pr.Run.Phase == fact.PhaseCancelled {
+@@ -221,7 +237,7 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 			return RunDetail{}, err
+ 		}
+ 	}
+-	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal, Cleanup: cleanup}, nil
++	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, Activities: acts, LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal, Cleanup: cleanup}, nil
+ }
+ 
+ // lastCleanup reads the run's last WorkspacesCleaned fact, nil when the run
+@@ -608,6 +624,19 @@ func decisionKinds(ds []Decision) []string {
+ 	return out
+ }
+ 
++// activityKinds is the kinds of the activities, each once, in their order.
++func activityKinds(as []engine.Activity) []string {
++	out := []string{}
++	seen := map[string]bool{}
++	for _, a := range as {
++		if !seen[a.Kind] {
++			seen[a.Kind] = true
++			out = append(out, a.Kind)
++		}
++	}
++	return out
++}
++
+ func nonNil(xs []string) []string {
+ 	if xs == nil {
+ 		return []string{}
+diff --git a/backend/internal/service/managedrun/async_checks_test.go b/backend/internal/service/managedrun/async_checks_test.go
+index f586219c24..1ee548f162 100644
+--- a/backend/internal/service/managedrun/async_checks_test.go
++++ b/backend/internal/service/managedrun/async_checks_test.go
+@@ -66,6 +66,18 @@ func TestServiceAnswersCommandsWhileAValidationRuns(t *testing.T) {
+ 	// The baseline of the plan that waits for its approval: its check runs
+ 	// until the gate is open, and the gate stays shut.
+ 	wait("the baseline validation runs", func() bool { return validations() == 1 })
++	// The run shows what runs: its detail lists the baseline, its list row
++	// names the kind.
++	d, err := f.svc.Get(ctx, created.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(d.Activities) != 1 || d.Activities[0].Kind != validate.KindBaseline || d.Activities[0].TaskID != "" || d.Activities[0].Started.IsZero() {
++		t.Fatalf("activities while the baseline runs: %+v", d.Activities)
++	}
++	if runs, err := f.svc.List(ctx, "mer"); err != nil || len(runs) != 1 || len(runs[0].Activities) != 1 || runs[0].Activities[0] != validate.KindBaseline {
++		t.Fatalf("list while the baseline runs: %+v, %v", runs, err)
++	}
+ 
+ 	command := func(c Command) CommandResult {
+ 		t.Helper()
+@@ -98,6 +110,9 @@ func TestServiceAnswersCommandsWhileAValidationRuns(t *testing.T) {
+ 	command(Command{CommandID: "c-cancel", Type: CmdCancel, Payload: mustJSON(t, map[string]any{"reason": "not needed"})})
+ 	wait("the cancelled run's validation is stopped", func() bool { return validations() == 0 })
+ 	f.waitPhase(t, created.RunID, fact.PhaseCancelled)
++	if d, err := f.svc.Get(ctx, created.RunID); err != nil || d.Activities == nil || len(d.Activities) != 0 {
++		t.Fatalf("activities of the cancelled run: %+v, %v", d.Activities, err)
++	}
+ 	if _, err := os.Stat(gate); err == nil {
+ 		t.Fatal("the gate was opened")
+ 	}
+diff --git a/backend/internal/service/managedrun/async_reviews_test.go b/backend/internal/service/managedrun/async_reviews_test.go
+index 2845223ac4..f306e6b59c 100644
+--- a/backend/internal/service/managedrun/async_reviews_test.go
++++ b/backend/internal/service/managedrun/async_reviews_test.go
+@@ -77,6 +77,16 @@ func TestServiceAnswersCommandsWhileAReviewRuns(t *testing.T) {
+ 		}
+ 	}
+ 	wait("the reviewer works", func() bool { s, _ := g.counts(); return s == 1 })
++	d, err := f.svc.Get(ctx, created.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(d.Activities) != 1 || d.Activities[0].Kind != engine.ActivityReview || d.Activities[0].TaskID != "T01" {
++		t.Fatalf("activities while the reviewer works: %+v", d.Activities)
++	}
++	if runs, err := f.svc.List(ctx, "mer"); err != nil || len(runs) != 1 || len(runs[0].Activities) != 1 || runs[0].Activities[0] != engine.ActivityReview {
++		t.Fatalf("list while the reviewer works: %+v, %v", runs, err)
++	}
+ 
+ 	// The reviewer stays shut: a cancel that waited for it would not come back.
+ 	answered := make(chan error, 1)
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 444f81fa61..712c428529 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6305,6 +6305,14 @@ export interface components {
+             snapshot?: boolean;
+             truncated: boolean;
+         };
++        ManagedRunActivity: {
++            /** @enum {string} */
++            kind: "baseline" | "candidate" | "integration" | "final" | "review";
++            /** Format: date-time */
++            started: string;
++            /** @description The task validated or reviewed; absent for a validation of the whole run (baseline, integration, final). */
++            taskId?: string;
++        };
+         ManagedRunBindingReadiness: {
+             binding: string;
+             /** @description AO harness of the binding, or custom for a configured command line. */
+@@ -6576,6 +6584,8 @@ export interface components {
+             revision: number;
+         };
+         ManagedRunResponse: {
++            /** @description Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded. */
++            activities: components["schemas"]["ManagedRunActivity"][];
+             /** @description The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now. */
+             cleanup?: unknown;
+             hostRef: string;
+@@ -6591,6 +6601,8 @@ export interface components {
+             projection: unknown;
+         };
+         ManagedRunSummary: {
++            /** @description Kinds of the run's validations and reviews running in the background now, each once, the oldest first: baseline, candidate, integration, final, review. */
++            activities: string[];
+             allowedActions: string[];
+             blockedReasons: string[];
+             /** @description Kinds of the run's open decisions, each once: plan_approval, plan_version_approval, apply_approval, hold, unknown_effect, clarification. */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index efe5a8b921..7f7361ddcb 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -482,6 +482,58 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.getByText("approve_apply: final package not ready")).toBeInTheDocument();
+ 	});
+ 
++	it("says which validations and reviews run now, and which task only waits for its turn (b58)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [
++			summary("run-a", "running", { activities: ["candidate", "review"] }),
++			summary("run-b", "running", { activities: ["baseline"] }),
++			summary("run-c", "running", { activities: [] }),
++		];
++		const value = detail("run-a", "running", ["cancel_run"], {}, {
++			activities: [
++				{ kind: "candidate", taskId: "T01", started: "2026-12-15T01:00:00Z" },
++				{ kind: "review", taskId: "T03", started: "2026-12-15T01:02:00Z" },
++			],
++		});
++		value.projection.tasks = [
++			{ id: "T01", state: "validating", attempt_n: 1 },
++			{ id: "T02", state: "validating", attempt_n: 1 },
++			{ id: "T03", state: "reviewing", attempt_n: 1 },
++		] as typeof value.projection.tasks;
++		mocks.details["run-a"] = value;
++		renderView();
++		// The list rows say what runs without opening a run.
++		const row = (id: string) => screen.getByRole("button", { name: `Show details of ${id}` }).closest("article");
++		await screen.findByRole("button", { name: "Show details of run-a" });
++		expect(row("run-a")).toHaveTextContent("Validating and reviewing");
++		expect(row("run-b")).toHaveTextContent("Validating");
++		expect(row("run-c")).not.toHaveTextContent(/Validating|Reviewing/);
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-a" }));
++		const running = await screen.findByRole("region", { name: "Running now" });
++		expect(running).toHaveTextContent("Candidate validation T01");
++		expect(running).toHaveTextContent("Review T03");
++		expect(within(running).getAllByText(/^since /)).toHaveLength(2);
++		// T02 is validating too, but only T01's checks run: T02 waits for its turn.
++		const checks = screen.getAllByText("checks running");
++		expect(checks).toHaveLength(1);
++		expect(checks[0].parentElement).toHaveTextContent("T01");
++		const reviewer = screen.getAllByText("reviewer running");
++		expect(reviewer).toHaveLength(1);
++		expect(reviewer[0].parentElement).toHaveTextContent("T03");
++	});
++
++	it("shows no running section while nothing runs in the background", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", [], {}, { activities: [] });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await screen.findByRole("region", { name: "Tasks" });
++		expect(screen.queryByRole("region", { name: "Running now" })).not.toBeInTheDocument();
++		expect(screen.queryByText("checks running")).not.toBeInTheDocument();
++	});
++
+ 	function heldRun(tasks: Array<Record<string, unknown>>) {
+ 		mocks.runs = [summary("run-a", "running", { pendingDecisions: 1 })];
+ 		const value = detail("run-a", "running", ["cancel_run"]);
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 99ff1b6338..43d524c429 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -183,6 +183,7 @@ function ManagedRunRow({ item, projectName, expanded, onExpand }: { item: Manage
+ 	const detailId = `managed-run-detail-${item.id}`;
+ 	// A phase this build does not know yet shows as the daemon names it.
+ 	const phase = t(`managedRuns.phase.${item.phase}`, { defaultValue: item.phase });
++	const running = runningKey(item.activities ?? []);
+ 	return (
+ 		<article className="border-b border-border last:border-b-0">
+ 			<div className={cn("grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors motion-reduce:transition-none lg:grid-cols-[minmax(0,1fr)_220px_160px]", expanded ? "bg-muted/30" : "hover:bg-muted/20")}>
+@@ -197,6 +198,7 @@ function ManagedRunRow({ item, projectName, expanded, onExpand }: { item: Manage
+ 				<div className="col-start-2 row-start-1 flex flex-col items-end gap-0.5 text-[11px] tabular-nums text-muted-foreground lg:col-start-auto lg:row-start-auto">
+ 					{item.pendingDecisions > 0 ? <span className="text-foreground">{t("managedRuns.decisions", { n: item.pendingDecisions })}</span> : null}
+ 					{item.hostWaits > 0 ? <span>{t("managedRuns.hostWaits", { n: item.hostWaits })}</span> : null}
++					{running ? <span>{t(`managedRuns.running.${running}`)}</span> : null}
+ 				</div>
+ 			</div>
+ 			{expanded ? <div id={detailId} className="border-t border-border bg-muted/10 px-4 py-4 pl-10"><ManagedRunDetailPanel runId={item.id} projectId={item.projectId} /></div> : null}
+@@ -204,6 +206,16 @@ function ManagedRunRow({ item, projectName, expanded, onExpand }: { item: Manage
+ 	);
+ }
+ 
++// What a list row says runs in the background now (b58): validations, a
++// review or both. Any kind that is not a review is a validation.
++function runningKey(kinds: readonly string[]): "validation" | "review" | "both" | null {
++	const review = kinds.includes("review");
++	const validation = kinds.some((kind) => kind !== "review");
++	if (review && validation) return "both";
++	if (review) return "review";
++	return validation ? "validation" : null;
++}
++
+ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId: string }) {
+ 	const { t } = useTranslation();
+ 	const detail = useManagedRun(runId);
+@@ -225,6 +237,10 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const decidedInRow = new Set((projection.tasks ?? []).filter((task) => task.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification")).map((task) => task.id));
+ 	const taskDecisions = (detail.data?.pendingDecisions ?? []).filter((decision) => decision.scope === "task" && !decidedInRow.has(decision.taskId ?? ""));
+ 	const hostWaits = detail.data?.hostWaits ?? [];
++	// Validations and reviews that run in the background now: a task that is
++	// validating or reviewing and is not listed is waiting (for its turn, for
++	// capacity, or for its ended check or review to be recorded).
++	const activities = detail.data?.activities ?? [];
+ 	// On an approved run "approve_plan" approves a new plan version (AT45): it
+ 	// is named and confirmed as that, not as the first plan approval.
+ 	const migrating = Boolean(run.plan_approved && run.migration);
+@@ -296,7 +312,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				{!pending && !abandon && command.error ? <p role="alert" className="mb-2 rounded-md bg-destructive/10 px-3 py-2 text-destructive">{command.error.message}</p> : null}
+ 				{projection.tasks?.length ? (
+ 					<div className="divide-y divide-border">
+-						{projection.tasks.map((task) => <TaskRow key={task.id} task={task} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
++						{projection.tasks.map((task) => <TaskRow key={task.id} task={task} activity={activities.find((activity) => activity.taskId === task.id)?.kind} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
+ 					</div>
+ 				) : <p className="text-muted-foreground">{t("managedRuns.tasks.empty")}</p>}
+ 			</section>
+@@ -311,6 +327,21 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</section>
+ 			) : null}
+ 
++			{activities.length > 0 ? (
++				<section aria-label={t("managedRuns.activities.title")}>
++					<h3 className="mb-2 text-xs font-medium">{t("managedRuns.activities.title")}</h3>
++					<ul className="list-none space-y-1 p-0 text-muted-foreground">
++						{activities.map((activity) => (
++							<li key={`${activity.kind}-${activity.taskId ?? ""}-${activity.started}`}>
++								<span className="text-foreground">{t(`managedRuns.activity.${activity.kind}`)}</span>
++								{activity.taskId ? <>{" "}<span className="font-mono text-foreground">{activity.taskId}</span></> : null}
++								{" "}<time dateTime={activity.started}>{t("managedRuns.activities.since", { time: new Date(activity.started).toLocaleTimeString() })}</time>
++							</li>
++						))}
++					</ul>
++				</section>
++			) : null}
++
+ 			{hostWaits.length > 0 ? (
+ 				<section aria-label={t("managedRuns.capacity.title")}>
+ 					<h3 className="mb-2 text-xs font-medium">{t("managedRuns.capacity.title")}</h3>
+@@ -577,7 +608,7 @@ function ApplyHintNotice({ hint }: { hint: ManagedRunApplyHint }) {
+ 	);
+ }
+ 
+-function TaskRow({ task, busy, onDecide }:{ task: ManagedRunTask; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
++function TaskRow({ task, activity, busy, onDecide }:{ task: ManagedRunTask; activity?: string; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
+ 	const { t } = useTranslation();
+ 	const [answer, setAnswer] = useState("");
+ 	const [reason, setReason] = useState("");
+@@ -592,6 +623,8 @@ function TaskRow({ task, busy, onDecide }:{ task: ManagedRunTask; busy: boolean;
+ 			<div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+ 				<span className="font-mono font-medium">{task.id}</span>
+ 				<span className="font-mono text-muted-foreground">{task.state}</span>
++				{/* Its validation or review runs now (b58); without this a validating or reviewing task is waiting. */}
++				{activity ? <span className="text-foreground">{t(activity === "review" ? "managedRuns.tasks.reviewingNow" : "managedRuns.tasks.validatingNow")}</span> : null}
+ 				{task.turn_open ? <span className="text-muted-foreground">{t("managedRuns.tasks.turnOpen")}</span> : null}
+ 				{task.attempt_n ? <span className="tabular-nums text-muted-foreground">{t("managedRuns.tasks.attempt", { n: task.attempt_n })}</span> : null}
+ 				{task.hold_reason || task.wait_reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{task.hold_reason || task.wait_reason}</span> : null}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 1f3b8b13c5..9fe15dff93 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3635,6 +3635,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} braucht eine Entscheidung ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Diese Entscheidungen sind auf diesem Bildschirm noch nicht möglich. Nutze die Befehlszeile oder die API.",
+ 	"managedRuns.capacity.title": "Warten auf Kapazität",
++	"managedRuns.running.validation": "Wird validiert",
++	"managedRuns.running.review": "Wird geprüft",
++	"managedRuns.running.both": "Wird validiert und geprüft",
++	"managedRuns.activities.title": "Läuft gerade",
++	"managedRuns.activities.since": "seit {{time}}",
++	"managedRuns.activity.baseline": "Basisvalidierung",
++	"managedRuns.activity.candidate": "Kandidatenvalidierung",
++	"managedRuns.activity.integration": "Integrationsvalidierung",
++	"managedRuns.activity.final": "Abschlussvalidierung",
++	"managedRuns.activity.review": "Review",
++	"managedRuns.tasks.validatingNow": "Prüfungen laufen",
++	"managedRuns.tasks.reviewingNow": "Reviewer läuft",
+ 	"managedRuns.risk.title": "Risikoübersicht",
+ 	"managedRuns.risk.none": "Nichts markiert.",
+ 	"managedRuns.risk.guidance": "Unter dem Leitlinien-Snapshot {{digest}} erstellt.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index fe5bcb63cb..7b85b3a313 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3616,6 +3616,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} needs a decision ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "These decisions cannot be made on this screen yet. Use the command line or the API.",
+ 	"managedRuns.capacity.title": "Capacity waits",
++	"managedRuns.running.validation": "Validating",
++	"managedRuns.running.review": "Reviewing",
++	"managedRuns.running.both": "Validating and reviewing",
++	"managedRuns.activities.title": "Running now",
++	"managedRuns.activities.since": "since {{time}}",
++	"managedRuns.activity.baseline": "Baseline validation",
++	"managedRuns.activity.candidate": "Candidate validation",
++	"managedRuns.activity.integration": "Integration validation",
++	"managedRuns.activity.final": "Final validation",
++	"managedRuns.activity.review": "Review",
++	"managedRuns.tasks.validatingNow": "checks running",
++	"managedRuns.tasks.reviewingNow": "reviewer running",
+ 	"managedRuns.risk.title": "Risk summary",
+ 	"managedRuns.risk.none": "Nothing flagged.",
+ 	"managedRuns.risk.guidance": "Made under guidance snapshot {{digest}}.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 9b4555a737..b2d605c8a4 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3704,6 +3704,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} necesita una decisión ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Estas decisiones aún no se pueden tomar en esta pantalla. Usa la línea de comandos o la API.",
+ 	"managedRuns.capacity.title": "Esperas de capacidad",
++	"managedRuns.running.validation": "Validando",
++	"managedRuns.running.review": "Revisando",
++	"managedRuns.running.both": "Validando y revisando",
++	"managedRuns.activities.title": "En curso ahora",
++	"managedRuns.activities.since": "desde {{time}}",
++	"managedRuns.activity.baseline": "Validación base",
++	"managedRuns.activity.candidate": "Validación del candidato",
++	"managedRuns.activity.integration": "Validación de integración",
++	"managedRuns.activity.final": "Validación final",
++	"managedRuns.activity.review": "Revisión",
++	"managedRuns.tasks.validatingNow": "comprobaciones en curso",
++	"managedRuns.tasks.reviewingNow": "revisor en curso",
+ 	"managedRuns.risk.title": "Resumen de riesgos",
+ 	"managedRuns.risk.none": "Nada señalado.",
+ 	"managedRuns.risk.guidance": "Realizado con la instantánea de directrices {{digest}}.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 4259752669..abcc33ab68 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3704,6 +3704,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} attend une décision ({{kind}}) : {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Ces décisions ne sont pas encore possibles sur cet écran. Utilisez la ligne de commande ou l'API.",
+ 	"managedRuns.capacity.title": "Attentes de capacité",
++	"managedRuns.running.validation": "Validation en cours",
++	"managedRuns.running.review": "Revue en cours",
++	"managedRuns.running.both": "Validation et revue en cours",
++	"managedRuns.activities.title": "En cours",
++	"managedRuns.activities.since": "depuis {{time}}",
++	"managedRuns.activity.baseline": "Validation de référence",
++	"managedRuns.activity.candidate": "Validation du candidat",
++	"managedRuns.activity.integration": "Validation d'intégration",
++	"managedRuns.activity.final": "Validation finale",
++	"managedRuns.activity.review": "Revue",
++	"managedRuns.tasks.validatingNow": "vérifications en cours",
++	"managedRuns.tasks.reviewingNow": "relecteur en cours",
+ 	"managedRuns.risk.title": "Résumé des risques",
+ 	"managedRuns.risk.none": "Rien à signaler.",
+ 	"managedRuns.risk.guidance": "Réalisé avec l'instantané des consignes {{digest}}.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 9d2eb2db40..f1ff1dd638 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3635,6 +3635,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} は決定が必要です ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "これらの決定はまだこの画面ではできません。コマンドラインまたは API を使ってください。",
+ 	"managedRuns.capacity.title": "容量待ち",
++	"managedRuns.running.validation": "検証中",
++	"managedRuns.running.review": "レビュー中",
++	"managedRuns.running.both": "検証・レビュー中",
++	"managedRuns.activities.title": "実行中の処理",
++	"managedRuns.activities.since": "{{time}} から",
++	"managedRuns.activity.baseline": "ベースライン検証",
++	"managedRuns.activity.candidate": "候補検証",
++	"managedRuns.activity.integration": "統合検証",
++	"managedRuns.activity.final": "最終検証",
++	"managedRuns.activity.review": "レビュー",
++	"managedRuns.tasks.validatingNow": "チェック実行中",
++	"managedRuns.tasks.reviewingNow": "レビュアー実行中",
+ 	"managedRuns.risk.title": "リスクの要約",
+ 	"managedRuns.risk.none": "指摘はありません。",
+ 	"managedRuns.risk.guidance": "指針のスナップショット {{digest}} のもとで行われた作業です。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index d4293ea63f..1308da8ddc 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3635,6 +3635,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}}에 결정이 필요합니다 ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "이 결정들은 아직 이 화면에서 할 수 없습니다. 명령줄이나 API를 쓰세요.",
+ 	"managedRuns.capacity.title": "용량 대기",
++	"managedRuns.running.validation": "검증 중",
++	"managedRuns.running.review": "리뷰 중",
++	"managedRuns.running.both": "검증·리뷰 중",
++	"managedRuns.activities.title": "지금 도는 일",
++	"managedRuns.activities.since": "{{time}}부터",
++	"managedRuns.activity.baseline": "기준선 검증",
++	"managedRuns.activity.candidate": "후보 검증",
++	"managedRuns.activity.integration": "통합 검증",
++	"managedRuns.activity.final": "최종 검증",
++	"managedRuns.activity.review": "리뷰",
++	"managedRuns.tasks.validatingNow": "검사 진행 중",
++	"managedRuns.tasks.reviewingNow": "리뷰어 진행 중",
+ 	"managedRuns.risk.title": "위험 요약",
+ 	"managedRuns.risk.none": "표시된 항목이 없습니다.",
+ 	"managedRuns.risk.guidance": "지침 스냅숏 {{digest}}로 한 작업입니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 469f60cdb6..bea298b2ca 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3704,6 +3704,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} precisa de uma decisão ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Estas decisões ainda não podem ser tomadas nesta tela. Use a linha de comando ou a API.",
+ 	"managedRuns.capacity.title": "Esperas por capacidade",
++	"managedRuns.running.validation": "Validando",
++	"managedRuns.running.review": "Revisando",
++	"managedRuns.running.both": "Validando e revisando",
++	"managedRuns.activities.title": "Em andamento agora",
++	"managedRuns.activities.since": "desde {{time}}",
++	"managedRuns.activity.baseline": "Validação de base",
++	"managedRuns.activity.candidate": "Validação do candidato",
++	"managedRuns.activity.integration": "Validação de integração",
++	"managedRuns.activity.final": "Validação final",
++	"managedRuns.activity.review": "Revisão",
++	"managedRuns.tasks.validatingNow": "verificações em andamento",
++	"managedRuns.tasks.reviewingNow": "revisor em andamento",
+ 	"managedRuns.risk.title": "Resumo de riscos",
+ 	"managedRuns.risk.none": "Nada sinalizado.",
+ 	"managedRuns.risk.guidance": "Feito com o snapshot de diretrizes {{digest}}.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index dc455d5e6b..834dd5fef0 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3617,6 +3617,18 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} 需要决定 ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "这些决定暂时无法在此界面完成。请使用命令行或 API。",
+ 	"managedRuns.capacity.title": "容量等待",
++	"managedRuns.running.validation": "验证中",
++	"managedRuns.running.review": "审查中",
++	"managedRuns.running.both": "验证和审查中",
++	"managedRuns.activities.title": "正在运行",
++	"managedRuns.activities.since": "自 {{time}} 起",
++	"managedRuns.activity.baseline": "基线验证",
++	"managedRuns.activity.candidate": "候选验证",
++	"managedRuns.activity.integration": "集成验证",
++	"managedRuns.activity.final": "最终验证",
++	"managedRuns.activity.review": "审查",
++	"managedRuns.tasks.validatingNow": "检查进行中",
++	"managedRuns.tasks.reviewingNow": "审查者进行中",
+ 	"managedRuns.risk.title": "风险摘要",
+ 	"managedRuns.risk.none": "没有标记的项目。",
+ 	"managedRuns.risk.guidance": "基于指引快照 {{digest}} 完成。",

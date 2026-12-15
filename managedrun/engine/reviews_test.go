@@ -92,6 +92,9 @@ func TestAsyncReviewLeavesTheControllerFree(t *testing.T) {
 	if tv := pr.Task("T01"); tv == nil || tv.State != fact.StateReviewing || !w.c.ChecksRunning(run) {
 		t.Fatalf("task %+v, running %v", tv, w.c.ChecksRunning(run))
 	}
+	if acts := w.c.Activities(run); len(acts) != 1 || acts[0].Kind != engine.ActivityReview || acts[0].TaskID != "T01" || acts[0].Started.IsZero() {
+		t.Fatalf("activities while the review runs: %+v", acts)
+	}
 	// More steps while the reviewer works: none waits, none records.
 	for i := 0; i < 3; i++ {
 		w.steps(run)
@@ -106,8 +109,8 @@ func TestAsyncReviewLeavesTheControllerFree(t *testing.T) {
 		t.Fatalf("run %s %s, reviews recorded %d, reviews started %d", pr.Run.Phase, pr.Run.WaitReason,
 			len(w.factsOf(run, fact.ReviewCompleted)), h.started())
 	}
-	if w.c.ChecksRunning(run) || w.reviewTrees() != 0 {
-		t.Fatalf("after the run settled: running %v, review work trees %d", w.c.ChecksRunning(run), w.reviewTrees())
+	if w.c.ChecksRunning(run) || w.reviewTrees() != 0 || len(w.c.Activities(run)) != 0 {
+		t.Fatalf("after the run settled: running %v, review work trees %d, activities %+v", w.c.ChecksRunning(run), w.reviewTrees(), w.c.Activities(run))
 	}
 }
 

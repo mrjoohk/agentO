@@ -1431,3 +1431,20 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에서 worker·리뷰어가 도는 Run으로 확인(계획 승인 = 구독 사용, 사용자에게 묻는다), daemon이 강제로 죽었을 때 남는 리뷰 작업 트리 정리, 같은 프로젝트의 여러 Run 리뷰의 동시 수 상한, 기준 commit 단계에서 흔들리는 그 시험의 처리(사용자 결정: 실패 0 목표의 판정에 닿는다) |
 
 진척: B06 95 → 97(구현자 판단: 남은 것 가운데 리뷰의 비동기가 시험 근거로 끝났다. 실제 리뷰어로는 아직). Σ 3008 → 3012, 94.00 → 94.13%. 수용 시험은 그대로(85%).
+
+### 6.75 화면의 "검증 중"·"리뷰 중" 표시 b58 (2026-12-15, 새 PC)
+
+결정은 CL-131. 엔진 조회 `Controller.Activities`(지금 백그라운드로 도는 검증·리뷰: 종류, 태스크, 시작 시각), Run 상세·목록의 `activities`, 화면의 목록 줄·"지금 도는 일" 구역·태스크 줄 표시. 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 2~6, `GOMAXPROCS=N`)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 시험(고친 4개: `checks_test.go` 3, `reviews_test.go` 1) | 통과(8.4초). 기준선이 도는 동안 `baseline` 하나(태스크 없음, 시작 시각 있음), 끝난 뒤 빈 목록 / 두 태스크가 `validating`이어도 도는 후보 하나만 / 취소 직후 멈추는 중인 검사는 목록에 없음 / 리뷰어가 도는 동안 `review` T01 |
+| 엔진, 두 방식 | `go vet ./...` 깨끗. `engine` 패키지 전체: Step 안 방식 통과(441.0초), `MANAGEDRUN_ASYNC_CHECKS=1`(검증·리뷰 모두 백그라운드, daemon의 방식) 통과(372.8초). CPU 6 예약. 다른 패키지는 바뀌지 않아 다시 돌리지 않았다 |
+| AO 서비스 시험(고친 2개) | 통과. 기준선이 도는 동안 상세 `activities`에 `baseline`, 목록 `activities`가 `["baseline"]`, 취소 뒤 빈 배열(nil 아님) / 리뷰어가 도는 동안 상세에 `review` T01, 목록 `["review"]`. 서비스 패키지 전체 통과(48.8초), `httpd`·`apispec`·`specgen`·`controllers` 통과 |
+| 화면 | typecheck 통과. 새 시험 2개(`ManagedRunsView.test.tsx`: 목록 줄의 "Validating and reviewing"·"Validating"·표시 없음, "Running now" 구역의 종류·태스크·시작 시각 2줄, 도는 태스크에만 "checks running"·"reviewer running" / 아무것도 돌지 않으면 구역 없음). 관련 6개 파일 236개 통과(번역 범위 시험 포함) |
+| 변이 확인(2건) | 모두 시험이 잡음: 화면이 `validating`·`reviewing` 태스크 모두에 표시를 붙임("checks running" 2개로 실패), 서비스 상세가 `activities`를 비움(두 서비스 시험 실패). 되돌린 파일의 해시가 원래와 같음 |
+| patch | `b58_managedrun_activities.patch`(18개 파일, 307줄 추가·7줄 삭제: 서비스·DTO·스펙 이름표·OpenAPI·화면 타입·화면·번역 8개·시험). patch 48개. 작업 트리 HEAD `62cef1b0f0`, tree `cd88de88…`. `package_check.sh e16e6f002 62cef1b0f0`: 48개 적용, 같은 tree, 빌드, 서비스(49.3초)·HTTP(12.2초) 시험 통과. `ao.exe` 다시 빌드(12-15 12:04) |
+| 실제 daemon(`ao.exe` 12-15 12:04, pid 21752) | 계획 승인 없이 `register`·`create -Plan smoke`만(기준선 검증은 승인 전에 돈다). Run `run-e84d37f3f9dd`: 생성 61ms 뒤부터 2,549ms까지 15ms 간격으로 읽은 80번 모두 상세 `activities`가 `{"kind":"baseline","started":…}` 하나, 목록 줄 `activities`가 `baseline`. 그 뒤 둘 다 빔. 기준선은 통과로 기록됨(2,317ms). 취소 뒤 `cancelled`, activities 0. daemon은 멈춤 |
+| 하지 않은 것 | 화면을 실제 daemon에 붙여 보는 것(개발 서버 origin 허용 = 사용자에게 묻는다), 실제 앱(Electron), worker·리뷰어가 도는 실제 Run(계획 승인 = 구독 사용), 후보·통합·최종 검증과 리뷰의 실제 daemon 확인(같은 장부·같은 코드 경로) |
+
+진척: 값은 그대로(구현자 판단: 이 표시는 `progress.md`의 B06·B10 "남은 것"에 없던 HANDOFF의 후속 항목이다). 수용 시험도 그대로(85%).
