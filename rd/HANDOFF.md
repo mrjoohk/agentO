@@ -38,6 +38,7 @@
 - 원 설계 초안: `reference/agent_orchestrator_design_draft_v0_2.md` (백로그 §18, P0 완료 정의 §20.1, 재구성 §8.5, 기준 동기화 §8.6).
 - 요구·분해: `requirements.md`, `if_list.md`, `uf.md`, `uf_if_coverage_review.md`.
 - 제안(사용자 결정 전, 12-14에 클라우드 세션이 씀): `../review_docs/OPCT_MultiAgent_Analysis_2026-12-11.md`(OPCT 멀티 에이전트 앱 분석과 AgentO에 가져올 것, AO-DEV-003), `b14_second_brain_design.md`(0.2.1: Markdown 지식 폴더와 지식 그래프), `b14_graph_view_design.md`(0.1.1: 지식 그래프 뷰. 정해진 것은 "앱 안 편집기는 V2에" 하나), `mockups/b14_graph_view_mockup.html`(샘플 데이터로 도는 화면 목업). 채택하면 결정은 CL-129부터, 시험은 AT97부터.
+- 제안(사용자 결정 전, 12-15): 메모리와 요청을 세 기능으로 나눔(제2의 뇌 / Run 안 작업 기억 = 원장 / 요청 채널). `b14_knowledge_access_design.md`(0.2.0: 소유자 세션이 MCP로 지식 폴더를 읽고 후보를 냄), `b20_request_channel_design.md`(0.1.0, 번호 가칭: 요청 채널과 다른 provider로의 위임. 새 자식 생성과 자기 자식에게만 후속, 깊이 1, 비동기, 계획 지정·재량 허용량), `../review_docs/three_structures_review_2026-12-15.md`(독립 검증·범용 오케스트레이션·개인 대시보드 세 구조 검토. 7절 프리셋: D-6 결정 = 기본 + 독립 검증 두 개. 8절 다중 PC pull 구조: D-2(C-05 개정 동의)·D-9(본인 PC만) 결정. 나머지 결정 대기), `b21_multi_pc_design.md`(0.2.0, 번호 가칭: 어느 PC든 서버. D-10 N1부터·D-11 프로젝트 home·D-12 수동 인수와 인수 순위·D-13 허용 서버 fleet 전체 결정, 수동 인계와 세대, fleet 상호 TLS, 노드가 자원 판정. 먼저 할 일은 검증 profile digest의 PC 독립화(N0)). CL-129는 이미 쓰였으니 채택 때 번호를 다시 잡는다.
 
 ## 3. 항목별 상태 (2026-11-28, 가중 · 진척 · 남은 것)
 
