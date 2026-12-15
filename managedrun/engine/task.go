@@ -583,6 +583,9 @@ func (c *Controller) reviewInBackground(ctx context.Context, st *runState, pt *p
 		dispose: func() { c.removeReviewTree(prep.ws) }}
 	c.checks.add(st.runID, r)
 	run := st.runID
+	if c.d.ChecksStarted != nil {
+		c.d.ChecksStarted(run)
+	}
 	go func() {
 		rr.res, rr.err = c.d.Reviewer.Review(cctx, prep.req)
 		if cctx.Err() != nil {

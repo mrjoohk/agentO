@@ -1,0 +1,1022 @@
+diff --git a/backend/internal/httpd/api.go b/backend/internal/httpd/api.go
+index 75802be9f7..3e30ebd178 100644
+--- a/backend/internal/httpd/api.go
++++ b/backend/internal/httpd/api.go
+@@ -341,6 +341,7 @@ func (a *API) Register(root chi.Router) {
+ 		// Long-lived streams intentionally bypass the REST timeout middleware.
+ 		a.notifications.RegisterStream(r)
+ 		a.codexAccounts.RegisterStreams(r)
++		a.managedRuns.RegisterStreams(r)
+ 		a.sessions.RegisterStreams(r)
+ 		a.events.Register(r)
+ 	})
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index e869c6807e..183fac9f94 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3235,6 +3235,32 @@ paths:
+       summary: Fetch link-preview metadata (Open Graph) for an external URL
+       tags:
+       - link-preview
++  /api/v1/managed-run-events:
++    get:
++      operationId: streamManagedRuns
++      responses:
++        "200":
++          content:
++            text/event-stream:
++              schema:
++                $ref: '#/components/schemas/ManagedRunChangeEvent'
++          description: OK
++        "403":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Forbidden
++        "501":
++          content:
++            application/json:
++              schema:
++                $ref: '#/components/schemas/APIError'
++          description: Not Implemented
++      summary: Stream a signal each time a managed run the caller may see moved (event
++        managed_run); read the run again on it
++      tags:
++      - managed-runs
+   /api/v1/managed-run-host:
+     get:
+       operationId: getManagedRunHost
+@@ -18371,6 +18397,21 @@ components:
+       - cli
+       - state
+       type: object
++    ManagedRunChangeEvent:
++      properties:
++        projectId:
++          type: string
++        runId:
++          type: string
++        seq:
++          description: The last fact appended to the run that the event covers; absent
++            when only the run's background work (validations, reviews) changed.
++          format: int64
++          type: integer
++      required:
++      - runId
++      - projectId
++      type: object
+     ManagedRunChangesResponse:
+       properties:
+         changed:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index af4d98d5d8..664fa75dde 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -324,6 +324,7 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+ 	"ControllersManagedRunHostWait":                        "ManagedRunHostWait",
+ 	"ControllersManagedRunActivity":                        "ManagedRunActivity",
++	"ControllersManagedRunChangeEvent":                     "ManagedRunChangeEvent",
+ 	"ControllersManagedRunHostMemory":                      "ManagedRunHostMemory",
+ 	"ControllersManagedRunHostWaiting":                     "ManagedRunHostWaiting",
+ 	"ControllersManagedRunHostResponse":                    "ManagedRunHostResponse",
+@@ -843,6 +844,12 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-readiness", id: "getManagedRunReadiness", tag: "managed-runs", summary: "List a project's managed run bindings and whether their CLIs can run now", pathParams: []any{controllers.ManagedRunReadinessQuery{}}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunReadinessResponse{}}, {http.StatusBadRequest, envelope.APIError{}}}, readErrors...)},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-remote", id: "getManagedRunRemote", tag: "managed-runs", summary: "Get whether remote callers reach managed runs, and what they may do", resps: []respUnit{{http.StatusOK, controllers.ManagedRunRemoteResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
++		{
++			method: http.MethodGet, path: "/api/v1/managed-run-events", id: "streamManagedRuns", tag: "managed-runs",
++			summary:      "Stream a signal each time a managed run the caller may see moved (event managed_run); read the run again on it",
++			resps:        []respUnit{{http.StatusOK, controllers.ManagedRunChangeEvent{}}, {http.StatusForbidden, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}},
++			contentTypes: map[int]string{http.StatusOK: "text/event-stream"},
++		},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-host", id: "getManagedRunHost", tag: "managed-runs", summary: "Get the host-wide capacity of managed runs: limits, use, memory and waiting work", resps: []respUnit{{http.StatusOK, controllers.ManagedRunHostResponse{}}, {http.StatusForbidden, envelope.APIError{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodGet, path: "/api/v1/managed-run-plans", id: "listManagedRunPlans", tag: "managed-runs", summary: "List plan requests to the planning agent", pathParams: []any{controllers.ListManagedRunPlansQuery{}}, resps: []respUnit{{http.StatusOK, controllers.ListManagedRunPlansResponse{}}, {http.StatusInternalServerError, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}}},
+ 		{method: http.MethodPost, path: "/api/v1/managed-run-plans", id: "startManagedRunPlan", tag: "managed-runs", summary: "Ask the planning agent for a plan from a request package", reqBody: controllers.StartManagedRunPlanRequest{}, resps: append([]respUnit{{http.StatusAccepted, controllers.ManagedRunPlanResponse{}}}, writeErrors...)},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 8ff59616cb..373d06d0f7 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4113,6 +4113,14 @@ type ManagedRunHostWait struct {
+ 	Seen   time.Time `json:"seen"`
+ }
+ 
++// ManagedRunChangeEvent is one event of the managed run stream: the run
++// moved and is to be read again. It carries no state of its own.
++type ManagedRunChangeEvent struct {
++	RunID     string `json:"runId"`
++	ProjectID string `json:"projectId"`
++	Seq       int64  `json:"seq,omitempty" description:"The last fact appended to the run that the event covers; absent when only the run's background work (validations, reviews) changed."`
++}
++
+ // ManagedRunActivity is a validation or review of the run that runs in the
+ // background now.
+ type ManagedRunActivity struct {
+diff --git a/backend/internal/httpd/controllers/managed_run_events.go b/backend/internal/httpd/controllers/managed_run_events.go
+new file mode 100644
+index 0000000000..6c1953af65
+--- /dev/null
++++ b/backend/internal/httpd/controllers/managed_run_events.go
+@@ -0,0 +1,84 @@
++package controllers
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
++)
++
++// RegisterStreams adds the long-lived stream of managed run changes (B16).
++// It is mounted beside the other streams, outside the REST timeout.
++func (c *ManagedRunsController) RegisterStreams(r chi.Router) {
++	r.Get("/managed-run-events", c.events)
++}
++
++// managedRunHeartbeat keeps an idle stream open through proxies and lets a
++// gone client be noticed.
++var managedRunHeartbeat = 25 * time.Second
++
++// events streams a signal each time a run the caller may know about moved: a
++// fact was appended, or a validation or review in its background started or
++// ended. The signal names the run; the client reads the run again through
++// the routes that check the caller (draft 14.4: events invalidate, the
++// snapshot is read). Changes of one run that come before the client took the
++// last ones are sent once. A client refetches what it shows when the stream
++// opens: changes made while it was closed are not replayed.
++func (c *ManagedRunsController) events(w http.ResponseWriter, r *http.Request) {
++	if c.Svc == nil {
++		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-events")
++		return
++	}
++	flusher, ok := w.(http.Flusher)
++	if !ok {
++		envelope.WriteAPIError(w, r, http.StatusInternalServerError, "internal", "SSE_UNSUPPORTED", "Streaming is not supported by this server", nil)
++		return
++	}
++	watch, err := c.Svc.WatchChanges(callerContext(r))
++	if err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
++	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
++	w.Header().Set("Cache-Control", "no-cache")
++	w.Header().Set("X-Accel-Buffering", "no")
++	w.WriteHeader(http.StatusOK)
++	if _, err := fmt.Fprint(w, ": watching managed runs\n\n"); err != nil {
++		return
++	}
++	flusher.Flush()
++	heartbeat := time.NewTicker(managedRunHeartbeat)
++	defer heartbeat.Stop()
++	for {
++		select {
++		case <-r.Context().Done():
++			return
++		case <-heartbeat.C:
++			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
++				return
++			}
++			flusher.Flush()
++		case <-watch.Ready():
++			changes, err := watch.Take()
++			if err != nil {
++				// The caller lost access (a remote grant was turned off).
++				return
++			}
++			for _, x := range changes {
++				data, err := json.Marshal(ManagedRunChangeEvent{RunID: x.RunID, ProjectID: x.ProjectID, Seq: x.Seq})
++				if err != nil {
++					return
++				}
++				if _, err := fmt.Fprintf(w, "event: managed_run\ndata: %s\n\n", data); err != nil {
++					return
++				}
++			}
++			flusher.Flush()
++		}
++	}
++}
+diff --git a/backend/internal/httpd/controllers/managed_run_events_test.go b/backend/internal/httpd/controllers/managed_run_events_test.go
+new file mode 100644
+index 0000000000..76331791a2
+--- /dev/null
++++ b/backend/internal/httpd/controllers/managed_run_events_test.go
+@@ -0,0 +1,133 @@
++package controllers
++
++import (
++	"bufio"
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/go-chi/chi/v5"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++)
++
++// fakeWatch hands out the changes the test pushes; after fail, Take returns
++// that error (the caller lost access).
++type fakeWatch struct {
++	ready   chan struct{}
++	mu      sync.Mutex
++	changes []managedrunsvc.RunChange
++	err     error
++}
++
++func (w *fakeWatch) Ready() <-chan struct{} { return w.ready }
++
++func (w *fakeWatch) Take() ([]managedrunsvc.RunChange, error) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if w.err != nil {
++		return nil, w.err
++	}
++	out := w.changes
++	w.changes = nil
++	return out, nil
++}
++
++func (w *fakeWatch) push(cs ...managedrunsvc.RunChange) {
++	w.mu.Lock()
++	w.changes = append(w.changes, cs...)
++	w.mu.Unlock()
++	w.signal()
++}
++
++func (w *fakeWatch) fail(err error) {
++	w.mu.Lock()
++	w.err = err
++	w.mu.Unlock()
++	w.signal()
++}
++
++func (w *fakeWatch) signal() {
++	select {
++	case w.ready <- struct{}{}:
++	default:
++	}
++}
++
++// TestManagedRunEventsStream: the stream sends one managed_run event per
++// changed run, with the run and the last fact it covers and nothing else,
++// and ends when the caller loses access (B16).
++func TestManagedRunEventsStream(t *testing.T) {
++	watch := &fakeWatch{ready: make(chan struct{}, 1)}
++	f := &fakeManagedRuns{watch: watch}
++	r := chi.NewRouter()
++	r.Route("/api/v1", func(r chi.Router) { (&ManagedRunsController{Svc: f}).RegisterStreams(r) })
++	srv := httptest.NewServer(r)
++	defer srv.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/managed-run-events", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
++		t.Fatalf("stream: %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
++	}
++	lines := bufio.NewReader(resp.Body)
++	next := func() string {
++		t.Helper()
++		line, err := lines.ReadString('\n')
++		if err != nil {
++			t.Fatalf("read: %v (got %q)", err, line)
++		}
++		return strings.TrimRight(line, "\n")
++	}
++	if line := next(); line != ": watching managed runs" {
++		t.Fatalf("first line %q", line)
++	}
++	next() // the blank line that ends the comment
++
++	watch.push(managedrunsvc.RunChange{RunID: "run-1", ProjectID: "mer", Seq: 7}, managedrunsvc.RunChange{RunID: "run-2", ProjectID: "mer"})
++	want := []string{
++		"event: managed_run", `data: {"runId":"run-1","projectId":"mer","seq":7}`, "",
++		"event: managed_run", `data: {"runId":"run-2","projectId":"mer"}`, "",
++	}
++	for _, w := range want {
++		if got := next(); got != w {
++			t.Fatalf("got %q, want %q", got, w)
++		}
++	}
++
++	// A caller that lost access is not told more: the stream ends.
++	watch.fail(apierr.Forbidden("MANAGED_RUN_REMOTE_DISABLED", "off"))
++	if rest, err := lines.ReadString('\n'); err == nil || rest != "" {
++		t.Fatalf("the stream went on after the access was lost: %q %v", rest, err)
++	}
++}
++
++// TestManagedRunEventsRefused: a caller the service refuses gets the error,
++// not a stream, and a LAN caller is marked remote for the service.
++func TestManagedRunEventsRefused(t *testing.T) {
++	f := &fakeManagedRuns{err: apierr.Forbidden("MANAGED_RUN_REMOTE_DISABLED", "Remote access to managed runs is off on this host")}
++	r := chi.NewRouter()
++	r.Route("/api/v1", func(r chi.Router) { (&ManagedRunsController{Svc: f}).RegisterStreams(r) })
++	w := serve(r, http.MethodGet, "/api/v1/managed-run-events", "", true)
++	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_REMOTE_DISABLED") {
++		t.Fatalf("refused stream: %d %s", w.Code, w.Body)
++	}
++	serve(r, http.MethodGet, "/api/v1/managed-run-events", "", false)
++	if len(f.watchRemote) != 2 || !f.watchRemote[0] || f.watchRemote[1] {
++		t.Fatalf("remote marks %v", f.watchRemote)
++	}
++}
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 2039d7a91d..93f5c54a59 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -37,6 +37,7 @@ type ManagedRunService interface {
+ 	GetPlan(ctx context.Context, id string) (managedrunsvc.PlanJob, error)
+ 	ListPlans(ctx context.Context, projectID string) ([]managedrunsvc.PlanJob, error)
+ 	AnswerPlan(ctx context.Context, id string, answers []string) (managedrunsvc.PlanJob, error)
++	WatchChanges(ctx context.Context) (managedrunsvc.ChangeWatch, error)
+ }
+ 
+ // ManagedRunsController serves /api/v1/managed-runs.
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 62d8eee92f..48db87f248 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -31,6 +31,18 @@ type fakeManagedRuns struct {
+ 	cleanup *managedrunsvc.LastCleanup
+ 	// remoteCalls records, per Changes call, whether the caller was marked remote.
+ 	remoteCalls []bool
++	// watch is what WatchChanges returns; watchRemote records, per call,
++	// whether the caller was marked remote.
++	watch       *fakeWatch
++	watchRemote []bool
++}
++
++func (f *fakeManagedRuns) WatchChanges(ctx context.Context) (managedrunsvc.ChangeWatch, error) {
++	f.watchRemote = append(f.watchRemote, managedrunsvc.IsRemoteCaller(ctx))
++	if f.err != nil {
++		return nil, f.err
++	}
++	return f.watch, nil
+ }
+ 
+ func (f *fakeManagedRuns) List(_ context.Context, projectID string) ([]managedrunsvc.RunSummary, error) {
+diff --git a/backend/internal/service/managedrun/changes.go b/backend/internal/service/managedrun/changes.go
+new file mode 100644
+index 0000000000..64eb08cb59
+--- /dev/null
++++ b/backend/internal/service/managedrun/changes.go
+@@ -0,0 +1,159 @@
++package managedrun
++
++import (
++	"context"
++	"sync"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++// RunChange says that a run moved: a fact was appended to its ledger, or a
++// validation or review in its background started or ended (B16). It is a
++// signal to read the run again, not the change itself: a client never builds
++// the run's state from it (draft 14.4: events invalidate, the snapshot is
++// read), so it carries no fact payload.
++type RunChange struct {
++	RunID     string `json:"runId"`
++	ProjectID string `json:"projectId"`
++	// Seq is the last fact appended to the run that this change covers; 0
++	// when only the run's background work changed.
++	Seq int64 `json:"seq,omitempty"`
++}
++
++// changeHub fans run changes out to their watchers.
++type changeHub struct {
++	mu   sync.Mutex
++	subs map[*changeSub]struct{}
++}
++
++// changeSub is one watcher. The changes of a run are merged until the
++// watcher takes them: a slow watcher holds one entry per run, not one per
++// fact, and a publisher never waits for it.
++type changeSub struct {
++	mu      sync.Mutex
++	pending map[string]RunChange
++	order   []string
++	ready   chan struct{}
++}
++
++func (h *changeHub) add(s *changeSub) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if h.subs == nil {
++		h.subs = map[*changeSub]struct{}{}
++	}
++	h.subs[s] = struct{}{}
++}
++
++func (h *changeHub) remove(s *changeSub) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	delete(h.subs, s)
++}
++
++func (h *changeHub) publish(c RunChange) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	for s := range h.subs {
++		s.put(c)
++	}
++}
++
++func (s *changeSub) put(c RunChange) {
++	s.mu.Lock()
++	prev, ok := s.pending[c.RunID]
++	if !ok {
++		s.order = append(s.order, c.RunID)
++	}
++	if prev.Seq > c.Seq {
++		c.Seq = prev.Seq
++	}
++	s.pending[c.RunID] = c
++	s.mu.Unlock()
++	select {
++	case s.ready <- struct{}{}:
++	default:
++	}
++}
++
++func (s *changeSub) take() []RunChange {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	out := make([]RunChange, 0, len(s.order))
++	for _, run := range s.order {
++		out = append(out, s.pending[run])
++	}
++	s.pending, s.order = map[string]RunChange{}, nil
++	return out
++}
++
++// noticingFacts is the ledger as a project's controller sees it: every fact
++// the controller appends is told to the watchers of run changes.
++type noticingFacts struct {
++	fact.Store
++	project string
++	hub     *changeHub
++}
++
++func (f noticingFacts) Append(ctx context.Context, x fact.Fact) (fact.Fact, error) {
++	out, err := f.Store.Append(ctx, x)
++	if err == nil {
++		f.hub.publish(RunChange{RunID: out.RunID, ProjectID: f.project, Seq: out.Seq})
++	}
++	return out, err
++}
++
++// ChangeWatch is a watch of the run changes the caller may know about (the
++// stream route of B16).
++type ChangeWatch interface {
++	// Ready is signalled when changes wait to be taken.
++	Ready() <-chan struct{}
++	// Take returns the changes that came since the last take; see
++	// RunChanges.Take.
++	Take() ([]RunChange, error)
++}
++
++// RunChanges is the service's ChangeWatch.
++type RunChanges struct {
++	s   *Service
++	ctx context.Context
++	sub *changeSub
++}
++
++// WatchChanges starts watching run changes for the caller of ctx; the watch
++// ends with ctx. A remote caller needs an enabled grant, as for every read.
++func (s *Service) WatchChanges(ctx context.Context) (ChangeWatch, error) {
++	if _, err := s.access(ctx); err != nil {
++		return nil, err
++	}
++	sub := &changeSub{pending: map[string]RunChange{}, ready: make(chan struct{}, 1)}
++	s.changes.add(sub)
++	go func() {
++		<-ctx.Done()
++		s.changes.remove(sub)
++	}()
++	return &RunChanges{s: s, ctx: ctx, sub: sub}, nil
++}
++
++// Ready is signalled when changes wait to be taken.
++func (w *RunChanges) Ready() <-chan struct{} { return w.sub.ready }
++
++// Take returns the changes that came since the last take, one per run, in
++// the order the runs first changed, without the runs of projects the caller
++// may not know about (the grant is read again each time). It may return none.
++// An error means the caller lost access (a remote grant that was turned off):
++// the stream ends.
++func (w *RunChanges) Take() ([]RunChange, error) {
++	acc, err := w.s.access(w.ctx)
++	if err != nil {
++		return nil, err
++	}
++	changes := w.sub.take()
++	out := make([]RunChange, 0, len(changes))
++	for _, c := range changes {
++		if acc.sees(c.ProjectID) {
++			out = append(out, c)
++		}
++	}
++	return out, nil
++}
+diff --git a/backend/internal/service/managedrun/changes_test.go b/backend/internal/service/managedrun/changes_test.go
+new file mode 100644
+index 0000000000..e8eb85def6
+--- /dev/null
++++ b/backend/internal/service/managedrun/changes_test.go
+@@ -0,0 +1,97 @@
++package managedrun
++
++import (
++	"context"
++	"testing"
++	"time"
++)
++
++// takeChanges waits for the watch to be ready and takes what it holds.
++func takeChanges(t *testing.T, w ChangeWatch) []RunChange {
++	t.Helper()
++	select {
++	case <-w.Ready():
++	case <-time.After(time.Minute):
++		t.Fatal("no change came")
++	}
++	cs, err := w.Take()
++	if err != nil {
++		t.Fatalf("take: %v", err)
++	}
++	return cs
++}
++
++// B16: a watch hears of each run that moved once, however many facts it
++// got, with its project and its last fact. A remote caller hears only of the
++// runs of granted projects, cannot watch without a grant, and is not told
++// more once the grant is turned off.
++func TestWatchHearsOfRunChanges(t *testing.T) {
++	f, grant := remoteFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	if _, err := f.svc.WatchChanges(WithRemoteCaller(ctx)); err == nil {
++		t.Fatal("a remote caller without a grant may watch")
++	}
++	local, err := f.svc.WatchChanges(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++	remote, err := f.svc.WatchChanges(WithRemoteCaller(ctx))
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	mer, oth := f.createRun(t, "mer"), f.createRun(t, "oth")
++	last := func(run string) int64 {
++		fs, err := f.svc.d.Facts.List(ctx, run, 0)
++		if err != nil || len(fs) < 2 {
++			t.Fatalf("facts of %s: %d, %v", run, len(fs), err)
++		}
++		return fs[len(fs)-1].Seq
++	}
++	want := []RunChange{{RunID: mer, ProjectID: "mer", Seq: last(mer)}, {RunID: oth, ProjectID: "oth", Seq: last(oth)}}
++	if got := takeChanges(t, local); len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
++		t.Fatalf("local watch: %+v, want %+v", got, want)
++	}
++	if got := takeChanges(t, remote); len(got) != 1 || got[0] != want[0] {
++		t.Fatalf("remote watch: %+v, want only %+v", got, want[0])
++	}
++	// Taken changes are not given again.
++	select {
++	case <-local.Ready():
++		if cs, _ := local.Take(); len(cs) != 0 {
++			t.Fatalf("changes given twice: %+v", cs)
++		}
++	default:
++	}
++
++	*grant = RemoteConfig{}
++	if _, err := f.svc.Command(ctx, mer, Command{CommandID: "c-cancel", Type: CmdCancel, Payload: mustJSON(t, map[string]any{"reason": "not needed"})}); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-remote.Ready():
++	case <-time.After(time.Minute):
++		t.Fatal("no change came")
++	}
++	if cs, err := remote.Take(); err == nil {
++		t.Fatalf("a remote watch went on after its grant was turned off: %+v", cs)
++	}
++
++	// A watch that ended is forgotten.
++	cancel()
++	deadline := time.Now().Add(time.Minute)
++	for {
++		f.svc.changes.mu.Lock()
++		n := len(f.svc.changes.subs)
++		f.svc.changes.mu.Unlock()
++		if n == 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("%d watchers left after their context ended", n)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 14efa62a22..9ae670be3e 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -100,8 +100,10 @@ type Service struct {
+ 	plans       map[string]*planJob      // plan job -> state (B18, in memory)
+ 	notified    map[string]notice        // run|task -> the decision notified
+ 	gate        *hostGate
+-	ctx         context.Context
+-	wg          sync.WaitGroup
++	// changes tells the watchers of the stream route that a run moved (B16).
++	changes changeHub
++	ctx     context.Context
++	wg      sync.WaitGroup
+ }
+ 
+ type projectController struct {
+@@ -229,7 +231,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		guide = r.resolve
+ 	}
+ 	c, err := engine.New(engine.Deps{
+-		Facts: s.d.Facts, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
++		Facts: noticingFacts{Store: s.d.Facts, project: projectID, hub: &s.changes}, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+ 		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+@@ -237,8 +239,15 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		// command, or another run of the project, does not wait for checks
+ 		// (B06) or for the reviewer (B07). The run is stepped again when its
+ 		// validation or review ended.
+-		AsyncChecks: true, AsyncReviews: true, ChecksDone: s.wake,
+-		Planner: s.d.Planners(cfg), PlannerBinding: PlannerBinding,
++		AsyncChecks: true, AsyncReviews: true,
++		// The watchers of the run's changes hear of its background work too:
++		// the screen shows what runs (Activities).
++		ChecksDone: func(run string) {
++			s.wake(run)
++			s.changes.publish(RunChange{RunID: run, ProjectID: projectID})
++		},
++		ChecksStarted: func(run string) { s.changes.publish(RunChange{RunID: run, ProjectID: projectID}) },
++		Planner:       s.d.Planners(cfg), PlannerBinding: PlannerBinding,
+ 		PaidBindings: paid, QuotaWaitLimit: time.Duration(cfg.QuotaWaitMinutes) * time.Minute,
+ 		BindingReady: func(binding string) bool { return s.bindingReady(cfg, binding) },
+ 	})
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 712c428529..2f096d01d0 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1322,6 +1322,23 @@ export interface paths {
+         patch?: never;
+         trace?: never;
+     };
++    "/api/v1/managed-run-events": {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        /** Stream a signal each time a managed run the caller may see moved (event managed_run); read the run again on it */
++        get: operations["streamManagedRuns"];
++        put?: never;
++        post?: never;
++        delete?: never;
++        options?: never;
++        head?: never;
++        patch?: never;
++        trace?: never;
++    };
+     "/api/v1/managed-run-host": {
+         parameters: {
+             query?: never;
+@@ -6325,6 +6342,15 @@ export interface components {
+             /** @enum {string} */
+             state: "ready" | "not_ready" | "unknown";
+         };
++        ManagedRunChangeEvent: {
++            projectId: string;
++            runId: string;
++            /**
++             * Format: int64
++             * @description The last fact appended to the run that the event covers; absent when only the run's background work (validations, reviews) changed.
++             */
++            seq?: number;
++        };
+         ManagedRunChangesResponse: {
+             changed: boolean;
+             detail?: components["schemas"]["ManagedRunResponse"];
+@@ -12642,6 +12668,44 @@ export interface operations {
+             };
+         };
+     };
++    streamManagedRuns: {
++        parameters: {
++            query?: never;
++            header?: never;
++            path?: never;
++            cookie?: never;
++        };
++        requestBody?: never;
++        responses: {
++            /** @description OK */
++            200: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "text/event-stream": components["schemas"]["ManagedRunChangeEvent"];
++                };
++            };
++            /** @description Forbidden */
++            403: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++            /** @description Not Implemented */
++            501: {
++                headers: {
++                    [name: string]: unknown;
++                };
++                content: {
++                    "application/json": components["schemas"]["APIError"];
++                };
++            };
++        };
++    };
+     getManagedRunHost: {
+         parameters: {
+             query?: never;
+diff --git a/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx b/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
+index 5a2a93bcc1..9a3ce8c216 100644
+--- a/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
+@@ -15,6 +15,9 @@ const mocks = vi.hoisted(() => ({
+ vi.mock("../lib/api-client", () => ({
+ 	apiClient: { GET: mocks.get },
+ 	apiErrorMessage: (error: unknown) => String(error),
++	getApiBaseUrl: () => "",
++	hasTrustedApiBaseUrl: () => false,
++	subscribeApiBaseUrl: () => () => {},
+ }));
+ vi.mock("../lib/bridge", () => ({
+ 	aoBridge: {
+diff --git a/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx b/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
+index cb20642675..9498a73ef5 100644
+--- a/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
++++ b/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
+@@ -1,7 +1,7 @@
+ import { useNavigate } from "@tanstack/react-router";
+ import { useEffect, useRef } from "react";
+ import { useTranslation } from "react-i18next";
+-import { useManagedRuns } from "../hooks/useManagedRuns";
++import { useManagedRunEvents, useManagedRuns } from "../hooks/useManagedRuns";
+ import { aoBridge } from "../lib/bridge";
+ import { MANAGED_RUN_NOTICE_PREFIX, type ManagedRunNotice, newNotices, openNotices } from "../lib/managed-run-notices";
+ 
+@@ -25,6 +25,9 @@ export function ManagedRunNoticeRuntime() {
+ 	const { t } = useTranslation();
+ 	const navigate = useNavigate();
+ 	const { data: runs } = useManagedRuns({ interval: MANAGED_RUN_NOTICE_INTERVAL_MS, background: true });
++	// The daemon's change stream reads the runs again as soon as one moves, so
++	// a decision is told without waiting for the next poll (b59).
++	useManagedRunEvents();
+ 	const seen = useRef<Set<string> | null>(null);
+ 	const shown = useRef(new Map<string, ManagedRunNotice>());
+ 
+diff --git a/frontend/src/renderer/hooks/useManagedRunEvents.test.tsx b/frontend/src/renderer/hooks/useManagedRunEvents.test.tsx
+new file mode 100644
+index 0000000000..133ea2296d
+--- /dev/null
++++ b/frontend/src/renderer/hooks/useManagedRunEvents.test.tsx
+@@ -0,0 +1,110 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { act, cleanup, render } from "@testing-library/react";
++import type { ReactNode } from "react";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { MANAGED_RUN_EVENTS_RETRY_MS, useManagedRunEvents } from "./useManagedRuns";
++
++vi.mock("../lib/api-client", () => ({
++	apiClient: {},
++	apiErrorMessage: (error: unknown) => String(error),
++	getApiBaseUrl: () => "http://127.0.0.1:3911/",
++	hasTrustedApiBaseUrl: () => true,
++	subscribeApiBaseUrl: () => () => {},
++}));
++
++class EventSourceStub extends EventTarget {
++	static instances: EventSourceStub[] = [];
++	readyState = 0;
++	onopen: (() => void) | null = null;
++	onerror: (() => void) | null = null;
++	constructor(readonly url: string) {
++		super();
++		EventSourceStub.instances.push(this);
++	}
++	close() {
++		this.readyState = 2;
++	}
++	emit(type: string, data: string) {
++		this.dispatchEvent(new MessageEvent(type, { data }));
++	}
++}
++
++function Watcher() {
++	useManagedRunEvents();
++	return null;
++}
++
++let client: QueryClient;
++let invalidated: unknown[];
++
++function mount() {
++	const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
++	return render(<Watcher />, { wrapper });
++}
++
++beforeEach(() => {
++	vi.useFakeTimers();
++	vi.stubGlobal("EventSource", EventSourceStub);
++	EventSourceStub.instances = [];
++	client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
++	invalidated = [];
++	vi.spyOn(client, "invalidateQueries").mockImplementation(async (filters) => {
++		invalidated.push(filters);
++	});
++});
++
++afterEach(() => {
++	cleanup();
++	vi.useRealTimers();
++	vi.unstubAllGlobals();
++});
++
++describe("useManagedRunEvents", () => {
++	it("reads everything once when the stream opens and the moved run at each event", () => {
++		mount();
++		expect(EventSourceStub.instances.map((source) => source.url)).toEqual(["http://127.0.0.1:3911/api/v1/managed-run-events"]);
++		const source = EventSourceStub.instances[0];
++
++		act(() => source.onopen?.());
++		expect(invalidated).toEqual([{ queryKey: ["managed-runs"] }]);
++
++		invalidated = [];
++		act(() => source.emit("managed_run", JSON.stringify({ runId: "run-a", projectId: "demo", seq: 3 })));
++		expect(invalidated).toEqual([
++			{ queryKey: ["managed-runs"], exact: true },
++			{ queryKey: ["managed-runs", "host"], exact: true },
++			{ queryKey: ["managed-runs", "run", "run-a"] },
++		]);
++
++		// An event without a run still reads the list and the host, nothing more.
++		invalidated = [];
++		act(() => source.emit("managed_run", "not json"));
++		expect(invalidated).toEqual([
++			{ queryKey: ["managed-runs"], exact: true },
++			{ queryKey: ["managed-runs", "host"], exact: true },
++		]);
++	});
++
++	it("opens a stream the browser gave up on again after a pause, and stops with the shell", () => {
++		const view = mount();
++		const first = EventSourceStub.instances[0];
++		// Connecting: the browser retries on its own.
++		act(() => first.onerror?.());
++		expect(EventSourceStub.instances).toHaveLength(1);
++
++		first.readyState = 2;
++		act(() => first.onerror?.());
++		act(() => vi.advanceTimersByTime(MANAGED_RUN_EVENTS_RETRY_MS - 1));
++		expect(EventSourceStub.instances).toHaveLength(1);
++		act(() => vi.advanceTimersByTime(1));
++		expect(EventSourceStub.instances).toHaveLength(2);
++
++		const second = EventSourceStub.instances[1];
++		view.unmount();
++		expect(second.readyState).toBe(2);
++		second.readyState = 2;
++		act(() => second.onerror?.());
++		act(() => vi.advanceTimersByTime(MANAGED_RUN_EVENTS_RETRY_MS * 2));
++		expect(EventSourceStub.instances).toHaveLength(2);
++	});
++});
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 5e4ae621c8..9fc695ccb5 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -1,6 +1,7 @@
+-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect, useSyncExternalStore } from "react";
+ import type { components } from "../../api/schema";
+-import { apiClient, apiErrorMessage } from "../lib/api-client";
++import { apiClient, apiErrorMessage, getApiBaseUrl, hasTrustedApiBaseUrl, subscribeApiBaseUrl } from "../lib/api-client";
+ import { waitingRunCount } from "../lib/managed-run-notices";
+ 
+ export type ManagedRunSummary = components["schemas"]["ManagedRunSummary"];
+@@ -149,6 +150,74 @@ export const managedRunsQueryKey = ["managed-runs"] as const;
+ export const managedRunHostQueryKey = ["managed-runs", "host"] as const;
+ export const managedRunQueryKey = (runId: string | null) => ["managed-runs", "run", runId] as const;
+ 
++/** The daemon's stream of managed run changes (B16, b59). */
++export const MANAGED_RUN_EVENTS_PATH = "/api/v1/managed-run-events";
++/** How long a closed stream waits before it is opened again. */
++export const MANAGED_RUN_EVENTS_RETRY_MS = 5_000;
++
++/**
++ * Reads again what shows a run that moved: the run list, the host's
++ * capacity (background work started or ended) and every query of that run.
++ */
++export function invalidateManagedRun(client: QueryClient, runId: string | null): void {
++	void client.invalidateQueries({ queryKey: managedRunsQueryKey, exact: true });
++	void client.invalidateQueries({ queryKey: managedRunHostQueryKey, exact: true });
++	if (runId) void client.invalidateQueries({ queryKey: managedRunQueryKey(runId) });
++}
++
++function runIdOf(data: unknown): string | null {
++	try {
++		const event = JSON.parse(String(data)) as { runId?: unknown };
++		return typeof event.runId === "string" && event.runId ? event.runId : null;
++	} catch {
++		return null;
++	}
++}
++
++/**
++ * Follows the daemon's stream of managed run changes (B16): each event names
++ * a run that moved (a fact was recorded, or a validation or review started or
++ * ended), and the queries that show it are read again at once instead of at
++ * their next poll. The polls stay as they are: they cover what the stream
++ * does not carry and a daemon without the stream. When the stream opens,
++ * everything is read once, since changes made while it was closed are not
++ * replayed. Mount it once (the shell's notice runtime does).
++ */
++export function useManagedRunEvents(): void {
++	const client = useQueryClient();
++	const baseUrl = useSyncExternalStore(subscribeApiBaseUrl, getApiBaseUrl);
++	useEffect(() => {
++		if (typeof EventSource === "undefined" || !hasTrustedApiBaseUrl()) return;
++		let source: EventSource | undefined;
++		let retry: ReturnType<typeof setTimeout> | undefined;
++		let disposed = false;
++		const connect = () => {
++			if (disposed) return;
++			const opened = new EventSource(`${baseUrl.replace(/\/+$/, "")}${MANAGED_RUN_EVENTS_PATH}`);
++			source = opened;
++			opened.onopen = () => {
++				if (!disposed) void client.invalidateQueries({ queryKey: managedRunsQueryKey });
++			};
++			opened.addEventListener("managed_run", (event) => {
++				if (!disposed) invalidateManagedRun(client, runIdOf((event as MessageEvent).data));
++			});
++			opened.onerror = () => {
++				// While connecting the browser retries on its own; a stream it gave
++				// up on (closed) is opened again after a pause.
++				if (disposed || opened.readyState !== 2) return;
++				opened.close();
++				retry = setTimeout(connect, MANAGED_RUN_EVENTS_RETRY_MS);
++			};
++		};
++		connect();
++		return () => {
++			disposed = true;
++			if (retry) clearTimeout(retry);
++			source?.close();
++		};
++	}, [baseUrl, client]);
++}
++
+ export function projectionOf(detail: ManagedRunDetail | undefined): ManagedRunProjection | undefined {
+ 	const projection = detail?.projection as ManagedRunProjection | undefined;
+ 	return projection?.run ? projection : undefined;

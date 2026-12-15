@@ -296,12 +296,22 @@ func TestAsyncCheckStoppedWithTheHostRunsAgain(t *testing.T) {
 
 // The same plan reaches the same end with validations in the background as
 // with validations inside the step: the same facts (by kind) and the same
-// final tree. The host is told about the end of every background validation.
+// final tree. The host is told about the start and the end of every
+// background validation; at the start the validation is already listed.
 func TestAsyncChecksReachTheSameEnd(t *testing.T) {
+	var started, unlisted int
 	end := func(async bool) (map[fact.Type]int, string, int) {
 		w := newWorld(t, 0, nil)
 		ended := make(chan string, 64)
+		started, unlisted = 0, 0
 		w.async, w.checksDone = async, func(run string) { ended <- run }
+		w.checksStarted = func(run string) {
+			// Called with the controller's lock held: Activities does not take it.
+			started++
+			if len(w.c.Activities(run)) == 0 {
+				unlisted++
+			}
+		}
 		w.c = w.controller(w.repo.Runner)
 		w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "3+3=6\n"}))
 		w.worker.scripts["T02"] = done(writes(map[string]string{"src/t02.txt": "4+4=8\n"}))
@@ -321,8 +331,8 @@ func TestAsyncChecksReachTheSameEnd(t *testing.T) {
 	if asyncSuite {
 		t.Skip("the whole package runs with validations in the background")
 	}
-	if told != 0 {
-		t.Fatalf("validations inside the step told the host %d times", told)
+	if told != 0 || started != 0 {
+		t.Fatalf("validations inside the step told the host of %d starts and %d ends", started, told)
 	}
 	background, btree, told := end(true)
 	if tree == "" || tree != btree {
@@ -337,7 +347,7 @@ func TestAsyncChecksReachTheSameEnd(t *testing.T) {
 		t.Errorf("kinds of facts: %d inside the step, %d in the background", len(inline), len(background))
 	}
 	validations := background[fact.BaselineCompleted] + background[fact.ValidationCompleted] + background[fact.IntegrationValidated]
-	if validations == 0 || told != validations {
-		t.Fatalf("the host was told %d times for %d validations", told, validations)
+	if validations == 0 || told != validations || started != validations || unlisted != 0 {
+		t.Fatalf("the host was told of %d starts (%d not listed) and %d ends for %d validations", started, unlisted, told, validations)
 	}
 }

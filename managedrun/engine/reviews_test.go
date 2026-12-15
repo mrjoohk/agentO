@@ -250,12 +250,21 @@ func TestAsyncReviewEndedBeforeTheStopIsForgotten(t *testing.T) {
 
 // The same plan reaches the same end with reviews in the background as with
 // reviews inside the step: the same facts (by kind) and the same final tree.
-// The host is told about the end of every background review.
+// The host is told about the start and the end of every background review;
+// at the start the review is already listed.
 func TestAsyncReviewsReachTheSameEnd(t *testing.T) {
+	var started, unlisted int
 	end := func(async bool) (map[fact.Type]int, string, int) {
 		w := newWorld(t, 0, nil)
 		ended := make(chan string, 64)
+		started, unlisted = 0, 0
 		w.asyncReviews, w.checksDone = async, func(run string) { ended <- run }
+		w.checksStarted = func(run string) {
+			started++
+			if len(w.c.Activities(run)) == 0 {
+				unlisted++
+			}
+		}
 		w.c = w.controller(w.repo.Runner)
 		w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "3+3=6\n"}))
 		w.worker.scripts["T02"] = done(writes(map[string]string{"src/t02.txt": "4+4=8\n"}))
@@ -275,8 +284,8 @@ func TestAsyncReviewsReachTheSameEnd(t *testing.T) {
 		t.Skip("the whole package runs with reviews in the background")
 	}
 	inline, tree, told := end(false)
-	if told != 0 {
-		t.Fatalf("reviews inside the step told the host %d times", told)
+	if told != 0 || started != 0 {
+		t.Fatalf("reviews inside the step told the host of %d starts and %d ends", started, told)
 	}
 	background, btree, told := end(true)
 	if tree == "" || tree != btree {
@@ -290,7 +299,7 @@ func TestAsyncReviewsReachTheSameEnd(t *testing.T) {
 	if len(background) != len(inline) {
 		t.Errorf("kinds of facts: %d inside the step, %d in the background", len(inline), len(background))
 	}
-	if reviews := background[fact.ReviewCompleted]; reviews == 0 || told != reviews {
-		t.Fatalf("the host was told %d times for %d reviews", told, reviews)
+	if reviews := background[fact.ReviewCompleted]; reviews == 0 || told != reviews || started != reviews || unlisted != 0 {
+		t.Fatalf("the host was told of %d starts (%d not listed) and %d ends for %d reviews", started, unlisted, told, reviews)
 	}
 }

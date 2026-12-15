@@ -189,6 +189,9 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 		kind: req.Kind, task: task, started: c.now()}
 	c.checks.add(st.runID, r)
 	run := st.runID
+	if c.d.ChecksStarted != nil {
+		c.d.ChecksStarted(run)
+	}
 	go func() {
 		r.res, r.err = c.runChecks(cctx, req)
 		release()

@@ -156,6 +156,12 @@ type Deps struct {
 	// review of the run ended, from its own goroutine: the host steps the
 	// run soon.
 	ChecksDone func(runID string)
+	// ChecksStarted is called, when set, when a background validation or
+	// review of the run started (it is then listed by Activities), from the
+	// step that started it, with the controller's lock held: it must not
+	// block or call the controller. A host uses it to tell watchers that the
+	// run's activities changed.
+	ChecksStarted func(runID string)
 	// Planner is the planning agent of DraftPlan (B18; optional), run on
 	// PlannerBinding.
 	Planner        Planner

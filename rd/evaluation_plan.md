@@ -1448,3 +1448,21 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 화면을 실제 daemon에 붙여 보는 것(개발 서버 origin 허용 = 사용자에게 묻는다), 실제 앱(Electron), worker·리뷰어가 도는 실제 Run(계획 승인 = 구독 사용), 후보·통합·최종 검증과 리뷰의 실제 daemon 확인(같은 장부·같은 코드 경로) |
 
 진척: 값은 그대로(구현자 판단: 이 표시는 `progress.md`의 B06·B10 "남은 것"에 없던 HANDOFF의 후속 항목이다). 수용 시험도 그대로(85%).
+
+### 6.76 관리 실행 변경 스트림(SSE) b59 (2026-12-15, 새 PC)
+
+결정은 CL-132. 서비스 안의 허브가 사실 기록과 백그라운드 검증·리뷰의 시작·끝을 모아 `GET /api/v1/managed-run-events`로 "이 Run이 움직였다"는 신호(`runId`, `projectId`, `seq`)만 보낸다. 화면은 셸에서 한 번 구독하고 신호마다 그 Run의 조회를 다시 읽는다. 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 2~6)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 시험(`Deps.ChecksStarted`, 같은 끝 시험 2개를 넓힘) | 통과. 백그라운드 검증·리뷰마다 시작 신호 한 번(끝 신호와 같은 수), 그 순간 `Activities`에 이미 나옴. Step 안 방식에서는 0번 |
+| 엔진, 두 방식 | `go vet ./...` 깨끗. `engine` 패키지 전체: Step 안 방식 통과(426.8초), `MANAGEDRUN_ASYNC_CHECKS=1`(daemon의 방식) 통과(374.1초). CPU 6 예약. 다른 패키지는 바뀌지 않아 다시 돌리지 않았다 |
+| AO 서비스 시험(새 1개 `TestWatchHearsOfRunChanges`) | 통과. 로컬 구독은 두 프로젝트의 두 Run을 Run마다 한 번, 그 Run의 마지막 사실 seq로 받음 / 원격 구독은 허가된 프로젝트의 Run만 / 허가 없는 원격 호출자는 구독 거부 / 허가를 끄면 다음 전달에서 오류(스트림 끝) / 받은 것은 다시 오지 않음 / 끝난 구독은 허브에서 빠짐. 서비스 패키지 전체 통과(49.2초) |
+| 컨트롤러 시험(새 2개) | 통과. 스트림이 `: watching managed runs` 뒤 Run마다 `event: managed_run`과 `data: {"runId","projectId","seq"}`(seq 없으면 생략)를 보냄, 권한을 잃으면 스트림이 끝남 / 서비스가 거부하면 스트림 대신 403, LAN 호출자는 원격으로 표시됨. `httpd`·`apispec`·`specgen` 통과. `controllers` 패키지 전체는 알려진 무관 실패 4개(`TestListDirsRejectsRelativeAndMissingPaths`, `TestBridgeStatusConcurrentSecurePairing`, `TestArtifactFileRouteServesOnlyRegularFilesInsideTheDirectory`, `TestProjectsAPI_Clone`: HANDOFF 6절의 "httpd/controllers 4개")만 실패 |
+| 화면 | typecheck 통과. 새 시험 2개(`useManagedRunEvents.test.tsx`: 스트림 주소, 열릴 때 관리 실행 조회 전체 무효화, 이벤트마다 목록·host·그 Run 무효화, 읽을 수 없는 이벤트는 목록·host만 / 연결 중 오류는 브라우저에 맡기고 닫힌 스트림만 5초 뒤 다시, 화면을 떠나면 닫고 다시 열지 않음). 셸 시험 2개 파일을 포함한 관련 9개 파일 316개 통과 |
+| 변이 확인(3건) | 모두 시험이 잡음: 서비스가 사실 저장소를 감싸지 않음(신호 없음, 60초 뒤 실패), 원격 호출자 걸러내기 제거(허가 밖 Run이 감), 화면이 그 Run을 다시 읽지 않음. 되돌린 파일의 해시가 원래와 같음 |
+| patch | `b59_managedrun_change_stream.patch`(16개 파일, 809줄 추가·8줄 삭제: 서비스 허브와 시험, 스트림 경로와 시험, DTO·스펙·OpenAPI·화면 타입, 화면 hook과 시험, 알림 컴포넌트). patch 49개. 작업 트리 HEAD `421586a157`, tree `b6cb6390…`. `package_check.sh e16e6f002 421586a157`: 49개 적용, 같은 tree, 빌드, 서비스(49.4초)·HTTP(6.9초) 시험 통과. `ao.exe` 다시 빌드(12-15 12:41) |
+| 실제 daemon(`ao.exe` 12-15 12:41, pid 16416) | 계획 승인 없이 `create -Plan smoke`와 `cancel`만. 스트림을 열어 두고 줄마다 시각을 남김. Run `run-daef598c08ca`: 생성 명령 0.34초 뒤 `seq 5`·`seq 6`(생성 사실), 0.40초 뒤 seq 없는 신호(기준선 시작), 1.66초 뒤 seq 없는 신호(기준선 끝), 1.71초 뒤 `seq 7`(기준선 기록, 통과), 취소 명령 0.03초 뒤 `seq 8`. daemon은 멈춤 |
+| 하지 않은 것 | 화면을 실제 daemon에 붙여 보는 것(개발 서버 origin 허용 = 사용자에게 묻는다), 실제 앱(Electron)에서 알림이 바로 뜨는 것, LAN listener를 켠 원격 구독(원격 활성화는 P0 밖), 계획 요청(B18)의 상태 변화와 host 대기 변화를 스트림에 싣는 것 |
+
+진척: B16 94 → 96(구현자 판단: B16의 "남은 것" 첫째인 관리 실행 SSE가 시험과 실제 daemon 근거로 끝났다. 실제 앱의 알림, AO 알림 창의 이력, 계획 요청의 질문 알림은 남음). Σ 3012 → 3014, 94.13 → 94.19%. 수용 시험은 그대로(85%).

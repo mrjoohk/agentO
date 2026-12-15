@@ -292,6 +292,9 @@ type world struct {
 	// checksDone is the controller's hook for the end of a background
 	// validation or review.
 	checksDone func(runID string)
+	// checksStarted is the controller's hook for the start of a background
+	// validation or review.
+	checksStarted func(runID string)
 }
 
 func newWorld(t *testing.T, limit int, files map[string]string) *world {
@@ -354,7 +357,7 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 		Facts: facts, Effects: w.effects, Receipts: receipts, Git: git, Repo: w.repo.Dir, DataDir: w.dataDir, Workspaces: w.workspaces,
 		Worker: worker, Reviewer: reviewer, Profiles: profiles,
 		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", Clock: w.clock, Host: w.host,
-		AsyncChecks: w.async || asyncSuite, AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone,
+		AsyncChecks: w.async || asyncSuite, AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone, ChecksStarted: w.checksStarted,
 		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
 		NewID: func(prefix string) string { *w.ids++; return fmt.Sprintf("%s-%03d", prefix, *w.ids) },
 	})
