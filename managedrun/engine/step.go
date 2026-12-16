@@ -502,11 +502,11 @@ func (c *Controller) reserve(ctx context.Context, st *runState) (bool, error) {
 		attempt := c.d.NewID("att")
 		if _, err := c.record(ctx, st.runID, fact.DispatchReserved, s.TaskID, attempt, "", fact.DispatchReservedPayload{
 			AttemptID: attempt, N: tv.AttemptN + 1, BaseSHA: s.BaseSHA, Branch: "ao/mr/" + attempt, Binding: s.Binding, Reason: s.Reason}); err != nil {
-			c.waits.replaceStarts(st.runID, waits)
+			c.waitsChanged(st.runID, c.waits.replaceStarts(st.runID, waits))
 			return true, err
 		}
 	}
-	c.waits.replaceStarts(st.runID, waits)
+	c.waitsChanged(st.runID, c.waits.replaceStarts(st.runID, waits))
 	return admitted > 0, nil
 }
 

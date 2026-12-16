@@ -1,0 +1,1232 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 183fac9f94..209ffcfca0 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -3258,7 +3258,8 @@ paths:
+                 $ref: '#/components/schemas/APIError'
+           description: Not Implemented
+       summary: Stream a signal each time a managed run the caller may see moved (event
+-        managed_run); read the run again on it
++        managed_run, data ManagedRunChangeEvent) or a plan request changed its state
++        (event managed_run_plan, data {planId, projectId}); read it again on it
+       tags:
+       - managed-runs
+   /api/v1/managed-run-host:
+@@ -18405,7 +18406,8 @@ components:
+           type: string
+         seq:
+           description: The last fact appended to the run that the event covers; absent
+-            when only the run's background work (validations, reviews) changed.
++            when only the run's background work (validations, reviews) or its capacity
++            waits changed.
+           format: int64
+           type: integer
+       required:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index 664fa75dde..bbf92820ba 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -846,7 +846,7 @@ func managedRunOperations() []operation {
+ 		{method: http.MethodPost, path: "/api/v1/managed-runs/{runId}/commands", id: "commandManagedRun", tag: "managed-runs", summary: "Send a command (approval, decision, cancel) to a managed run", pathParams: id, reqBody: controllers.ManagedRunCommandRequest{}, resps: append([]respUnit{{http.StatusOK, controllers.ManagedRunCommandResponse{}}}, writeErrors...)},
+ 		{
+ 			method: http.MethodGet, path: "/api/v1/managed-run-events", id: "streamManagedRuns", tag: "managed-runs",
+-			summary:      "Stream a signal each time a managed run the caller may see moved (event managed_run); read the run again on it",
++			summary:      "Stream a signal each time a managed run the caller may see moved (event managed_run, data ManagedRunChangeEvent) or a plan request changed its state (event managed_run_plan, data {planId, projectId}); read it again on it",
+ 			resps:        []respUnit{{http.StatusOK, controllers.ManagedRunChangeEvent{}}, {http.StatusForbidden, envelope.APIError{}}, {http.StatusNotImplemented, envelope.APIError{}}},
+ 			contentTypes: map[int]string{http.StatusOK: "text/event-stream"},
+ 		},
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 373d06d0f7..010a4720e2 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4118,7 +4118,14 @@ type ManagedRunHostWait struct {
+ type ManagedRunChangeEvent struct {
+ 	RunID     string `json:"runId"`
+ 	ProjectID string `json:"projectId"`
+-	Seq       int64  `json:"seq,omitempty" description:"The last fact appended to the run that the event covers; absent when only the run's background work (validations, reviews) changed."`
++	Seq       int64  `json:"seq,omitempty" description:"The last fact appended to the run that the event covers; absent when only the run's background work (validations, reviews) or its capacity waits changed."`
++}
++
++// ManagedRunPlanChangeEvent is the managed_run_plan event of the managed run
++// stream: the plan request's state changed and it is to be read again.
++type ManagedRunPlanChangeEvent struct {
++	PlanID    string `json:"planId"`
++	ProjectID string `json:"projectId"`
+ }
+ 
+ // ManagedRunActivity is a validation or review of the run that runs in the
+diff --git a/backend/internal/httpd/controllers/managed_run_events.go b/backend/internal/httpd/controllers/managed_run_events.go
+index 6c1953af65..9aaa074bd3 100644
+--- a/backend/internal/httpd/controllers/managed_run_events.go
++++ b/backend/internal/httpd/controllers/managed_run_events.go
+@@ -10,6 +10,7 @@ import (
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ )
+ 
+ // RegisterStreams adds the long-lived stream of managed run changes (B16).
+@@ -22,13 +23,15 @@ func (c *ManagedRunsController) RegisterStreams(r chi.Router) {
+ // gone client be noticed.
+ var managedRunHeartbeat = 25 * time.Second
+ 
+-// events streams a signal each time a run the caller may know about moved: a
+-// fact was appended, or a validation or review in its background started or
+-// ended. The signal names the run; the client reads the run again through
+-// the routes that check the caller (draft 14.4: events invalidate, the
+-// snapshot is read). Changes of one run that come before the client took the
+-// last ones are sent once. A client refetches what it shows when the stream
+-// opens: changes made while it was closed are not replayed.
++// events streams a signal each time a run the caller may know about moved
++// (event managed_run): a fact was appended, a validation or review in its
++// background started or ended, or its capacity waits changed. A plan request
++// whose state changed is told too (event managed_run_plan). The signal names
++// the run or the request; the client reads it again through the routes that
++// check the caller (draft 14.4: events invalidate, the snapshot is read).
++// Changes of one run (or request) that come before the client took the last
++// ones are sent once. A client refetches what it shows when the stream opens:
++// changes made while it was closed are not replayed.
+ func (c *ManagedRunsController) events(w http.ResponseWriter, r *http.Request) {
+ 	if c.Svc == nil {
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/managed-run-events")
+@@ -70,11 +73,15 @@ func (c *ManagedRunsController) events(w http.ResponseWriter, r *http.Request) {
+ 				return
+ 			}
+ 			for _, x := range changes {
+-				data, err := json.Marshal(ManagedRunChangeEvent{RunID: x.RunID, ProjectID: x.ProjectID, Seq: x.Seq})
++				name, event := managedRunEvent(x)
++				if name == "" {
++					continue
++				}
++				data, err := json.Marshal(event)
+ 				if err != nil {
+ 					return
+ 				}
+-				if _, err := fmt.Fprintf(w, "event: managed_run\ndata: %s\n\n", data); err != nil {
++				if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data); err != nil {
+ 					return
+ 				}
+ 			}
+@@ -82,3 +89,15 @@ func (c *ManagedRunsController) events(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ }
++
++// managedRunEvent is the stream event of a change: its name and its data.
++// A change of a kind this route does not know is not sent.
++func managedRunEvent(x managedrunsvc.Change) (string, any) {
++	switch x.Kind {
++	case managedrunsvc.ChangeRun:
++		return "managed_run", ManagedRunChangeEvent{RunID: x.ID, ProjectID: x.ProjectID, Seq: x.Seq}
++	case managedrunsvc.ChangePlan:
++		return "managed_run_plan", ManagedRunPlanChangeEvent{PlanID: x.ID, ProjectID: x.ProjectID}
++	}
++	return "", nil
++}
+diff --git a/backend/internal/httpd/controllers/managed_run_events_test.go b/backend/internal/httpd/controllers/managed_run_events_test.go
+index 76331791a2..898a8bc64e 100644
+--- a/backend/internal/httpd/controllers/managed_run_events_test.go
++++ b/backend/internal/httpd/controllers/managed_run_events_test.go
+@@ -21,13 +21,13 @@ import (
+ type fakeWatch struct {
+ 	ready   chan struct{}
+ 	mu      sync.Mutex
+-	changes []managedrunsvc.RunChange
++	changes []managedrunsvc.Change
+ 	err     error
+ }
+ 
+ func (w *fakeWatch) Ready() <-chan struct{} { return w.ready }
+ 
+-func (w *fakeWatch) Take() ([]managedrunsvc.RunChange, error) {
++func (w *fakeWatch) Take() ([]managedrunsvc.Change, error) {
+ 	w.mu.Lock()
+ 	defer w.mu.Unlock()
+ 	if w.err != nil {
+@@ -38,7 +38,7 @@ func (w *fakeWatch) Take() ([]managedrunsvc.RunChange, error) {
+ 	return out, nil
+ }
+ 
+-func (w *fakeWatch) push(cs ...managedrunsvc.RunChange) {
++func (w *fakeWatch) push(cs ...managedrunsvc.Change) {
+ 	w.mu.Lock()
+ 	w.changes = append(w.changes, cs...)
+ 	w.mu.Unlock()
+@@ -61,7 +61,8 @@ func (w *fakeWatch) signal() {
+ 
+ // TestManagedRunEventsStream: the stream sends one managed_run event per
+ // changed run, with the run and the last fact it covers and nothing else,
+-// and ends when the caller loses access (B16).
++// one managed_run_plan event per changed plan request, nothing for a kind it
++// does not know, and ends when the caller loses access (B16).
+ func TestManagedRunEventsStream(t *testing.T) {
+ 	watch := &fakeWatch{ready: make(chan struct{}, 1)}
+ 	f := &fakeManagedRuns{watch: watch}
+@@ -98,9 +99,13 @@ func TestManagedRunEventsStream(t *testing.T) {
+ 	}
+ 	next() // the blank line that ends the comment
+ 
+-	watch.push(managedrunsvc.RunChange{RunID: "run-1", ProjectID: "mer", Seq: 7}, managedrunsvc.RunChange{RunID: "run-2", ProjectID: "mer"})
++	watch.push(managedrunsvc.Change{Kind: managedrunsvc.ChangeRun, ID: "run-1", ProjectID: "mer", Seq: 7},
++		managedrunsvc.Change{Kind: "other", ID: "x-1", ProjectID: "mer"},
++		managedrunsvc.Change{Kind: managedrunsvc.ChangePlan, ID: "plan-1", ProjectID: "mer"},
++		managedrunsvc.Change{Kind: managedrunsvc.ChangeRun, ID: "run-2", ProjectID: "mer"})
+ 	want := []string{
+ 		"event: managed_run", `data: {"runId":"run-1","projectId":"mer","seq":7}`, "",
++		"event: managed_run_plan", `data: {"planId":"plan-1","projectId":"mer"}`, "",
+ 		"event: managed_run", `data: {"runId":"run-2","projectId":"mer"}`, "",
+ 	}
+ 	for _, w := range want {
+diff --git a/backend/internal/service/managedrun/changes.go b/backend/internal/service/managedrun/changes.go
+index 64eb08cb59..eeff006a9a 100644
+--- a/backend/internal/service/managedrun/changes.go
++++ b/backend/internal/service/managedrun/changes.go
+@@ -7,31 +7,51 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ )
+ 
+-// RunChange says that a run moved: a fact was appended to its ledger, or a
+-// validation or review in its background started or ended (B16). It is a
+-// signal to read the run again, not the change itself: a client never builds
+-// the run's state from it (draft 14.4: events invalidate, the snapshot is
+-// read), so it carries no fact payload.
+-type RunChange struct {
+-	RunID     string `json:"runId"`
++// Kinds of change on the stream of managed run changes (B16).
++const (
++	// ChangeRun is a run that moved: a fact was appended to its ledger, a
++	// validation or review in its background started or ended, or its
++	// capacity waits changed.
++	ChangeRun = "run"
++	// ChangePlan is a plan request whose state changed: it was asked, the
++	// planning agent asked questions, it was answered, or it became a run or
++	// failed.
++	ChangePlan = "plan"
++)
++
++// Change says that a run or a plan request moved. It is a signal to read it
++// again, not the change itself: a client never builds the state from it
++// (draft 14.4: events invalidate, the snapshot is read), so it carries no
++// fact payload.
++type Change struct {
++	Kind string `json:"kind"`
++	// ID is the run's ID (ChangeRun) or the plan request's (ChangePlan).
++	ID        string `json:"id"`
+ 	ProjectID string `json:"projectId"`
+ 	// Seq is the last fact appended to the run that this change covers; 0
+-	// when only the run's background work changed.
++	// when only the run's background work or waits changed, and for a plan
++	// request.
+ 	Seq int64 `json:"seq,omitempty"`
+ }
+ 
+-// changeHub fans run changes out to their watchers.
++func runChange(run, project string) Change {
++	return Change{Kind: ChangeRun, ID: run, ProjectID: project}
++}
++
++func (c Change) key() string { return c.Kind + "\x00" + c.ID }
++
++// changeHub fans changes out to their watchers.
+ type changeHub struct {
+ 	mu   sync.Mutex
+ 	subs map[*changeSub]struct{}
+ }
+ 
+-// changeSub is one watcher. The changes of a run are merged until the
+-// watcher takes them: a slow watcher holds one entry per run, not one per
+-// fact, and a publisher never waits for it.
++// changeSub is one watcher. The changes of a run (or of a plan request) are
++// merged until the watcher takes them: a slow watcher holds one entry per
++// run, not one per fact, and a publisher never waits for it.
+ type changeSub struct {
+ 	mu      sync.Mutex
+-	pending map[string]RunChange
++	pending map[string]Change
+ 	order   []string
+ 	ready   chan struct{}
+ }
+@@ -51,7 +71,7 @@ func (h *changeHub) remove(s *changeSub) {
+ 	delete(h.subs, s)
+ }
+ 
+-func (h *changeHub) publish(c RunChange) {
++func (h *changeHub) publish(c Change) {
+ 	h.mu.Lock()
+ 	defer h.mu.Unlock()
+ 	for s := range h.subs {
+@@ -59,16 +79,17 @@ func (h *changeHub) publish(c RunChange) {
+ 	}
+ }
+ 
+-func (s *changeSub) put(c RunChange) {
++func (s *changeSub) put(c Change) {
++	k := c.key()
+ 	s.mu.Lock()
+-	prev, ok := s.pending[c.RunID]
++	prev, ok := s.pending[k]
+ 	if !ok {
+-		s.order = append(s.order, c.RunID)
++		s.order = append(s.order, k)
+ 	}
+ 	if prev.Seq > c.Seq {
+ 		c.Seq = prev.Seq
+ 	}
+-	s.pending[c.RunID] = c
++	s.pending[k] = c
+ 	s.mu.Unlock()
+ 	select {
+ 	case s.ready <- struct{}{}:
+@@ -76,19 +97,19 @@ func (s *changeSub) put(c RunChange) {
+ 	}
+ }
+ 
+-func (s *changeSub) take() []RunChange {
++func (s *changeSub) take() []Change {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+-	out := make([]RunChange, 0, len(s.order))
+-	for _, run := range s.order {
+-		out = append(out, s.pending[run])
++	out := make([]Change, 0, len(s.order))
++	for _, k := range s.order {
++		out = append(out, s.pending[k])
+ 	}
+-	s.pending, s.order = map[string]RunChange{}, nil
++	s.pending, s.order = map[string]Change{}, nil
+ 	return out
+ }
+ 
+ // noticingFacts is the ledger as a project's controller sees it: every fact
+-// the controller appends is told to the watchers of run changes.
++// the controller appends is told to the watchers of changes.
+ type noticingFacts struct {
+ 	fact.Store
+ 	project string
+@@ -98,58 +119,66 @@ type noticingFacts struct {
+ func (f noticingFacts) Append(ctx context.Context, x fact.Fact) (fact.Fact, error) {
+ 	out, err := f.Store.Append(ctx, x)
+ 	if err == nil {
+-		f.hub.publish(RunChange{RunID: out.RunID, ProjectID: f.project, Seq: out.Seq})
++		c := runChange(out.RunID, f.project)
++		c.Seq = out.Seq
++		f.hub.publish(c)
+ 	}
+ 	return out, err
+ }
+ 
+-// ChangeWatch is a watch of the run changes the caller may know about (the
++// planMoved tells the watchers that a plan request's state changed.
++func (s *Service) planMoved(job PlanJob) {
++	s.changes.publish(Change{Kind: ChangePlan, ID: job.ID, ProjectID: job.ProjectID})
++}
++
++// ChangeWatch is a watch of the changes the caller may know about (the
+ // stream route of B16).
+ type ChangeWatch interface {
+ 	// Ready is signalled when changes wait to be taken.
+ 	Ready() <-chan struct{}
+ 	// Take returns the changes that came since the last take; see
+-	// RunChanges.Take.
+-	Take() ([]RunChange, error)
++	// Changes.Take.
++	Take() ([]Change, error)
+ }
+ 
+-// RunChanges is the service's ChangeWatch.
+-type RunChanges struct {
++// ChangeStream is the service's ChangeWatch.
++type ChangeStream struct {
+ 	s   *Service
+ 	ctx context.Context
+ 	sub *changeSub
+ }
+ 
+-// WatchChanges starts watching run changes for the caller of ctx; the watch
+-// ends with ctx. A remote caller needs an enabled grant, as for every read.
++// WatchChanges starts watching the changes of runs and plan requests for the
++// caller of ctx; the watch ends with ctx. A remote caller needs an enabled
++// grant, as for every read.
+ func (s *Service) WatchChanges(ctx context.Context) (ChangeWatch, error) {
+ 	if _, err := s.access(ctx); err != nil {
+ 		return nil, err
+ 	}
+-	sub := &changeSub{pending: map[string]RunChange{}, ready: make(chan struct{}, 1)}
++	sub := &changeSub{pending: map[string]Change{}, ready: make(chan struct{}, 1)}
+ 	s.changes.add(sub)
+ 	go func() {
+ 		<-ctx.Done()
+ 		s.changes.remove(sub)
+ 	}()
+-	return &RunChanges{s: s, ctx: ctx, sub: sub}, nil
++	return &ChangeStream{s: s, ctx: ctx, sub: sub}, nil
+ }
+ 
+ // Ready is signalled when changes wait to be taken.
+-func (w *RunChanges) Ready() <-chan struct{} { return w.sub.ready }
+-
+-// Take returns the changes that came since the last take, one per run, in
+-// the order the runs first changed, without the runs of projects the caller
+-// may not know about (the grant is read again each time). It may return none.
+-// An error means the caller lost access (a remote grant that was turned off):
+-// the stream ends.
+-func (w *RunChanges) Take() ([]RunChange, error) {
++func (w *ChangeStream) Ready() <-chan struct{} { return w.sub.ready }
++
++// Take returns the changes that came since the last take, one per run or
++// plan request, in the order they first changed, without those of projects
++// the caller may not know about (the grant is read again each time). It may
++// return none. An error means the caller lost access (a remote grant that
++// was turned off): the stream ends.
++func (w *ChangeStream) Take() ([]Change, error) {
+ 	acc, err := w.s.access(w.ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	changes := w.sub.take()
+-	out := make([]RunChange, 0, len(changes))
++	out := make([]Change, 0, len(changes))
+ 	for _, c := range changes {
+ 		if acc.sees(c.ProjectID) {
+ 			out = append(out, c)
+diff --git a/backend/internal/service/managedrun/changes_test.go b/backend/internal/service/managedrun/changes_test.go
+index e8eb85def6..9b1b8e8b5e 100644
+--- a/backend/internal/service/managedrun/changes_test.go
++++ b/backend/internal/service/managedrun/changes_test.go
+@@ -4,10 +4,14 @@ import (
+ 	"context"
+ 	"testing"
+ 	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
+ )
+ 
+ // takeChanges waits for the watch to be ready and takes what it holds.
+-func takeChanges(t *testing.T, w ChangeWatch) []RunChange {
++func takeChanges(t *testing.T, w ChangeWatch) []Change {
+ 	t.Helper()
+ 	select {
+ 	case <-w.Ready():
+@@ -21,6 +25,53 @@ func takeChanges(t *testing.T, w ChangeWatch) []RunChange {
+ 	return cs
+ }
+ 
++// takeUntil takes changes until one of them is of want's kind, ID and
++// project, and returns them all.
++func takeUntil(t *testing.T, w ChangeWatch, want Change) []Change {
++	t.Helper()
++	var all []Change
++	deadline := time.Now().Add(time.Minute)
++	for {
++		select {
++		case <-w.Ready():
++		case <-time.After(time.Until(deadline)):
++			t.Fatalf("no change %+v came; came %+v", want, all)
++		}
++		cs, err := w.Take()
++		if err != nil {
++			t.Fatalf("take: %v", err)
++		}
++		all = append(all, cs...)
++		for _, c := range cs {
++			if c.Kind == want.Kind && c.ID == want.ID && c.ProjectID == want.ProjectID {
++				return all
++			}
++		}
++	}
++}
++
++// quiet waits until the watch has had nothing for a while (the run loops of
++// the fixture step every 20 ms) and returns what came meanwhile.
++func quiet(t *testing.T, w ChangeWatch) []Change {
++	t.Helper()
++	var all []Change
++	deadline := time.Now().Add(time.Minute)
++	for time.Now().Before(deadline) {
++		select {
++		case <-w.Ready():
++			cs, err := w.Take()
++			if err != nil {
++				t.Fatalf("take: %v", err)
++			}
++			all = append(all, cs...)
++		case <-time.After(300 * time.Millisecond):
++			return all
++		}
++	}
++	t.Fatal("the watch never went quiet")
++	return nil
++}
++
+ // B16: a watch hears of each run that moved once, however many facts it
+ // got, with its project and its last fact. A remote caller hears only of the
+ // runs of granted projects, cannot watch without a grant, and is not told
+@@ -50,7 +101,7 @@ func TestWatchHearsOfRunChanges(t *testing.T) {
+ 		}
+ 		return fs[len(fs)-1].Seq
+ 	}
+-	want := []RunChange{{RunID: mer, ProjectID: "mer", Seq: last(mer)}, {RunID: oth, ProjectID: "oth", Seq: last(oth)}}
++	want := []Change{{Kind: ChangeRun, ID: mer, ProjectID: "mer", Seq: last(mer)}, {Kind: ChangeRun, ID: oth, ProjectID: "oth", Seq: last(oth)}}
+ 	if got := takeChanges(t, local); len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+ 		t.Fatalf("local watch: %+v, want %+v", got, want)
+ 	}
+@@ -95,3 +146,134 @@ func TestWatchHearsOfRunChanges(t *testing.T) {
+ 		time.Sleep(10 * time.Millisecond)
+ 	}
+ }
++
++// B16, b60: a plan request is told each time its state changes: asked,
++// questions from the planning agent, answered, made into a run. A remote
++// caller does not hear of the requests of projects it may not see.
++func TestWatchHearsOfPlanRequests(t *testing.T) {
++	f, grant := remoteFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++	hold := make(chan struct{})
++	f.planner.mu.Lock()
++	f.planner.hold = hold
++	f.planner.mu.Unlock()
++	f.planner.set(`{"questions": ["which case?"]}`, planT01)
++
++	local, err := f.svc.WatchChanges(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"oth"}}
++	remote, err := f.svc.WatchChanges(WithRemoteCaller(ctx))
++	if err != nil {
++		t.Fatal(err)
++	}
++	asked := Change{Kind: ChangePlan, ID: "ask-w", ProjectID: "mer"}
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-w", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	// Asked: told while the agent still plans.
++	takeUntil(t, local, asked)
++	if job, _ := f.svc.GetPlan(ctx, "ask-w"); job.State != PlanPlanning {
++		t.Fatalf("job %+v", job)
++	}
++	// The agent asks: told.
++	hold <- struct{}{}
++	takeUntil(t, local, asked)
++	if job := f.waitPlan(t, "ask-w", PlanNeedsInput, PlanFailed, PlanCreated); job.State != PlanNeedsInput {
++		t.Fatalf("job %+v", job)
++	}
++	// Answered: told before the agent runs again.
++	if _, err := f.svc.AnswerPlan(ctx, "ask-w", []string{"2+2"}); err != nil {
++		t.Fatal(err)
++	}
++	takeUntil(t, local, asked)
++	// The plan becomes a run: told, and so is the run.
++	hold <- struct{}{}
++	job := f.waitPlan(t, "ask-w", PlanCreated, PlanFailed)
++	if job.State != PlanCreated {
++		t.Fatalf("job %+v", job)
++	}
++	f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	got := append(takeUntil(t, local, asked), quiet(t, local)...)
++	ran := false
++	for _, c := range got {
++		ran = ran || (c.Kind == ChangeRun && c.ID == job.RunID && c.ProjectID == "mer" && c.Seq > 0)
++	}
++	if !ran {
++		t.Fatalf("the run %s the plan became was not told: %+v", job.RunID, got)
++	}
++
++	// The remote caller sees project oth only: a run of oth comes, the
++	// request of mer never does.
++	oth := f.createRun(t, "oth")
++	for _, c := range takeUntil(t, remote, Change{Kind: ChangeRun, ID: oth, ProjectID: "oth"}) {
++		if c.ProjectID != "oth" {
++			t.Fatalf("remote watch of project oth heard of %+v", c)
++		}
++	}
++}
++
++func lastSeq(t *testing.T, f fixture, run string) int64 {
++	t.Helper()
++	fs, err := f.svc.d.Facts.List(context.Background(), run, 0)
++	if err != nil || len(fs) == 0 {
++		t.Fatalf("facts of %s: %d, %v", run, len(fs), err)
++	}
++	return fs[len(fs)-1].Seq
++}
++
++// B16, b60: a run's capacity wait is told when it starts and when its reason
++// changes, though no fact is appended for it.
++func TestWatchHearsOfHostWaits(t *testing.T) {
++	f := newFixture(t)
++	f.svc.gate.lim.waitOnUnknown = true
++	short := roomy
++	short.AvailableMB = 1500 // below the 4096 MB floor
++	f.probe.Set(short)
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++	watch, err := f.svc.WatchChanges(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	run := f.createRun(t, "mer")
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("c-approve", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	waitFor := func(reason string) {
++		t.Helper()
++		deadline := time.Now().Add(time.Minute)
++		for {
++			d, err := f.svc.Get(ctx, run)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(d.HostWaits) == 1 && d.HostWaits[0].Reason == reason && d.HostWaits[0].Kind == engine.WorkValidation {
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("waits %+v, want one validation wait for %s", d.HostWaits, reason)
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	}
++	waitFor(ReasonHostMemory)
++	quiet(t, watch)
++	before := lastSeq(t, f, run)
++
++	// Memory unknown: the wait's reason changes, no fact is appended, and
++	// the run is told.
++	f.probe.Set(hostcap.Snapshot{Probe: hostcap.ProbeUnknown, Error: "no probe"})
++	got := takeUntil(t, watch, Change{Kind: ChangeRun, ID: run, ProjectID: "mer"})
++	waitFor(ReasonHostMemoryUnknown)
++	if after := lastSeq(t, f, run); after != before {
++		t.Fatalf("facts appended while the run waited: seq %d -> %d (%+v)", before, after, got)
++	}
++}
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index ee37b7cd77..3de6414b1a 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -169,6 +169,7 @@ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error)
+ 	s.plans[id] = job
+ 	out := job.PlanJob
+ 	s.mu.Unlock()
++	s.planMoved(out)
+ 	s.runPlan(id)
+ 	return out, nil
+ }
+@@ -246,6 +247,7 @@ func (s *Service) AnswerPlan(ctx context.Context, id string, answers []string) (
+ 	job.State, job.Questions, job.UpdatedAt = PlanPlanning, []string{}, s.d.Now().UTC()
+ 	out := job.PlanJob
+ 	s.mu.Unlock()
++	s.planMoved(out)
+ 	s.runPlan(id)
+ 	return out, nil
+ }
+@@ -275,7 +277,9 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 		s.mu.Lock()
+ 		change(job)
+ 		job.UpdatedAt = s.d.Now().UTC()
++		out := job.PlanJob
+ 		s.mu.Unlock()
++		s.planMoved(out)
+ 	}
+ 	fail := func(err error) {
+ 		s.d.Logger.Warn("managedrun: plan request", "plan", id, "error", err)
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index 3088c5981c..1ac865a2f8 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -22,9 +22,22 @@ type scriptPlanner struct {
+ 	answers []string
+ 	err     error
+ 	briefs  []string
++	// hold, when set, makes each call wait for a value from it (or for the
++	// end of its context) before it answers.
++	hold chan struct{}
+ }
+ 
+-func (p *scriptPlanner) Plan(_ context.Context, req engine.PlanRequest) (string, error) {
++func (p *scriptPlanner) Plan(ctx context.Context, req engine.PlanRequest) (string, error) {
++	p.mu.Lock()
++	hold := p.hold
++	p.mu.Unlock()
++	if hold != nil {
++		select {
++		case <-hold:
++		case <-ctx.Done():
++			return "", ctx.Err()
++		}
++	}
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+ 	p.briefs = append(p.briefs, req.Brief)
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 9ae670be3e..a518ae6364 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -240,13 +240,15 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		// (B06) or for the reviewer (B07). The run is stepped again when its
+ 		// validation or review ended.
+ 		AsyncChecks: true, AsyncReviews: true,
+-		// The watchers of the run's changes hear of its background work too:
+-		// the screen shows what runs (Activities).
++		// The watchers of the run's changes hear of its background work and
++		// of its capacity waits too, which are no facts: the screen shows
++		// what runs (Activities) and what waits (HostWaits).
+ 		ChecksDone: func(run string) {
+ 			s.wake(run)
+-			s.changes.publish(RunChange{RunID: run, ProjectID: projectID})
++			s.changes.publish(runChange(run, projectID))
+ 		},
+-		ChecksStarted: func(run string) { s.changes.publish(RunChange{RunID: run, ProjectID: projectID}) },
++		ChecksStarted: func(run string) { s.changes.publish(runChange(run, projectID)) },
++		WaitsChanged:  func(run string) { s.changes.publish(runChange(run, projectID)) },
+ 		Planner:       s.d.Planners(cfg), PlannerBinding: PlannerBinding,
+ 		PaidBindings: paid, QuotaWaitLimit: time.Duration(cfg.QuotaWaitMinutes) * time.Minute,
+ 		BindingReady: func(binding string) bool { return s.bindingReady(cfg, binding) },
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 2f096d01d0..b1e045b641 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -1329,7 +1329,7 @@ export interface paths {
+             path?: never;
+             cookie?: never;
+         };
+-        /** Stream a signal each time a managed run the caller may see moved (event managed_run); read the run again on it */
++        /** Stream a signal each time a managed run the caller may see moved (event managed_run, data ManagedRunChangeEvent) or a plan request changed its state (event managed_run_plan, data {planId, projectId}); read it again on it */
+         get: operations["streamManagedRuns"];
+         put?: never;
+         post?: never;
+@@ -6347,7 +6347,7 @@ export interface components {
+             runId: string;
+             /**
+              * Format: int64
+-             * @description The last fact appended to the run that the event covers; absent when only the run's background work (validations, reviews) changed.
++             * @description The last fact appended to the run that the event covers; absent when only the run's background work (validations, reviews) or its capacity waits changed.
+              */
+             seq?: number;
+         };
+diff --git a/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx b/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
+index 9a3ce8c216..2d445836f4 100644
+--- a/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunNoticeRuntime.test.tsx
+@@ -1,7 +1,7 @@
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import { act, render, waitFor } from "@testing-library/react";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+-import { managedRunsQueryKey, useManagedRunsWaiting } from "../hooks/useManagedRuns";
++import { managedRunPlansQueryKey, managedRunsQueryKey, useManagedRunsWaiting } from "../hooks/useManagedRuns";
+ import { ManagedRunNoticeRuntime } from "./ManagedRunNoticeRuntime";
+ 
+ const mocks = vi.hoisted(() => ({
+@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
+ 	navigate: vi.fn(),
+ 	click: undefined as ((id: string) => void) | undefined,
+ 	runs: [] as Array<Record<string, unknown>>,
++	plans: [] as Array<Record<string, unknown>>,
+ }));
+ 
+ vi.mock("../lib/api-client", () => ({
+@@ -38,6 +39,11 @@ function summary(id: string, phase: string, decisions: string[], projectId = "de
+ 	return { id, projectId, targetRef: "refs/heads/main", phase, allowedActions: [], blockedReasons: [], pendingDecisions: decisions.length, decisions, hostWaits: 0, lastSeq: 1, hostRef: "local" };
+ }
+ 
++function planJob(id: string, state: string, revision: number, projectId = "demo") {
++	return { id, projectId, state, questions: state === "needs_input" ? ["which case?"] : [], approvable: false, attempts: 1,
++		request: { packageId: "rp", title: "two plus two", requirements: [], revision }, startedAt: "2026-12-15T00:00:00Z", updatedAt: "2026-12-15T00:00:00Z" };
++}
++
+ function Waiting() {
+ 	return <output data-testid="waiting">{useManagedRunsWaiting()}</output>;
+ }
+@@ -59,8 +65,10 @@ beforeEach(() => {
+ 	mocks.navigate.mockReset();
+ 	mocks.click = undefined;
+ 	mocks.runs = [];
++	mocks.plans = [];
+ 	mocks.get.mockImplementation(async (path: string) => {
+ 		if (path === "/api/v1/managed-runs") return { data: { runs: mocks.runs } };
++		if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans } };
+ 		return { data: undefined };
+ 	});
+ });
+@@ -118,4 +126,32 @@ describe("ManagedRunNoticeRuntime", () => {
+ 		mocks.click?.("managed-run:run-new:plan_approval");
+ 		expect(mocks.navigate).toHaveBeenCalledWith({ to: "/managed-runs", search: { project: "other" } });
+ 	});
++
++	it("tells each round of a plan request's questions once, counts the request, and opens its project on a click (b60)", async () => {
++		mocks.plans = [planJob("plan-old", "needs_input", 1)];
++		const { client, getByTestId } = renderRuntime();
++		// What already asked when the app started is counted, not told.
++		await waitFor(() => expect(getByTestId("waiting")).toHaveTextContent("1"));
++		expect(mocks.show).not.toHaveBeenCalled();
++
++		mocks.plans = [planJob("plan-old", "needs_input", 1), planJob("plan-new", "needs_input", 1, "other"), planJob("plan-busy", "planning", 1)];
++		await act(() => client.invalidateQueries({ queryKey: managedRunPlansQueryKey }));
++		await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(1));
++		expect(mocks.show).toHaveBeenCalledWith({
++			id: "managed-run:plan:plan-new:r1",
++			title: "The planning agent has questions about your plan request",
++			body: "two plus two",
++			type: "needs_input",
++		});
++		expect(getByTestId("waiting")).toHaveTextContent("2");
++
++		// Answered, then asked again: a new round, told again.
++		mocks.plans = [planJob("plan-old", "needs_input", 1), planJob("plan-new", "needs_input", 2, "other")];
++		await act(() => client.invalidateQueries({ queryKey: managedRunPlansQueryKey }));
++		await waitFor(() => expect(mocks.show).toHaveBeenCalledTimes(2));
++		expect(mocks.show).toHaveBeenLastCalledWith(expect.objectContaining({ id: "managed-run:plan:plan-new:r2" }));
++
++		mocks.click?.("managed-run:plan:plan-new:r2");
++		expect(mocks.navigate).toHaveBeenCalledWith({ to: "/managed-runs", search: { project: "other" } });
++	});
+ });
+diff --git a/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx b/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
+index 9498a73ef5..4e8856b2a4 100644
+--- a/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
++++ b/frontend/src/renderer/components/ManagedRunNoticeRuntime.tsx
+@@ -1,9 +1,9 @@
+ import { useNavigate } from "@tanstack/react-router";
+ import { useEffect, useRef } from "react";
+ import { useTranslation } from "react-i18next";
+-import { useManagedRunEvents, useManagedRuns } from "../hooks/useManagedRuns";
++import { useManagedRunEvents, useManagedRunPlans, useManagedRuns } from "../hooks/useManagedRuns";
+ import { aoBridge } from "../lib/bridge";
+-import { MANAGED_RUN_NOTICE_PREFIX, type ManagedRunNotice, newNotices, openNotices } from "../lib/managed-run-notices";
++import { MANAGED_RUN_NOTICE_PREFIX, type ManagedRunNotice, newNotices, openNotices, openPlanNotices } from "../lib/managed-run-notices";
+ 
+ /** How often the shell reads the run list for notices, on any screen and while the window is hidden. */
+ export const MANAGED_RUN_NOTICE_INTERVAL_MS = 15_000;
+@@ -11,42 +11,57 @@ export const MANAGED_RUN_NOTICE_INTERVAL_MS = 15_000;
+ const TITLE_KEYS = {
+ 	plan_approval: "managedRuns.notice.planApproval.title",
+ 	plan_version_approval: "managedRuns.notice.planVersionApproval.title",
++	plan_questions: "managedRuns.notice.planQuestions.title",
+ } as const;
+ 
+ /**
+- * Tells the owner about run decisions that have no AO session to carry a
+- * notification: a run that starts to wait for its plan approval, and a plan
+- * version proposed for an approved run (B16). It is mounted in the shell, so
+- * it works on every screen: it keeps the run list current (the sidebar's
+- * count reads the same list) and shows an OS notification once per decision.
+- * A click opens the managed runs of that project.
++ * Tells the owner about what waits for them and has no AO session to carry a
++ * notification: a run that starts to wait for its plan approval, a plan
++ * version proposed for an approved run, and a plan request whose planning
++ * agent asked questions (B16). It is mounted in the shell, so it works on
++ * every screen: it keeps the run list and the plan requests current (the
++ * sidebar's count reads the same lists) and shows an OS notification once per
++ * decision or round of questions. A click opens the managed runs of that
++ * project.
+  */
+ export function ManagedRunNoticeRuntime() {
+ 	const { t } = useTranslation();
+ 	const navigate = useNavigate();
+ 	const { data: runs } = useManagedRuns({ interval: MANAGED_RUN_NOTICE_INTERVAL_MS, background: true });
+-	// The daemon's change stream reads the runs again as soon as one moves, so
+-	// a decision is told without waiting for the next poll (b59).
++	const { data: plans } = useManagedRunPlans({ interval: MANAGED_RUN_NOTICE_INTERVAL_MS, background: true });
++	// The daemon's change stream reads the runs and the plan requests again as
++	// soon as one moves, so a decision is told without waiting for the next
++	// poll (b59, b60).
+ 	useManagedRunEvents();
+-	const seen = useRef<Set<string> | null>(null);
++	const seenRuns = useRef<Set<string> | null>(null);
++	const seenPlans = useRef<Set<string> | null>(null);
+ 	const shown = useRef(new Map<string, ManagedRunNotice>());
+ 
+ 	useEffect(() => {
+-		if (!runs) return;
+-		const open = openNotices(runs);
+-		for (const notice of newNotices(seen.current, open)) {
++		function show(notice: ManagedRunNotice) {
+ 			shown.current.set(notice.id, notice);
+ 			if (shown.current.size > 64) shown.current.delete(shown.current.keys().next().value!);
+ 			void aoBridge.notifications.show({
+ 				id: notice.id,
+ 				title: t(TITLE_KEYS[notice.kind]),
+-				body: t("managedRuns.notice.body", { run: notice.runId, target: notice.targetRef }),
+-				// The run waits on the owner like a blocked agent does.
++				body: notice.kind === "plan_questions"
++					? t("managedRuns.notice.planQuestions.body", { request: notice.title ?? notice.planId })
++					: t("managedRuns.notice.body", { run: notice.runId, target: notice.targetRef }),
++				// It waits on the owner like a blocked agent does.
+ 				type: "needs_input",
+ 			});
+ 		}
+-		seen.current = new Set(open.map((notice) => notice.id));
+-	}, [runs, t]);
++		if (runs) {
++			const open = openNotices(runs);
++			for (const notice of newNotices(seenRuns.current, open)) show(notice);
++			seenRuns.current = new Set(open.map((notice) => notice.id));
++		}
++		if (plans) {
++			const open = openPlanNotices(plans);
++			for (const notice of newNotices(seenPlans.current, open)) show(notice);
++			seenPlans.current = new Set(open.map((notice) => notice.id));
++		}
++	}, [runs, plans, t]);
+ 
+ 	useEffect(() => {
+ 		return aoBridge.notifications.onClick((id) => {
+diff --git a/frontend/src/renderer/hooks/useManagedRunEvents.test.tsx b/frontend/src/renderer/hooks/useManagedRunEvents.test.tsx
+index 133ea2296d..1050adbb3d 100644
+--- a/frontend/src/renderer/hooks/useManagedRunEvents.test.tsx
++++ b/frontend/src/renderer/hooks/useManagedRunEvents.test.tsx
+@@ -60,7 +60,7 @@ afterEach(() => {
+ });
+ 
+ describe("useManagedRunEvents", () => {
+-	it("reads everything once when the stream opens and the moved run at each event", () => {
++	it("reads everything once when the stream opens, the moved run at each run event and the plan requests at each plan event", () => {
+ 		mount();
+ 		expect(EventSourceStub.instances.map((source) => source.url)).toEqual(["http://127.0.0.1:3911/api/v1/managed-run-events"]);
+ 		const source = EventSourceStub.instances[0];
+@@ -83,6 +83,11 @@ describe("useManagedRunEvents", () => {
+ 			{ queryKey: ["managed-runs"], exact: true },
+ 			{ queryKey: ["managed-runs", "host"], exact: true },
+ 		]);
++
++		// A plan request that changed its state: the plan requests are read again, nothing else.
++		invalidated = [];
++		act(() => source.emit("managed_run_plan", JSON.stringify({ planId: "plan-a", projectId: "demo" })));
++		expect(invalidated).toEqual([{ queryKey: ["managed-runs", "plans"], exact: true }]);
+ 	});
+ 
+ 	it("opens a stream the browser gave up on again after a pause, and stops with the shell", () => {
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 9fc695ccb5..670df18c73 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -2,7 +2,7 @@ import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tansta
+ import { useEffect, useSyncExternalStore } from "react";
+ import type { components } from "../../api/schema";
+ import { apiClient, apiErrorMessage, getApiBaseUrl, hasTrustedApiBaseUrl, subscribeApiBaseUrl } from "../lib/api-client";
+-import { waitingRunCount } from "../lib/managed-run-notices";
++import { waitingPlanCount, waitingRunCount } from "../lib/managed-run-notices";
+ 
+ export type ManagedRunSummary = components["schemas"]["ManagedRunSummary"];
+ export type ManagedRunDetail = components["schemas"]["ManagedRunResponse"];
+@@ -176,12 +176,13 @@ function runIdOf(data: unknown): string | null {
+ 
+ /**
+  * Follows the daemon's stream of managed run changes (B16): each event names
+- * a run that moved (a fact was recorded, or a validation or review started or
+- * ended), and the queries that show it are read again at once instead of at
+- * their next poll. The polls stay as they are: they cover what the stream
+- * does not carry and a daemon without the stream. When the stream opens,
+- * everything is read once, since changes made while it was closed are not
+- * replayed. Mount it once (the shell's notice runtime does).
++ * a run that moved (a fact was recorded, a validation or review started or
++ * ended, or its capacity waits changed) or a plan request whose state changed,
++ * and the queries that show it are read again at once instead of at their
++ * next poll. The polls stay as they are: they cover what the stream does not
++ * carry and a daemon without the stream. When the stream opens, everything is
++ * read once, since changes made while it was closed are not replayed. Mount
++ * it once (the shell's notice runtime does).
+  */
+ export function useManagedRunEvents(): void {
+ 	const client = useQueryClient();
+@@ -201,6 +202,9 @@ export function useManagedRunEvents(): void {
+ 			opened.addEventListener("managed_run", (event) => {
+ 				if (!disposed) invalidateManagedRun(client, runIdOf((event as MessageEvent).data));
+ 			});
++			opened.addEventListener("managed_run_plan", () => {
++				if (!disposed) void client.invalidateQueries({ queryKey: managedRunPlansQueryKey, exact: true });
++			});
+ 			opened.onerror = () => {
+ 				// While connecting the browser retries on its own; a stream it gave
+ 				// up on (closed) is opened again after a pause.
+@@ -256,13 +260,15 @@ export function useManagedRuns(options: { interval?: number; background?: boolea
+ }
+ 
+ /**
+- * How many runs wait for a decision of the owner, from the list another
+- * reader keeps current (the shell's notice runtime). It does not read the
+- * daemon itself: without that reader it is 0.
++ * How many runs wait for a decision of the owner, and plan requests for the
++ * owner's answers, from the lists another reader keeps current (the shell's
++ * notice runtime). It does not read the daemon itself: without that reader it
++ * is 0.
+  */
+ export function useManagedRunsWaiting(): number {
+ 	const { data } = useQuery({ queryKey: managedRunsQueryKey, queryFn: fetchManagedRuns, enabled: false });
+-	return waitingRunCount(data);
++	const { data: plans } = useQuery({ queryKey: managedRunPlansQueryKey, queryFn: fetchManagedRunPlans, enabled: false });
++	return waitingRunCount(data) + waitingPlanCount(plans);
+ }
+ 
+ export function useManagedRun(runId: string | null) {
+@@ -452,16 +458,23 @@ export function useManagedRunPlanVersion(runId: string | null, digest: string |
+ 	});
+ }
+ 
+-/** Plan requests to the planning agent; they live in the daemon until they become runs. */
+-export function useManagedRunPlans() {
++async function fetchManagedRunPlans(): Promise<ManagedRunPlanJob[]> {
++	const { data, error } = await apiClient.GET("/api/v1/managed-run-plans", { params: { query: {} } });
++	if (error) throw new Error(apiErrorMessage(error));
++	return data?.plans ?? [];
++}
++
++/**
++ * Plan requests to the planning agent; they live in the daemon until they
++ * become runs. The shell's notice runtime reads them on every screen, in the
++ * background too (options as useManagedRuns).
++ */
++export function useManagedRunPlans(options: { interval?: number; background?: boolean } = {}) {
+ 	return useQuery({
+ 		queryKey: managedRunPlansQueryKey,
+-		queryFn: async () => {
+-			const { data, error } = await apiClient.GET("/api/v1/managed-run-plans", { params: { query: {} } });
+-			if (error) throw new Error(apiErrorMessage(error));
+-			return data?.plans ?? [];
+-		},
+-		refetchInterval: 5_000,
++		queryFn: fetchManagedRunPlans,
++		refetchInterval: options.interval ?? 5_000,
++		refetchIntervalInBackground: options.background ?? false,
+ 		...readWhenShown,
+ 	});
+ }
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 9fe15dff93..3300b2ce38 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3585,6 +3585,8 @@
+ 	"managedRuns.notice.planApproval.title": "Ein verwalteter Lauf wartet auf Ihre Plangenehmigung",
+ 	"managedRuns.notice.planVersionApproval.title": "Ein verwalteter Lauf wartet auf Ihre Genehmigung einer neuen Planversion",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "Der Planungsagent hat Fragen zu Ihrer Plananfrage",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Verwaltete Läufe werden geladen…",
+ 	"managedRuns.empty.title": "Noch keine verwalteten Läufe",
+ 	"managedRuns.empty.description": "Ein Lauf erscheint hier, sobald für ein Projekt ein Plan angefordert wurde.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 7b85b3a313..b97a590e86 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3566,6 +3566,8 @@
+ 	"managedRuns.notice.planApproval.title": "A managed run waits for your plan approval",
+ 	"managedRuns.notice.planVersionApproval.title": "A managed run waits for your approval of a new plan version",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "The planning agent has questions about your plan request",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Loading managed runs…",
+ 	"managedRuns.empty.title": "No managed runs yet",
+ 	"managedRuns.empty.description": "A run shows up here once a plan has been requested for a project.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index b2d605c8a4..1567a701d6 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3654,6 +3654,8 @@
+ 	"managedRuns.notice.planApproval.title": "Una ejecución gestionada espera tu aprobación del plan",
+ 	"managedRuns.notice.planVersionApproval.title": "Una ejecución gestionada espera tu aprobación de una nueva versión del plan",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "El agente de planificación tiene preguntas sobre tu solicitud de plan",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Cargando ejecuciones gestionadas…",
+ 	"managedRuns.empty.title": "Aún no hay ejecuciones gestionadas",
+ 	"managedRuns.empty.description": "Una ejecución aparece aquí cuando se solicita un plan para un proyecto.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index abcc33ab68..a48e41cc83 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3654,6 +3654,8 @@
+ 	"managedRuns.notice.planApproval.title": "Une exécution gérée attend votre approbation du plan",
+ 	"managedRuns.notice.planVersionApproval.title": "Une exécution gérée attend votre approbation d’une nouvelle version du plan",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "L’agent de planification a des questions sur votre demande de plan",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Chargement des exécutions gérées…",
+ 	"managedRuns.empty.title": "Aucune exécution gérée pour l'instant",
+ 	"managedRuns.empty.description": "Une exécution apparaît ici dès qu'un plan a été demandé pour un projet.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index f1ff1dd638..b0c842b3cf 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3585,6 +3585,8 @@
+ 	"managedRuns.notice.planApproval.title": "管理実行が計画の承認を待っています",
+ 	"managedRuns.notice.planVersionApproval.title": "管理実行が計画の新しいバージョンの承認を待っています",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "計画エージェントが計画リクエストについて質問しています",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "管理実行を読み込んでいます…",
+ 	"managedRuns.empty.title": "管理実行はまだありません",
+ 	"managedRuns.empty.description": "プロジェクトに計画を依頼すると、ここに実行が表示されます。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 1308da8ddc..ec50fae610 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3585,6 +3585,8 @@
+ 	"managedRuns.notice.planApproval.title": "관리 실행이 계획 승인을 기다립니다",
+ 	"managedRuns.notice.planVersionApproval.title": "관리 실행이 계획 새 버전의 승인을 기다립니다",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "계획 에이전트가 계획 요청에 대해 질문했습니다",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "관리 실행을 불러오는 중…",
+ 	"managedRuns.empty.title": "아직 관리 실행이 없습니다",
+ 	"managedRuns.empty.description": "프로젝트에 계획을 요청하면 실행이 여기에 나타납니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index bea298b2ca..8addf02397 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3654,6 +3654,8 @@
+ 	"managedRuns.notice.planApproval.title": "Uma execução gerenciada aguarda sua aprovação do plano",
+ 	"managedRuns.notice.planVersionApproval.title": "Uma execução gerenciada aguarda sua aprovação de uma nova versão do plano",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "O agente de planejamento tem perguntas sobre sua solicitação de plano",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Carregando execuções gerenciadas…",
+ 	"managedRuns.empty.title": "Ainda não há execuções gerenciadas",
+ 	"managedRuns.empty.description": "Uma execução aparece aqui quando um plano é solicitado para um projeto.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 834dd5fef0..1093e473d5 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3567,6 +3567,8 @@
+ 	"managedRuns.notice.planApproval.title": "托管运行正在等待您批准计划",
+ 	"managedRuns.notice.planVersionApproval.title": "托管运行正在等待您批准新的计划版本",
+ 	"managedRuns.notice.body": "{{run}} → {{target}}",
++	"managedRuns.notice.planQuestions.title": "规划代理对您的计划请求有疑问",
++	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "正在加载托管运行…",
+ 	"managedRuns.empty.title": "还没有托管运行",
+ 	"managedRuns.empty.description": "为项目请求计划后,运行会显示在这里。",
+diff --git a/frontend/src/renderer/lib/managed-run-notices.test.ts b/frontend/src/renderer/lib/managed-run-notices.test.ts
+index 65554603ca..51edd8353b 100644
+--- a/frontend/src/renderer/lib/managed-run-notices.test.ts
++++ b/frontend/src/renderer/lib/managed-run-notices.test.ts
+@@ -1,6 +1,6 @@
+ import { describe, expect, it } from "vitest";
+-import type { ManagedRunSummary } from "../hooks/useManagedRuns";
+-import { decisionKinds, newNotices, openNotices, waitingRunCount } from "./managed-run-notices";
++import type { ManagedRunPlanJob, ManagedRunSummary } from "../hooks/useManagedRuns";
++import { decisionKinds, newNotices, openNotices, openPlanNotices, waitingPlanCount, waitingRunCount } from "./managed-run-notices";
+ 
+ function run(id: string, phase: string, decisions?: string[], extra: Partial<ManagedRunSummary> = {}): ManagedRunSummary {
+ 	return {
+@@ -50,4 +50,23 @@ describe("managed run notices", () => {
+ 		// Decided and asked again later: new again.
+ 		expect(newNotices(new Set(), first).map((notice) => notice.runId)).toEqual(["run-a"]);
+ 	});
++
++	it("gives one notice for each round of a plan request's questions, and counts the requests that wait", () => {
++		const job = (id: string, state: string, revision?: number, title?: string) => ({
++			id, projectId: "demo", state, questions: state === "needs_input" ? ["which case?"] : [], approvable: false, attempts: 1,
++			request: { packageId: "rp", requirements: [], ...(revision ? { revision } : {}), ...(title ? { title } : {}) },
++			startedAt: "2026-12-15T00:00:00Z", updatedAt: "2026-12-15T00:00:00Z",
++		}) as ManagedRunPlanJob;
++		const plans = [job("plan-a", "needs_input", undefined, "two plus two"), job("plan-b", "planning"), job("plan-c", "needs_input", 3), job("plan-d", "created")];
++		expect(waitingPlanCount(undefined)).toBe(0);
++		expect(waitingPlanCount(plans)).toBe(2);
++		const notices = openPlanNotices(plans);
++		expect(notices).toEqual([
++			{ id: "managed-run:plan:plan-a:r1", kind: "plan_questions", projectId: "demo", planId: "plan-a", title: "two plus two" },
++			{ id: "managed-run:plan:plan-c:r3", kind: "plan_questions", projectId: "demo", planId: "plan-c" },
++		]);
++		// Answered and asked again: the next round is new.
++		const seen = new Set(notices.map((notice) => notice.id));
++		expect(newNotices(seen, openPlanNotices([job("plan-a", "needs_input", 2, "two plus two")])).map((notice) => notice.id)).toEqual(["managed-run:plan:plan-a:r2"]);
++	});
+ });
+diff --git a/frontend/src/renderer/lib/managed-run-notices.ts b/frontend/src/renderer/lib/managed-run-notices.ts
+index 975c1f1ad5..1098624e82 100644
+--- a/frontend/src/renderer/lib/managed-run-notices.ts
++++ b/frontend/src/renderer/lib/managed-run-notices.ts
+@@ -1,4 +1,4 @@
+-import type { ManagedRunSummary } from "../hooks/useManagedRuns";
++import type { ManagedRunPlanJob, ManagedRunSummary } from "../hooks/useManagedRuns";
+ 
+ /**
+  * Decisions that no AO session carries a notification for (B16): a run that
+@@ -11,14 +11,19 @@ import type { ManagedRunSummary } from "../hooks/useManagedRuns";
+ export const SESSIONLESS_DECISIONS = ["plan_approval", "plan_version_approval"] as const;
+ export type SessionlessDecision = (typeof SESSIONLESS_DECISIONS)[number];
+ 
+-/** One decision of a run to tell the owner about. id is also the OS notification's id. */
+-export type ManagedRunNotice = {
+-	id: string;
+-	runId: string;
+-	projectId: string;
+-	targetRef: string;
+-	kind: SessionlessDecision;
+-};
++/**
++ * The planning agent's questions on a plan request (B16, b60): the request is
++ * no run yet and has no session, so it is told like the decisions above.
++ */
++export const PLAN_QUESTIONS = "plan_questions" as const;
++
++/**
++ * One thing to tell the owner about: a decision of a run, or the questions
++ * of a plan request. id is also the OS notification's id.
++ */
++export type ManagedRunNotice = RunNotice | PlanNotice;
++export type RunNotice = { id: string; kind: SessionlessDecision; projectId: string; runId: string; targetRef: string };
++export type PlanNotice = { id: string; kind: typeof PLAN_QUESTIONS; projectId: string; planId: string; title?: string };
+ 
+ export const MANAGED_RUN_NOTICE_PREFIX = "managed-run:";
+ 
+@@ -37,9 +42,14 @@ export function waitingRunCount(runs: ManagedRunSummary[] | undefined): number {
+ 	return (runs ?? []).filter((run) => run.pendingDecisions > 0 || decisionKinds(run).length > 0).length;
+ }
+ 
++/** How many plan requests wait for the owner's answers. */
++export function waitingPlanCount(plans: ManagedRunPlanJob[] | undefined): number {
++	return (plans ?? []).filter((job) => job.state === "needs_input").length;
++}
++
+ /** The session-less decisions open now, one notice each. */
+-export function openNotices(runs: ManagedRunSummary[] | undefined): ManagedRunNotice[] {
+-	const out: ManagedRunNotice[] = [];
++export function openNotices(runs: ManagedRunSummary[] | undefined): RunNotice[] {
++	const out: RunNotice[] = [];
+ 	for (const run of runs ?? []) {
+ 		const kinds = decisionKinds(run);
+ 		for (const kind of SESSIONLESS_DECISIONS) {
+@@ -50,13 +60,33 @@ export function openNotices(runs: ManagedRunSummary[] | undefined): ManagedRunNo
+ 	return out;
+ }
+ 
++/**
++ * The plan requests whose questions wait for answers now, one notice each.
++ * Answered questions raise the request's revision, so the next questions of
++ * the same request are a notice of their own.
++ */
++export function openPlanNotices(plans: ManagedRunPlanJob[] | undefined): PlanNotice[] {
++	const out: PlanNotice[] = [];
++	for (const job of plans ?? []) {
++		if (job.state !== "needs_input") continue;
++		out.push({
++			id: `${MANAGED_RUN_NOTICE_PREFIX}plan:${job.id}:r${job.request.revision ?? 1}`,
++			kind: PLAN_QUESTIONS,
++			projectId: job.projectId,
++			planId: job.id,
++			...(job.request.title ? { title: job.request.title } : {}),
++		});
++	}
++	return out;
++}
++
+ /**
+  * The notices to show: open now and not open at the read before. The first
+  * read shows nothing (seen is null): what already waited when the app
+  * started is on the sidebar's count, not replayed as new. A decision that
+  * was made and is asked again later (another plan version) is new again.
+  */
+-export function newNotices(seen: ReadonlySet<string> | null, open: ManagedRunNotice[]): ManagedRunNotice[] {
++export function newNotices<T extends ManagedRunNotice>(seen: ReadonlySet<string> | null, open: T[]): T[] {
+ 	if (seen === null) return [];
+ 	return open.filter((notice) => !seen.has(notice.id));
+ }

@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 type fakeGate struct {
 	mu       sync.Mutex
 	deny     map[engine.WorkKind]string
+	detail   string // the refusals' detail, "test refusal" when empty
 	requests []engine.HostRequest
 	open     int // validation slots not released
 }
@@ -24,7 +26,11 @@ func (g *fakeGate) Admit(_ context.Context, req engine.HostRequest) engine.HostD
 	defer g.mu.Unlock()
 	g.requests = append(g.requests, req)
 	if r, ok := g.deny[req.Kind]; ok {
-		return engine.HostDecision{Reason: r, Detail: "test refusal"}
+		d := g.detail
+		if d == "" {
+			d = "test refusal"
+		}
+		return engine.HostDecision{Reason: r, Detail: d}
 	}
 	if req.Kind != engine.WorkValidation {
 		return engine.HostDecision{OK: true}
@@ -200,6 +206,8 @@ func TestHostGateHoldsResume(t *testing.T) {
 func TestHostWaitsShowRunLimits(t *testing.T) {
 	w := newWorld(t, 0, nil)
 	w.host = &fakeGate{}
+	var told sync.Map
+	w.waitsChanged = func(run string) { told.Store(run, true) }
 	w.c = w.controller(w.repo.Runner)
 	w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
 	w.worker.scripts["T02"] = done(writes(map[string]string{"src/t02.txt": "1+2=3\n"}))
@@ -224,6 +232,140 @@ func TestHostWaitsShowRunLimits(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("no run-scope worker_capacity wait was shown")
+	}
+	// The run's own limit is a wait as well: the host is told of it.
+	if _, ok := told.Load(run); !ok {
+		t.Fatal("the host was not told of the run-scope wait")
+	}
+}
+
+// TestWaitsChangedTellsTheHost: the host hears of a run's capacity waits
+// when one starts, ends or changes its reason, and not when the same
+// refusal is only asked again or only its detail changed (B16, b60).
+func TestWaitsChangedTellsTheHost(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	g := &fakeGate{}
+	g.set(map[engine.WorkKind]string{engine.WorkValidation: "host_validations"})
+	w.host = g
+	var mu sync.Mutex
+	var calls []string
+	w.waitsChanged = func(run string) {
+		mu.Lock()
+		calls = append(calls, run)
+		mu.Unlock()
+	}
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls)
+	}
+	w.c = w.controller(w.repo.Runner)
+	w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
+	run := w.start(w.plan(task("T01", "add", "src/t01.txt")))
+
+	// The baseline's wait starts: told once.
+	pr := w.settle(run)
+	if v := waitsOf(w.c.HostWaits(run, pr), engine.WorkValidation); len(v) != 1 {
+		t.Fatalf("baseline wait: %+v", w.c.HostWaits(run, pr))
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("%d calls for the wait's start, want 1", n)
+	}
+
+	// Asked again with the same reason, and with another detail: not told.
+	asked := len(g.of(engine.WorkValidation))
+	g.mu.Lock()
+	g.detail = "another detail"
+	g.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		if _, err := w.step(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(g.of(engine.WorkValidation)) == asked {
+		t.Fatal("the validation was not asked again")
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("%d calls after asking again, want 1", n)
+	}
+
+	// Another reason: told.
+	g.set(map[engine.WorkKind]string{engine.WorkValidation: "host_memory"})
+	if _, err := w.step(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(); n != 2 {
+		t.Fatalf("%d calls after the reason changed, want 2", n)
+	}
+
+	// The baseline admitted (its wait ends) and the start refused (a new
+	// wait): both told, once each, however often the start is asked.
+	g.set(map[engine.WorkKind]string{engine.WorkStart: "host_workers"})
+	pr = w.settle(run)
+	for i := 0; i < 3; i++ {
+		if _, err := w.step(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws := w.c.HostWaits(run, pr)
+	if s := waitsOf(ws, engine.WorkStart); len(s) != 1 || len(waitsOf(ws, engine.WorkValidation)) != 0 {
+		t.Fatalf("waits: %+v", ws)
+	}
+	if n := count(); n != 4 {
+		t.Fatalf("%d calls after the baseline and the refused start, want 4", n)
+	}
+
+	// Everything admitted: the start's wait ends; the work after it waits
+	// for nothing and tells nothing.
+	g.set(nil)
+	pr = w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	if ws := w.c.HostWaits(run, pr); len(ws) != 0 {
+		t.Fatalf("waits after the run: %+v", ws)
+	}
+	if n := count(); n != 5 {
+		t.Fatalf("%d calls at the end, want 5", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, r := range calls {
+		if r != run {
+			t.Fatalf("told of run %q, want %q", r, run)
+		}
+	}
+}
+
+// TestHostWaitsShowTheBaselineBeforeApproval: the baseline of a plan that
+// waits for its approval runs then (AT37), so its capacity wait is shown
+// then too, and is gone when the baseline was admitted (b60).
+func TestHostWaitsShowTheBaselineBeforeApproval(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	g := &fakeGate{}
+	g.set(map[engine.WorkKind]string{engine.WorkValidation: "host_memory"})
+	w.host = g
+	w.c = w.controller(w.repo.Runner)
+	p := w.plan(task("T01", "add", "src/t01.txt"))
+	raw, _ := json.Marshal(p)
+	run, rep, err := w.c.CreateRun(ctx, "owner", engine.CreateRunInput{ProjectID: "proj", Plan: raw, Requirements: reqIDs(p)})
+	if err != nil || !rep.Approvable() {
+		t.Fatalf("create: %v %+v", err, rep.Errors)
+	}
+	pr := w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingPlanApproval || len(g.of(engine.WorkValidation)) == 0 {
+		t.Fatalf("phase %s, validations asked %d", pr.Run.Phase, len(g.of(engine.WorkValidation)))
+	}
+	if ws := w.c.HostWaits(run, pr); len(ws) != 1 || ws[0].TaskID != "" || ws[0].Kind != engine.WorkValidation || ws[0].Reason != "host_memory" {
+		t.Fatalf("waits before the approval: %+v", ws)
+	}
+	g.set(nil)
+	pr = w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingPlanApproval || pr.Run.BaselineOutcome == "" {
+		t.Fatalf("phase %s, baseline %q", pr.Run.Phase, pr.Run.BaselineOutcome)
+	}
+	if ws := w.c.HostWaits(run, pr); len(ws) != 0 {
+		t.Fatalf("waits after the baseline: %+v", ws)
 	}
 }
 

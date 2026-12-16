@@ -162,6 +162,13 @@ type Deps struct {
 	// block or call the controller. A host uses it to tell watchers that the
 	// run's activities changed.
 	ChecksStarted func(runID string)
+	// WaitsChanged is called, when set, when the run's capacity waits (as
+	// HostWaits lists them) changed: a wait started or ended, or its reason
+	// changed. Its detail and the time it was seen alone do not count. It is
+	// called from the step that saw the change, with the controller's lock
+	// held: it must not block or call the controller. A host uses it to tell
+	// watchers that the run's waits changed (a wait is no fact).
+	WaitsChanged func(runID string)
 	// Planner is the planning agent of DraftPlan (B18; optional), run on
 	// PlannerBinding.
 	Planner        Planner

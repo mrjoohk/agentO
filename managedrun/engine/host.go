@@ -93,9 +93,8 @@ func waitKey(task string, kind WorkKind, scope string) string {
 	return task + "|" + string(kind) + "|" + scope
 }
 
-func (b *waitBook) set(run string, w HostWait) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+// runWaits is the waits of run, made when missing (b.mu held).
+func (b *waitBook) runWaits(run string) map[string]HostWait {
 	if b.waits == nil {
 		b.waits = map[string]map[string]HostWait{}
 	}
@@ -104,50 +103,77 @@ func (b *waitBook) set(run string, w HostWait) {
 		m = map[string]HostWait{}
 		b.waits[run] = m
 	}
+	return m
+}
+
+// set records w. It reports whether the run's waits changed: w is a new
+// wait, or the wait's reason changed.
+func (b *waitBook) set(run string, w HostWait) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.runWaits(run)
 	k := waitKey(w.TaskID, w.Kind, w.Scope)
-	if old, ok := m[k]; ok {
+	old, ok := m[k]
+	if ok {
 		w.Since = old.Since
 	} else {
 		w.Since = w.Seen
 	}
 	m[k] = w
+	return !ok || old.Reason != w.Reason
 }
 
-// clear removes the waits of task and kind (both scopes).
-func (b *waitBook) clear(run, task string, kind WorkKind) {
+// clear removes the waits of task and kind (both scopes). It reports
+// whether there was one.
+func (b *waitBook) clear(run, task string, kind WorkKind) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	removed := false
 	for k, w := range b.waits[run] {
 		if w.TaskID == task && w.Kind == kind {
 			delete(b.waits[run], k)
+			removed = true
 		}
 	}
+	return removed
 }
 
 // replaceStarts sets the worker_start waits of run to ws, keeping the
-// start time of waits that continue.
-func (b *waitBook) replaceStarts(run string, ws []HostWait) {
+// start time of waits that continue. It reports whether the run's waits
+// changed: a wait started or ended, or a reason changed.
+func (b *waitBook) replaceStarts(run string, ws []HostWait) bool {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.runWaits(run)
 	old := map[string]HostWait{}
-	for k, w := range b.waits[run] {
+	for k, w := range m {
 		if w.Kind == WorkStart {
 			old[k] = w
-			delete(b.waits[run], k)
+			delete(m, k)
 		}
 	}
-	b.mu.Unlock()
+	changed := false
 	for _, w := range ws {
-		if o, ok := old[waitKey(w.TaskID, w.Kind, w.Scope)]; ok {
-			b.mu.Lock()
-			if b.waits[run] == nil {
-				b.waits[run] = map[string]HostWait{}
-			}
+		k := waitKey(w.TaskID, w.Kind, w.Scope)
+		if o, ok := old[k]; ok {
 			w.Since = o.Since
-			b.waits[run][waitKey(w.TaskID, w.Kind, w.Scope)] = w
-			b.mu.Unlock()
-			continue
+			changed = changed || o.Reason != w.Reason
+			delete(old, k)
+		} else if prev, ok := m[k]; ok {
+			w.Since = prev.Since
+		} else {
+			w.Since = w.Seen
+			changed = true
 		}
-		b.set(run, w)
+		m[k] = w
+	}
+	return changed || len(old) > 0
+}
+
+// waitsChanged tells the host that run's waits changed (Deps.WaitsChanged).
+func (c *Controller) waitsChanged(run string, changed bool) {
+	if changed && c.d.WaitsChanged != nil {
+		c.d.WaitsChanged(run)
 	}
 }
 
@@ -186,8 +212,11 @@ func (c *Controller) HostWaits(runID string, pr fact.Projection) []HostWait {
 
 func waitCurrent(w HostWait, pr fact.Projection) bool {
 	if w.TaskID == "" {
+		// A run-level wait is a validation of the run: a baseline, which runs
+		// while the plan waits for its approval too (AT37), or the
+		// validation of an integration or of the final package.
 		switch pr.Run.Phase {
-		case fact.PhaseApplied, fact.PhaseCancelled, fact.PhaseHeld, fact.PhaseRecovering, fact.PhaseDraft, fact.PhaseAwaitingPlanApproval:
+		case fact.PhaseApplied, fact.PhaseCancelled, fact.PhaseHeld, fact.PhaseRecovering, fact.PhaseDraft:
 			return false
 		}
 		return true
@@ -236,10 +265,10 @@ func (c *Controller) admit(ctx context.Context, st *runState, req HostRequest) H
 	req.ProjectID = st.proj.Run.ProjectID
 	d := c.d.Host.Admit(ctx, req)
 	if d.OK {
-		c.waits.clear(st.runID, req.TaskID, req.Kind)
+		c.waitsChanged(st.runID, c.waits.clear(st.runID, req.TaskID, req.Kind))
 		return d
 	}
-	c.waits.set(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeHost, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()})
+	c.waitsChanged(st.runID, c.waits.set(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeHost, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()}))
 	return d
 }
 
