@@ -61,6 +61,9 @@ func TestE2EStaleApplyTarget(t *testing.T) {
 	if pl := payload[fact.ApplyResultPayload](t, w.factsOf(run, fact.ApplyFailed)[0]); !pl.TargetMoved || pl.TargetAt != mine {
 		t.Fatalf("failure fact: %+v", pl)
 	}
+	if !strings.HasPrefix(pr.Run.WaitReason, "apply_failed: ") {
+		t.Fatalf("wait reason after the stale apply: %q", pr.Run.WaitReason)
+	}
 
 	// The run is rebuilt on main as it is now and comes back for approval.
 	pr = w.settle(run)
@@ -74,6 +77,11 @@ func TestE2EStaleApplyTarget(t *testing.T) {
 	}
 	if h := pr.Run.ApplyHint; h == nil || h.Kind != fact.ApplyHintRebased || h.Base != w.base || h.At != mine {
 		t.Fatalf("hint after the rebuild: %+v", h)
+	}
+	// The new package waits for its own approval: the failure was of the
+	// package before (B12 F21).
+	if pr.Run.WaitReason != "" || pr.Run.ApplyFailed != "" {
+		t.Fatalf("after the rebuild: wait reason %q, apply failed %q", pr.Run.WaitReason, pr.Run.ApplyFailed)
 	}
 	if w.rebasedVersions(run) != 1 {
 		t.Fatalf("rebuilt %d times", w.rebasedVersions(run))

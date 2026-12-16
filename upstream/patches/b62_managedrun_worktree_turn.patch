@@ -1,0 +1,120 @@
+diff --git a/backend/internal/adapters/managedrunsession/remove_test.go b/backend/internal/adapters/managedrunsession/remove_test.go
+index 9a356a496c..ba43302bd5 100644
+--- a/backend/internal/adapters/managedrunsession/remove_test.go
++++ b/backend/internal/adapters/managedrunsession/remove_test.go
+@@ -5,8 +5,12 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"testing"
++	"time"
+ 
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
+ )
+ 
+ // Remove ends the attempt's session and drops its work tree with what is
+@@ -92,3 +96,66 @@ func TestRemoveEndsTheSessionAndItsWorkTree(t *testing.T) {
+ 		t.Fatalf("removal of a missing work tree: %v", err)
+ 	}
+ }
++
++// lockCheckAO records whether the repository's work trees were locked
++// (gitx.LockWorktrees) while AO spawned or ended a session: AO adds and
++// removes the session's work tree with its own git.
++type lockCheckAO struct {
++	*fakeAO
++	spawnLocked, killLocked []bool
++}
++
++func (l *lockCheckAO) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, error) {
++	l.spawnLocked = append(l.spawnLocked, worktreesLocked(l.repo))
++	return l.fakeAO.Spawn(ctx, cfg)
++}
++
++func (l *lockCheckAO) Kill(ctx context.Context, id domain.SessionID) error {
++	l.killLocked = append(l.killLocked, worktreesLocked(l.repo))
++	return l.fakeAO.Kill(ctx, id)
++}
++
++// worktreesLocked says whether someone holds the repository's work tree turn.
++func worktreesLocked(repo string) bool {
++	got := make(chan func(), 1)
++	go func() { got <- gitx.LockWorktrees(repo) }()
++	select {
++	case release := <-got:
++		release()
++		return false
++	case <-time.After(100 * time.Millisecond):
++		go func() { (<-got)() }()
++		return true
++	}
++}
++
++// AO's spawn and kill of a managed session take the repository's work tree
++// turn, so that a validation or review adding its own work tree meanwhile
++// does not die on AO's half-made one (CL-135); the turn is free again after.
++func TestCreateAndRemoveTakeTheWorktreeTurn(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	l := &lockCheckAO{fakeAO: f}
++	a, err := New(Config{Sessions: l, Conversations: f, Git: f.git, ProjectID: "mer", Repo: f.repo,
++		Harnesses: map[string]domain.AgentHarness{"worker-cli": domain.HarnessCodex}, PollInterval: time.Millisecond})
++	if err != nil {
++		t.Fatal(err)
++	}
++	info, err := a.Create(ctx, engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", BaseSHA: base, Branch: "ao/mr/T01-a1", Binding: "worker-cli"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	info.AttemptID = "T01-a1"
++	if err := a.Remove(ctx, info); err != nil {
++		t.Fatal(err)
++	}
++	if len(l.spawnLocked) != 1 || !l.spawnLocked[0] || len(l.killLocked) != 1 || !l.killLocked[0] {
++		t.Fatalf("locked during spawn %v, during kill %v", l.spawnLocked, l.killLocked)
++	}
++	if worktreesLocked(repo) {
++		t.Fatal("the work tree turn is still taken")
++	}
++}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index b3f2a1d65a..b42a56b22c 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -176,6 +176,10 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 		return engine.WorkspaceInfo{}, err
+ 	}
+ 	key := ClientRequestKey(spec.AttemptID)
++	// AO adds the session's work tree with its own git: it takes the turn the
++	// engine's validations and reviews take for the repository's work trees,
++	// or one of them dies on the other's half-made work tree.
++	release := gitx.LockWorktrees(a.cfg.Repo)
+ 	rec, err := a.cfg.Sessions.Spawn(ctx, ports.SpawnConfig{
+ 		ProjectID:         a.cfg.ProjectID,
+ 		Kind:              domain.KindWorker,
+@@ -188,6 +192,7 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 		ClientRequestID:   key,
+ 		ClientRequestHash: string(digest.OfBytes([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", spec.RunID, spec.TaskID, spec.AttemptID, spec.BaseSHA, spec.Branch, harness)))),
+ 	})
++	release()
+ 	if err != nil {
+ 		return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: spawn session for %s: %w", spec.AttemptID, err)
+ 	}
+@@ -271,7 +276,11 @@ func (a *Adapter) Remove(ctx context.Context, info engine.WorkspaceInfo) error {
+ 				return err
+ 			}
+ 		}
+-		if err := a.cfg.Sessions.Kill(ctx, rec.ID); err != nil {
++		// AO removes a clean work tree of a session it ends (see Create).
++		release := gitx.LockWorktrees(a.cfg.Repo)
++		err := a.cfg.Sessions.Kill(ctx, rec.ID)
++		release()
++		if err != nil {
+ 			return fmt.Errorf("managedrunsession: end session %s of attempt %s: %w", rec.ID, info.AttemptID, err)
+ 		}
+ 	}

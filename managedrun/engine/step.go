@@ -26,7 +26,8 @@ import (
 // rebuild on a moved target, integration validation and its follow-up, integration, routing, producer
 // reopen follow-up, stale follow-up, reservation, task progress,
 // finalization. Because every transition is recorded before the next
-// starts, a restart continues from the facts alone.
+// starts, a restart continues from the facts alone. While the integration
+// validation runs in the background, only the task progress goes on.
 //
 // A transition that fails for a reason other than the stores (a git error,
 // a missing work tree, a port error) is recorded as a hold of the task or
@@ -110,7 +111,16 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 	m := r.Manifest
 	if st.manifest.Version > m.ValidatedVersion {
 		progressed, err := c.validateIntegration(ctx, st)
-		return run("integration validation", progressed, err)
+		if !errors.Is(err, errChecksRunning) {
+			return run("integration validation", progressed, err)
+		}
+		// The validation runs in the background (Deps.AsyncChecks): the
+		// tasks that work go on meanwhile, up to their adoption. Nothing is
+		// integrated, routed, reopened, reserved or finalized until its
+		// result is recorded: a failure takes the version's item out of the
+		// manifest again (settleIntegration), and new work would start on a
+		// tip that holds it.
+		return c.advanceTasks(ctx, st, paused)
 	}
 	if m.Version > 0 && m.ValidatedVersion == st.manifest.Version && m.LastOutcome != validate.Pass {
 		if progressed, err := c.settleIntegration(ctx, st); err != nil || progressed {
@@ -138,6 +148,18 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 	if progressed, err := c.reserve(ctx, st); err != nil || progressed {
 		return progressed, err
 	}
+	if progressed, err := c.advanceTasks(ctx, st, paused); err != nil || progressed {
+		return progressed, err
+	}
+	progressed, err := c.finalize(ctx, st)
+	return run("final validation", progressed, err)
+}
+
+// advanceTasks takes the next transition of the first task that can make
+// one: a start, a turn, a frozen candidate, its validation, its review or its
+// adoption (advance). A task a proposed plan version holds back only reports
+// its open turn.
+func (c *Controller) advanceTasks(ctx context.Context, st *runState, paused map[string]bool) (bool, error) {
 	for _, tv := range st.proj.Tasks {
 		if paused[tv.ID] && !(tv.State == fact.StateImplementing && tv.TurnOpen) {
 			continue
@@ -155,8 +177,7 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 			return progressed, err
 		}
 	}
-	progressed, err := c.finalize(ctx, st)
-	return run("final validation", progressed, err)
+	return false, nil
 }
 
 // hold records a task hold (task != "") or a run hold for a failed

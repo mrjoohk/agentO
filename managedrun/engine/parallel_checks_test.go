@@ -168,3 +168,88 @@ func TestAsyncBaselinesOfTwoProfiles(t *testing.T) {
 		}
 	}
 }
+
+// While the integration validation runs in the background, the tasks that
+// work go on up to their adoption; nothing is integrated or reserved until
+// its result is recorded (CL-135). T01 is integrated and validated behind a
+// shut gate; T02's turn ends meanwhile and T02 is validated, reviewed and
+// adopted; T03, ready for the worker slot T01 left, is not reserved on the
+// tip whose validation runs.
+func TestAsyncTasksGoOnWhileTheIntegrationIsValidated(t *testing.T) {
+	g := newGate(t)
+	wide := g.profile
+	wide.ID = "wide"
+	w := newWorld(t, 0, nil)
+	w.async, w.runValidations = true, 2
+	pw := newPollingWorker(w.worker, map[string]int{"T02": 1 << 30})
+	w.workerPort = pw
+	w.c = w.controllerWith(w.repo.Runner, nil, map[string]validate.Profile{"wide": wide})
+	for _, id := range []string{"T01", "T02", "T03"} {
+		w.worker.scripts[id] = done(writes(map[string]string{"src/" + id + ".txt": "3+3=6\n"}))
+	}
+	p := w.plan(task("T01", "add", "src/T01.txt"), task("T02", "add", "src/T02.txt"), task("T03", "add", "src/T03.txt"))
+	p.Integration.IntegrationProfileID, p.Integration.FinalProfileID = "wide", "wide"
+	run := w.start(p)
+
+	// The baselines pass with the gate open; then it shuts.
+	g.open()
+	eventually(t, "both baselines", func() bool {
+		if _, err := w.c.Step(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		return len(w.factsOf(run, fact.BaselineCompleted)) == 2
+	})
+	g.shut()
+	running := func(kind string) bool {
+		for _, a := range w.c.Activities(run) {
+			if a.Kind == kind {
+				return true
+			}
+		}
+		return false
+	}
+	var pr fact.Projection
+	eventually(t, "T01's integration is validated", func() bool {
+		pr = w.steps(run)
+		return pr.Task("T01").State == fact.StateIntegrated && running(validate.KindIntegration)
+	})
+	if s := pr.Task("T02").State; s != fact.StateImplementing {
+		t.Fatalf("T02 %s while T01's integration is validated", s)
+	}
+
+	// T02's turn ends: it goes on to its adoption while the validation runs.
+	pw.pmu.Lock()
+	pw.polls["T02"] = 0
+	for k := range pw.left {
+		pw.left[k] = 0
+	}
+	pw.pmu.Unlock()
+	eventually(t, "T02 is adopted while T01's integration is validated", func() bool {
+		pr = w.steps(run)
+		return pr.Task("T02").State == fact.StateAdopted
+	})
+	if !running(validate.KindIntegration) || pr.Run.Manifest.Version != 1 || pr.Run.Manifest.ValidatedVersion != 0 {
+		t.Fatalf("manifest %+v, activities %+v", pr.Run.Manifest, w.c.Activities(run))
+	}
+	if len(w.factsOf(run, fact.ValidationCompleted)) != 2 || len(w.factsOf(run, fact.ReviewCompleted)) != 2 {
+		t.Fatalf("candidate validations %d, reviews %d", len(w.factsOf(run, fact.ValidationCompleted)), len(w.factsOf(run, fact.ReviewCompleted)))
+	}
+	// Nothing new starts on the tip whose validation runs, more steps or not.
+	for i := 0; i < 5; i++ {
+		pr = w.steps(run)
+	}
+	for _, f := range w.factsOf(run, fact.DispatchReserved) {
+		if f.TaskID == "T03" {
+			t.Fatalf("T03 was reserved while T01's integration is validated (seq %d)", f.Seq)
+		}
+	}
+	if s := pr.Task("T03").State; s != fact.StateReady || pr.Run.Manifest.Version != 1 {
+		t.Fatalf("T03 %s, manifest version %d", s, pr.Run.Manifest.Version)
+	}
+
+	g.open()
+	pr = w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval || pr.Run.Manifest.Version != 3 || len(pr.Run.Manifest.Items) != 3 {
+		t.Fatalf("run %s %s, manifest %+v", pr.Run.Phase, pr.Run.WaitReason, pr.Run.Manifest)
+	}
+}

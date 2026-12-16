@@ -186,7 +186,7 @@ func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
 	}
 	defer cleanup()
 	tmp := r.tmpDir(req.RunID, req.ID)
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+	if err := makeInRunDir(tmp); err != nil {
 		return res, err
 	}
 	defer removeWithEmptyParent(tmp)
@@ -260,15 +260,18 @@ func (r Runner) workspace(ctx context.Context, req Request, class string) (strin
 		return dir, func() {}, nil
 	}
 	dir := r.wsDir(req.RunID, req.ID)
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+	// The work tree's own directory is made first (git takes an empty one),
+	// so that the run's directory holding it is never empty in between.
+	if err := makeInRunDir(dir); err != nil {
 		return "", nil, err
 	}
 	if err := gitx.WorktreeAdd(ctx, r.Git, r.Repo, dir, req.Commit, ""); err != nil {
+		removeWithEmptyParent(dir)
 		return "", nil, fmt.Errorf("%w: %v", ErrWorkspace, err)
 	}
 	return dir, func() {
 		_ = gitx.WorktreeRemove(context.Background(), r.Git, r.Repo, dir)
-		_ = os.Remove(filepath.Dir(dir)) // the run's directory, when this was its last
+		removeEmptyRunDir(filepath.Dir(dir)) // the run's directory, when this was its last
 	}, nil
 }
 
@@ -283,9 +286,30 @@ func (r Runner) tmpDir(runID, id string) string {
 	return filepath.Join(r.Root, "tmp", poolName(runID), id)
 }
 
+// runDirs orders the making of a validation's directory in its run's
+// directory against the removal of the run's directory once it is empty.
+// Validations of one run that run at the same time (several, or one ending
+// while the next starts) share it: without the order, the run's directory
+// could go between its making and the making of the directory in it.
+var runDirs sync.Mutex
+
+// makeInRunDir makes dir and the run's directory it is in.
+func makeInRunDir(dir string) error {
+	runDirs.Lock()
+	defer runDirs.Unlock()
+	return os.MkdirAll(dir, 0o755)
+}
+
+// removeEmptyRunDir removes a run's directory when nothing is in it.
+func removeEmptyRunDir(dir string) {
+	runDirs.Lock()
+	defer runDirs.Unlock()
+	_ = os.Remove(dir)
+}
+
 func removeWithEmptyParent(dir string) {
 	_ = os.RemoveAll(dir)
-	_ = os.Remove(filepath.Dir(dir))
+	removeEmptyRunDir(filepath.Dir(dir))
 }
 
 // live holds the validations that are running in this process.
@@ -365,13 +389,13 @@ func (r Runner) RemoveLeftover(ctx context.Context, l Leftover) error {
 		if _, err := os.Stat(l.Dir); err == nil {
 			return fmt.Errorf("the directory is still there")
 		}
-		_ = os.Remove(filepath.Dir(l.Dir))
+		removeEmptyRunDir(filepath.Dir(l.Dir))
 	}
 	if l.Temp != "" {
 		if err := os.RemoveAll(l.Temp); err != nil {
 			return err
 		}
-		_ = os.Remove(filepath.Dir(l.Temp))
+		removeEmptyRunDir(filepath.Dir(l.Temp))
 	}
 	return nil
 }

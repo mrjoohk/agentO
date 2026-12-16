@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -423,6 +424,45 @@ func TestRunPooledWorkspaces(t *testing.T) {
 	}
 	if got := f.runner.Pools("r1"); len(got) != 1 || got[0] != first {
 		t.Fatalf("pools of r1 after a removal: %v", got)
+	}
+}
+
+// Validations of one run that run at the same time share the run's directory
+// of one-off work trees and that of temporary directories: one that ends and
+// removes the run's emptied directory must not take it away from one that is
+// making its own in it (CL-135: the engine's RunValidations made it happen).
+func TestRunValidationsOfARunAtOnce(t *testing.T) {
+	f := newFixture(t)
+	p := validate.Profile{ID: "p", Env: []string{"GO_WANT_HELPER_PROCESS=1"}, Checks: []validate.Check{check("build", true, helperArgv("exit", "0")...)}}
+	// One first, so that git's own directory of work trees is there.
+	f.run(t, "v0", p, nil)
+	const workers, each = 6, 8
+	errs := make(chan error, workers*each)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < each; j++ {
+				req := validate.Request{ID: fmt.Sprintf("v%d-%d", i, j), Kind: validate.KindBaseline, RunID: "r1", Commit: f.commit, Tree: f.tree, Profile: p}
+				if res, err := f.runner.Run(ctx, req); err != nil {
+					errs <- fmt.Errorf("%s: %w", req.ID, err)
+				} else if res.Outcome != validate.Pass {
+					errs <- fmt.Errorf("%s: %s %s", req.ID, res.Outcome, res.Reason)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	// What they had on disk went with the last one.
+	for _, d := range []string{"ws", "tmp"} {
+		if _, err := os.Stat(filepath.Join(f.runner.Root, d, "r1")); !os.IsNotExist(err) {
+			t.Errorf("the run's %s directory is still there: %v", d, err)
+		}
 	}
 }
 

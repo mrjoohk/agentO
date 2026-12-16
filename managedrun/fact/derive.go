@@ -750,6 +750,10 @@ func (d *deriver) apply(f Fact) {
 	case FinalPackageBuilt:
 		pl := decode[FinalPackageBuiltPayload](f)
 		r.FinalPackage, r.FinalPackageSeq = &pl, f.Seq
+		// A package built after a failed apply (the run was rebuilt on the
+		// moved target) waits for its own approval: the failure was of the
+		// package before (B12 F21). The hint keeps what happened.
+		r.ApplyFailed = ""
 	case ApplyApproved:
 		pl := decode[ApplyApprovedPayload](f)
 		r.ApplyApproved, r.ApplyFailed, r.ApplyHint = &pl, "", nil
