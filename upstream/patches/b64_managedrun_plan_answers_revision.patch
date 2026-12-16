@@ -1,0 +1,224 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 3fa4b08037..f270716d1a 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -14310,6 +14310,10 @@ components:
+     AnswerManagedRunPlanRequest:
+       properties:
+         answers:
++          description: Answers to the planning agent's questions, in order. They become
++            part of the request at its next revision; a run whose plan is being revised
++            moves to that revision with its new plan. A new plan version of a running
++            run keeps the run's revision and takes the answers as feedback.
+           items:
+             type: string
+           type: array
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 6baf7edca0..62973c5c41 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4225,7 +4225,7 @@ type StartManagedRunPlanRequest struct {
+ // AnswerManagedRunPlanRequest answers the planning agent's questions, in
+ // order.
+ type AnswerManagedRunPlanRequest struct {
+-	Answers []string `json:"answers" required:"true"`
++	Answers []string `json:"answers" required:"true" description:"Answers to the planning agent's questions, in order. They become part of the request at its next revision; a run whose plan is being revised moves to that revision with its new plan. A new plan version of a running run keeps the run's revision and takes the answers as feedback."`
+ }
+ 
+ // ManagedRunPlanResponse is the state of a plan request. It is kept in the
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index eb84d88838..5cfe68b532 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -78,6 +78,9 @@ type planJob struct {
+ 	// the feedback, and round numbers the drafts.
+ 	migrate bool
+ 	round   int
++	// answered marks a request the owner's answers took to a newer
++	// revision: the revised run moves to it with the plan (CL-137).
++	answered bool
+ }
+ 
+ func errPlanNotFound(id string) error {
+@@ -235,7 +238,9 @@ func (s *Service) ListPlans(ctx context.Context, projectID string) ([]PlanJob, e
+ 
+ // AnswerPlan answers the agent's questions, in order. The answers become
+ // part of the request at the next revision and the agent runs again
+-// (CL-74).
++// (CL-74); a revised run moves to that revision with its new plan (CL-137).
++// A new plan version of a working run keeps the run's revision: the answers
++// join the feedback (CL-136).
+ func (s *Service) AnswerPlan(ctx context.Context, id string, answers []string) (PlanJob, error) {
+ 	acc, err := s.access(ctx)
+ 	if err != nil {
+@@ -275,6 +280,7 @@ func (s *Service) AnswerPlan(ctx context.Context, id string, answers []string) (
+ 			job.Request.Clarifications = append(job.Request.Clarifications, planner.Clarification{Question: q, Answer: answers[i]})
+ 		}
+ 		job.Request.Revision++
++		job.answered = true
+ 	}
+ 	job.State, job.Questions, job.UpdatedAt = PlanPlanning, []string{}, s.d.Now().UTC()
+ 	out := job.PlanJob
+@@ -370,7 +376,13 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 	}
+ 	runID := in.RunID
+ 	if in.revise {
+-		payload, err := json.Marshal(engine.ProposePlanCmd{Plan: out.Plan, Requirements: out.Request.Coverage()})
++		cmd := engine.ProposePlanCmd{Plan: out.Plan, Requirements: out.Request.Coverage()}
++		if in.answered && !in.migrate {
++			// The answers are part of the request: the run takes their
++			// revision with the plan, or the plan would be stale.
++			cmd.RequestReason = fmt.Sprintf("answers to the planning agent's questions (plan request %s)", id)
++		}
++		payload, err := json.Marshal(cmd)
+ 		if err == nil {
+ 			_, err = s.Command(ctx, runID, Command{CommandID: "plan:" + di.ID, Type: CmdProposePlan, Payload: payload})
+ 		}
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index e9dd6fae1e..e0ce9c8d88 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -62,6 +62,14 @@ func (p *scriptPlanner) set(answers ...string) {
+ 	p.mu.Unlock()
+ }
+ 
++// next scripts the calls still to come: the first answer is for the next
++// call, whatever was called before.
++func (p *scriptPlanner) next(answers ...string) {
++	p.mu.Lock()
++	p.answers, p.err = append(make([]string, len(p.briefs)), answers...), nil
++	p.mu.Unlock()
++}
++
+ func (p *scriptPlanner) brief(i int) string {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+@@ -205,6 +213,48 @@ func TestServicePlanRepairsAsksAndRevises(t *testing.T) {
+ 	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-2c", Request: req, RunID: job.RunID}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
+ 		t.Fatalf("stale revision: %v", err)
+ 	}
++
++	// Questions on a revision: the answers take the request to revision 3,
++	// and the run with its new plan, which can be approved (CL-137).
++	f.planner.next(`{"questions": ["which file?"]}`, planT01)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-2d", Request: rev.Request, RunID: job.RunID, Feedback: "ask me"}); err != nil {
++		t.Fatal(err)
++	}
++	if q := f.waitPlan(t, "ask-2d", PlanNeedsInput, PlanFailed, PlanCreated); q.State != PlanNeedsInput {
++		t.Fatalf("revision with a question %+v", q)
++	}
++	if _, err := f.svc.AnswerPlan(ctx, "ask-2d", []string{"src/t01.txt"}); err != nil {
++		t.Fatal(err)
++	}
++	asked := f.waitPlan(t, "ask-2d", PlanCreated, PlanFailed)
++	if asked.State != PlanCreated || asked.RunID != job.RunID || !asked.Approvable || asked.Request.Revision != 3 {
++		t.Fatalf("answered revision %+v", asked)
++	}
++	if b := f.planner.brief(-1); !strings.Contains(b, "A: src/t01.txt") || !strings.Contains(b, "(revision 3)") {
++		t.Fatalf("answered revision brief:\n%s", b)
++	}
++	pr = f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	if pr.Run.RequestRevision != 3 || pr.Run.PlanRequestRevision != 3 || !pr.Run.PlanApprovable {
++		t.Fatalf("run revision %d, plan revision %d, approvable %v", pr.Run.RequestRevision, pr.Run.PlanRequestRevision, pr.Run.PlanApprovable)
++	}
++	fs, err := f.svc.d.Facts.List(ctx, job.RunID, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var reason string
++	for _, x := range fs {
++		if x.Type == fact.RequestRevised {
++			pl, _ := fact.Decode[fact.RequestRevisedPayload](x)
++			reason = pl.Reason
++		}
++	}
++	if !strings.Contains(reason, "ask-2d") {
++		t.Fatalf("revision reason %q", reason)
++	}
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "ap-2d", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatalf("approve the answered revision: %v", err)
++	}
+ 	cancel()
+ 	<-done
+ }
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index c172302493..1e16b3419e 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -4833,6 +4833,7 @@ export interface components {
+             sessionIds?: string[];
+         };
+         AnswerManagedRunPlanRequest: {
++            /** @description Answers to the planning agent's questions, in order. They become part of the request at its next revision; a run whose plan is being revised moves to that revision with its new plan. A new plan version of a running run keeps the run's revision and takes the answers as feedback. */
+             answers: string[];
+         };
+         AppMemoryResponse: {
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 852ee9b245..0253fd63c8 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -750,8 +750,17 @@ describe("ManagedRunsView", () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
+ 		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
+-		const request = { packageId: "rp-1", title: "Multiply", requirements: [{ id: "REQ-01", text: "mul works" }] };
+-		mocks.plans = [{ id: "p1", projectId: "demo", state: "created", runId: "run-a", request, questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" }];
++		const first = { packageId: "rp-1", title: "Multiply", requirements: [{ id: "REQ-01", text: "mul works" }] };
++		// The run is at the revision of its latest plan request that made a
++		// plan: here answers took it to revision 2 (CL-137). The list is
++		// newest first; a failed request made no plan.
++		const request = { ...first, revision: 2, clarifications: [{ question: "which file?", answer: "calc/mul.py" }] };
++		const job = { projectId: "demo", runId: "run-a", questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" };
++		mocks.plans = [
++			{ ...job, id: "p3", state: "failed", request: { ...request, revision: 3 } },
++			{ ...job, id: "p2", state: "created", request },
++			{ ...job, id: "p1", state: "created", request: first },
++		];
+ 		mocks.post.mockResolvedValue({ data: { id: "p2", state: "planning" }, error: undefined });
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index a5a92ac579..438d6f34e9 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -667,7 +667,9 @@ function PlanSection({ runId, planDigest, awaitingApproval, working }: { runId:
+ 	// A plan that waits for approval can be sent back with what should change,
+ 	// while the daemon still holds the request it was made from. A run that
+ 	// already works gets a new plan version instead, proposed for approval
+-	// with its preview (a plan migration).
++	// with its preview (a plan migration). The list is newest first: the run
++	// is at the request revision of its latest request that made a plan
++	// (answers to the agent's questions take both to the next one, CL-137).
+ 	const job = (useManagedRunPlans().data ?? []).find((item) => item.runId === runId && item.state === "created");
+ 	const texts = awaitingApproval ? "revise" : "version";
+ 	const revise = useStartManagedRunPlan();
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 6b7577d3e3..f5bf717382 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -541,11 +541,6 @@ export function useManagedRunRemote() {
+ 	});
+ }
+ 
+-/**
+- * Asks the planning agent for another plan of a run that still waits for its
+- * plan approval. The request package is the one the plan was made from, which
+- * the daemon keeps only while it runs: without it there is nothing to revise.
+- */
+ /**
+  * Whether the planning agent can be asked for a new plan version of an
+  * approved run that works (a plan migration, AT45): not once the apply is
+@@ -558,6 +553,12 @@ export function canAskForPlanVersion(run: { phase?: string; plan_approved?: bool
+ 	return run.migration?.state !== "approved";
+ }
+ 
++/**
++ * Asks the planning agent for another plan of a run: a revision of a plan that
++ * still waits for its approval, or a new plan version of a run that works.
++ * The request package is the one of the run's latest plan request, which the
++ * daemon keeps only while it runs: without it there is nothing to revise.
++ */
+ export function planRevisionFromJob(job: ManagedRunPlanJob | undefined, runId: string, feedback: string): ManagedRunPlanInput | null {
+ 	if (!job || feedback.trim() === "") return null;
+ 	return { projectId: job.projectId, runId, feedback: feedback.trim(), request: job.request };

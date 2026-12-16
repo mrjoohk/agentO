@@ -216,12 +216,20 @@ type ProposePlanCmd struct {
 	RunID        string            `json:"run_id"`
 	Plan         json.RawMessage   `json:"plan"`
 	Requirements plan.Requirements `json:"requirements"`
+	// RequestReason says the plan is made for a newer revision of the
+	// request than the unapproved run's: the owner answered the planning
+	// agent's questions, and the answers are part of the request (CL-74).
+	// The run moves to the plan's revision (RequestRevised, with this
+	// reason) as it takes the plan, in the same command (CL-137). A plan
+	// version of an approved run keeps the run's revision.
+	RequestReason string `json:"request_reason,omitempty"`
 }
 
 // ProposePlan records a new PlanProposed for an unapproved run. Each
 // proposal is one planning round (limits.max_planning_rounds). The plan
 // must keep the run's target ref; the lint report is returned with the
-// fact.
+// fact. With RequestReason a plan for a newer request revision first
+// records RequestRevised, so the plan is not stale.
 func (c *Controller) ProposePlan(ctx context.Context, principal string, cmd ProposePlanCmd) (fact.Fact, plan.Report, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -237,12 +245,23 @@ func (c *Controller) ProposePlan(ctx context.Context, principal string, cmd Prop
 		switch {
 		case r.Cancelled || r.Applied:
 			return fact.Fact{}, fmt.Errorf("%w: run is %s", ErrInvalidState, r.Phase)
+		case r.PlanApproved && cmd.RequestReason != "":
+			return fact.Fact{}, fmt.Errorf("%w: a new plan version keeps the run's request revision %d", ErrInvalidCommand, r.RequestRevision)
 		case r.PlanApproved:
 			return c.proposeMigration(ctx, st, principal, cmd, &rep)
 		case st.led.RunRemaining(budget.Planning) <= 0:
 			return fact.Fact{}, fmt.Errorf("%w: planning rounds", ErrBudget)
 		}
-		p, report, pd, err := c.checkPlan(ctx, cmd.Plan, cmd.Requirements, r.RequestRevision, nil)
+		// The revision the plan is checked against: the run's, or the
+		// plan's newer one when the command revises the request with it.
+		// (A retry after RequestRevised finds the run there already.)
+		rev := r.RequestRevision
+		if cmd.RequestReason != "" {
+			if probe, err := plan.Parse(cmd.Plan); err == nil && probe.Request.Revision > rev {
+				rev = probe.Request.Revision
+			}
+		}
+		p, report, pd, err := c.checkPlan(ctx, cmd.Plan, cmd.Requirements, rev, nil)
 		rep = report
 		switch {
 		case errors.Is(err, plan.ErrSchema), errors.Is(err, ErrBadBase), errors.Is(err, gitx.ErrGitTooOld):
@@ -253,6 +272,12 @@ func (c *Controller) ProposePlan(ctx context.Context, principal string, cmd Prop
 		}
 		if p.Base.TargetRef != r.TargetRef {
 			return fact.Fact{}, fmt.Errorf("%w: plan targets %s, the run targets %s", ErrInvalidCommand, p.Base.TargetRef, r.TargetRef)
+		}
+		if rev > r.RequestRevision {
+			if _, err := c.recordCmd(ctx, st, cmd.ID, fact.RequestRevised, "", principal,
+				fact.RequestRevisedPayload{Revision: rev, Reason: cmd.RequestReason}); err != nil {
+				return fact.Fact{}, err
+			}
 		}
 		return c.recordCmd(ctx, st, cmd.ID, fact.PlanProposed, "", principal, proposal(p, pd, report))
 	})

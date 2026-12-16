@@ -343,6 +343,87 @@ func TestProposePlanAfterRequestRevision(t *testing.T) {
 	}
 }
 
+// TestProposePlanRevisesTheRequest: a plan for a newer request revision
+// with a reason (the owner answered the planning agent's questions) moves
+// the unapproved run to that revision in the same command and can be
+// approved; without the reason it is stale, and an older plan does not move
+// the run back. A plan version of an approved run keeps the run's revision
+// (CL-137).
+func TestProposePlanRevisesTheRequest(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
+	p := w.plan(task("T01", "add", "src/t01.txt"))
+	run, _ := w.create(p) // round 1, revision 1
+	propose := func(id string, q plan.Plan, reason string) (fact.Fact, plan.Report, error) {
+		raw, _ := json.Marshal(&q)
+		reqs := reqIDs(&q)
+		reqs.Revision = q.Request.Revision
+		return w.c.ProposePlan(ctx, "owner", engine.ProposePlanCmd{ID: id, RunID: run, Plan: raw, Requirements: reqs, RequestReason: reason})
+	}
+	revised := func() []fact.RequestRevisedPayload {
+		var out []fact.RequestRevisedPayload
+		for _, f := range w.factsOf(run, fact.RequestRevised) {
+			pl, _ := fact.Decode[fact.RequestRevisedPayload](f)
+			out = append(out, pl)
+		}
+		return out
+	}
+	next := *p
+	next.Request.Revision = 2
+	if _, rep, err := propose("p1", next, ""); err != nil || rep.Approvable() {
+		t.Fatalf("a newer plan without a reason: %v %+v", err, rep.Errors)
+	}
+	if revs := revised(); len(revs) != 0 {
+		t.Fatalf("revised without a reason: %+v", revs)
+	}
+	f, rep, err := propose("p2", next, "answers to the planning agent")
+	if err != nil || !rep.Approvable() {
+		t.Fatalf("a newer plan with a reason: %v %+v", err, rep.Errors)
+	}
+	if revs := revised(); len(revs) != 1 || revs[0].Revision != 2 || revs[0].Reason != "answers to the planning agent" {
+		t.Fatalf("revisions %+v", revs)
+	}
+	if rf := w.factsOf(run, fact.RequestRevised)[0]; rf.Command != "p2" || rf.Seq >= f.Seq {
+		t.Fatalf("revision fact %+v, plan fact seq %d", rf, f.Seq)
+	}
+	if f2, rep2, err := propose("p2", next, "answers to the planning agent"); err != nil || f2.Seq != f.Seq || !rep2.Approvable() || len(revised()) != 1 {
+		t.Fatalf("replay: %v %d %d %d", err, f2.Seq, f.Seq, len(revised()))
+	}
+	pr, _ := w.c.Projection(ctx, run)
+	if pr.Run.Phase != fact.PhaseAwaitingPlanApproval || pr.Run.RequestRevision != 2 || pr.Run.PlanRequestRevision != 2 {
+		t.Fatalf("phase %s revision %d plan revision %d", pr.Run.Phase, pr.Run.RequestRevision, pr.Run.PlanRequestRevision)
+	}
+	if _, err := w.c.GrantBudget(ctx, "owner", engine.GrantBudgetCmd{ID: "g", RunID: run, Bucket: budget.Planning, Delta: 3, PlanDigest: pr.Run.PlanDigest}); err != nil {
+		t.Fatal(err)
+	}
+	// An older plan with a reason does not move the run back: it is stale.
+	if _, rep, err := propose("p3", *p, "answers"); err != nil || rep.Approvable() {
+		t.Fatalf("an older plan: %v %+v", err, rep.Errors)
+	}
+	// The plan for the run's revision again: nothing more to revise.
+	if _, rep, err := propose("p4", next, "answers"); err != nil || !rep.Approvable() || len(revised()) != 1 {
+		t.Fatalf("the current revision: %v %+v %d", err, rep.Errors, len(revised()))
+	}
+	pr, _ = w.c.Projection(ctx, run)
+	if pr.Run.RequestRevision != 2 {
+		t.Fatalf("revision %d", pr.Run.RequestRevision)
+	}
+	if _, err := w.c.ApprovePlan(ctx, "owner", approveCmd("a", run, pr.Run)); err != nil {
+		t.Fatal(err)
+	}
+	if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("run: %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	later := next
+	later.Request.Revision = 3
+	if _, _, err := propose("p5", later, "answers"); !errors.Is(err, engine.ErrInvalidCommand) {
+		t.Fatalf("a version of an approved run with a reason: %v", err)
+	}
+	if pr, _ = w.c.Projection(ctx, run); pr.Run.RequestRevision != 2 || len(revised()) != 1 {
+		t.Fatalf("revision %d after a refused version", pr.Run.RequestRevision)
+	}
+}
+
 // TestProposePlanLimits: planning rounds are capped and grantable; the
 // target ref cannot change; a bad base is refused and remembered.
 func TestProposePlanLimits(t *testing.T) {
