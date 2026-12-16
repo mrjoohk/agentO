@@ -1556,3 +1556,21 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 계획 에이전트의 질문과 답으로 재계획한 계획의 승인(구독 사용), 엔진이 개정을 남긴 뒤 계획 사실을 쓰다 일시 오류가 나는 경로(CL-137 남긴 것) |
 
 진척: 값 그대로(CL-136이 남긴 결함의 수정). Σ 3024, 94.50%. 수용 시험 그대로(85%).
+
+### 6.82 답을 기다리는 worker 요청을 Run에 보임 b65 (2026-12-16, 새 PC)
+
+결정은 CL-138. B15 후속(CL-116이 남긴 것): worker의 에이전트가 turn 중에 멈추고 묻는 요청(승인·질문)은 AO 세션에만 보이고, Run 화면에는 태스크가 "구현 중"으로만 남았다. AO 서비스가 Run의 단계마다 열린 turn(또는 미룬 수정)의 세션에서 기다리는 요청을 관측해 Run 상세의 `workerWaits`와 목록의 `workerWaits`(수)로 내고, 바뀌면 변경 스트림에 알린다. 사실·결정이 아니고 답은 AO 세션에서 한다. 엔진은 바뀌지 않았다. 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 3~4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| AO 서비스 시험(새 2개) | `TestPendingRequests`: 기다리는 `approval`·`user_input`만, 끝난 승인·실패한 승인·기다리는 명령 활동은 뺌, 요청 ID가 없으면 활동 ID, 요약은 한 줄로 줄이고 200자에서 자름, 물은 시각. 끝 페이지에 하나도 없으면 ID·종류 없는 요청 하나. `TestRunShowsWorkerRequestsThatWaitForTheOwner`(turn을 기다리지 않고 보는 worker, 세션별 요청을 시험이 정함): 계획 승인 전에는 어느 세션도 묻지 않음 → turn이 열리면 그 attempt의 세션을 물음, 요청 없으면 빈 목록 → 요청이 생기면 Run 상세에 태스크·attempt·세션·종류·요청 ID·요약·시각, 결정 목록은 비어 있음, Run 목록의 수 1, 변경 스트림이 그 Run을 알림 → 세션 읽기가 실패하는 동안(세 번 이상 물음) 앞에서 본 것 그대로 → 답하면 빈 목록, 스트림 알림, 목록의 수 0 → turn이 끝나면(적용 승인 대기) 그 세션을 더 묻지 않고 목록은 비어 있음. 세 번 되풀이 통과(각 2.5초). 다른 `TestWorkerApprovals`·`TestUnmanagedSince*` 그대로 통과(요약 함수를 함께 씀) |
+| daemon 연결 시험(새 1개, 실제 SQLite) | `TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore`: 대화 없는 세션은 없음 → 요청 없는 대화는 없음 → 끝난 명령 하나와 기다리는 승인·질문 → 둘(순서, 종류, 요약, 시각) → 승인에 답하면 질문 하나 → 질문이 끝나면(실패 처리) 없음. 기존 `TestManagedRunSessionApprovalsReadsAnsweredRequestsFromTheStore` 통과 |
+| API 시험(새 1개) | `TestRunResponseWorkerWaits`: Run 응답에 태스크·attempt·세션·요청 ID, 시각 없는 요청은 JSON에 `since`가 없음(0001-01-01을 보내지 않음), 요청 없는 Run은 빈 목록. 스펙 다시 생성(`ManagedRunWorkerWait`, 목록의 `workerWaits`), 화면 타입 다시 생성 |
+| AO 패키지 | `internal/httpd`, `apispec`, `specgen`, `envelope` 통과. `httpd/controllers`는 알려진 무관 실패 4개만(`TestListDirsRejectsRelativeAndMissingPaths`, `TestBridgeStatusConcurrentSecurePairing`, `TestArtifactFileRouteServesOnlyRegularFilesInsideTheDirectory`, `TestProjectsAPI_Clone`). `internal/daemon`은 하나 실패: `TestStabilizeWorkingDirectoryChdirsToDataDir`(혼자 돌려도 실패, "TempDir RemoveAll cleanup: … being used by another process"). AO 원본 시험이고 patch가 그 파일을 바꾸지 않는다: 시험이 작업 폴더를 임시 폴더 안으로 옮긴 채, 나중에 등록한 임시 폴더 지우기가 먼저 돌아 Windows가 지우기를 거부한다(되돌리기는 그 뒤). 이 변경과 무관, 이번에 처음 적음. `go vet`(서비스·daemon·controllers)과 gofmt 깨끗 |
+| 화면 | typecheck 통과. 새 시험 1개: 목록 줄에 "Worker requests waiting for you: 2"(요청 없는 Run에는 없음), 상세의 "Workers waiting for your answer" 구역에 요청 둘(태스크, "Approval" 배지, 요약, 물은 시각 / 종류 없는 요청은 "Request", 시각 없음), 버튼은 "Open session" 둘뿐, 누르면 그 Run의 프로젝트와 세션으로 이동, 명령은 보내지 않음. 관리 실행 화면·알림·스트림·새 계획 버전·세션 이동·번역 시험 8개 파일 90개 통과. 번역 8개 언어에 키 9개 |
+| 변이 확인(11건) | 10건을 시험이 잡음. 서비스: 닫힌 turn의 세션도 물음(그 뒤로 12번 더 물음), 변경을 알리지 않음(스트림이 듣지 못함), 읽기 실패에 목록을 비움, 목록의 수를 뺌 / 요청 고르기: 질문(`user_input`)을 뺌(단위 시험과 daemon 시험 둘 다) / API: 시각 없는 요청에 0 시각을 보냄 / 화면: attempt로 이동(세션 대신), 목록 줄의 수를 숨김, 시각 없는 요청에 시각. 남은 1건: daemon이 색인 조회를 건너뛰고 늘 끝 페이지를 읽게 함 — 끝 페이지에 없을 때 다시 하는 색인 조회가 같은 결과를 만들어 비용만 다르다(시험은 결과만 봄). 되돌린 파일의 해시가 원래와 같음 |
+| patch | `b65_managedrun_worker_waits.patch`(23개 파일, 807줄 추가·20줄 삭제: 서비스 관측·시험, daemon 연결·시험, DTO·매핑·시험, 스펙, 화면 타입·화면·시험, 번역 8개). patch 55개. 작업 트리 HEAD `18fe955de7`, tree `108c73c4…`. `package_check.sh e16e6f002 18fe955de7`: 55개 적용, 같은 tree, 빌드, 서비스(64.9초)·HTTP(12.7초) 시험 통과. `ao.exe` 다시 빌드(12-16 16:40, b65까지). AO의 엔진 사본은 원본과 같음 |
+| 실제 daemon | 보지 않았다. 기다리는 요청을 만드는 worker가 없다: 지금 실측의 Codex worker는 정책 `never`라 승인 요청이 오지 않고, Claude worker는 ACP 런타임이 없다 |
+| 하지 않은 것 | 실제 worker의 요청이 Run에 뜨고 "세션 열기"로 답하는 것, Run 화면에서 바로 답하기(CL-138 2), 요청 활동 없이 입력을 기다리는 세션(계정 재로그인 등), 끝 페이지보다 앞의 요청의 내용 |
+
+진척: 값 그대로(B15 후속 공백, 실제 worker로는 아직). Σ 3024, 94.50%. 수용 시험 그대로(85%).
