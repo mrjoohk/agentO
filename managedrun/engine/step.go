@@ -414,8 +414,10 @@ func finalProfile(p *plan.Plan) string {
 }
 
 // baselines runs the baseline validation of every needed profile on the
-// run's base (draft 10.2), one profile per call: the plan base, and again
-// the commit the target moved to when the run is rebuilt there.
+// run's base (draft 10.2), one recorded per call: the plan base, and again
+// the commit the target moved to when the run is rebuilt there. While the
+// baseline of one profile runs in the background, that of the next may start
+// (Deps.RunValidations).
 func (c *Controller) baselines(ctx context.Context, st *runState) (bool, error) {
 	// A baseline belongs to a profile and the base commit: a plan proposed
 	// again for another base gets its own.
@@ -428,6 +430,7 @@ func (c *Controller) baselines(ctx context.Context, st *runState) (bool, error) 
 			}
 		}
 	}
+	var waiting error
 	for _, pid := range neededProfiles(st.plan) {
 		if done[pid] {
 			continue
@@ -448,13 +451,18 @@ func (c *Controller) baselines(ctx context.Context, st *runState) (bool, error) 
 				return validate.Request{ID: c.d.NewID("val"), Kind: validate.KindBaseline, RunID: st.runID,
 					Commit: base, Tree: tree, Profile: profile, WorkspaceClass: validate.ClassClean}
 			})
+		if errors.Is(err, errChecksRunning) {
+			// It runs in the background: the next profile's may start too.
+			waiting = err
+			continue
+		}
 		if err != nil {
 			return false, err
 		}
 		_, err = c.record(ctx, st.runID, fact.BaselineCompleted, "", "", "", validationPayload(res, pid, 0, false))
 		return true, err
 	}
-	return false, nil
+	return false, waiting
 }
 
 func validationPayload(res validate.Result, profileID string, version int, final bool) fact.ValidationPayload {

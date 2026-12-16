@@ -140,13 +140,13 @@ func TestAsyncChecksLeaveTheControllerFree(t *testing.T) {
 	}
 }
 
-// A run has one running validation at a time (the pooled validation work
-// tree is the run's): the second task's candidate waits for the first's.
+// By default a run has one running validation at a time
+// (Deps.RunValidations): the second task's candidate waits for the first's.
 func TestAsyncChecksOneAtATimeInARun(t *testing.T) {
 	g := newGate(t)
 	host := &fakeGate{}
 	w := newWorld(t, 0, nil)
-	w.async, w.host = true, host
+	w.async, w.host, w.runValidations = true, host, 1
 	w.c = w.controllerWith(w.repo.Runner, nil, map[string]validate.Profile{"native": g.profile})
 	w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "3+3=6\n"}))
 	w.worker.scripts["T02"] = done(writes(map[string]string{"src/t02.txt": "4+4=8\n"}))

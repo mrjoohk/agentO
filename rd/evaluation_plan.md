@@ -1484,3 +1484,22 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에서 계획 요청의 신호와 질문 알림을 보는 것(계획 요청은 계획 에이전트를 부르므로 구독 사용 = 사용자에게 묻는다), 화면을 실제 daemon에 붙여 보는 것(origin 허용), 실제 앱(Electron)의 OS 알림 |
 
 진척: B16 96 → 98(구현자 판단: B16의 "남은 것" 가운데 계획 요청·host 대기의 스트림과 계획 요청의 질문 알림이 시험과 실제 daemon(host 대기) 근거로 끝났다. 실제 앱의 알림, AO 알림 창의 이력·모바일 알림은 남음). Σ 3014 → 3016, 94.19 → 94.25%. 수용 시험은 그대로(85%).
+
+### 6.78 한 Run 안의 검증 병렬 b61 (2026-12-16, 새 PC)
+
+결정은 CL-134. 엔진 옵션 `Deps.RunValidations`로 한 Run이 백그라운드 검증을 여러 개 함께 돌리고, 검증마다 자기 pool 작업 트리(`validation/pool/<Run>`, `<Run>+2`, …)를 쓴다. 계획의 서로 다른 profile의 기준선도 함께 시작한다. AO daemon은 host의 `max_validations`를 넘기고(기본 1이면 전과 같음, 0이면 상한 없음), 활동에 검증 profile(`profileId`)을 실어 화면의 "지금 도는 일"이 Run 단위 검증의 profile을 적는다. 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 4~6)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 시험(새 2개 `TestAsyncChecksSeveralAtATimeInARun`·`TestAsyncBaselinesOfTwoProfiles`, `TestAsyncChecksOneAtATimeInARun`은 Run당 하나로 고정) | 통과. 태스크 셋, 검사가 붙잡힌 동안: 상한 2면 후보 검증 둘만 시작(host가 허가한 검증 3 = 기준선 + 둘, 슬롯 둘), 상한 없음(-1)이면 셋 / 활동은 서로 다른 태스크의 후보 / pool 트리 `<Run>`과 `<Run>+2`(상한 없음은 `+3`까지) / 풀면 셋 모두 검증되어 적용 승인 대기, 트리 수 = 함께 돈 수 / 적용 뒤 `cleanup_run`이 트리마다 한 줄로 모두 지움. 기준선: 두 profile(`native`, `wide`)의 계획에서 상한 1이면 하나, 2면 둘이 함께 시작하고 활동이 각 profile을 적음(계획 순서대로), 풀면 기준선 둘 |
+| `validate` 시험(새 1개 `TestRunPooledWorkspaces`) | 통과. `Request.Pool` 3이면 `<Run>+3`, `Pools`는 그 Run의 것만 번호 순서로(`r1.2`·`r1+1`·`r1+02`·`r1+x`·`r10`·`r1+2+2`는 아님, Run `r1.2`의 트리는 Run `r1.2`의 것), `RemovePool`이 하나만 지움 |
+| 엔진, 세 방식 | `go vet` 깨끗. 다른 패키지 통과. `engine` 패키지 전체: Step 안 방식 통과(431.7초), `MANAGEDRUN_ASYNC_CHECKS=1` 통과(392.4초), 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 통과(407.1초). CPU 6 예약. 다만 셋째 방식은 보통의 시나리오에서 검증이 겹치는 일이 드물다: 태스크 둘의 계획을 그 방식으로 5번 돌려 보니 5번 모두 함께 돈 검증은 하나였다(검증이 빨리 끝남). 그 방식은 "옵션을 켜도 같은 끝에 닿는다"의 근거이고, 겹침 자체는 위의 새 시험이 근거다 |
+| AO 서비스 시험(새 1개 `TestServiceValidatesTheTasksOfARunTogether`, `TestHostConfigCheck` 넓힘) | 통과. host `max_validations` 2에서 태스크 둘의 후보 검증이 함께 돎(Run 상세의 활동에 T01·T02, 둘 다 profile `wait`, host 상태 2/2), pool 트리 `<Run>`과 `<Run>+2`에 작업 트리, 풀면 적용 승인 대기. 그 앞의 승인 전 단계에서 두 profile의 기준선도 함께 돌았다(처음 쓴 시험이 그것을 후보로 잘못 셌다). 설정 매핑: 1 → 1, 3 → 3, 0(상한 없음) → -1, 기본 1. 시험 worker는 태스크 이름의 파일을 쓴다(T01은 그대로 `src/t01.txt`). 서비스 패키지 전체 통과(56.2초) |
+| 컨트롤러·스펙 | 새 시험 `TestRunResponseActivitiesNameTheProfile` 통과(검증은 `profileId`, 리뷰는 태스크만). `httpd`·`apispec`·`specgen` 통과(스펙 다시 생성: `ManagedRunActivity.profileId`). `controllers` 패키지 전체는 알려진 무관 실패 4개만 |
+| 화면 | typecheck 통과. 새 시험 1개: Run 단위 검증 둘은 각자의 profile(`native`, `wide`)을, 태스크의 검증은 태스크만 적음. 관리 실행·알림·사이드바·번역 8개 파일 243개 통과 |
+| 변이 확인(10건) | 모두 시험이 잡음. 엔진: Run 상한을 무시하고 하나씩(후보 둘이 시작되지 않아 시간 초과), pool을 하나만 씀(트리가 `<Run>`뿐), 기준선이 첫 profile에서 멈춤(둘째가 시작되지 않음), 정리가 첫 트리만 지움, 활동에 profile 없음 / `validate`: 구분자 `.`(Run `r1.2`의 트리가 `r1`의 것으로 읽힘) / AO: `RunValidations`를 잇지 않음(후보 하나만, 120초 뒤 실패), 상한 없음(0)을 하나로 / 컨트롤러: 응답에 profile 없음 / 화면: Run 단위 검증에 profile을 적지 않음. 되돌린 파일의 해시가 원래와 같고 AO 사본도 같음. 엔진 넷은 실패 이유를 다시 돌려 확인(시험이 붙잡은 검사가 지운 임시 폴더의 로그를 쥐고 있어 실패 끝에 정리 경고가 함께 나온다: 실패할 때만) |
+| patch | `b61_managedrun_run_validations.patch`(12개 파일, 196줄 추가·10줄 삭제: 서비스 연결과 설정 설명·서비스 시험, DTO·응답·컨트롤러 시험, 스펙·화면 타입, 화면의 "지금 도는 일"과 시험). patch 51개. 작업 트리 HEAD `bd67a9aeea`, tree `b41a33da…`. `package_check.sh e16e6f002 bd67a9aeea`: 51개 적용, 같은 tree, 빌드, 서비스(48.8초)·HTTP(6.9초) 시험 통과. 엔진 모듈(`Deps.RunValidations`, pool 번호, 기준선, `Activity.Profile`)은 patch에 들지 않고 AO 사본으로 간다(맞춘 뒤 같음) |
+| 실제 daemon | `ao.exe` 다시 빌드(12-16 09:59). 시험 daemon의 `host.max_validations`를 잠시 2로(설정 파일을 복사해 두고 끝에 되돌림, 해시 같음). 계획 승인 없이 smoke 계획의 통합·최종 profile을 `pytest-policy`로 바꾼 Run `run-7818e9cb6fca`를 API로 만들고 30 ms마다 읽음: 생성 83 ms 뒤 활동 `baseline/pytest`·host 1/2, 126 ms 뒤 `baseline/pytest-policy`가 더해져 활동 둘·host 2/2(시작 시각 64 ms 차이). 2.2초 뒤 기준선 둘 기록(둘 다 통과: `pytest`의 unit 1643 ms, `pytest-policy`의 unit 1570 ms + policy 61 ms). 취소 뒤 활동 없음. daemon은 멈춤 |
+| 하지 않은 것 | worker가 도는 실제 Run에서 후보 검증 둘이 겹치는 것(계획 승인 = 구독 사용), 화면을 실제 daemon에 붙여 보는 것(origin 허용), pool 트리 여러 개의 디스크·메모리 측정 |
+
+진척: B06 97 → 98(구현자 판단: B06의 "남은 것" 가운데 한 Run 안의 검증 병렬이 시험과 실제 daemon(기준선 둘) 근거로 끝났다. 실제 Run의 후보 검증 겹침은 남음). Σ 3016 → 3018, 94.25 → 94.31%, M2 96 → 97. 수용 시험은 그대로(85%).

@@ -34,6 +34,11 @@ const rulesDigest = "sha256:guidance-snapshot-for-tests"
 // does: the same scenarios must reach the same end.
 var asyncSuite = os.Getenv("MANAGEDRUN_ASYNC_CHECKS") != ""
 
+// suiteRunValidations is Deps.RunValidations for every test that does not set
+// its own (MANAGEDRUN_RUN_VALIDATIONS, with MANAGEDRUN_ASYNC_CHECKS): several
+// validations of a run at once must reach the same end too.
+var suiteRunValidations, _ = strconv.Atoi(os.Getenv("MANAGEDRUN_RUN_VALIDATIONS"))
+
 // TestHelperProcess is the real validation command of the end-to-end
 // tests: it re-executes the test binary as a "test suite" that checks the
 // arithmetic in src/*.txt of the snapshot work tree and writes a JUnit
@@ -289,6 +294,8 @@ type world struct {
 	async bool
 	// asyncReviews runs the controller's reviews in the background.
 	asyncReviews bool
+	// runValidations is the controller's Deps.RunValidations (0: the suite's).
+	runValidations int
 	// checksDone is the controller's hook for the end of a background
 	// validation or review.
 	checksDone func(runID string)
@@ -326,6 +333,13 @@ func newWorld(t *testing.T, limit int, files map[string]string) *world {
 	return w
 }
 
+func (w *world) runValidationsOrSuite() int {
+	if w.runValidations != 0 {
+		return w.runValidations
+	}
+	return suiteRunValidations
+}
+
 // controller builds a controller over the world's stores; calling it again
 // simulates a daemon restart.
 func (w *world) controller(git gitx.Runner) *engine.Controller {
@@ -360,7 +374,7 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 		Facts: facts, Effects: w.effects, Receipts: receipts, Git: git, Repo: w.repo.Dir, DataDir: w.dataDir, Workspaces: w.workspaces,
 		Worker: worker, Reviewer: reviewer, Profiles: profiles,
 		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", Clock: w.clock, Host: w.host,
-		AsyncChecks: w.async || asyncSuite, AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone, ChecksStarted: w.checksStarted, WaitsChanged: w.waitsChanged,
+		AsyncChecks: w.async || asyncSuite, RunValidations: w.runValidationsOrSuite(), AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone, ChecksStarted: w.checksStarted, WaitsChanged: w.waitsChanged,
 		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
 		NewID: func(prefix string) string { *w.ids++; return fmt.Sprintf("%s-%03d", prefix, *w.ids) },
 	})

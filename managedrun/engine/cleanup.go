@@ -327,18 +327,19 @@ func (c *Controller) branchHeld(ctx context.Context, st *runState, at attemptTre
 	return strings.TrimSpace(out) == "0", nil
 }
 
-// cleanupValidation removes the run's pooled validation work tree, when it
-// is on disk, and what validations of the run that did not end left behind
-// (the host died while they ran). No attempt works there and no validation
-// of a finished run runs; what they hold is a checkout and what the checks
-// built.
+// cleanupValidation removes the run's pooled validation work trees that are
+// on disk (one for each validation that ran at the same time as others,
+// Deps.RunValidations) and what validations of the run that did not end left
+// behind (the host died while they ran). No attempt works there and no
+// validation of a finished run runs; what they hold is a checkout and what
+// the checks built.
 func (c *Controller) cleanupValidation(ctx context.Context, st *runState, cmd CleanupCmd) []fact.CleanupTree {
 	v := c.validator()
 	var out []fact.CleanupTree
-	if dir := v.PoolDir(st.runID); onDisk(dir) {
+	for _, dir := range v.Pools(st.runID) {
 		tr := fact.CleanupTree{Path: dir, Action: fact.CleanupWouldRemove}
 		if !cmd.DryRun {
-			if err := v.RemovePool(ctx, st.runID); err != nil {
+			if err := v.RemovePool(ctx, dir); err != nil {
 				tr.Action, tr.Reason = fact.CleanupKept, "removing it failed: "+err.Error()
 			} else if onDisk(dir) {
 				tr.Action, tr.Reason = fact.CleanupKept, "the directory is still there"

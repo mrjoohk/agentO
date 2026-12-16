@@ -41,6 +41,11 @@ type checkRun struct {
 	kind    string
 	task    string
 	started time.Time
+	// pool is the run's pooled work tree a validation has while it runs
+	// (validate.Request.Pool), profile the validation profile; none for a
+	// review.
+	pool    int
+	profile string
 	// dispose removes what the entry has on disk (a review's work tree),
 	// once, when the entry is forgotten.
 	dispose  func()
@@ -66,9 +71,10 @@ func (r *checkRun) ended() bool {
 	}
 }
 
-// checkBook holds the background validations of every run. A run has at most
-// one that is running: the pooled validation work tree is the run's. Results
-// that ended wait here for the step that asks for their slot.
+// checkBook holds the background validations and reviews of every run. A run
+// has at most Deps.RunValidations validations running, each in its own pooled
+// work tree, and one review. Results that ended wait here for the step that
+// asks for their slot.
 type checkBook struct {
 	mu   sync.Mutex
 	runs map[string][]*checkRun
@@ -141,11 +147,15 @@ func (b *checkBook) all() []*checkRun {
 // checks run: commands, other runs of the project and other tasks of the run
 // do not wait for them.
 //
-// A run has one running validation at a time; a call for another slot waits
-// for it. build makes the request and is called only when the validation
-// starts. The background validation lives as long as the ctx of the step
-// that started it: when the host stops, the checks are stopped, and what a
-// stopped validation returned is no verdict (the validation runs again).
+// A run has up to Deps.RunValidations validations running at a time (one by
+// default); a call for another slot waits until one of them has ended. A slot
+// never runs twice at once: a call for a slot that runs waits for it. Each
+// running validation has its own pooled work tree of the run, the lowest
+// numbered one that no running validation has. build makes the request and
+// is called only when the validation starts. The background validation lives
+// as long as the ctx of the step that started it: when the host stops, the
+// checks are stopped, and what a stopped validation returned is no verdict
+// (the validation runs again).
 func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot string, wanted func(*runState) bool, build func() validate.Request) (validate.Result, error) {
 	if !c.d.AsyncChecks {
 		release, err := c.admitValidation(ctx, st, task, pid)
@@ -156,15 +166,22 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 		release()
 		return res, err
 	}
-	busy := false
+	running := 0
+	pools := map[int]bool{}
 	for _, r := range c.checks.list(st.runID) {
 		if r.rev != nil {
 			// A review has its own work tree: it does not hold validations.
 			continue
 		}
 		switch {
+		case !r.ended() && r.slot == slot:
+			// This very validation runs (or is being stopped): wait for its end.
+			return validate.Result{}, errChecksRunning
 		case !r.ended():
-			busy = true
+			// Also one that is being stopped: its checks may still run in its
+			// work tree.
+			running++
+			pools[r.pool] = true
 		case r.slot == slot:
 			c.forget(st.runID, r)
 			if r.ctx.Err() == nil {
@@ -173,7 +190,7 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 			// Stopped before its end: no verdict, it starts again below.
 		}
 	}
-	if busy {
+	if limit := c.d.RunValidations; limit >= 0 && running >= max(limit, 1) {
 		return validate.Result{}, errChecksRunning
 	}
 	if err := ctx.Err(); err != nil {
@@ -183,10 +200,15 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 	if err != nil {
 		return validate.Result{}, err
 	}
+	pool := 1
+	for pools[pool] {
+		pool++
+	}
 	req := build()
+	req.Pool = pool
 	cctx, cancel := context.WithCancel(ctx)
 	r := &checkRun{slot: slot, wanted: wanted, ctx: cctx, cancel: cancel, done: make(chan struct{}),
-		kind: req.Kind, task: task, started: c.now()}
+		kind: req.Kind, task: task, started: c.now(), pool: pool, profile: pid}
 	c.checks.add(st.runID, r)
 	run := st.runID
 	if c.d.ChecksStarted != nil {
@@ -279,7 +301,10 @@ type Activity struct {
 	Kind string `json:"kind"`
 	// TaskID is the task validated or reviewed; empty for a validation of the
 	// run (baseline, integration, final).
-	TaskID  string    `json:"task_id,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
+	// Profile is the validation profile; empty for a review. The baselines of
+	// two profiles may run at once (Deps.RunValidations).
+	Profile string    `json:"profile,omitempty"`
 	Started time.Time `json:"started"`
 }
 
@@ -292,7 +317,7 @@ func (c *Controller) Activities(runID string) []Activity {
 		if r.ended() || r.ctx.Err() != nil {
 			continue
 		}
-		out = append(out, Activity{Kind: r.kind, TaskID: r.task, Started: r.started})
+		out = append(out, Activity{Kind: r.kind, TaskID: r.task, Profile: r.profile, Started: r.started})
 	}
 	return out
 }

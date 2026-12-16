@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +100,10 @@ type Request struct {
 	// WorkspaceClass is clean (fresh work tree) or pooled (reused, ignored
 	// build outputs kept). Empty means clean.
 	WorkspaceClass string
+	// Pool is the run's pooled work tree a pooled validation uses: 0 and 1
+	// are the run's first (PoolDir), n > 1 its n-th. Validations of a run
+	// that run at the same time use different ones.
+	Pool int
 	// Baseline is the result to compare with (nil for the baseline itself).
 	Baseline *Result
 	// Quarantine lists flaky test IDs the owner accepts with a warning.
@@ -236,7 +241,7 @@ func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
 
 func (r Runner) workspace(ctx context.Context, req Request, class string) (string, func(), error) {
 	if class == ClassPooled {
-		dir := r.PoolDir(req.RunID)
+		dir := r.poolDir(req.RunID, req.Pool)
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 				return "", nil, err
@@ -371,17 +376,66 @@ func (r Runner) RemoveLeftover(ctx context.Context, l Leftover) error {
 	return nil
 }
 
-// PoolDir is where the pooled work tree of a run is. It exists once a
+// PoolDir is where the first pooled work tree of a run is. It exists once a
 // pooled validation of the run ran, until RemovePool.
 func (r Runner) PoolDir(runID string) string {
-	return filepath.Join(r.Root, "pool", poolName(runID))
+	return r.poolDir(runID, 1)
 }
 
-// RemovePool removes the pooled work tree of a run with its administrative
-// files. It holds a checkout of a commit of the run and what the checks
-// built, nothing else. The logs of the run's validations stay.
-func (r Runner) RemovePool(ctx context.Context, runID string) error {
-	return gitx.WorktreeRemove(ctx, r.Git, r.Repo, r.PoolDir(runID))
+// poolDir is where the run's n-th pooled work tree is: the first is named by
+// the run, the n-th (n > 1) by the run, "+" and n. A run ID has no "+"
+// (plan.ValidID), so no run's work tree is named like another run's.
+func (r Runner) poolDir(runID string, n int) string {
+	name := poolName(runID)
+	if n > 1 {
+		name += poolSep + strconv.Itoa(n)
+	}
+	return filepath.Join(r.Root, "pool", name)
+}
+
+const poolSep = "+"
+
+// Pools lists the pooled work trees of the run that are on disk, the first
+// one first.
+func (r Runner) Pools(runID string) []string {
+	entries, err := os.ReadDir(filepath.Join(r.Root, "pool"))
+	if err != nil {
+		return nil
+	}
+	name := poolName(runID)
+	byN := map[int]string{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		n := 1
+		if e.Name() != name {
+			rest, ok := strings.CutPrefix(e.Name(), name+poolSep)
+			v, err := strconv.Atoi(rest)
+			if !ok || err != nil || v < 2 || strconv.Itoa(v) != rest {
+				continue
+			}
+			n = v
+		}
+		byN[n] = filepath.Join(r.Root, "pool", e.Name())
+	}
+	ns := make([]int, 0, len(byN))
+	for n := range byN {
+		ns = append(ns, n)
+	}
+	sort.Ints(ns)
+	out := make([]string, 0, len(ns))
+	for _, n := range ns {
+		out = append(out, byN[n])
+	}
+	return out
+}
+
+// RemovePool removes a pooled work tree that Pools listed, with its
+// administrative files. It holds a checkout of a commit of the run and what
+// the checks built, nothing else. The logs of the run's validations stay.
+func (r Runner) RemovePool(ctx context.Context, dir string) error {
+	return gitx.WorktreeRemove(ctx, r.Git, r.Repo, dir)
 }
 
 func poolName(run string) string {

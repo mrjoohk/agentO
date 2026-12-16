@@ -145,6 +145,11 @@ type Deps struct {
 	// again on its own schedule (and at ChecksDone); a caller that wants the
 	// end state uses RunUntilSettled.
 	AsyncChecks bool
+	// RunValidations is how many validations of one run run at once in the
+	// background (AsyncChecks): 0 and 1 mean one at a time, a negative value
+	// no limit. Each has its own pooled work tree of the run, and the Host
+	// gate admits each one. Validations inside the step run one at a time.
+	RunValidations int
 	// AsyncReviews does the same for the independent review: the reviewer
 	// (Reviewer.Review) runs in the background, a run has one review running
 	// at a time, and a later step checks and records what it returned. The

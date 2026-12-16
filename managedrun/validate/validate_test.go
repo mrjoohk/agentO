@@ -393,6 +393,39 @@ func TestRunPooledWorkspace(t *testing.T) {
 	}
 }
 
+// A run has a pooled work tree for each validation it runs at the same time
+// (Request.Pool): the first is named by the run, the n-th by the run, "+" and
+// n. Pools lists the run's own, in order, and nothing of another run's.
+func TestRunPooledWorkspaces(t *testing.T) {
+	f := newFixture(t)
+	p := validate.Profile{ID: "p", Checks: []validate.Check{check("build", true, helperArgv("exit", "0")...)}}
+	f.run(t, "v1", p, func(r *validate.Request) { r.WorkspaceClass = validate.ClassPooled })
+	f.run(t, "v2", p, func(r *validate.Request) { r.WorkspaceClass, r.Pool = validate.ClassPooled, 3 })
+	root := filepath.Join(f.runner.Root, "pool")
+	first, third := filepath.Join(root, "r1"), filepath.Join(root, "r1+3")
+	if first != f.runner.PoolDir("r1") {
+		t.Fatalf("first pool %s, PoolDir %s", first, f.runner.PoolDir("r1"))
+	}
+	// Other runs' work trees, and names that are no pool of r1.
+	for _, name := range []string{"r1.2", "r1+1", "r1+02", "r1+x", "r10", "r1+2+2"} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := f.runner.Pools("r1"); len(got) != 2 || got[0] != first || got[1] != third {
+		t.Fatalf("pools of r1: %v", got)
+	}
+	if got := f.runner.Pools("r1.2"); len(got) != 1 || got[0] != filepath.Join(root, "r1.2") {
+		t.Fatalf("pools of r1.2: %v", got)
+	}
+	if err := f.runner.RemovePool(context.Background(), third); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.runner.Pools("r1"); len(got) != 1 || got[0] != first {
+		t.Fatalf("pools of r1 after a removal: %v", got)
+	}
+}
+
 // A required check that exits non-zero with an all-pass report fails: the
 // exit code is not hidden by the report (review G4).
 func TestRunExitCodeWithPassingReport(t *testing.T) {

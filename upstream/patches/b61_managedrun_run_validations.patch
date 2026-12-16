@@ -1,0 +1,365 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 209ffcfca0..60822a5a87 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18356,6 +18356,10 @@ components:
+           - final
+           - review
+           type: string
++        profileId:
++          description: The validation profile; absent for a review. A run may run
++            validations of several profiles at once (host max_validations).
++          type: string
+         started:
+           format: date-time
+           type: string
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 010a4720e2..9a47001081 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4131,9 +4131,10 @@ type ManagedRunPlanChangeEvent struct {
+ // ManagedRunActivity is a validation or review of the run that runs in the
+ // background now.
+ type ManagedRunActivity struct {
+-	Kind    string    `json:"kind" enum:"baseline,candidate,integration,final,review"`
+-	TaskID  string    `json:"taskId,omitempty" description:"The task validated or reviewed; absent for a validation of the whole run (baseline, integration, final)."`
+-	Started time.Time `json:"started"`
++	Kind      string    `json:"kind" enum:"baseline,candidate,integration,final,review"`
++	TaskID    string    `json:"taskId,omitempty" description:"The task validated or reviewed; absent for a validation of the whole run (baseline, integration, final)."`
++	ProfileID string    `json:"profileId,omitempty" description:"The validation profile; absent for a review. A run may run validations of several profiles at once (host max_validations)."`
++	Started   time.Time `json:"started"`
+ }
+ 
+ // ManagedRunHostMemory is one memory measurement of the host, in MiB.
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 93f5c54a59..c3fea41855 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -141,7 +141,7 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 	}
+ 	acts := make([]ManagedRunActivity, 0, len(d.Activities))
+ 	for _, x := range d.Activities {
+-		acts = append(acts, ManagedRunActivity{Kind: x.Kind, TaskID: x.TaskID, Started: x.Started})
++		acts = append(acts, ManagedRunActivity{Kind: x.Kind, TaskID: x.TaskID, ProfileID: x.Profile, Started: x.Started})
+ 	}
+ 	out := ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, Activities: acts, LastSeq: d.LastSeq, HostRef: d.HostRef}
+ 	if d.Cleanup != nil {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 48db87f248..6d72139b41 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -422,3 +422,30 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ 		t.Fatalf("remote status: %d %s", w.Code, w.Body)
+ 	}
+ }
++
++// A running validation names its profile, a review its task only: the
++// baselines of two profiles may run at once (b61).
++func TestRunResponseActivitiesNameTheProfile(t *testing.T) {
++	at := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
++	out := runResponse(managedrunsvc.RunDetail{Activities: []engine.Activity{
++		{Kind: "baseline", Profile: "native", Started: at},
++		{Kind: "baseline", Profile: "wide", Started: at},
++		{Kind: "review", TaskID: "T01", Started: at}}})
++	want := []ManagedRunActivity{{Kind: "baseline", ProfileID: "native", Started: at}, {Kind: "baseline", ProfileID: "wide", Started: at},
++		{Kind: "review", TaskID: "T01", Started: at}}
++	if len(out.Activities) != len(want) {
++		t.Fatalf("activities %+v", out.Activities)
++	}
++	for i := range want {
++		if out.Activities[i] != want[i] {
++			t.Fatalf("activity %d: %+v, want %+v", i, out.Activities[i], want[i])
++		}
++	}
++	raw, err := json.Marshal(out.Activities)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if s := string(raw); !strings.Contains(s, `"profileId":"wide"`) || strings.Count(s, "profileId") != 2 {
++		t.Fatalf("activities in JSON: %s", s)
++	}
++}
+diff --git a/backend/internal/service/managedrun/async_checks_test.go b/backend/internal/service/managedrun/async_checks_test.go
+index 1ee548f162..03d7e4d776 100644
+--- a/backend/internal/service/managedrun/async_checks_test.go
++++ b/backend/internal/service/managedrun/async_checks_test.go
+@@ -2,8 +2,11 @@ package managedrun
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"os"
+ 	"path/filepath"
++	"sort"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -13,12 +16,25 @@ import (
+ )
+ 
+ // TestHelperWaitCheck is a validation check that runs until the file named
+-// by AO_WAIT_CHECK exists: a check that takes as long as the test wants.
++// by AO_WAIT_CHECK exists: a check that takes as long as the test wants. With
++// AO_WAIT_CHECK_IF (paths separated by commas) it waits only in a work tree
++// that has one of them, and passes at once in the others.
+ func TestHelperWaitCheck(t *testing.T) {
+ 	gate := os.Getenv("AO_WAIT_CHECK")
+ 	if gate == "" {
+ 		return
+ 	}
++	if only := os.Getenv("AO_WAIT_CHECK_IF"); only != "" {
++		has := false
++		for _, p := range strings.Split(only, ",") {
++			if _, err := os.Stat(p); err == nil {
++				has = true
++			}
++		}
++		if !has {
++			os.Exit(0)
++		}
++	}
+ 	for {
+ 		if _, err := os.Stat(gate); err == nil {
+ 			os.Exit(0)
+@@ -117,3 +133,93 @@ func TestServiceAnswersCommandsWhileAValidationRuns(t *testing.T) {
+ 		t.Fatal("the gate was opened")
+ 	}
+ }
++
++// A run validates as many of its tasks at once as the host runs validations
++// (host.max_validations): with two, the candidates of both tasks of the run
++// run together, each in its own pooled work tree, and the run goes on to its
++// end when they pass.
++func TestServiceValidatesTheTasksOfARunTogether(t *testing.T) {
++	f := newFixture(t)
++	f.svc.gate.lim.maxValidations = 2
++	gate := filepath.Join(t.TempDir(), "open")
++	// The tasks' profile waits in a candidate's work tree only (the baseline
++	// on the base has none of the tasks' files).
++	f.svc.d.Config.Projects["mer"].ValidationProfiles["wait"] = validate.Profile{ID: "wait",
++		Env:    []string{"AO_WAIT_CHECK=" + gate, "AO_WAIT_CHECK_IF=" + filepath.Join("src", "t01.txt") + "," + filepath.Join("src", "t02.txt")},
++		Checks: []validate.Check{{ID: "unit", Required: true, TimeoutSec: 600, Argv: []string{os.Args[0], "-test.run=^TestHelperWaitCheck$"}}}}
++	var p plan.Plan
++	if err := json.Unmarshal(f.plan(t), &p); err != nil {
++		t.Fatal(err)
++	}
++	t2 := p.Tasks[0]
++	t2.ID, t2.Goal, t2.WriteScope = "T02", "add the 2+2 case again", []string{"src/t02.txt"}
++	t2.CompletionCriteria = []plan.Criterion{{ID: "T02-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}
++	p.Tasks = append(p.Tasks, t2)
++	for i := range p.Tasks {
++		p.Tasks[i].ValidationProfileID = "wait"
++	}
++	raw, err := json.Marshal(p)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	defer func() { cancel(); <-done }()
++
++	created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: raw,
++		Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pr := f.waitPhase(t, created.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, created.RunID, Command{CommandID: "c-approve", Type: CmdApprovePlan, Payload: mustJSON(t, map[string]any{
++		"plan_digest": pr.Run.PlanDigest, "request_revision": pr.Run.RequestRevision, "owner_policy_version": pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	// Both candidates run: the run lists both tasks, the host counts two
++	// validations. (The baselines of the two profiles ran together too.)
++	candidates := func() string {
++		d, err := f.svc.Get(ctx, created.RunID)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var tasks []string
++		for _, a := range d.Activities {
++			if a.Kind == validate.KindCandidate {
++				if a.Profile != "wait" {
++					t.Fatalf("activity %+v: not of the tasks' profile", a)
++				}
++				tasks = append(tasks, a.TaskID)
++			}
++		}
++		sort.Strings(tasks)
++		return strings.Join(tasks, ",")
++	}
++	deadline := time.Now().Add(2 * time.Minute)
++	for candidates() != "T01,T02" {
++		if time.Now().After(deadline) {
++			t.Fatalf("candidates running: %q", candidates())
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if st, err := f.svc.HostStatus(ctx); err != nil || st.ValidationsInUse != 2 || st.MaxValidations != 2 {
++		t.Fatalf("host status %+v, %v", st, err)
++	}
++	pool := filepath.Join(f.svc.d.DataDir, "managedrun", "mer", "validation", "pool")
++	// Each in its own pooled work tree (git makes it once the check started).
++	for _, name := range []string{created.RunID, created.RunID + "+2"} {
++		for {
++			if _, err := os.Stat(filepath.Join(pool, name, "src", "base.txt")); err == nil {
++				break
++			} else if time.Now().After(deadline) {
++				t.Fatalf("pooled work tree %s: %v", name, err)
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	}
++
++	if err := os.WriteFile(gate, nil, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
++}
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index fdf1e898c0..fb8a004923 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -39,7 +39,9 @@ type HostConfig struct {
+ 	// (default 2, the draft's "전체 2").
+ 	MaxWorkers *int `json:"max_workers,omitempty"`
+ 	// MaxValidations is the number of validations running at once
+-	// (default 1, the draft's single validation runner).
++	// (default 1, the draft's single validation runner). One run may take
++	// them all: it validates that many of its tasks at once, each in its own
++	// pooled work tree (no limit: as many as wait for a validation).
+ 	MaxValidations *int         `json:"max_validations,omitempty"`
+ 	Memory         MemoryConfig `json:"memory,omitempty"`
+ }
+@@ -100,6 +102,15 @@ type hostLimits struct {
+ 	workerMB, reviewMB, validationMB int64
+ }
+ 
++// runValidations is engine.Deps.RunValidations for this host: as many
++// validations of one run at once as the host runs (0, no limit, is -1 there).
++func (l hostLimits) runValidations() int {
++	if l.maxValidations == 0 {
++		return -1
++	}
++	return l.maxValidations
++}
++
+ func (h HostConfig) limits() hostLimits {
+ 	or := func(v *int, d int) int {
+ 		if v == nil {
+diff --git a/backend/internal/service/managedrun/hostgate_test.go b/backend/internal/service/managedrun/hostgate_test.go
+index f2820eb098..363039f2e8 100644
+--- a/backend/internal/service/managedrun/hostgate_test.go
++++ b/backend/internal/service/managedrun/hostgate_test.go
+@@ -258,4 +258,14 @@ func TestHostConfigCheck(t *testing.T) {
+ 	if l.maxWorkers != 2 || l.maxValidations != 1 || !l.memory || l.minAvailable != 4096 || l.minCommitFree != 8192 || l.settle != 45*time.Second {
+ 		t.Fatalf("defaults %+v", l)
+ 	}
++	// One run may run as many validations at once as the host; no host limit
++	// is none for the run either.
++	for in, want := range map[int]int{1: 1, 3: 3, 0: -1} {
++		if got := (HostConfig{MaxValidations: intp(in)}).limits().runValidations(); got != want {
++			t.Errorf("max_validations %d: a run runs %d at once, want %d", in, got, want)
++		}
++	}
++	if got := l.runValidations(); got != 1 {
++		t.Errorf("default: a run runs %d validations at once", got)
++	}
+ }
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index a518ae6364..eef3c8a2d1 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -240,6 +240,10 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		// (B06) or for the reviewer (B07). The run is stepped again when its
+ 		// validation or review ended.
+ 		AsyncChecks: true, AsyncReviews: true,
++		// A run validates as many of its tasks at once as the host runs
++		// validations (host.max_validations, one by default), each in its own
++		// pooled work tree; the host gate still admits each one.
++		RunValidations: s.gate.lim.runValidations(),
+ 		// The watchers of the run's changes hear of its background work and
+ 		// of its capacity waits too, which are no facts: the screen shows
+ 		// what runs (Activities) and what waits (HostWaits).
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index a1ebf30365..c31beabea8 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -61,8 +61,8 @@ func (p projects) GetProject(_ context.Context, id string) (domain.ProjectRecord
+ 	return domain.ProjectRecord{ID: "mer", Path: p.path}, true, nil
+ }
+ 
+-// worker writes the task's file and reports done; it knows the AO session
+-// of each attempt like the session adapter.
++// worker writes the task's file (src/t01.txt for T01) and reports done; it
++// knows the AO session of each attempt like the session adapter.
+ type worker struct {
+ 	mu      sync.Mutex
+ 	pending map[string]engine.WorkerRequest
+@@ -80,7 +80,7 @@ func (w *worker) Wait(_ context.Context, attempt string) (engine.WorkerOutcome,
+ 	req := w.pending[attempt]
+ 	delete(w.pending, attempt)
+ 	w.mu.Unlock()
+-	if err := os.WriteFile(filepath.Join(req.Workspace, "src", "t01.txt"), []byte("2+2=4\n"), 0o644); err != nil {
++	if err := os.WriteFile(filepath.Join(req.Workspace, "src", strings.ToLower(req.TaskID)+".txt"), []byte("2+2=4\n"), 0o644); err != nil {
+ 		return engine.WorkerOutcome{}, err
+ 	}
+ 	return engine.WorkerOutcome{Status: fact.ReportDone, Summary: "added", RulesDigest: rules, DurationMS: 1000}, nil
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index b1e045b641..98954743c8 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6325,6 +6325,8 @@ export interface components {
+         ManagedRunActivity: {
+             /** @enum {string} */
+             kind: "baseline" | "candidate" | "integration" | "final" | "review";
++            /** @description The validation profile; absent for a review. A run may run validations of several profiles at once (host max_validations). */
++            profileId?: string;
+             /** Format: date-time */
+             started: string;
+             /** @description The task validated or reviewed; absent for a validation of the whole run (baseline, integration, final). */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 7f7361ddcb..fc22cfdd0a 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -523,6 +523,26 @@ describe("ManagedRunsView", () => {
+ 		expect(reviewer[0].parentElement).toHaveTextContent("T03");
+ 	});
+ 
++	it("names the profile of each validation of the whole run that runs, and the task of a task's (b61)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval", { activities: ["baseline"] })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", [], {}, {
++			activities: [
++				{ kind: "baseline", profileId: "native", started: "2026-12-16T01:00:00Z" },
++				{ kind: "baseline", profileId: "wide", started: "2026-12-16T01:00:01Z" },
++				{ kind: "candidate", taskId: "T01", profileId: "native", started: "2026-12-16T01:00:02Z" },
++			],
++		});
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const running = await screen.findByRole("region", { name: "Running now" });
++		const items = within(running).getAllByRole("listitem");
++		expect(items).toHaveLength(3);
++		expect(items[0]).toHaveTextContent(/^Baseline validation native since /);
++		expect(items[1]).toHaveTextContent(/^Baseline validation wide since /);
++		expect(items[2]).toHaveTextContent(/^Candidate validation T01 since /);
++	});
++
+ 	it("shows no running section while nothing runs in the background", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval")];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 43d524c429..baf62bf2e6 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -334,7 +334,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 						{activities.map((activity) => (
+ 							<li key={`${activity.kind}-${activity.taskId ?? ""}-${activity.started}`}>
+ 								<span className="text-foreground">{t(`managedRuns.activity.${activity.kind}`)}</span>
+-								{activity.taskId ? <>{" "}<span className="font-mono text-foreground">{activity.taskId}</span></> : null}
++								{/* A task's validation names the task; one of the whole run, its profile (b61: two may run at once). */}
++								{activity.taskId ?? activity.profileId ? <>{" "}<span className="font-mono text-foreground">{activity.taskId ?? activity.profileId}</span></> : null}
+ 								{" "}<time dateTime={activity.started}>{t("managedRuns.activities.since", { time: new Date(activity.started).toLocaleTimeString() })}</time>
+ 							</li>
+ 						))}
