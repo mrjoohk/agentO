@@ -192,13 +192,34 @@ type Prior struct {
 	Feedback string
 }
 
+// Progress is where a run that already works stands, for a new version of
+// its plan (a plan migration, AT45): the commit that holds what the run has
+// integrated so far, and each task of the plan in force with its state.
+type Progress struct {
+	// Tip is the commit the agent reads: the base with the run's integrated
+	// results.
+	Tip   string
+	Tasks []TaskProgress
+}
+
+// TaskProgress is one task of the plan in force and where it stands.
+type TaskProgress struct {
+	ID string
+	// State is "integrated", "accepted, not integrated yet", "in progress",
+	// "held", "to be done again", "abandoned" or "not started".
+	State string
+}
+
 // Brief is everything the planning agent is told.
 type Brief struct {
 	Request  Request
 	Defaults Defaults
-	// Files are the tracked files at the base commit, sorted.
+	// Files are the tracked files at the base commit (at Progress.Tip for a
+	// run that already works), sorted.
 	Files []string
 	Prior *Prior
+	// Progress is set for a new plan version of a run that already works.
+	Progress *Progress
 	// Guidance is the text of the project's guidance documents as the run's
 	// workers get it, and GuidanceDigest the digest of that snapshot; empty
 	// for a project without guidance documents.
@@ -272,8 +293,27 @@ func RenderBrief(b Brief) string {
 		p("")
 		p("%s", strings.TrimRight(b.Guidance, "\n"))
 	}
+	if g := b.Progress; g != nil {
+		p("")
+		p("## The run already works")
+		p("This request asks for a new version of the plan of a run that has started: the earlier proposal below is the")
+		p("plan as it is now. The directory you read is at commit %s: the base with what the run has integrated so far.", g.Tip)
+		p("Where each task of the plan stands:")
+		for _, t := range g.Tasks {
+			p("- %s: %s", t.ID, t.State)
+		}
+		p("Rules for the new version (the owner approves it with a preview of what it changes):")
+		p("- A task you keep exactly as it is (every field) keeps its work. A task whose entry changes is done again from")
+		p("  the run's current state, and a task you leave out is removed: its integrated result leaves the run.")
+		p("- New tasks start from the integrated results. Give them new ids.")
+		p("- Change only tasks, artifacts and limits. Keep \"resources\" as they are: name only resources the plan has.")
+	}
 	p("")
-	p("## Files at the base commit")
+	if b.Progress != nil {
+		p("## Files at commit %s", b.Progress.Tip)
+	} else {
+		p("## Files at the base commit")
+	}
 	files := b.Files
 	if len(files) > MaxFiles {
 		files = files[:MaxFiles]

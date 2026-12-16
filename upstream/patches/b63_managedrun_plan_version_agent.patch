@@ -1,0 +1,574 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 60822a5a87..3fa4b08037 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -22285,8 +22285,9 @@ components:
+           description: Optional stable ID; repeating it returns the same plan request.
+           type: string
+         runId:
+-          description: Revise the plan of this unapproved run instead of creating
+-            a run.
++          description: 'Revise the plan of this run instead of creating a run: a plan
++            not approved yet gets a new proposal; an approved run that works gets
++            a new plan version, proposed for approval with its preview (a plan migration).'
+           type: string
+       required:
+       - projectId
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 9a47001081..6baf7edca0 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4211,12 +4211,13 @@ type ManagedRunPlanPackage struct {
+ }
+ 
+ // StartManagedRunPlanRequest asks the planning agent for a plan (B18). With
+-// runId it revises the plan of that run, which must wait for plan approval.
++// runId it revises the plan of that run: one that waits for plan approval,
++// or an approved run that works, which gets a new plan version to approve.
+ type StartManagedRunPlanRequest struct {
+ 	ProjectID string                `json:"projectId" required:"true"`
+ 	RequestID string                `json:"requestId,omitempty" description:"Optional stable ID; repeating it returns the same plan request."`
+ 	Request   ManagedRunPlanPackage `json:"request" required:"true"`
+-	RunID     string                `json:"runId,omitempty" description:"Revise the plan of this unapproved run instead of creating a run."`
++	RunID     string                `json:"runId,omitempty" description:"Revise the plan of this run instead of creating a run: a plan not approved yet gets a new proposal; an approved run that works gets a new plan version, proposed for approval with its preview (a plan migration)."`
+ 	Feedback  string                `json:"feedback,omitempty" description:"What the owner wants changed in the plan shown to them."`
+ 	Queue     bool                  `json:"queue,omitempty" description:"Let the run wait in line when another run of the project's target is not finished. Without it such a request is refused with MANAGED_RUN_TARGET_BUSY before the agent is asked."`
+ }
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 3de6414b1a..eb84d88838 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -8,6 +8,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"sort"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+@@ -27,7 +28,9 @@ const (
+ )
+ 
+ // PlanInput asks the planning agent for a plan. With RunID it revises the
+-// plan of that unapproved run from the owner's feedback (CL-75).
++// plan of that run from the owner's feedback (CL-75): a plan not approved
++// yet gets a new proposal, an approved run that works a new plan version the
++// owner approves with its preview (a plan migration, AT45, CL-136).
+ type PlanInput struct {
+ 	ProjectID string `json:"projectId"`
+ 	// RequestID names the job; repeating it returns the same job.
+@@ -70,6 +73,11 @@ type planJob struct {
+ 	feedback string
+ 	revise   bool
+ 	queue    bool
++	// migrate marks a new version of an approved run's plan. Its request
++	// stays at the run's revision: answers to the agent's questions go to
++	// the feedback, and round numbers the drafts.
++	migrate bool
++	round   int
+ }
+ 
+ func errPlanNotFound(id string) error {
+@@ -142,20 +150,32 @@ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error)
+ 		if err != nil {
+ 			return PlanJob{}, engineError(err)
+ 		}
++		r := pr.Run
+ 		switch {
+ 		case rv.ProjectID != in.ProjectID:
+ 			return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", fmt.Sprintf("run %s belongs to project %s", in.RunID, rv.ProjectID), nil)
++		// An approved run that works gets a new plan version (a plan
++		// migration): not once its apply is approved or it is over, nor while
++		// an approved migration is carried out. The agent is not asked for a
++		// version the run would refuse.
++		case r.PlanApproved && (r.ApplyApproved != nil || r.Phase == fact.PhaseApplying || r.Phase == fact.PhaseApplied ||
++			r.Phase == fact.PhaseCancelled || r.Phase == fact.PhaseRecovering):
++			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
++				fmt.Sprintf("run %s is %s: its plan cannot change any more", in.RunID, r.Phase), nil)
++		case r.PlanApproved && r.Migration != nil && r.Migration.State == fact.MigrationStateApproved:
++			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
++				fmt.Sprintf("run %s carries out an approved plan migration", in.RunID), nil)
+ 		// A plan waiting for approval can be revised, and so can a draft:
+ 		// a plan with errors, or one whose target moved while the run was
+ 		// queued (CL-91).
+-		case pr.Run.Phase != fact.PhaseAwaitingPlanApproval && pr.Run.Phase != fact.PhaseDraft:
++		case !r.PlanApproved && r.Phase != fact.PhaseAwaitingPlanApproval && r.Phase != fact.PhaseDraft:
+ 			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
+-				fmt.Sprintf("run %s is %s: only a plan that is not approved yet can be revised", in.RunID, pr.Run.Phase), nil)
+-		case pr.Run.RequestRevision != req.Revision:
++				fmt.Sprintf("run %s is %s: its plan cannot be revised now", in.RunID, r.Phase), nil)
++		case r.RequestRevision != req.Revision:
+ 			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
+-				fmt.Sprintf("run %s is at request revision %d, the request says %d", in.RunID, pr.Run.RequestRevision, req.Revision), nil)
++				fmt.Sprintf("run %s is at request revision %d, the request says %d", in.RunID, r.RequestRevision, req.Revision), nil)
+ 		}
+-		job.RunID, job.revise = in.RunID, true
++		job.RunID, job.revise, job.migrate = in.RunID, true, r.PlanApproved
+ 	}
+ 	s.mu.Lock()
+ 	if old, ok := s.plans[id]; ok {
+@@ -240,10 +260,22 @@ func (s *Service) AnswerPlan(ctx context.Context, id string, answers []string) (
+ 		s.mu.Unlock()
+ 		return PlanJob{}, apierr.Invalid("MANAGED_RUN_INVALID", fmt.Sprintf("%d answers for %d questions", len(answers), n), nil)
+ 	}
+-	for i, q := range job.Questions {
+-		job.Request.Clarifications = append(job.Request.Clarifications, planner.Clarification{Question: q, Answer: answers[i]})
++	if job.migrate {
++		// A new version of a working run's plan stays at the run's request
++		// revision: the answers are the owner's feedback.
++		var b strings.Builder
++		b.WriteString(job.feedback)
++		b.WriteString("\n\nAnswers to your questions:")
++		for i, q := range job.Questions {
++			fmt.Fprintf(&b, "\n- Q: %s\n  A: %s", q, answers[i])
++		}
++		job.feedback = strings.TrimLeft(b.String(), "\n")
++	} else {
++		for i, q := range job.Questions {
++			job.Request.Clarifications = append(job.Request.Clarifications, planner.Clarification{Question: q, Answer: answers[i]})
++		}
++		job.Request.Revision++
+ 	}
+-	job.Request.Revision++
+ 	job.State, job.Questions, job.UpdatedAt = PlanPlanning, []string{}, s.d.Now().UTC()
+ 	out := job.PlanJob
+ 	s.mu.Unlock()
+@@ -271,6 +303,7 @@ func (s *Service) runPlan(id string) {
+ func (s *Service) draft(ctx context.Context, id string) {
+ 	s.mu.Lock()
+ 	job := s.plans[id]
++	job.round++
+ 	in := *job
+ 	s.mu.Unlock()
+ 	finish := func(change func(j *planJob)) {
+@@ -293,6 +326,11 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 	cfg := s.d.Config.Projects[in.ProjectID]
+ 	di := engine.DraftInput{ID: fmt.Sprintf("%s.r%d", id, in.Request.Revision), Request: in.Request, Defaults: planDefaults(in.ProjectID, cfg),
+ 		Feedback: in.feedback}
++	if in.migrate {
++		// Answers do not raise the revision of a new plan version: each draft
++		// is named by its round, and so is the proposal it sends.
++		di.ID = fmt.Sprintf("%s.r%d.v%d", id, in.Request.Revision, in.round)
++	}
+ 	if cfg.Planner != nil {
+ 		di.MaxAttempts = cfg.Planner.MaxAttempts
+ 	}
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index 1ac865a2f8..e9dd6fae1e 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -3,6 +3,8 @@ package managedrun
+ import (
+ 	"context"
+ 	"errors"
++	"os"
++	"path/filepath"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+@@ -370,3 +372,109 @@ func TestServicePlanRequestForABusyTarget(t *testing.T) {
+ 		t.Fatalf("revision %+v", rev)
+ 	}
+ }
++
++// planT01T02 keeps planT01's task as it is and adds T02.
++const planT01T02 = `{"plan": {"tasks": [{"id": "T01", "requirement_ids": ["REQ-01"], "goal": "add the 2+2 case", "write_scope": ["src/t01.txt"],
++ "completion_criteria": [{"id": "T01-C1", "text": "checks pass", "verify": {"kind": "auto", "check": "unit"}}]},
++ {"id": "T02", "requirement_ids": ["REQ-01"], "goal": "add the 3+3 case", "write_scope": ["src/t02.txt"],
++ "completion_criteria": [{"id": "T02-C1", "text": "checks pass", "verify": {"kind": "auto", "check": "unit"}}]}]}}`
++
++// TestServicePlansANewVersionOfAWorkingRun: the owner's feedback on a run
++// that works asks the planning agent for a new plan version (AT45, CL-136).
++// The agent learns where each task stands; its questions are answered as
++// feedback, at the run's request revision; the version goes to the run as a
++// migration proposal that carries the task kept as it was. Approved, the run
++// goes on under it. A run that is over gets no version.
++func TestServicePlansANewVersionOfAWorkingRun(t *testing.T) {
++	f := newFixture(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := f.svc.Start(ctx)
++	f.planner.set(planT01)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-v", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	job := f.waitPlan(t, "ask-v", PlanCreated, PlanFailed)
++	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "apv", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, job.RunID, fact.PhaseAwaitingApplyApproval)
++	if pr.Task("T01").State != fact.StateIntegrated {
++		t.Fatalf("T01 %s", pr.Task("T01").State)
++	}
++
++	// The script counts the agent's runs of the whole test: the first went to
++	// the run's plan.
++	f.planner.set(planT01, `{"questions": ["which file for the 3+3 case?"]}`, planT01T02)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-v2", Request: job.Request, RunID: job.RunID,
++		Feedback: "also check the 3+3 case"}); err != nil {
++		t.Fatal(err)
++	}
++	v := f.waitPlan(t, "ask-v2", PlanNeedsInput, PlanCreated, PlanFailed)
++	if v.State != PlanNeedsInput || v.RunID != job.RunID {
++		t.Fatalf("version job %+v", v)
++	}
++	if b := f.planner.brief(-1); !strings.Contains(b, "## The run already works") || !strings.Contains(b, "- T01: integrated") ||
++		!strings.Contains(b, "also check the 3+3 case") {
++		t.Fatalf("version brief:\n%s", b)
++	}
++	if _, err := f.svc.AnswerPlan(ctx, "ask-v2", []string{"src/t02.txt"}); err != nil {
++		t.Fatal(err)
++	}
++	v = f.waitPlan(t, "ask-v2", PlanCreated, PlanFailed)
++	if v.State != PlanCreated || !v.Approvable || v.Request.Revision != 1 || v.RunID != job.RunID {
++		t.Fatalf("version job %+v", v)
++	}
++	if b := f.planner.brief(-1); !strings.Contains(b, "Answers to your questions:") || !strings.Contains(b, "A: src/t02.txt") ||
++		!strings.Contains(b, "(revision 1)") {
++		t.Fatalf("brief after the answer:\n%s", b)
++	}
++	// Each round of the version has its own evidence: the answers do not
++	// raise the revision that names the drafts of a new request.
++	for _, round := range []string{"ask-v2.r1.v1", "ask-v2.r1.v2"} {
++		if _, err := os.Stat(filepath.Join(f.svc.d.DataDir, "managedrun", "mer", "planning", round, "attempt-1.brief.md")); err != nil {
++			t.Errorf("evidence of %s: %v", round, err)
++		}
++	}
++	pr, err := f.svc.projection(ctx, job.RunID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	m := pr.Run.Migration
++	if m == nil || m.State != fact.MigrationStateProposed || !m.Approvable || m.Preview == nil ||
++		strings.Join(m.Preview.Carried, ",") != "T01" || strings.Join(m.Preview.New, ",") != "T02" {
++		t.Fatalf("migration %+v", m)
++	}
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "apv2", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
++		PlanDigest: m.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion,
++		MigrationDigest: m.PreviewDigest})}); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(2 * time.Minute)
++	for {
++		pr = f.waitPhase(t, job.RunID, fact.PhaseAwaitingApplyApproval)
++		if t2 := pr.Task("T02"); t2 != nil && t2.State == fact.StateIntegrated {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("T02 after the migration: %+v", pr.Task("T02"))
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if pr.Run.PlanDigest != m.PlanDigest || pr.Task("T01").State != fact.StateIntegrated {
++		t.Fatalf("plan in force %s (want %s), T01 %s", pr.Run.PlanDigest, m.PlanDigest, pr.Task("T01").State)
++	}
++
++	// Over: no new version.
++	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "cxl", Type: CmdCancel, Payload: mustJSON(t, map[string]any{"reason": "done"})}); err != nil {
++		t.Fatal(err)
++	}
++	f.waitPhase(t, job.RunID, fact.PhaseCancelled)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-v3", Request: job.Request, RunID: job.RunID, Feedback: "x"}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
++		t.Fatalf("version of a cancelled run: %v", err)
++	}
++	cancel()
++	<-done
++}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 98954743c8..c172302493 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -7892,7 +7892,7 @@ export interface components {
+             request: components["schemas"]["ManagedRunPlanPackage"];
+             /** @description Optional stable ID; repeating it returns the same plan request. */
+             requestId?: string;
+-            /** @description Revise the plan of this unapproved run instead of creating a run. */
++            /** @description Revise the plan of this run instead of creating a run: a plan not approved yet gets a new proposal; an approved run that works gets a new plan version, proposed for approval with its preview (a plan migration). */
+             runId?: string;
+         };
+         StartPreviewServerRequest: {
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index fc22cfdd0a..852ee9b245 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -764,6 +764,33 @@ describe("ManagedRunsView", () => {
+ 		expect(await screen.findByText("A new plan was requested.")).toBeInTheDocument();
+ 	});
+ 
++	it("asks the planning agent for a new plan version of a run that works, and not once its apply is approved (CL-136)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running"), summary("run-b", "awaiting_apply_approval")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true });
++		mocks.details["run-b"] = detail("run-b", "applying", [], { plan_approved: true, apply_approved: { package_digest: "sha256:p" } });
++		const request = { packageId: "rp-1", title: "Multiply", requirements: [{ id: "REQ-01", text: "mul works" }] };
++		mocks.plans = [
++			{ id: "p1", projectId: "demo", state: "created", runId: "run-a", request, questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" },
++			{ id: "p2", projectId: "demo", state: "created", runId: "run-b", request, questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" },
++		];
++		mocks.post.mockResolvedValue({ data: { id: "p3", state: "planning" }, error: undefined });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const send = await screen.findByRole("button", { name: "Ask for a new plan version" });
++		expect(screen.queryByRole("button", { name: "Ask for a new plan" })).not.toBeInTheDocument();
++		expect(screen.getByText(/Tasks you keep unchanged keep their work/)).toBeInTheDocument();
++		await user.type(screen.getByRole("textbox", { name: "What should change in the plan of this running run" }), "also divide");
++		await user.click(send);
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0]).toEqual(["/api/v1/managed-run-plans", { body: { projectId: "demo", runId: "run-a", feedback: "also divide", request } }]);
++		expect(await screen.findByText(/A new plan version was requested/)).toBeInTheDocument();
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		await screen.findByRole("region", { name: "Plan" });
++		await waitFor(() => expect(screen.queryByRole("button", { name: "Ask for a new plan version" })).not.toBeInTheDocument());
++	});
++
+ 	it("shows whether remote callers reach managed runs", async () => {
+ 		renderView();
+ 		expect(await screen.findByTestId("managed-run-remote")).toHaveTextContent("Remote access off");
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index baf62bf2e6..a5a92ac579 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -14,6 +14,7 @@ import {
+ 	commandForAction,
+ 	commandForTaskAction,
+ 	exhaustedBudget,
++	canAskForPlanVersion,
+ 	planRevisionFromJob,
+ 	lastCleanupOf,
+ 	projectionOf,
+@@ -352,7 +353,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</section>
+ 			) : null}
+ 
+-			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} />
++			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} working={canAskForPlanVersion(run)} />
+ 
+ 			{run.guidance ? (
+ 				<GuidanceSection guidance={run.guidance} busy={command.isPending}
+@@ -659,13 +660,16 @@ function TaskRow({ task, activity, busy, onDecide }:{ task: ManagedRunTask; acti
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+-function PlanSection({ runId, planDigest, awaitingApproval }: { runId: string; planDigest?: string; awaitingApproval: boolean }) {
++function PlanSection({ runId, planDigest, awaitingApproval, working }: { runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean }) {
+ 	const { t } = useTranslation();
+ 	const plan = useManagedRunPlan(runId, planDigest);
+ 	const tasks = plan.data?.plan.tasks ?? [];
+ 	// A plan that waits for approval can be sent back with what should change,
+-	// while the daemon still holds the request it was made from.
++	// while the daemon still holds the request it was made from. A run that
++	// already works gets a new plan version instead, proposed for approval
++	// with its preview (a plan migration).
+ 	const job = (useManagedRunPlans().data ?? []).find((item) => item.runId === runId && item.state === "created");
++	const texts = awaitingApproval ? "revise" : "version";
+ 	const revise = useStartManagedRunPlan();
+ 	const [feedback, setFeedback] = useState("");
+ 	const [sent, setSent] = useState(false);
+@@ -679,14 +683,17 @@ function PlanSection({ runId, planDigest, awaitingApproval }: { runId: string; p
+ 					{tasks.map((task) => <PlanTaskItem key={task.id} task={task} />)}
+ 				</div>
+ 			) : null}
+-			{awaitingApproval && job ? (
+-				<form className="mt-3 flex max-w-2xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); const body = planRevisionFromJob(job, runId, feedback); if (body) revise.mutate(body, { onSuccess: () => { setFeedback(""); setSent(true); } }); }}>
+-					<Input aria-label={t("managedRuns.plan.revise.label")} placeholder={t("managedRuns.plan.revise.label")} value={feedback} onChange={(event) => { setFeedback(event.target.value); setSent(false); }} />
+-					<Button type="submit" size="sm" variant="outline" disabled={revise.isPending || feedback.trim() === ""}>{t("managedRuns.plan.revise.send")}</Button>
+-				</form>
++			{(awaitingApproval || working) && job ? (
++				<>
++					<form className="mt-3 flex max-w-2xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); const body = planRevisionFromJob(job, runId, feedback); if (body) revise.mutate(body, { onSuccess: () => { setFeedback(""); setSent(true); } }); }}>
++						<Input aria-label={t(`managedRuns.plan.${texts}.label`)} placeholder={t(`managedRuns.plan.${texts}.label`)} value={feedback} onChange={(event) => { setFeedback(event.target.value); setSent(false); }} />
++						<Button type="submit" size="sm" variant="outline" disabled={revise.isPending || feedback.trim() === ""}>{t(`managedRuns.plan.${texts}.send`)}</Button>
++					</form>
++					{texts === "version" ? <p className="mt-1 text-[11px] text-muted-foreground">{t("managedRuns.plan.version.hint")}</p> : null}
++				</>
+ 			) : null}
+ 			{revise.error ? <p role="alert" className="mt-2 text-destructive">{revise.error.message}</p> : null}
+-			{sent ? <p role="status" className="mt-2 text-muted-foreground">{t("managedRuns.plan.revise.sent")}</p> : null}
++			{sent ? <p role="status" className="mt-2 text-muted-foreground">{t(`managedRuns.plan.${texts}.sent`)}</p> : null}
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.plan-version.test.ts b/frontend/src/renderer/hooks/useManagedRuns.plan-version.test.ts
+new file mode 100644
+index 0000000000..720975a7aa
+--- /dev/null
++++ b/frontend/src/renderer/hooks/useManagedRuns.plan-version.test.ts
+@@ -0,0 +1,23 @@
++import { describe, expect, it } from "vitest";
++import { canAskForPlanVersion } from "./useManagedRuns";
++
++// A new plan version of an approved run that works (a plan migration, AT45,
++// CL-136): the same rule the daemon checks before it asks the planning agent.
++describe("canAskForPlanVersion", () => {
++	it("is for an approved run that works", () => {
++		for (const phase of ["running", "integrating", "awaiting_apply_approval", "held", "waiting"]) {
++			expect(canAskForPlanVersion({ phase, plan_approved: true })).toBe(true);
++		}
++		// A proposed version can be replaced by another.
++		expect(canAskForPlanVersion({ phase: "running", plan_approved: true, migration: { state: "proposed" } })).toBe(true);
++	});
++
++	it("is not before the approval, once the apply is approved, when the run is over or while a migration is carried out", () => {
++		expect(canAskForPlanVersion({ phase: "awaiting_plan_approval" })).toBe(false);
++		expect(canAskForPlanVersion({ phase: "running", plan_approved: true, apply_approved: { package_digest: "sha256:p" } })).toBe(false);
++		for (const phase of ["applying", "applied", "cancelled", "recovering"]) {
++			expect(canAskForPlanVersion({ phase, plan_approved: true })).toBe(false);
++		}
++		expect(canAskForPlanVersion({ phase: "running", plan_approved: true, migration: { state: "approved" } })).toBe(false);
++	});
++});
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 670df18c73..6b7577d3e3 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -107,6 +107,8 @@ export type ManagedRunProjection = {
+ 		/** What the owner can do after the last apply failed (target_moved, other_mode). */
+ 		apply_hint?: ManagedRunApplyHint;
+ 		plan_approved?: boolean;
++		/** Set once the owner approved the apply: the plan cannot change any more. */
++		apply_approved?: unknown;
+ 		/** A new plan version for the approved run (AT45): proposed, or approved and waiting for its safe point. */
+ 		migration?: ManagedRunMigration;
+ 	};
+@@ -544,6 +546,18 @@ export function useManagedRunRemote() {
+  * plan approval. The request package is the one the plan was made from, which
+  * the daemon keeps only while it runs: without it there is nothing to revise.
+  */
++/**
++ * Whether the planning agent can be asked for a new plan version of an
++ * approved run that works (a plan migration, AT45): not once the apply is
++ * approved or the run is over, nor while an approved migration is carried
++ * out. The daemon checks the same.
++ */
++export function canAskForPlanVersion(run: { phase?: string; plan_approved?: boolean; apply_approved?: unknown; migration?: { state?: string } }): boolean {
++	if (!run.plan_approved || run.apply_approved) return false;
++	if (["applying", "applied", "cancelled", "recovering"].includes(run.phase ?? "")) return false;
++	return run.migration?.state !== "approved";
++}
++
+ export function planRevisionFromJob(job: ManagedRunPlanJob | undefined, runId: string, feedback: string): ManagedRunPlanInput | null {
+ 	if (!job || feedback.trim() === "") return null;
+ 	return { projectId: job.projectId, runId, feedback: feedback.trim(), request: job.request };
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 3300b2ce38..ecdb10cd45 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3707,6 +3707,10 @@
+ 	"managedRuns.plan.revise.label": "Was soll sich an diesem Plan ändern",
+ 	"managedRuns.plan.revise.send": "Neuen Plan anfordern",
+ 	"managedRuns.plan.revise.sent": "Ein neuer Plan wurde angefordert.",
++	"managedRuns.plan.version.label": "Was soll sich am Plan dieses laufenden Runs ändern",
++	"managedRuns.plan.version.send": "Neue Planversion anfordern",
++	"managedRuns.plan.version.sent": "Eine neue Planversion wurde angefordert: Sie wird mit ihren Änderungen zur Genehmigung vorgeschlagen.",
++	"managedRuns.plan.version.hint": "Der Planungsagent sieht, wie weit jede Aufgabe ist. Unveränderte Aufgaben behalten ihre Arbeit; mit der Genehmigung der Version beginnen geänderte Aufgaben neu.",
+ 	"managedRuns.remote.off": "Fernzugriff aus",
+ 	"managedRuns.remote.on": "Fernzugriff an: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI-Bereitschaft",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index b97a590e86..db906c460d 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3688,6 +3688,10 @@
+ 	"managedRuns.plan.revise.label": "What should change in this plan",
+ 	"managedRuns.plan.revise.send": "Ask for a new plan",
+ 	"managedRuns.plan.revise.sent": "A new plan was requested.",
++	"managedRuns.plan.version.label": "What should change in the plan of this running run",
++	"managedRuns.plan.version.send": "Ask for a new plan version",
++	"managedRuns.plan.version.sent": "A new plan version was requested: it is proposed for your approval with what it changes.",
++	"managedRuns.plan.version.hint": "The planning agent sees where each task stands. Tasks you keep unchanged keep their work; approving the version starts the changed ones again.",
+ 	"managedRuns.remote.off": "Remote access off",
+ 	"managedRuns.remote.on": "Remote access on: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI readiness",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 1567a701d6..7ec3a09241 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3776,6 +3776,10 @@
+ 	"managedRuns.plan.revise.label": "Qué debe cambiar en este plan",
+ 	"managedRuns.plan.revise.send": "Pedir un plan nuevo",
+ 	"managedRuns.plan.revise.sent": "Se solicitó un plan nuevo.",
++	"managedRuns.plan.version.label": "Qué debe cambiar en el plan de esta ejecución en curso",
++	"managedRuns.plan.version.send": "Pedir una nueva versión del plan",
++	"managedRuns.plan.version.sent": "Se pidió una nueva versión del plan: se propone para tu aprobación con lo que cambia.",
++	"managedRuns.plan.version.hint": "El agente de planificación ve en qué punto está cada tarea. Las tareas que no cambies conservan su trabajo; al aprobar la versión, las modificadas empiezan de nuevo.",
+ 	"managedRuns.remote.off": "Acceso remoto desactivado",
+ 	"managedRuns.remote.on": "Acceso remoto activado: {{capabilities}}",
+ 	"managedRuns.readiness.title": "Disponibilidad de las CLI",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index a48e41cc83..3ca6073706 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3776,6 +3776,10 @@
+ 	"managedRuns.plan.revise.label": "Ce qui doit changer dans ce plan",
+ 	"managedRuns.plan.revise.send": "Demander un nouveau plan",
+ 	"managedRuns.plan.revise.sent": "Un nouveau plan a été demandé.",
++	"managedRuns.plan.version.label": "Ce qui doit changer dans le plan de cette exécution en cours",
++	"managedRuns.plan.version.send": "Demander une nouvelle version du plan",
++	"managedRuns.plan.version.sent": "Une nouvelle version du plan a été demandée : elle est proposée à votre approbation avec ce qu’elle change.",
++	"managedRuns.plan.version.hint": "L’agent de planification voit où en est chaque tâche. Les tâches inchangées gardent leur travail ; approuver la version relance les tâches modifiées.",
+ 	"managedRuns.remote.off": "Accès distant désactivé",
+ 	"managedRuns.remote.on": "Accès distant activé : {{capabilities}}",
+ 	"managedRuns.readiness.title": "Disponibilité des CLI",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index b0c842b3cf..15b3bcf4c0 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3707,6 +3707,10 @@
+ 	"managedRuns.plan.revise.label": "この計画で変えたい点",
+ 	"managedRuns.plan.revise.send": "新しい計画を依頼",
+ 	"managedRuns.plan.revise.sent": "新しい計画を依頼しました。",
++	"managedRuns.plan.version.label": "実行中のこのRunの計画で変えたい点",
++	"managedRuns.plan.version.send": "新しい計画バージョンを依頼",
++	"managedRuns.plan.version.sent": "新しい計画バージョンを依頼しました: 変更点とともに承認のために提案されます。",
++	"managedRuns.plan.version.hint": "計画エージェントは各タスクの進み具合を見ます。変えないタスクは作業を保ち、バージョンを承認すると変更したタスクがやり直されます。",
+ 	"managedRuns.remote.off": "リモートアクセス オフ",
+ 	"managedRuns.remote.on": "リモートアクセス オン: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI の準備状況",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index ec50fae610..842b486d28 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3707,6 +3707,10 @@
+ 	"managedRuns.plan.revise.label": "이 계획에서 바꿀 점",
+ 	"managedRuns.plan.revise.send": "새 계획 요청",
+ 	"managedRuns.plan.revise.sent": "새 계획을 요청했습니다.",
++	"managedRuns.plan.version.label": "실행 중인 이 Run의 계획에서 바꿀 점",
++	"managedRuns.plan.version.send": "새 계획 버전 요청",
++	"managedRuns.plan.version.sent": "새 계획 버전을 요청했습니다: 바뀌는 점과 함께 승인을 받으러 제안됩니다.",
++	"managedRuns.plan.version.hint": "계획 에이전트는 태스크마다 어디까지 했는지 봅니다. 그대로 둔 태스크는 한 일을 유지하고, 새 버전을 승인하면 바뀐 태스크가 다시 시작됩니다.",
+ 	"managedRuns.remote.off": "원격 접근 꺼짐",
+ 	"managedRuns.remote.on": "원격 접근 켜짐: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI 준비 상태",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 8addf02397..0d789a2293 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3776,6 +3776,10 @@
+ 	"managedRuns.plan.revise.label": "O que deve mudar neste plano",
+ 	"managedRuns.plan.revise.send": "Pedir um novo plano",
+ 	"managedRuns.plan.revise.sent": "Um novo plano foi solicitado.",
++	"managedRuns.plan.version.label": "O que deve mudar no plano desta execução em andamento",
++	"managedRuns.plan.version.send": "Pedir uma nova versão do plano",
++	"managedRuns.plan.version.sent": "Uma nova versão do plano foi pedida: ela é proposta para sua aprovação com o que muda.",
++	"managedRuns.plan.version.hint": "O agente de planejamento vê em que ponto está cada tarefa. Tarefas mantidas sem mudança preservam o trabalho; aprovar a versão reinicia as alteradas.",
+ 	"managedRuns.remote.off": "Acesso remoto desativado",
+ 	"managedRuns.remote.on": "Acesso remoto ativado: {{capabilities}}",
+ 	"managedRuns.readiness.title": "Disponibilidade das CLIs",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 1093e473d5..453e45158b 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3689,6 +3689,10 @@
+ 	"managedRuns.plan.revise.label": "此计划需要修改的内容",
+ 	"managedRuns.plan.revise.send": "请求新计划",
+ 	"managedRuns.plan.revise.sent": "已请求新计划。",
++	"managedRuns.plan.version.label": "这个运行中的 Run 的计划需要改什么",
++	"managedRuns.plan.version.send": "请求新的计划版本",
++	"managedRuns.plan.version.sent": "已请求新的计划版本：它将连同变更内容一起提交给你审批。",
++	"managedRuns.plan.version.hint": "规划代理能看到每个任务的进度。保持不变的任务保留已完成的工作；批准该版本后，已更改的任务会重新开始。",
+ 	"managedRuns.remote.off": "远程访问已关闭",
+ 	"managedRuns.remote.on": "远程访问已开启: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI 就绪状态",

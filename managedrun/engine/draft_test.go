@@ -301,3 +301,72 @@ func TestDraftPlanFailures(t *testing.T) {
 		t.Fatalf("drafting recorded %d facts", len(fs))
 	}
 }
+
+// twoTaskPart keeps goodPart's T01 as it is and adds T02; it also names a
+// resource, which a new plan version cannot change.
+const twoTaskPart = `{"plan": {"tasks": [{"id": "T01", "requirement_ids": ["REQ-01"], "goal": "add the 2+2 case", "write_scope": ["src/t01.txt"],
+ "completion_criteria": [{"id": "T01-C1", "text": "arithmetic holds", "verify": {"kind": "auto", "check": "unit"}}]},
+ {"id": "T02", "requirement_ids": ["REQ-01"], "goal": "add the 3+3 case", "write_scope": ["src/t02.txt"],
+ "completion_criteria": [{"id": "T02-C1", "text": "arithmetic holds", "verify": {"kind": "auto", "check": "unit"}}]}],
+ "resources": {"db": {"paths": ["db/**"]}}}}`
+
+// A new version of a working run's plan (a plan migration, AT45) is drafted
+// from where the run stands: the agent reads the run's integrated results,
+// the brief says where each task is, and the version keeps the run's base
+// and settings even when the target moved meanwhile. It goes to the run as
+// a migration proposal that carries the task kept as it was (CL-136).
+func TestDraftPlanForAWorkingRun(t *testing.T) {
+	w, p := draftWorld(t, goodPart, twoTaskPart)
+	w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
+	first, err := w.c.DraftPlan(ctx, draftInput("draft-1"))
+	if err != nil || !first.Report.Approvable() {
+		t.Fatalf("first draft: %v %+v", err, first)
+	}
+	run, _, err := w.c.CreateRun(ctx, "owner", engine.CreateRunInput{ProjectID: "proj", Plan: first.Plan, Requirements: first.Request.Coverage()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, _ := w.c.Projection(ctx, run)
+	if _, err := w.c.ApprovePlan(ctx, "owner", approveCmd("approve", run, pr.Run)); err != nil {
+		t.Fatal(err)
+	}
+	pr = w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval || pr.Task("T01").State != fact.StateIntegrated {
+		t.Fatalf("run %s, T01 %s", pr.Run.Phase, pr.Task("T01").State)
+	}
+	tip := pr.Run.Manifest.Tip
+	// The owner moves the target meanwhile: the version keeps the run's base.
+	w.repo.Write("NOTES.md", "mine\n")
+	w.repo.Commit("owner commit")
+
+	in := draftInput("draft-2")
+	in.RunID, in.PriorPlan, in.Feedback = run, first.Plan, "also check the 3+3 case"
+	out, err := w.c.DraftPlan(ctx, in)
+	if err != nil || out.Failure != "" || !out.Report.Approvable() {
+		t.Fatalf("version draft: %v %+v", err, out)
+	}
+	brief := p.requests[len(p.requests)-1].Brief
+	for _, want := range []string{"## The run already works", "at commit " + tip, "- T01: integrated", "## Files at commit " + tip,
+		"- src/t01.txt", "also check the 3+3 case", "Keep \"resources\" as they are"} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("brief lacks %q", want)
+		}
+	}
+	next, err := plan.Parse(out.Plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inForce, _ := plan.Parse(first.Plan)
+	if next.Base != inForce.Base || next.Base.ExpectedTargetSHA != w.base || len(next.Resources) != 0 || len(next.Tasks) != 2 {
+		t.Fatalf("version base %+v (run's %+v), resources %v, %d tasks", next.Base, inForce.Base, next.Resources, len(next.Tasks))
+	}
+	if _, _, err := w.c.ProposePlan(ctx, "owner", engine.ProposePlanCmd{ID: "version", RunID: run, Plan: out.Plan, Requirements: out.Request.Coverage()}); err != nil {
+		t.Fatal(err)
+	}
+	pr, _ = w.c.Projection(ctx, run)
+	m := pr.Run.Migration
+	if m == nil || m.State != fact.MigrationStateProposed || !m.Approvable || m.Preview == nil ||
+		strings.Join(m.Preview.Carried, ",") != "T01" || strings.Join(m.Preview.New, ",") != "T02" || len(m.Preview.Changed) != 0 {
+		t.Fatalf("migration %+v", m)
+	}
+}

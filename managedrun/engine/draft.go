@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/envguard"
+	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/planner"
@@ -55,7 +57,10 @@ type DraftInput struct {
 	Feedback  string
 	// RunID is the run whose plan is revised. The brief then carries the
 	// guidance that run pinned; without it, the documents as they are now
-	// (what a new run pins).
+	// (what a new run pins). When that run's plan is approved, the draft is a
+	// new version of the plan in force (a plan migration, AT45): it keeps the
+	// run's base and settings, the agent reads the run's integrated results,
+	// and the brief says where each task stands.
 	RunID string
 	// MaxAttempts bounds the agent runs (default DefaultDraftAttempts).
 	MaxAttempts int
@@ -94,6 +99,32 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 		return DraftOutcome{}, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 	}
 	d := in.Defaults
+	// A new version of a working run's plan (a plan migration).
+	var inForce *plan.Plan
+	readAt := ""
+	var progress *planner.Progress
+	if in.RunID != "" {
+		st, err := c.load(ctx, in.RunID)
+		if err != nil {
+			return DraftOutcome{}, err
+		}
+		if st.proj.Run.PlanApproved && st.plan != nil {
+			inForce = st.plan
+			d.TargetRef, d.BaseSHA = inForce.Base.TargetRef, inForce.Base.ExpectedTargetSHA
+			readAt = inForce.Base.ExpectedTargetSHA
+			if st.manifest.Version > 0 {
+				readAt = st.manifest.CurrentTip()
+			}
+			progress = &planner.Progress{Tip: readAt}
+			for _, t := range inForce.Tasks {
+				state := "not started"
+				if tv := st.proj.Task(t.ID); tv != nil {
+					state = progressState(tv)
+				}
+				progress.Tasks = append(progress.Tasks, planner.TaskProgress{ID: t.ID, State: state})
+			}
+		}
+	}
 	if d.BaseSHA == "" {
 		sha, ok, err := gitx.ResolveRef(ctx, c.d.Git, c.d.Repo, d.TargetRef)
 		if err != nil {
@@ -124,7 +155,10 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 	if err != nil {
 		return DraftOutcome{}, err
 	}
-	tree, err := gitx.ListTree(ctx, c.d.Git, c.d.Repo, d.BaseSHA)
+	if readAt == "" {
+		readAt = d.BaseSHA
+	}
+	tree, err := gitx.ListTree(ctx, c.d.Git, c.d.Repo, readAt)
 	if err != nil {
 		return DraftOutcome{}, err
 	}
@@ -143,7 +177,7 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 		return DraftOutcome{}, err
 	}
 	ws := filepath.Join(root, c.d.NewID("plan"))
-	if err := gitx.WorktreeAdd(ctx, c.d.Git, c.d.Repo, ws, d.BaseSHA, ""); err != nil {
+	if err := gitx.WorktreeAdd(ctx, c.d.Git, c.d.Repo, ws, readAt, ""); err != nil {
 		return DraftOutcome{}, err
 	}
 	defer func() { _ = gitx.WorktreeRemove(context.Background(), c.d.Git, c.d.Repo, ws) }()
@@ -171,7 +205,7 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 		}
 	}
 	for n := 1; n <= max; n++ {
-		brief := planner.Brief{Request: req, Defaults: d, Files: files, Prior: prior, Guidance: gText, GuidanceDigest: gDigest}
+		brief := planner.Brief{Request: req, Defaults: d, Files: files, Prior: prior, Guidance: gText, GuidanceDigest: gDigest, Progress: progress}
 		text := planner.RenderBrief(brief)
 		out.Attempts, out.BriefDigest = n, string(brief.Digest())
 		_ = os.WriteFile(filepath.Join(evidence, fmt.Sprintf("attempt-%d.brief.md", n)), []byte(text), 0o600)
@@ -191,7 +225,7 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 			out.Questions, out.Failure = pr.Questions, ""
 			return out, nil
 		}
-		issues, raw, rep := c.checkDraft(ctx, pr, req, d)
+		issues, raw, rep := c.checkDraft(ctx, pr, req, d, inForce)
 		if raw != nil {
 			out.Plan, out.Report = raw, rep
 		}
@@ -229,8 +263,12 @@ func (c *Controller) draftGuidance(ctx context.Context, runID string) (string, d
 }
 
 // checkDraft assembles the agent's part into a plan and checks it like
-// CreateRun does. raw is nil when no plan could be built.
-func (c *Controller) checkDraft(ctx context.Context, pr planner.Proposal, req planner.Request, d planner.Defaults) (issues []plan.Issue, raw []byte, rep plan.Report) {
+// CreateRun does. raw is nil when no plan could be built. A new version of
+// the plan in force (inForce set) takes that plan's run settings, whatever
+// the owner's settings say now, and is checked like ProposePlan checks a
+// plan migration: the same base, and nothing but tasks, artifacts and limits
+// changed.
+func (c *Controller) checkDraft(ctx context.Context, pr planner.Proposal, req planner.Request, d planner.Defaults, inForce *plan.Plan) (issues []plan.Issue, raw []byte, rep plan.Report) {
 	schema := func(err error) []plan.Issue {
 		is := plan.Issue{Code: plan.CodeSchema, Severity: "error", Where: "plan", Msg: err.Error()}
 		var pe *plan.ParseError
@@ -246,9 +284,52 @@ func (c *Controller) checkDraft(ctx context.Context, pr planner.Proposal, req pl
 	if err != nil {
 		return schema(err), nil, plan.Report{}
 	}
-	_, rep, _, err = c.checkPlan(ctx, raw, req.Coverage(), req.Revision, nil)
+	var keep *plan.Base
+	if inForce != nil {
+		next, err := plan.Parse(raw)
+		if err != nil {
+			return schema(err), nil, plan.Report{}
+		}
+		next.SchemaVersion, next.ProjectID, next.HostID = inForce.SchemaVersion, inForce.ProjectID, inForce.HostID
+		next.Request.PackageID, next.Policy, next.Base = inForce.Request.PackageID, inForce.Policy, inForce.Base
+		next.Publication, next.Providers, next.Validation = inForce.Publication, inForce.Providers, inForce.Validation
+		next.Integration, next.Apply, next.Resources = inForce.Integration, inForce.Apply, inForce.Resources
+		// The run's limits stay what was approved; the owner's defaults may
+		// have changed since.
+		next.Limits = inForce.Limits
+		if raw, err = json.Marshal(next); err != nil {
+			return schema(err), nil, plan.Report{}
+		}
+		if _, err := plan.DiffPlans(inForce, next); err != nil {
+			return schema(err), raw, plan.Report{}
+		}
+		keep = &inForce.Base
+	}
+	_, rep, _, err = c.checkPlan(ctx, raw, req.Coverage(), req.Revision, keep)
 	if err != nil {
 		return schema(err), nil, plan.Report{}
 	}
 	return rep.Errors, raw, rep
+}
+
+// progressState says where a task of a working run stands, for the brief of
+// a new plan version.
+func progressState(tv *fact.TaskView) string {
+	switch tv.State {
+	case fact.StateIntegrated:
+		return "integrated"
+	case fact.StateAdopted:
+		return "accepted, not integrated yet"
+	case fact.StateReserved, fact.StateImplementing, fact.StateValidating, fact.StateReviewing, fact.StateRouting:
+		return "in progress"
+	case fact.StateHeld, fact.StateWaitingInput:
+		return "held"
+	case fact.StateStale:
+		return "to be done again"
+	case fact.StateCancelled:
+		if tv.Abandoned {
+			return "abandoned"
+		}
+	}
+	return "not started"
 }
