@@ -658,6 +658,25 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝.
 
+### CL-139 통합 검증이 host 용량을 기다리는 동안에도 태스크가 나아감 (2026-12-16)
+
+사용자 결정: b65의 커밋·push 뒤 "다음 기능 공백 이어서 진행해줘". `HANDOFF.md` 4절 B 8번(B06)의 남은 것 가운데 CL-135가 남긴 "host 용량을 기다리는 통합 검증 동안의 진행"을 했다. 아래는 구현자가 정한 것이다.
+
+배경: 통합 검증을 host 게이트가 받지 않으면(검증 슬롯·메모리·차례, `errHostWait`) Step이 거기서 끝났다. 그 동안 같은 Run의 다른 태스크는 아무것도 하지 않았다: 이미 예약된 태스크의 시작, 끝난 turn의 보고, 후보 고정, 채택까지 모두. 다른 Run의 검증이 host의 검증 슬롯(기본 하나)을 오래 쓰면 이 Run 전체가 그만큼 멈췄다. CL-135(3)이 이렇게 둔 이유는, 게이트가 다른 Run의 먼저 온 요청만 차례를 지켜 주고 같은 Run 안의 순서는 따지지 않으므로, 태스크를 나아가게 하면 같은 Run의 후보 검증이 비는 슬롯을 통합 검증보다 먼저 차지할 수 있어서였다.
+
+1. **나아가되 host에 묻지 않는다.** 통합 검증이 host에 거절된 Step에서는 태스크 진행(CL-135의 `advanceTasks`: 시작, turn, 후보 고정, 후보 검증, 리뷰, 채택)을 한다. 그 Step 동안 그 Run은 host 게이트에 다른 것을 묻지 않는다: 태스크의 재개(`worker_resume`)·후보 검증(`validation`)·리뷰(`review`)는 묻지 않고 기다린다. 그래서 그 통합 검증이 다음에 다시 물을 때 같은 Run의 뒤 일이 먼저 들어가지 않는다. host에 묻지 않는 일(예약 때 이미 받은 시작, turn 보고, 후보 고정, 채택)은 나아간다. 통합·라우팅·다시 열기·예약·최종화는 CL-135처럼 통합 검증의 결과를 기다린다.
+2. **이유를 가리지 않는다.** 통합 검증이 검증 슬롯만 모자라 기다릴 때는 리뷰·재개가 그 슬롯을 다투지 않지만, 메모리·차례(`host_queue`) 때문일 때는 다툰다. 엔진이 받는 거절 이유로는 차례의 종류를 가리지 못하므로(`host_queue`는 worker·검증·메모리 모두에 쓰인다) 모두 묻지 않는다. 전에는 모두 멈췄으므로 어느 경우에도 전보다 나쁘지 않다.
+3. **보이는 것.** 그렇게 기다리는 태스크는 run 범위 용량 대기로 보인다(`HostWait`: 범위 `run`, 이유 `integration_first`, "the run's integration validation waits for host capacity and goes first"). 태스크마다 대기는 하나다: 앞서 host가 거절한 대기(범위 `host`)가 있으면 이것으로 바뀐다. 통합 검증이 받아지면(돌기 시작했거나 끝났으면) 그 Run의 `integration_first` 대기는 모두 지운다: 태스크는 그 뒤 처음 물을 때 다시 host의 답을 받는다. 새 사실은 없다(CL-68: 대기는 관측).
+4. **기준선·최종 검증은 그대로.** 기준선이 host를 기다리면 태스크는 아직 시작하지 않았고, 최종 검증 때는 할 태스크가 없다.
+5. **엔진만.** 엔진의 host 묻기(`admit`) 한 곳과 Step의 통합 검증 분기. AO는 바뀌지 않는다(Run 상세의 `hostWaits`가 새 이유를 그대로 보이고, 화면은 이유를 글자 그대로 쓴다): patch 없음.
+
+- 엔진: `Controller.admit`, `runState.integrationFirst`, `ReasonIntegrationFirst`, `waitBook.setOnly`·`clearReason`, Step의 통합 검증 분기.
+- 확인: `evaluation_plan.md` 6.83.
+- 남긴 것: 거절 이유에 따라 덜 막기(검증 슬롯만 모자랄 때 리뷰·재개는 보내기: 게이트가 차례의 종류를 알려 줘야 한다), 화면에서 이유를 사람 말로 보이기(지금은 다른 대기 이유처럼 글자 그대로), worker가 도는 실제 Run과 실제 host 대기로의 확인.
+- 이 확인에서 찾은 것(b66, 시험만): b65의 서비스 시험 `TestRunShowsWorkerRequestsThatWaitForTheOwner`가 엔진 전체 시험과 함께 돈 `package_check`에서 실패했다(T01 보류 "implementing step failed"). 시험 worker의 turn 조회가 풀린 뒤 부를 때마다 결과를 새로 만들었는데, Step은 열린 turn을 두 번 조회한다(처음의 git 설정 점검 `guardOpenTurns`, 그다음 turn 자체). 풀림이 두 조회 사이가 아니라 Step 사이에 오면 두 번째 조회가 이미 쓴 요청을 다시 찾다 실패한다. 실제 세션 어댑터는 끝난 turn에 같은 결과를 준다. 시험 worker도 첫 결과를 기억하게 고쳤다(`b66_managedrun_worker_waits_test_poll.patch`). 부하에서 12번씩: 고치기 전 3번 실패, 고친 뒤 0번.
+
+상태: 구현·시험 끝.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

@@ -288,6 +288,10 @@ type runState struct {
 	// next is a plan version proposed for the approved run (a migration
 	// not in force yet), nil otherwise.
 	next *plan.Plan
+	// integrationFirst is set in a step whose integration validation the
+	// host gate refused: the run's tasks go on, but ask the host for
+	// nothing else in that step (admit).
+	integrationFirst bool
 }
 
 // base is the commit the run's items are on: the plan base, or the commit

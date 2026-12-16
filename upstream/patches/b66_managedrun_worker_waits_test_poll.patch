@@ -1,0 +1,55 @@
+diff --git a/backend/internal/service/managedrun/workerwaits_test.go b/backend/internal/service/managedrun/workerwaits_test.go
+index 7359acee66..71851e9589 100644
+--- a/backend/internal/service/managedrun/workerwaits_test.go
++++ b/backend/internal/service/managedrun/workerwaits_test.go
+@@ -44,19 +44,38 @@ func TestPendingRequests(t *testing.T) {
+ 
+ // pollingWorker polls its turn like the session adapter (engine.TurnPoller):
+ // the turn stays open until released, and the run's steps go on meanwhile.
++// Like the adapter, an ended turn gives the same outcome to every poll: a
++// step polls an open turn twice (its git configuration check, then the
++// turn itself).
+ type pollingWorker struct {
+ 	*worker
+ 	release chan struct{}
++	mu      *sync.Mutex
++	ended   map[string]engine.WorkerOutcome
+ }
+ 
+-func (p pollingWorker) PollRequest(ctx context.Context, attempt, _ string) (engine.WorkerOutcome, bool, error) {
++func newPollingWorker(w *worker, release chan struct{}) pollingWorker {
++	return pollingWorker{worker: w, release: release, mu: &sync.Mutex{}, ended: map[string]engine.WorkerOutcome{}}
++}
++
++func (p pollingWorker) PollRequest(ctx context.Context, attempt, request string) (engine.WorkerOutcome, bool, error) {
+ 	select {
+ 	case <-p.release:
+-		out, err := p.worker.Wait(ctx, attempt)
+-		return out, true, err
+ 	default:
+ 		return engine.WorkerOutcome{}, false, nil
+ 	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	key := attempt + "|" + request
++	if out, ok := p.ended[key]; ok {
++		return out, true, nil
++	}
++	out, err := p.worker.Wait(ctx, attempt)
++	if err != nil {
++		return engine.WorkerOutcome{}, false, err
++	}
++	p.ended[key] = out
++	return out, true, nil
+ }
+ 
+ // requestBoard is SessionRequests over requests the test sets per session.
+@@ -115,7 +134,7 @@ func TestRunShowsWorkerRequestsThatWaitForTheOwner(t *testing.T) {
+ 	f.svc.d.Agents = func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
+ 		ws, w, r, err := agents(projectID, repo, cfg)
+ 		if err == nil {
+-			w = pollingWorker{worker: w.(*worker), release: release}
++			w = newPollingWorker(w.(*worker), release)
+ 		}
+ 		return ws, w, r, err
+ 	}

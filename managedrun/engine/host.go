@@ -79,6 +79,13 @@ type HostWait struct {
 	Seen   time.Time `json:"seen"`
 }
 
+// ReasonIntegrationFirst is the run-scope wait of a task's resume,
+// validation or review while the run's integration validation waits for
+// host capacity: the run asks the host for nothing else until that
+// validation is admitted, so its own later work does not take the capacity
+// first.
+const ReasonIntegrationFirst = "integration_first"
+
 // errHostWait ends a transition that the host gate did not admit: no
 // progress, no hold. The run is stepped again on its next cycle.
 var errHostWait = errors.New("engine: waiting for host capacity")
@@ -121,6 +128,38 @@ func (b *waitBook) set(run string, w HostWait) bool {
 	}
 	m[k] = w
 	return !ok || old.Reason != w.Reason
+}
+
+// setOnly records w as the only wait of its task and kind: a wait of the
+// other scope (a host refusal from before) is removed. It reports whether
+// the run's waits changed.
+func (b *waitBook) setOnly(run string, w HostWait) bool {
+	b.mu.Lock()
+	m := b.runWaits(run)
+	removed := false
+	for k, o := range m {
+		if o.TaskID == w.TaskID && o.Kind == w.Kind && o.Scope != w.Scope {
+			delete(m, k)
+			removed = true
+		}
+	}
+	b.mu.Unlock()
+	return b.set(run, w) || removed
+}
+
+// clearReason removes the run's waits of reason. It reports whether there
+// was one.
+func (b *waitBook) clearReason(run, reason string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	removed := false
+	for k, w := range b.waits[run] {
+		if w.Reason == reason {
+			delete(b.waits[run], k)
+			removed = true
+		}
+	}
+	return removed
 }
 
 // clear removes the waits of task and kind (both scopes). It reports
@@ -257,12 +296,19 @@ func runCount(pr fact.Projection, extra int) RunCount {
 }
 
 // admit asks the host gate; a refusal is remembered as the task's wait.
+// While the run's integration validation waits for the host (in this step),
+// a task's request is not asked: it waits behind that validation.
 func (c *Controller) admit(ctx context.Context, st *runState, req HostRequest) HostDecision {
 	if c.d.Host == nil {
 		return HostDecision{OK: true}
 	}
 	req.RunID = st.runID
 	req.ProjectID = st.proj.Run.ProjectID
+	if st.integrationFirst && req.TaskID != "" {
+		d := HostDecision{Reason: ReasonIntegrationFirst, Detail: "the run's integration validation waits for host capacity and goes first"}
+		c.waitsChanged(st.runID, c.waits.setOnly(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeRun, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()}))
+		return d
+	}
 	d := c.d.Host.Admit(ctx, req)
 	if d.OK {
 		c.waitsChanged(st.runID, c.waits.clear(st.runID, req.TaskID, req.Kind))

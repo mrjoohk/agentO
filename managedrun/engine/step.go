@@ -111,15 +111,28 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 	m := r.Manifest
 	if st.manifest.Version > m.ValidatedVersion {
 		progressed, err := c.validateIntegration(ctx, st)
-		if !errors.Is(err, errChecksRunning) {
+		if !errors.Is(err, errHostWait) {
+			// The validation was admitted: no task waits behind it.
+			c.waitsChanged(st.runID, c.waits.clearReason(st.runID, ReasonIntegrationFirst))
+		}
+		switch {
+		case errors.Is(err, errChecksRunning):
+			// The validation runs in the background (Deps.AsyncChecks): the
+			// tasks that work go on meanwhile, up to their adoption.
+		case errors.Is(err, errHostWait):
+			// The host gate keeps the validation waiting: the tasks that
+			// work go on too, but the run asks the host for nothing else
+			// (a resume, a candidate validation, a review), so that the
+			// validation is not passed by the run's own later work when
+			// capacity frees (the gate keeps the order of other runs only).
+			st.integrationFirst = true
+		default:
 			return run("integration validation", progressed, err)
 		}
-		// The validation runs in the background (Deps.AsyncChecks): the
-		// tasks that work go on meanwhile, up to their adoption. Nothing is
-		// integrated, routed, reopened, reserved or finalized until its
-		// result is recorded: a failure takes the version's item out of the
-		// manifest again (settleIntegration), and new work would start on a
-		// tip that holds it.
+		// Nothing is integrated, routed, reopened, reserved or finalized
+		// until the validation's result is recorded: a failure takes the
+		// version's item out of the manifest again (settleIntegration), and
+		// new work would start on a tip that holds it.
 		return c.advanceTasks(ctx, st, paused)
 	}
 	if m.Version > 0 && m.ValidatedVersion == st.manifest.Version && m.LastOutcome != validate.Pass {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+	"github.com/aoagents/agent-orchestrator/managedrun/validate"
 )
 
 // fakeGate refuses the kinds in deny and counts the validation slots it
@@ -376,4 +377,286 @@ func allHolds(w *world, run string) string {
 		out = append(out, f.TaskID+": "+string(f.Payload))
 	}
 	return strings.Join(out, " | ")
+}
+
+// runLevelGate refuses the run-level validations (baseline, integration,
+// final) with reason while it is set, after admitting the first free ones,
+// and admits everything else.
+type runLevelGate struct {
+	fakeGate
+	rmu    sync.Mutex
+	reason string
+	free   int
+	// tasks refuses the requests of a task other than its start, with the
+	// task's reason.
+	tasks map[string]string
+}
+
+func (g *runLevelGate) refuseTask(task, reason string) {
+	g.rmu.Lock()
+	if g.tasks == nil {
+		g.tasks = map[string]string{}
+	}
+	if reason == "" {
+		delete(g.tasks, task)
+	} else {
+		g.tasks[task] = reason
+	}
+	g.rmu.Unlock()
+}
+
+func (g *runLevelGate) shut(reason string) {
+	g.rmu.Lock()
+	g.reason = reason
+	g.rmu.Unlock()
+}
+
+func (g *runLevelGate) Admit(ctx context.Context, req engine.HostRequest) engine.HostDecision {
+	runLevel := req.Kind == engine.WorkValidation && req.TaskID == ""
+	g.rmu.Lock()
+	r := g.reason
+	if r != "" && runLevel && g.free > 0 {
+		g.free--
+		r = ""
+	}
+	if tr := g.tasks[req.TaskID]; tr != "" && req.Kind != engine.WorkStart {
+		g.rmu.Unlock()
+		g.mu.Lock()
+		g.requests = append(g.requests, req)
+		g.mu.Unlock()
+		return engine.HostDecision{Reason: tr, Detail: "test refusal of the task"}
+	}
+	g.rmu.Unlock()
+	if r != "" && runLevel {
+		g.mu.Lock()
+		g.requests = append(g.requests, req)
+		g.mu.Unlock()
+		return engine.HostDecision{Reason: r, Detail: "test refusal"}
+	}
+	return g.fakeGate.Admit(ctx, req)
+}
+
+func (g *runLevelGate) asked(task string, kind engine.WorkKind) int {
+	n := 0
+	for _, r := range g.of(kind) {
+		if r.TaskID == task {
+			n++
+		}
+	}
+	return n
+}
+
+// While the run's integration validation waits for host capacity, the
+// run's tasks go on (a reserved task starts, a turn reports, a candidate is
+// frozen) but the run asks the host for nothing else: a task's validation,
+// review or resume waits behind the integration (run scope,
+// integration_first), so the run's own later work cannot take the capacity
+// first. Once the integration is admitted no task is shown waiting behind it
+// (in the background its validation runs while the task's waits for the
+// run's own validation), the tasks ask the host again and the run ends as
+// before.
+func TestTasksGoOnWhileTheIntegrationWaitsForTheHost(t *testing.T) {
+	for _, background := range []bool{false, true} {
+		name := "in the step"
+		if background {
+			name = "in the background"
+		}
+		t.Run(name, func(t *testing.T) {
+			// The integration and the final validation use their own profile,
+			// whose checks the test can hold (a candidate's result is not
+			// reused for them).
+			chk := newGate(t)
+			chk.open()
+			wide := chk.profile
+			wide.ID = "wide"
+			w := newWorld(t, 0, nil)
+			w.async = background
+			// The baselines of both profiles are admitted; the run's later
+			// run-level validations are refused.
+			g := &runLevelGate{reason: "host_validations", free: 2}
+			w.host = g
+			pw := newPollingWorker(w.worker, map[string]int{"T02": 1 << 30})
+			w.workerPort = pw
+			w.c = w.controllerWith(w.repo.Runner, nil, map[string]validate.Profile{"wide": wide})
+			for _, id := range []string{"T01", "T02"} {
+				w.worker.scripts[id] = done(writes(map[string]string{"src/" + id + ".txt": "3+3=6\n"}))
+			}
+			p := w.plan(task("T01", "add", "src/T01.txt"), task("T02", "add", "src/T02.txt"))
+			p.Integration.IntegrationProfileID, p.Integration.FinalProfileID = "wide", "wide"
+			run := w.start(p)
+
+			var pr fact.Projection
+			integrationWait := func(ws []engine.HostWait) *engine.HostWait {
+				for _, x := range waitsOf(ws, engine.WorkValidation) {
+					if x.TaskID == "" {
+						return &x
+					}
+				}
+				return nil
+			}
+			eventually(t, "T01's integration waits for the host", func() bool {
+				pr = w.steps(run)
+				return pr.Task("T01").State == fact.StateIntegrated && integrationWait(w.c.HostWaits(run, pr)) != nil
+			})
+			if x := integrationWait(w.c.HostWaits(run, pr)); x.Reason != "host_validations" || x.Scope != engine.WaitScopeHost {
+				t.Fatalf("integration wait %+v", x)
+			}
+			eventually(t, "T02 starts while the integration waits", func() bool {
+				pr = w.steps(run)
+				return pr.Task("T02").State == fact.StateImplementing && pr.Task("T02").TurnOpen
+			})
+
+			// T02's turn ends: it reports and is frozen while the integration
+			// waits, and its validation waits behind it without asking the
+			// host.
+			pw.pmu.Lock()
+			pw.polls["T02"] = 0
+			for k := range pw.left {
+				pw.left[k] = 0
+			}
+			pw.pmu.Unlock()
+			t02Wait := func(ws []engine.HostWait) []engine.HostWait {
+				var out []engine.HostWait
+				for _, x := range ws {
+					if x.TaskID == "T02" {
+						out = append(out, x)
+					}
+				}
+				return out
+			}
+			eventually(t, "T02 waits behind the integration", func() bool {
+				pr = w.steps(run)
+				return pr.Task("T02").State == fact.StateValidating && len(t02Wait(w.c.HostWaits(run, pr))) > 0
+			})
+			reported := false
+			for _, f := range w.factsOf(run, fact.CompletionReported) {
+				reported = reported || f.TaskID == "T02"
+			}
+			if !reported {
+				t.Fatal("T02's turn was not reported while the integration waited")
+			}
+			for i := 0; i < 5; i++ {
+				pr = w.steps(run)
+			}
+			if ws := t02Wait(w.c.HostWaits(run, pr)); len(ws) != 1 || ws[0].Kind != engine.WorkValidation || ws[0].Scope != engine.WaitScopeRun ||
+				ws[0].Reason != engine.ReasonIntegrationFirst {
+				t.Fatalf("T02's waits %+v", ws)
+			}
+			if n := g.asked("T02", engine.WorkValidation); n != 0 {
+				t.Fatalf("T02's validation asked the host %d times while the integration waited", n)
+			}
+			if pr.Run.Manifest.ValidatedVersion != 0 || len(w.factsOf(run, fact.ValidationCompleted)) != 1 || len(w.factsOf(run, fact.HoldRaised)) != 0 {
+				t.Fatalf("manifest %+v, candidate validations %d, holds %d", pr.Run.Manifest, len(w.factsOf(run, fact.ValidationCompleted)), len(w.factsOf(run, fact.HoldRaised)))
+			}
+			if x := integrationWait(w.c.HostWaits(run, pr)); x == nil || x.Reason != "host_validations" {
+				t.Fatalf("integration wait after T02 froze: %+v", w.c.HostWaits(run, pr))
+			}
+
+			// The integration is admitted.
+			if background {
+				// Its checks are held: it runs, and T02 waits for the run's
+				// own validation (one at a time), not behind a wait for the
+				// host.
+				chk.shut()
+				g.shut("")
+				eventually(t, "the integration runs", func() bool {
+					pr = w.steps(run)
+					for _, a := range w.c.Activities(run) {
+						if a.Kind == validate.KindIntegration {
+							return true
+						}
+					}
+					return false
+				})
+				for i := 0; i < 3; i++ {
+					pr = w.steps(run)
+				}
+				for _, x := range w.c.HostWaits(run, pr) {
+					if x.Reason == engine.ReasonIntegrationFirst {
+						t.Fatalf("a wait behind the running integration is left: %+v", x)
+					}
+				}
+				chk.open()
+			} else {
+				g.shut("")
+			}
+			pr = w.settle(run)
+			if pr.Run.Phase != fact.PhaseAwaitingApplyApproval || pr.Run.Manifest.Version != 2 || pr.Run.Manifest.ValidatedVersion != 2 {
+				t.Fatalf("run %s %s, manifest %+v", pr.Run.Phase, pr.Run.WaitReason, pr.Run.Manifest)
+			}
+			if g.asked("T02", engine.WorkValidation) == 0 {
+				t.Fatal("T02's validation never asked the host")
+			}
+			for _, x := range w.c.HostWaits(run, pr) {
+				if x.Reason == engine.ReasonIntegrationFirst {
+					t.Fatalf("a wait behind the integration is left: %+v", x)
+				}
+			}
+		})
+	}
+}
+
+// A task has one capacity wait at a time: the host's refusal of its
+// validation gives way to the wait behind the run's integration, and that
+// one to the host's refusal again once the integration is admitted.
+func TestAWaitBehindTheIntegrationReplacesTheHostWait(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	g := &runLevelGate{reason: "host_validations", free: 1}
+	g.refuseTask("T02", "host_memory")
+	w.host = g
+	pw := newPollingWorker(w.worker, map[string]int{"T01": 1 << 30})
+	w.workerPort = pw
+	w.c = w.controller(w.repo.Runner)
+	for _, id := range []string{"T01", "T02"} {
+		w.worker.scripts[id] = done(writes(map[string]string{"src/" + id + ".txt": "3+3=6\n"}))
+	}
+	run := w.start(w.plan(task("T01", "add", "src/T01.txt"), task("T02", "add", "src/T02.txt")))
+	var pr fact.Projection
+	t02 := func() []engine.HostWait {
+		var out []engine.HostWait
+		for _, x := range w.c.HostWaits(run, pr) {
+			if x.TaskID == "T02" {
+				out = append(out, x)
+			}
+		}
+		return out
+	}
+	eventually(t, "the host refuses T02's validation", func() bool {
+		pr = w.steps(run)
+		ws := t02()
+		return len(ws) == 1 && ws[0].Scope == engine.WaitScopeHost && ws[0].Reason == "host_memory"
+	})
+
+	// T01's turn ends and its integration waits for the host: T02 waits
+	// behind it, and only so.
+	pw.pmu.Lock()
+	pw.polls["T01"] = 0
+	for k := range pw.left {
+		pw.left[k] = 0
+	}
+	pw.pmu.Unlock()
+	eventually(t, "T02 waits behind the integration", func() bool {
+		pr = w.steps(run)
+		ws := t02()
+		return pr.Task("T01").State == fact.StateIntegrated && len(ws) > 0 && ws[0].Reason == engine.ReasonIntegrationFirst
+	})
+	if ws := t02(); len(ws) != 1 || ws[0].Scope != engine.WaitScopeRun || ws[0].Kind != engine.WorkValidation {
+		t.Fatalf("T02's waits behind the integration %+v", ws)
+	}
+
+	// The integration is admitted; the host still refuses T02.
+	g.shut("")
+	eventually(t, "the integration is validated", func() bool {
+		pr = w.steps(run)
+		return pr.Run.Manifest.ValidatedVersion == 1
+	})
+	pr = w.steps(run)
+	if ws := t02(); len(ws) != 1 || ws[0].Scope != engine.WaitScopeHost || ws[0].Reason != "host_memory" {
+		t.Fatalf("T02's waits after the integration %+v", ws)
+	}
+
+	g.refuseTask("T02", "")
+	if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval || pr.Run.Manifest.ValidatedVersion != 2 || len(w.c.HostWaits(run, pr)) != 0 {
+		t.Fatalf("run %s %s, manifest %+v, waits %+v", pr.Run.Phase, pr.Run.WaitReason, pr.Run.Manifest, w.c.HostWaits(run, pr))
+	}
 }

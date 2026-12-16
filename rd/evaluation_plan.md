@@ -1574,3 +1574,17 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 worker의 요청이 Run에 뜨고 "세션 열기"로 답하는 것, Run 화면에서 바로 답하기(CL-138 2), 요청 활동 없이 입력을 기다리는 세션(계정 재로그인 등), 끝 페이지보다 앞의 요청의 내용 |
 
 진척: 값 그대로(B15 후속 공백, 실제 worker로는 아직). Σ 3024, 94.50%. 수용 시험 그대로(85%).
+
+### 6.83 통합 검증이 host 용량을 기다리는 동안에도 태스크가 나아감 (2026-12-16, 새 PC)
+
+결정은 CL-139. B06 후속(CL-135가 남긴 것): 통합 검증이 host 게이트에 거절되면 Step이 거기서 끝나 같은 Run의 태스크가 모두 멈췄다(예약된 시작, turn 보고까지). 이제 그 Step에서 태스크 진행을 하되, 그 Run은 host에 다른 것을 묻지 않는다: 태스크의 재개·후보 검증·리뷰는 run 범위 대기 `integration_first`로 통합 검증 뒤에서 기다린다. 이 변경은 엔진만이다(AO 소스 변경 없음). 확인하다 찾은 b65 서비스 시험의 결함은 b66(시험만)으로 고쳤다. 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 3~4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 시험(새 2개) | `TestTasksGoOnWhileTheIntegrationWaitsForTheHost`(Step 안과 백그라운드 두 방식, 시험 게이트는 기준선만 받고 Run 수준 검증을 `host_validations`로 거절): T01이 통합되고 통합 검증이 host를 기다림 → 예약된 T02가 시작함 → T02의 turn이 끝나면 보고가 기록되고 후보가 고정됨 → T02의 검증은 host에 묻지 않고(게이트에 T02 검증 요청 0) run 범위 `integration_first` 대기 하나 → 통합은 그대로 기다림(검증된 버전 0, 보류 없음) → 백그라운드 방식: host가 받은 통합 검증이 도는 동안(검사를 붙잡음) T02는 그 Run의 검증 한도로 기다리고 `integration_first` 대기는 남지 않음 → 끝까지 가면 적용 승인 대기, 매니페스트 2, 대기 없음. `TestAWaitBehindTheIntegrationReplacesTheHostWait`: host가 거절한 T02 검증의 대기(범위 host)가 통합이 기다리는 동안 run 범위 대기 하나로 바뀌고, 통합이 받아진 뒤에는 다시 host 대기 하나 → 끝까지. 기존 `TestHostGate*`·`TestAsyncTasksGoOnWhileTheIntegrationIsValidated` 통과. 새 시험은 세 방식(기본, `MANAGEDRUN_ASYNC_CHECKS=1`, 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3`)에서 되풀이 통과 |
+| 엔진 전체 | `go vet`·gofmt 깨끗. 모든 패키지 기본 방식 통과(`engine` 446.5초), `MANAGEDRUN_ASYNC_CHECKS=1` 통과(460.0초), 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 통과(420.0초). CPU 4 예약 |
+| 변이 확인 | 엔진 7건 모두 시험이 잡음(마지막 코드에서 다시 돌림): (1) 옛 동작: 통합이 기다리면 Step 끝(예약된 T02가 시작하지 못함), (2) 기다림 표시를 켜지 않음, (3) `admit`이 표시를 무시함, (4) 붙잡은 요청을 받아 줌(이 셋은 T02가 통합 뒤에서 기다리지 않음), (5) 통합이 받아져도 `integration_first` 대기를 지우지 않음(도는 통합 뒤에 대기가 남음), (6) run 범위 대기가 앞의 host 대기를 지우지 않음, (7) 같은 자리에서 `setOnly` 대신 `set`(둘 다 대기가 둘). 되돌린 파일의 해시가 원래와 같음. 시험이 잡지 못해 뺀 코드 둘: 통합할 것이 없을 때의 대기 지우기, host 거절이 run 범위 대기를 지우기(둘 다 다른 경로가 먼저 지워 같은 결과) |
+| AO | AO 사본을 맞춤(`diff -rq` 같음). AO 소스는 바뀌지 않음. 새 엔진으로 `package_check.sh`: 처음(patch 55개, 엔진 전체 시험과 함께 돎)에 b65의 서비스 시험 `TestRunShowsWorkerRequestsThatWaitForTheOwner`가 실패(T01 보류 "implementing step failed"). 원인은 그 시험 worker: 끝난 turn을 조회할 때마다 결과를 새로 만들어, Step의 두 번째 조회(처음 `guardOpenTurns`, 그다음 turn)가 실패했다(실제 어댑터는 같은 결과를 준다). 시험 worker가 첫 결과를 기억하게 고침: `b66_managedrun_worker_waits_test_poll.patch`(시험 1개 파일, 23줄 추가·4줄 삭제). 부하에서 12번씩 돌려 고치기 전 3번 실패, 고친 뒤 0번. 다시 `package_check.sh e16e6f002 1ebd91e502`: patch 56개 적용, tree `1e71e8a5…`가 작업 트리 HEAD와 같음, 빌드, 서비스(61.7초)·HTTP(7.0초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-16 17:36) |
+| 하지 않은 것 | 실제 Run에서 다른 Run의 검증이 슬롯을 쓰는 동안의 확인(worker가 도는 Run = 구독 사용), 이유에 따라 덜 막기(CL-139 남긴 것), 화면에서 이유를 사람 말로 |
+
+진척: 값 그대로(B06 후속, CL-135처럼). Σ 3024, 94.50%. 수용 시험 그대로(85%).
