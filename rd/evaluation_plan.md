@@ -1620,3 +1620,17 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 최종 패키지가 있는 Run에서 화면으로 A3 승인(계획 승인 = 구독 사용, 개발 서버 origin 허용은 사용자에게 묻는다), 실제 앱(Electron) |
 
 진척: B08 97 → 98(구현자 판단: "남은 것"의 화면 A3 승인 길이 시험 근거로 끝남, 실제 daemon의 화면 확인은 남음). Σ 3024 → 3026, 94.56%. 수용 시험 그대로(85%).
+
+### 6.86 문서 후속: 세 운영체제 vet, README 7절 대조 (2026-12-17, 새 PC)
+
+결정은 CL-142. CL-120(6.63)이 남긴 문서 후속이다. 코드는 바꾸지 않았다. 구독 사용 없음. vet은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 vet | `managedrun`에서 `go vet ./...`(시험 파일 포함): `GOOS=windows` 통과(11초), `linux` 통과(11초), `darwin` 통과(12초), `darwin/arm64` 통과(19초). `gofmt -l` 없음 |
+| AO vet | AO `backend`에서 `go vet ./internal/service/managedrun/ ./internal/httpd/controllers/ ./internal/daemon/ ./internal/adapters/managedrunsession/`: `GOOS=linux` 통과(59초), `darwin` 통과(40초). `linux` 때 AO의 의존 모듈 6개를 Go가 모듈 프록시에서 받았다(`go.sum`으로 검사됨, AO가 이미 선언한 것) |
+| race | 못 돌림: 이 PC는 `CGO_ENABLED=0`이고 gcc·clang이 없으며 WSL도 설치되어 있지 않다(Windows의 `-race`는 cgo가 필요하다) |
+| README 7절 | 22행 모두 코드와 대조. 어긋난 5행을 고침: 구독 한도(인계 대상에서 준비되지 않은 CLI 제외, b28), 실행 중 계획 변경(계획 에이전트의 이행안은 b63에서 끝남), 취소(도는 검사는 바로 멈춤, 작업 공간은 정리가 지움), 통합·최종 검증 실패(재구성한 버전의 실패는 재구성을 되돌림), daemon 안의 관리 실행(폴링만이 아니라 변경 스트림, 질문 알림, worker 요청 표시). 나머지 17행은 이름·기본값·동작이 코드와 맞음(CL-142 4) |
+| 하지 않은 것 | `go test -race`, Linux에서의 실행, `uf_if_coverage_review.md`·`if_decomposition.md`를 지금 코드와 맞추기, README 4절(12-08 값의 기록) |
+
+진척: 값 그대로(문서 정리는 진척에 세지 않는다). Σ 3026, 94.56%. 수용 시험 그대로(85%).

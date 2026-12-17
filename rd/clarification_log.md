@@ -718,6 +718,26 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝.
 
+### CL-142 문서 후속: 세 운영체제 vet, README 7절 대조 (2026-12-17)
+
+사용자 결정: CL-141·b67의 커밋·push 뒤 "다음 단계 진행해". `HANDOFF.md`의 "다음 우선" 첫 항목(승인 없이 할 수 있는 문서 후속: race·`GOOS=darwin` vet 재실행, README 7절 대조, CL-120이 남김)을 했다. 코드는 바꾸지 않았다. 아래는 구현자가 정한 것이다.
+
+1. **vet은 운영체제마다 모듈 전체에.** `managedrun`에서 `GOOS=windows`·`linux`·`darwin`(amd64)과 `darwin/arm64`로 `go vet ./...`을 돌렸다(시험 파일도 컴파일된다). AO 쪽은 관리 실행을 쓰는 패키지(`service/managedrun`, `httpd/controllers`, `daemon`, `adapters/managedrunsession`)를 `linux`·`darwin`으로 돌렸다. 실행은 하지 않았다: 이 PC에는 WSL이 없다.
+2. **race는 이 PC에서 못 돌린다.** Windows의 `go test -race`는 cgo와 C 컴파일러(gcc)가 필요한데, 이 PC에는 없고(`CGO_ENABLED=0`), WSL도 설치되어 있지 않다. 컴파일러나 WSL을 설치하는 것은 내려받기라서 사용자에게 묻는다.
+3. **README 7절은 행마다 주장을 코드에서 찾는다.** 22행 모두 함수·상수·명령 이름과 동작을 코드와 대조했다. 어긋난 5행만 고쳤다:
+   - 구독 한도: 인계 대상에서 CLI가 준비되지 않았다고 알려진 binding은 빠진다(AO의 CLI 준비 상태 b28, 엔진 `Deps.BindingReady`). 후속은 "준비 상태를 아직 모르는 binding으로도 인계한다"로 바꿨다.
+   - 실행 중 계획 변경: 후속의 "계획 에이전트가 이행안을 만드는 경로"는 b63(CL-136)에서 끝났다. 그래서 지금 동작으로 옮겼다.
+   - 취소: 도는 검증 검사는 그 자리에서 멈추고(CL-128) 작업 공간은 정리(B19)가 지운다는 문장을 더했다.
+   - 통합·최종 검증 실패: 대상 이동 뒤 재구성한 버전이 실패하면 재구성을 되돌린다(6.42)는 문장을 더했다.
+   - daemon 안의 관리 실행: "화면과 알림은 폴링이다"를 고쳤다. 지금은 변경 스트림의 신호로 바로 다시 읽고 5초 폴링도 함께 둔다(b59·b60). 질문 알림(b60)과 worker 요청 표시(b65)를 더하고, 끝난 후속(SSE, 질문 알림)을 지웠다.
+4. **나머지 17행은 코드와 맞다.** 예를 들어 통합 충돌 Run당 3회(`DefaultMaxIntegrationRounds`, 예산 `integration`), 구독 한도 30분(`DefaultQuotaWaitLimit`)·세 번 연달아 보류·인계 1회(`DefaultHandoff`), 이의·무효 리뷰(`F-DISPUTE`·`F-REVIEW-VOID`·`review.CarrySettled`), contract 소비자만 stale, 대기열(`CreateRunInput.Queue`·`TargetBusyError`·`plan_base_stale`), 경로 비교(`Deps.IgnoreCase`, NFC 없음), 불명 효과(`ResolveEffect` done/not_done), 회전(AO `rotate.go`), CLI 리뷰어 기본 명령, push 차단(`envguard`), hook·fsmonitor 끄기(`gitx`), 후보 저장(`hash-object --path`), AO `cloud`의 고정 replace가 그렇다.
+5. **절 번호는 그대로 둔다.** 다른 문서가 "README 7절"로 가리킨다. 7절 제목에 대조한 날짜만 적었다.
+
+- 확인: `evaluation_plan.md` 6.86.
+- 남긴 것: `go test -race`(C 컴파일러나 WSL 설치 = 사용자 결정), Linux에서의 실행, `uf_if_coverage_review.md`·`if_decomposition.md`를 지금 코드와 맞추기, README 4절(검증 상태)은 12-08 값 그대로(patch 수 등: 날짜가 붙은 기록이라 두었다).
+
+상태: 끝.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.
