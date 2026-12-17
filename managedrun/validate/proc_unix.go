@@ -32,7 +32,7 @@ func prepareCheck(cmd *exec.Cmd) { prepareTree(cmd) }
 
 // afterStart has nothing to do here: the process group was set before the
 // start.
-func afterStart(*exec.Cmd) {}
+func afterStart(*exec.Cmd) error { return nil }
 
 // killTree ends whatever is left of the check's process group after the
 // check itself exited (servers or watchers it started in the background).

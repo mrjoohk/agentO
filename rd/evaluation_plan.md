@@ -1588,3 +1588,19 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 Run에서 다른 Run의 검증이 슬롯을 쓰는 동안의 확인(worker가 도는 Run = 구독 사용), 이유에 따라 덜 막기(CL-139 남긴 것), 화면에서 이유를 사람 말로 |
 
 진척: 값 그대로(B06 후속, CL-135처럼). Σ 3024, 94.50%. 수용 시험 그대로(85%).
+
+### 6.84 검사는 Job에 들어간 뒤에야 돈다 (2026-12-17, 새 PC)
+
+결정은 CL-140. B06의 남은 것(AT19, 6.39의 한계): Windows에서 검사를 시작한 직후 Job Object에 넣었으므로 그 사이에 검사가 띄운 자식은 Job 밖이었고 검사가 끝난 뒤에도 남았다. 이제 검사를 `CREATE_SUSPENDED`로 만들어 Job에 넣은 뒤 `NtResumeProcess`로 재개한다(ntdll에 없으면 스레드 스냅숏). 재개하지 못한 검사는 끝내고 `error`로 남긴다. 엔진 `validate`만(AO 소스 변경 없음, patch 없음). 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 검증 시험(새 5개) | `TestAChildStartedAtOnceIsInTheJob`(AO 팩토리처럼 창 없음 플래그로 만든 검사가 첫 동작으로 자식을 띄움): 시작 뒤 2초 동안 자식이 생기지 않음(정지 상태) → `afterStart` 뒤 자식이 뜸 → Job을 끝내면 검사와 그 자식이 모두 끝남(자식은 핸들로 기다림). `TestACheckThatCannotRunIsEnded`: 재개가 거절되면 `afterStart`가 오류를 돌려주고 검사가 끝나며 Job·시작 표시가 남지 않음. `TestRunnerReportsACheckThatCannotRun`: 그런 검사는 `error`·종료 코드 -1과 이유 메모(검사 명령의 실패가 아님), 바로 끝남. `TestPrepareCheckLeavesSharedAttributesAlone`: 팩토리가 함께 쓰는 속성에는 정지 플래그가 붙지 않고 검사의 사본은 팩토리의 플래그를 지님. `TestTheThreadFallbackResumesTheCheck`: 스냅숏 방법으로 재개한 검사가 Job 안에서 자기 명령을 돌림(종료 코드 3). 기존 `TestCancel*`·`TestCheckThatDidNotStartIsSettled` 통과. 3번 되풀이 통과(자식 시험에 창 없음 플래그를 더한 뒤 검증 패키지 전체를 한 번 더) |
+| 재개 비용 | 처음 구현(문서화된 스레드 스냅숏, AO provider bridge와 같은 방법)은 이 PC(스레드 약 4,600개)에서 `afterStart`가 검사마다 32.8ms였고(따로 잰 것: 스냅숏 재개만 43.0ms, Job 생성·배정 0.07ms) 엔진 전체 시험이 길어졌다(기본 `engine` 528.3초, `MANAGEDRUN_ASYNC_CHECKS=1` 505.2초, 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 503.9초: 6.83의 446.5·460.0·420.0초보다 10~20%). `NtResumeProcess`로 바꾼 뒤 `afterStart`는 검사마다 0.12ms. 측정용 시험은 지움 |
+| 엔진 전체(최종 코드) | `go vet`(Windows·Linux·darwin)·gofmt 깨끗. 모든 패키지 기본 방식 통과(`engine` 416.7초, `validate` 28.1초), `MANAGEDRUN_ASYNC_CHECKS=1` 통과(406.5초), 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 통과(425.9초). 모든 엔진 시험의 검사가 새 길로 돈다 |
+| 변이 확인 | 7건 모두 시험이 잡음(최종 코드에서): (1) 정지 플래그 없음(자식이 Job 전에 뜸: 0.06초 만에), (2) 재개 실패 때 검사를 끝내지 않음(정지된 채 남음), (3) runner가 시작 오류를 무시(검사의 실패로 기록), (4) 팩토리의 공유 속성을 그대로 고침, (5) Job을 남기지 않음, (6) Job보다 먼저 재개(1초 뒤 Job), (7) 스냅숏 방법이 아무것도 재개하지 않음. 되돌린 파일의 해시가 원래와 같음. 변이 때 빠져나간 helper 프로세스 5개는 PID로 끝냈고, 실패하는 시험이 빠져나간 자식을 스스로 끝내게 고침(그 뒤 변이에서 남은 프로세스 0) |
+| AO | AO 사본을 맞춤(`diff -rq` 같음). `package_check.sh e16e6f002 1ebd91e502`(새 엔진): patch 56개 적용, tree `1e71e8a5…`가 작업 트리 HEAD와 같음, 빌드, 서비스(55.2초)·HTTP(6.9초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-17 10:05) |
+| 실제 daemon(`ao.exe` 12-17 10:05, pid 16584) | 계획 승인 없이 `create -Plan smoke`만(기준선 검증은 승인 전에 돈다, AO 팩토리 `process.CommandContext`의 창 없음 플래그와 함께). Run `run-a8d22902d4e3`: 기준선 `pass`(seq 27, pytest 1개 `PASS`, 종료 코드 0, 검사 1,860ms, 경고 0, 메모 없음). 취소 뒤 `cancelled`, activities 0. daemon은 멈춤 |
+| 하지 않은 것 | 검사가 띄운 자식이 Job으로 끝나는 것을 실제 daemon에서 보기(sample의 pytest는 자식을 띄우지 않는다: 시험 근거만), 보안 프로그램이 재개를 막는 환경, worker 세션 프로세스의 같은 처리(AO의 몫, AT19 부분의 이유) |
+
+진척: 값 그대로(B06 남은 것 하나, AT19는 worker 쪽이 남아 부분 그대로). Σ 3024, 94.50%. 수용 시험 그대로(85%).

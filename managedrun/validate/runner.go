@@ -503,9 +503,10 @@ func (r Runner) runCheck(ctx context.Context, ws, logDir, tmp string, base []str
 	cmd.WaitDelay = 5 * time.Second
 	prepareCheck(cmd)
 	start := r.now()
+	var startErr error
 	if err = cmd.Start(); err == nil {
 		// The check's own process tree (a job object on Windows).
-		afterStart(cmd)
+		startErr = afterStart(cmd)
 		err = cmd.Wait()
 	}
 	// Processes the check left in the background are ended too, so they
@@ -517,6 +518,10 @@ func (r Runner) runCheck(ctx context.Context, ws, logDir, tmp string, base []str
 	switch {
 	case ctx.Err() != nil:
 		cr.Status, cr.ExitCode = StatusError, -1
+	case startErr != nil:
+		// The check never ran: what it reported is not its own.
+		cr.Status, cr.ExitCode = StatusError, -1
+		cr.Notes = append(cr.Notes, startErr.Error())
 	case errors.Is(cctx.Err(), context.DeadlineExceeded):
 		cr.Status, cr.ExitCode = StatusTimeout, -1
 	case err == nil:
