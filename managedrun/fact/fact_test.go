@@ -165,10 +165,17 @@ func TestDeriveHappyPath(t *testing.T) {
 	}
 	l.add(IntegrationValidated, "", "", ValidationPayload{Version: 1, Outcome: "pass"})
 	l.add(IntegrationValidated, "", "", ValidationPayload{Version: 1, Outcome: "pass", Final: true})
+	if pr.Run.ResultBranch != "" {
+		t.Fatalf("a run without a final package names a result branch: %q", pr.Run.ResultBranch)
+	}
 	l.add(FinalPackageBuilt, "", "", FinalPackageBuiltPayload{Digest: "sha256:pkg", Tip: "i1", ExpectedTargetSHA: "base0"})
 	pr = l.derive(p)
 	if pr.Run.Phase != PhaseAwaitingApplyApproval || !hasString(pr.Run.AllowedActions, ActionApproveApply) {
 		t.Fatalf("awaiting apply: %+v", pr.Run)
+	}
+	// The owner is shown where an A3 apply would go before approving it.
+	if want := "refs/heads/ao/result/" + pr.Run.ID; pr.Run.ResultBranch != want {
+		t.Fatalf("result branch %q, want %q", pr.Run.ResultBranch, want)
 	}
 	l.add(ApplyApproved, "", "", ApplyApprovedPayload{PackageDigest: "sha256:pkg", ExpectedTargetSHA: "base0", Mode: "A2"})
 	if pr = l.derive(p); pr.Run.Phase != PhaseApplying {

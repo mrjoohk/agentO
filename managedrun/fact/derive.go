@@ -234,11 +234,14 @@ type RunView struct {
 	ApplyFailed     string                    `json:"apply_failed,omitempty"`
 	// ApplyHint says what the owner can do after the last apply failed
 	// (B12 F18); nil when there is nothing to add to the reason.
-	ApplyHint  *ApplyHint        `json:"apply_hint,omitempty"`
-	Applied    bool              `json:"applied"`
-	Cancelled  bool              `json:"cancelled"`
-	HoldReason string            `json:"hold_reason,omitempty"`
-	Breakers   map[string]string `json:"breakers"`
+	ApplyHint *ApplyHint `json:"apply_hint,omitempty"`
+	// ResultBranch is the branch an A3 apply makes at the package's tip,
+	// leaving the target as it is; set while the run has a final package.
+	ResultBranch string            `json:"result_branch,omitempty"`
+	Applied      bool              `json:"applied"`
+	Cancelled    bool              `json:"cancelled"`
+	HoldReason   string            `json:"hold_reason,omitempty"`
+	Breakers     map[string]string `json:"breakers"`
 	// BreakerResetAt is the announced reset time of a limited account.
 	BreakerResetAt map[string]time.Time `json:"breaker_reset_at"`
 	UnknownEffects []string             `json:"unknown_effects"`
@@ -480,6 +483,9 @@ func Derive(facts []Fact, pl *plan.Plan) Projection {
 	}
 	d.resolve()
 	d.phase()
+	if d.p.Run.FinalPackage != nil {
+		d.p.Run.ResultBranch = ResultBranch(d.p.Run.ID)
+	}
 	for _, id := range d.order {
 		d.p.Tasks = append(d.p.Tasks, *d.tasks[id])
 	}
@@ -506,6 +512,9 @@ type deriver struct {
 	order []string
 }
 
+// ResultBranch is the branch an A3 apply of run runID makes.
+func ResultBranch(runID string) string { return "refs/heads/ao/result/" + runID }
+
 // decode is Decode that ignores malformed payloads (Store validated JSON).
 // applyHint reads the next step out of a failed apply. A failure recorded
 // before hints were kept gives none.
@@ -515,7 +524,7 @@ func applyHint(runID string, pl ApplyResultPayload) *ApplyHint {
 		return &ApplyHint{Kind: ApplyHintTargetMoved, Target: pl.Target, Base: pl.Old, At: pl.TargetAt, Text: pl.Suggestion}
 	case pl.Suggestion == "A3":
 		return &ApplyHint{Kind: ApplyHintOtherMode, Target: pl.Target, Mode: pl.Suggestion,
-			Text: "approve again as A3: only the result branch refs/heads/ao/result/" + runID + " is made and " + pl.Target + " is not touched"}
+			Text: "approve again as A3: only the result branch " + ResultBranch(runID) + " is made and " + pl.Target + " is not touched"}
 	}
 	return nil
 }

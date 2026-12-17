@@ -1604,3 +1604,19 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 검사가 띄운 자식이 Job으로 끝나는 것을 실제 daemon에서 보기(sample의 pytest는 자식을 띄우지 않는다: 시험 근거만), 보안 프로그램이 재개를 막는 환경, worker 세션 프로세스의 같은 처리(AO의 몫, AT19 부분의 이유) |
 
 진척: 값 그대로(B06 남은 것 하나, AT19는 worker 쪽이 남아 부분 그대로). Σ 3024, 94.50%. 수용 시험 그대로(85%).
+
+### 6.85 화면에서 A3(결과 브랜치만)로 적용 승인 (2026-12-17, 새 PC)
+
+결정은 CL-141. B08의 남은 것 "화면에서 A3로 승인하는 길(지금은 안내만)". 적용 승인 대화상자에서 "대상에 적용"(패키지의 방식)과 "결과 브랜치만 (A3)" 중 고른다. 엔진은 결과 브랜치 이름을 한 곳(`fact.ResultBranch`)에서 정해 Run 보기의 `result_branch`로 알린다. AO patch `b67_managedrun_apply_as_result_branch.patch`(화면·훅·번역 8개 언어·화면 시험, 11개 파일). API·OpenAPI는 바뀌지 않음. 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 시험 | `TestDeriveHappyPath`: 최종 패키지 전에는 `result_branch`가 없고, 생기면 `refs/heads/ao/result/<Run>`. `TestE2EApplyDirtyOverlapThenA3`(실제 git): 사전 점검이 A1을 거부한 뒤의 Run이 결과 브랜치를 알리고, A3 적용이 바로 그 브랜치를 패키지의 끝 commit에 만들고(대상 HEAD 그대로), 적용된 Run에도 `result_branch`와 승인된 방식 `A3`가 남음. 적용·재시작 뒤 대조·안내 문장이 같은 이름 함수를 씀 |
+| 화면 시험(새 4개) | (1) 고른 A3로 승인: 대화상자가 "Apply to refs/heads/main"(설명에 패키지의 방식 `auto`)을 먼저 고른 채 열리고, "Only a result branch (A3)"를 고르면 설명이 결과 브랜치 이름과 "refs/heads/main is not touched"로, 확인 버튼이 "Make the result branch"로 바뀌며 보낸 페이로드가 `package_digest`·`expected_target_sha`·`mode: "A3"`. (2) A3 안내 아래 "Approve as A3…"가 A3를 고른 대화상자를 열고, 안내가 있는 동안 Run의 "Approve apply"도 A3로 열림. 패키지의 방식으로 바꿔 승인하면 `mode` 없이 보냄. (3) 계획의 방식이 A3인 패키지: 선택 없이 A3 설명과 버튼, `mode` 없이 보냄(엔진이 계획의 A3를 씀). (4) A3로 적용된 Run의 머리에 "Applied as the result branch … refs/heads/main was not touched."가 나오고, `auto`로 적용된 Run에는 없음. 관리 실행 화면 시험 파일 58개 통과(전 54 + 4). 관리 실행을 다루는 시험 파일 7개 303개 통과(처음 함께 돌릴 때 셸 시작 시험 한 묶음이 실패했고, 단독 76개와 다시 함께 돌린 303개는 통과: 이 변경과 무관한 흔들림). 타입 검사 통과 |
+| 변이 확인 | 8건 모두 시험이 잡음: 화면 6건((1) 방식을 보내지 않음, (2) 대화상자가 A3로 열리지 않음, (3) 안내의 A3 버튼 없음, (4) 계획의 방식이 A3인데 선택을 보임, (5) 적용된 Run의 표시를 방식과 상관없이, (6) A3 설명으로 바꾸지 않음), 엔진 2건((1) `result_branch`를 내지 않음: 사실 시험·E2E가 잡음, (2) 최종 패키지 전에도 냄: 사실 시험이 잡음). 되돌린 파일의 해시가 원래와 같음 |
+| 엔진 전체 | `go vet`·gofmt 깨끗. 모든 패키지 기본 방식 통과(`engine` 517.6초: 다른 프로젝트가 CPU 6과 GPU를 쓰던 때), `MANAGEDRUN_ASYNC_CHECKS=1` 통과(471.7초), 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 통과(435.4초) |
+| AO | AO 사본을 맞춤(`diff -rq` 같음). patch 작업 트리 HEAD `6b81377824`(b67). `package_check.sh e16e6f002 6b81377824`: patch 57개 적용, tree `9429340c…`가 작업 트리 HEAD와 같음, 빌드, 서비스(65.0초)·HTTP(7.0초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-17 11:07) |
+| 실제 daemon(`ao.exe` 12-17 11:07, pid 2552) | 이 PC의 원장(Run 7개)에는 최종 패키지가 있는 Run이 없다(12차 Run은 옛 PC의 데이터라 옮기지 않음). 최종 패키지가 없는 Run(`run-a8d22902d4e3`, 취소됨)의 Run 보기에 `result_branch`가 없음만 확인했다. daemon은 멈춤 |
+| 하지 않은 것 | 최종 패키지가 있는 Run에서 화면으로 A3 승인(계획 승인 = 구독 사용, 개발 서버 origin 허용은 사용자에게 묻는다), 실제 앱(Electron) |
+
+진척: B08 97 → 98(구현자 판단: "남은 것"의 화면 A3 승인 길이 시험 근거로 끝남, 실제 daemon의 화면 확인은 남음). Σ 3024 → 3026, 94.56%. 수용 시험 그대로(85%).

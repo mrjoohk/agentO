@@ -1,0 +1,663 @@
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 616c28312b..047dd68323 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1188,6 +1188,96 @@ describe("ManagedRunsView", () => {
+ 		expect(other).toHaveTextContent("Approving as A3 makes only a result branch and leaves refs/heads/main as it is.");
+ 	});
+ 
++	it("approves the apply as A3, a result branch only, when the owner picks it", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123", package: { mode: "auto" } },
++			result_branch: "refs/heads/ao/result/run-a" });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await user.click(await screen.findByRole("button", { name: "Approve apply" }));
++		const dialog = await screen.findByRole("dialog");
++		// The package's own mode first: the target moves.
++		const target = within(dialog).getByRole("radio", { name: /Apply to refs\/heads\/main/ });
++		const a3 = within(dialog).getByRole("radio", { name: /Only a result branch \(A3\)/ });
++		expect(target).toBeChecked();
++		expect(target).toHaveAccessibleName(/The package's mode \(auto\): refs\/heads\/main moves to the package's tip\./);
++		expect(dialog).toHaveTextContent("The final package is applied to refs/heads/main.");
++		await user.click(a3);
++		expect(a3).toBeChecked();
++		expect(dialog).toHaveTextContent("Only the result branch refs/heads/ao/result/run-a is made at the package's tip; refs/heads/main is not touched.");
++		expect(a3).toHaveAccessibleName(/refs\/heads\/ao\/result\/run-a is made at the package's tip and refs\/heads\/main stays as it is/);
++		await user.click(within(dialog).getByRole("button", { name: "Make the result branch" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "approve_apply" });
++		expect(mocks.post.mock.calls[0][1].body.payload).toEqual({ package_digest: "sha256:pkg", expected_target_sha: "abc123", mode: "A3" });
++	});
++
++	it("leads from a pre-check that pointed to A3 to approving as A3, and lets the owner keep the package's mode", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123", package: { mode: "auto" } },
++			result_branch: "refs/heads/ao/result/run-a",
++			apply_hint: { kind: "other_mode", target: "refs/heads/main", mode: "A3", text: "approve again as A3" } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const notice = await screen.findByRole("status", { name: "The apply did not go through" });
++		await user.click(within(notice).getByRole("button", { name: "Approve as A3…" }));
++		let dialog = await screen.findByRole("dialog");
++		expect(within(dialog).getByRole("radio", { name: /Only a result branch \(A3\)/ })).toBeChecked();
++		await user.keyboard("{Escape}");
++		await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
++		// The run's own button starts on A3 too while the hint stands ...
++		await user.click(screen.getByRole("button", { name: "Approve apply" }));
++		dialog = await screen.findByRole("dialog");
++		expect(within(dialog).getByRole("radio", { name: /Only a result branch \(A3\)/ })).toBeChecked();
++		// ... and the owner may still apply in the package's mode: no mode is sent.
++		await user.click(within(dialog).getByRole("radio", { name: /Apply to refs\/heads\/main/ }));
++		expect(dialog).toHaveTextContent("The final package is applied to refs/heads/main.");
++		await user.click(within(dialog).getByRole("button", { name: "Approve apply" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "approve_apply" });
++		expect(mocks.post.mock.calls[0][1].body.payload).toEqual({ package_digest: "sha256:pkg", expected_target_sha: "abc123" });
++	});
++
++	it("confirms a package the plan applies as A3 as a result branch, without a choice", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		mocks.details["run-a"] = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123", package: { mode: "A3" } },
++			result_branch: "refs/heads/ao/result/run-a" });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await user.click(await screen.findByRole("button", { name: "Approve apply" }));
++		const dialog = await screen.findByRole("dialog");
++		expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
++		expect(dialog).toHaveTextContent("Only the result branch refs/heads/ao/result/run-a is made");
++		await user.click(within(dialog).getByRole("button", { name: "Make the result branch" }));
++		await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
++		// The plan's own mode: the daemon applies it as A3.
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "approve_apply" });
++		expect(mocks.post.mock.calls[0][1].body.payload).toEqual({ package_digest: "sha256:pkg", expected_target_sha: "abc123" });
++	});
++
++	it("says where an A3 apply went once the run is applied", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "applied"), summary("run-b", "applied")];
++		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123" }, result_branch: "refs/heads/ao/result/run-a",
++			apply_approved: { mode: "A3", package_digest: "sha256:pkg" }, applied: true });
++		mocks.details["run-b"] = detail("run-b", "applied", ["cleanup_run"], {
++			final_package: { digest: "sha256:pkg2", expected_target_sha: "abc123" }, result_branch: "refs/heads/ao/result/run-b",
++			apply_approved: { mode: "auto", package_digest: "sha256:pkg2" }, applied: true });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByText("Applied as the result branch refs/heads/ao/result/run-a; refs/heads/main was not touched.")).toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		await screen.findByText(/run-b/);
++		await waitFor(() => expect(screen.queryByText(/Applied as the result branch/)).not.toBeInTheDocument());
++	});
++
+ 	it("follows the rebuild on a moved target, and says when it failed", async () => {
+ 		const user = userEvent.setup();
+ 		const base = "fa63475824d206af528530b2fec689ac73f8dabc";
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index f7489555da..c34153db7f 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -13,6 +13,8 @@ import { Input } from "./ui/input";
+ import {
+ 	commandForAction,
+ 	commandForTaskAction,
++	defaultApplyMode,
++	offersResultBranch,
+ 	exhaustedBudget,
+ 	canAskForPlanVersion,
+ 	planRevisionFromJob,
+@@ -35,6 +37,7 @@ import {
+ 	useStartManagedRunPlan,
+ 	type ManagedRunAction,
+ 	type ManagedRunApplyHint,
++	type ManagedRunApplyMode,
+ 	type ManagedRunCleanup,
+ 	type ManagedRunHost,
+ 	type ManagedRunMigration,
+@@ -225,6 +228,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const detail = useManagedRun(runId);
+ 	const command = useManagedRunCommand();
+ 	const [pending, setPending] = useState<ManagedRunAction | null>(null);
++	// How the pending apply approval applies the package (B08: A3 from this screen).
++	const [applyMode, setApplyMode] = useState<ManagedRunApplyMode>("package");
+ 	const [cleanupResult, setCleanupResult] = useState<ManagedRunCleanup | null>(null);
+ 	const [abandon, setAbandon] = useState<ManagedRunTask | null>(null);
+ 	const projection = projectionOf(detail.data ?? undefined);
+@@ -252,15 +257,28 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const migrating = Boolean(run.plan_approved && run.migration);
+ 	const keyOf = (action: ManagedRunAction) => (action === "approve_plan" && migrating ? "approveMigration" : ACTION_KEYS[action]);
+ 	const confirmKey = pending ? keyOf(pending) : null;
++	// The apply approval offers A3 beside the package's own mode; a package
++	// whose plan applies as A3 is confirmed as that without a choice.
++	const choosesApplyMode = pending === "approve_apply" && offersResultBranch(run);
++	const asResultBranch = pending === "approve_apply" && Boolean(run.result_branch)
++		&& ((choosesApplyMode && applyMode === "A3") || run.final_package?.package?.mode === "A3");
+ 	// What the last cleanup did stays with the run: the daemon returns its
+ 	// record, so it is shown after a reload too. The result a command just
+ 	// returned is shown until the run's poll brings that record.
+ 	const recorded = lastCleanupOf(detail.data ?? undefined);
+ 	const cleanup = cleanupResult && (!recorded || recorded.seq < cleanupResult.seq) ? cleanupResult : recorded;
+ 
++	// Opens the confirmation of a run action. The apply approval starts on
++	// the mode a refused pre-check pointed to (A3), else on the package's own.
++	function openAction(action: ManagedRunAction, mode?: ManagedRunApplyMode) {
++		command.reset();
++		if (action === "approve_apply") setApplyMode(mode ?? defaultApplyMode(run));
++		setPending(action);
++	}
++
+ 	function runAction(action: ManagedRunAction, current: ManagedRunProjection) {
+ 		setCleanupResult(null);
+-		command.mutate({ runId, command: commandForAction(action, current) }, {
++		command.mutate({ runId, command: commandForAction(action, current, applyMode) }, {
+ 			onSuccess: (result) => {
+ 				setPending(null);
+ 				if (result.cleanup) setCleanupResult({ seq: result.seq, items: result.cleanup.items, validation: result.cleanup.validation });
+@@ -285,12 +303,15 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				{run.target_ref ? <span>{t("managedRuns.detail.target", { ref: run.target_ref })}</span> : null}
+ 				{run.wait_reason ? <span>{t("managedRuns.detail.waitReason", { reason: run.wait_reason })}</span> : null}
+ 				{run.hold_reason ? <span className="text-foreground">{t("managedRuns.detail.holdReason", { reason: run.hold_reason })}</span> : null}
++				{run.phase === "applied" && run.apply_approved?.mode === "A3" && run.result_branch ? (
++					<span className="text-foreground">{t("managedRuns.detail.appliedA3", { branch: run.result_branch, ref: run.target_ref ?? "" })}</span>
++				) : null}
+ 			</div>
+ 
+ 			{allowed.length > 0 ? (
+ 				<div className="flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.actions.label")}>
+ 					{allowed.map((action) => (
+-						<Button key={action} size="sm" variant={action === "approve_plan" || action === "approve_apply" ? "primary" : "outline"} disabled={command.isPending} onClick={() => { command.reset(); setPending(action); }}>
++						<Button key={action} size="sm" variant={action === "approve_plan" || action === "approve_apply" ? "primary" : "outline"} disabled={command.isPending} onClick={() => openAction(action)}>
+ 							{t(`managedRuns.action.${keyOf(action)}`)}
+ 						</Button>
+ 					))}
+@@ -301,7 +322,10 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				<PlanMigrationNotice runId={runId} migration={run.migration} busy={command.isPending}
+ 					onWithdraw={run.plan_approved ? () => { command.reset(); setPending("withdraw_plan"); } : undefined} />
+ 			) : null}
+-			{run.apply_hint ? <ApplyHintNotice hint={run.apply_hint} /> : null}
++			{run.apply_hint ? (
++				<ApplyHintNotice hint={run.apply_hint} busy={command.isPending}
++					onApproveA3={allowed.includes("approve_apply") && offersResultBranch(run) ? () => openAction("approve_apply", "A3") : undefined} />
++			) : null}
+ 			{run.policy?.changed ? (
+ 				<p role="status" className="rounded-md bg-muted/40 px-3 py-2">{t("managedRuns.policy.changed")}</p>
+ 			) : null}
+@@ -378,8 +402,9 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 			<ConfirmDialog
+ 				open={Boolean(pending)}
+ 				title={confirmKey ? t(`managedRuns.confirm.${confirmKey}.title`) : ""}
+-				description={confirmKey ? t(`managedRuns.confirm.${confirmKey}.description`, { ref: run.target_ref ?? "" }) : ""}
+-				confirmLabel={confirmKey ? t(`managedRuns.action.${confirmKey}`) : ""}
++				description={asResultBranch ? t("managedRuns.confirm.approveApplyA3.description", { ref: run.target_ref ?? "", branch: run.result_branch ?? "" })
++					: confirmKey ? t(`managedRuns.confirm.${confirmKey}.description`, { ref: run.target_ref ?? "" }) : ""}
++				confirmLabel={asResultBranch ? t("managedRuns.action.approveApplyA3") : confirmKey ? t(`managedRuns.action.${confirmKey}`) : ""}
+ 				cancelLabel={pending === "cancel_run" ? t("managedRuns.confirm.cancel.keep") : undefined}
+ 				destructive={pending === "cancel_run"}
+ 				busy={command.isPending}
+@@ -387,8 +412,13 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				onOpenChange={(open) => { if (!open) { setPending(null); command.reset(); } }}
+ 				onConfirm={() => { if (pending) runAction(pending, projection); }}
+ 			>
+-				{/* A command can take a while (a cleanup looks at every work tree): say that it runs. */}
+-				{pending && command.isPending ? <p role="status" className="text-caption text-settings-muted">{t("managedRuns.confirm.inProgress")}</p> : undefined}
++				{choosesApplyMode || (pending && command.isPending) ? (
++					<>
++						{choosesApplyMode ? <ApplyModeChoice run={run} mode={applyMode} busy={command.isPending} onChange={setApplyMode} /> : null}
++						{/* A command can take a while (a cleanup looks at every work tree): say that it runs. */}
++						{pending && command.isPending ? <p role="status" className="text-caption text-settings-muted">{t("managedRuns.confirm.inProgress")}</p> : null}
++					</>
++				) : undefined}
+ 			</ConfirmDialog>
+ 			<ConfirmDialog
+ 				open={Boolean(abandon)}
+@@ -611,7 +641,33 @@ function PlanTaskItem({ task, note }: { task: ManagedRunPlanTask; note?: string
+ 	);
+ }
+ 
+-function ApplyHintNotice({ hint }: { hint: ManagedRunApplyHint }) {
++// How to approve the apply: in the package's own mode, or as A3 (only the
++// result branch; the target stays as it is).
++function ApplyModeChoice({ run, mode, busy, onChange }: { run: ManagedRunProjection["run"]; mode: ManagedRunApplyMode; busy: boolean; onChange: (mode: ManagedRunApplyMode) => void }) {
++	const { t } = useTranslation();
++	const ref = run.target_ref ?? "";
++	const branch = run.result_branch ?? "";
++	const options: { value: ManagedRunApplyMode; label: string; hint: string }[] = [
++		{ value: "package", label: t("managedRuns.applyMode.target", { ref }), hint: t("managedRuns.applyMode.targetHint", { mode: run.final_package?.package?.mode ?? "auto", ref }) },
++		{ value: "A3", label: t("managedRuns.applyMode.a3"), hint: t("managedRuns.applyMode.a3Hint", { branch, ref }) },
++	];
++	return (
++		<fieldset className="grid gap-2 text-xs" disabled={busy}>
++			<legend className="mb-1 font-medium">{t("managedRuns.applyMode.label")}</legend>
++			{options.map((option) => (
++				<label key={option.value} className="flex items-start gap-2">
++					<input type="radio" name="managed-run-apply-mode" className="mt-0.5" checked={mode === option.value} onChange={() => onChange(option.value)} />
++					<span>
++						<span className="block text-foreground">{option.label}</span>
++						<span className="block text-muted-foreground">{option.hint}</span>
++					</span>
++				</label>
++			))}
++		</fieldset>
++	);
++}
++
++function ApplyHintNotice({ hint, busy, onApproveA3 }: { hint: ManagedRunApplyHint; busy: boolean; onApproveA3?: () => void }) {
+ 	const { t } = useTranslation();
+ 	const target = hint.target ?? "";
+ 	const base = (hint.base ?? "").slice(0, 12);
+@@ -642,6 +698,9 @@ function ApplyHintNotice({ hint }: { hint: ManagedRunApplyHint }) {
+ 		<section role="status" aria-label={t("managedRuns.applyHint.title")} className="rounded-md bg-muted/40 px-3 py-2">
+ 			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.applyHint.title")}</h3>
+ 			{lines.map((line) => <p key={line} className="mb-0.5">{line}</p>)}
++			{hint.kind === "other_mode" && hint.mode === "A3" && onApproveA3 ? (
++				<Button size="sm" variant="outline" className="mt-1" disabled={busy} onClick={onApproveA3}>{t("managedRuns.applyHint.approveA3")}</Button>
++			) : null}
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 2dd0ff491d..d4e40f3f4c 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -31,8 +31,11 @@ export type ManagedRunTask = {
+ export type ManagedRunFinalPackage = {
+ 	digest: string;
+ 	expected_target_sha: string;
+-	/** guidance_digest: the guidance snapshot the package's work was done under; absent for a run without guidance. */
+-	package?: { guidance_digest?: string; risk?: Record<string, string[] | undefined> };
++	/**
++	 * guidance_digest: the guidance snapshot the package's work was done under; absent for a run without guidance.
++	 * mode: how the plan applies it (auto, A1, A2 or A3).
++	 */
++	package?: { guidance_digest?: string; mode?: string; risk?: Record<string, string[] | undefined> };
+ };
+ 
+ /** The guidance snapshot a run pinned when it was created, and how the documents differ now. */
+@@ -102,6 +105,8 @@ export type ManagedRunProjection = {
+ 		request_revision?: number;
+ 		owner_policy_version?: string;
+ 		final_package?: ManagedRunFinalPackage;
++		/** The branch an A3 apply makes at the package's tip, leaving the target as it is; set while the run has a final package. */
++		result_branch?: string;
+ 		guidance?: ManagedRunGuidance;
+ 		/** Activity in the project that the run did not do, seen while it was open. */
+ 		unmanaged?: { kind: string; id: string; detail: string }[];
+@@ -110,8 +115,8 @@ export type ManagedRunProjection = {
+ 		/** What the owner can do after the last apply failed (target_moved, other_mode). */
+ 		apply_hint?: ManagedRunApplyHint;
+ 		plan_approved?: boolean;
+-		/** Set once the owner approved the apply: the plan cannot change any more. */
+-		apply_approved?: unknown;
++		/** Set once the owner approved the apply: the plan cannot change any more. mode is the mode approved. */
++		apply_approved?: { mode?: string; package_digest?: string; expected_target_sha?: string };
+ 		/** A new plan version for the approved run (AT45): proposed, or approved and waiting for its safe point. */
+ 		migration?: ManagedRunMigration;
+ 	};
+@@ -311,7 +316,24 @@ export function useManagedRunHost() {
+  */
+ export type ManagedRunCommand = { type: ManagedRunCommandType; payload: Record<string, unknown> };
+ 
+-export function commandForAction(action: ManagedRunAction, projection: ManagedRunProjection): ManagedRunCommand | null {
++/**
++ * How the owner approves the apply: in the package's own mode (the plan's,
++ * auto by default: the target moves to the package's tip), or as A3, which
++ * makes only the result branch and leaves the target as it is (B08).
++ */
++export type ManagedRunApplyMode = "package" | "A3";
++
++/** Whether the apply can be approved as A3 besides the package's own mode. */
++export function offersResultBranch(run: ManagedRunProjection["run"]): boolean {
++	return Boolean(run.final_package && run.result_branch && run.final_package.package?.mode !== "A3");
++}
++
++/** The mode the apply dialog starts on: A3 after a pre-check that refused the package's mode in favour of it. */
++export function defaultApplyMode(run: ManagedRunProjection["run"]): ManagedRunApplyMode {
++	return offersResultBranch(run) && run.apply_hint?.kind === "other_mode" && run.apply_hint.mode === "A3" ? "A3" : "package";
++}
++
++export function commandForAction(action: ManagedRunAction, projection: ManagedRunProjection, applyMode: ManagedRunApplyMode = "package"): ManagedRunCommand | null {
+ 	const run = projection.run;
+ 	switch (action) {
+ 		case "approve_plan":
+@@ -323,9 +345,13 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ 			}
+ 			if (!run.plan_digest) return null;
+ 			return { type: "approve_plan", payload: { plan_digest: run.plan_digest, request_revision: run.request_revision ?? 0, owner_policy_version: run.owner_policy_version ?? "" } };
+-		case "approve_apply":
++		case "approve_apply": {
+ 			if (!run.final_package) return null;
+-			return { type: "approve_apply", payload: { package_digest: run.final_package.digest, expected_target_sha: run.final_package.expected_target_sha } };
++			const payload: Record<string, string> = { package_digest: run.final_package.digest, expected_target_sha: run.final_package.expected_target_sha };
++			// Without a mode the daemon applies in the package's own mode.
++			if (applyMode === "A3" && offersResultBranch(run)) payload.mode = "A3";
++			return { type: "approve_apply", payload };
++		}
+ 		case "resolve_hold":
+ 			// A run hold has one decision besides cancelling: go on.
+ 			return { type: "resolve_hold", payload: { decision: "retry" } };
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index e273f8553e..04b0204efe 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3611,12 +3611,14 @@
+ 	"managedRuns.phase.cancelled": "Abgebrochen",
+ 	"managedRuns.detail.loading": "Lauf wird geladen…",
+ 	"managedRuns.detail.target": "Ziel: {{ref}}",
++	"managedRuns.detail.appliedA3": "Als Ergebnis-Branch {{branch}} angewendet; {{ref}} wurde nicht verändert.",
+ 	"managedRuns.detail.waitReason": "Wartet auf: {{reason}}",
+ 	"managedRuns.detail.holdReason": "Angehalten: {{reason}}",
+ 	"managedRuns.detail.blocked": "Derzeit nicht möglich",
+ 	"managedRuns.actions.label": "Aktionen für den Lauf",
+ 	"managedRuns.action.approvePlan": "Plan freigeben",
+ 	"managedRuns.action.approveApply": "Anwenden freigeben",
++	"managedRuns.action.approveApplyA3": "Ergebnis-Branch erstellen",
+ 	"managedRuns.action.cancel": "Lauf abbrechen",
+ 	"managedRuns.action.cleanup": "Arbeitsverzeichnisse aufräumen",
+ 	"managedRuns.cleanup.result": "{{removed}} entfernt, {{kept}} behalten.",
+@@ -3665,6 +3667,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "Worker-Sitzungen starten und nutzen deine Agenten-Abos.",
+ 	"managedRuns.confirm.approveApply.title": "Diesen Lauf anwenden?",
+ 	"managedRuns.confirm.approveApply.description": "Das finale Paket wird auf {{ref}} angewendet. Das lässt sich hier nicht rückgängig machen.",
++	"managedRuns.confirm.approveApplyA3.description": "Nur der Ergebnis-Branch {{branch}} wird an der Spitze des Pakets erstellt; {{ref}} bleibt unverändert. Das lässt sich hier nicht rückgängig machen.",
++	"managedRuns.applyMode.label": "Art der Anwendung",
++	"managedRuns.applyMode.target": "Auf {{ref}} anwenden",
++	"managedRuns.applyMode.targetHint": "Modus des Pakets ({{mode}}): {{ref}} wird auf die Spitze des Pakets gesetzt.",
++	"managedRuns.applyMode.a3": "Nur ein Ergebnis-Branch (A3)",
++	"managedRuns.applyMode.a3Hint": "{{branch}} wird an der Spitze des Pakets erstellt und {{ref}} bleibt unverändert; führen Sie ihn selbst zusammen, wenn Sie ihn brauchen.",
+ 	"managedRuns.confirm.cancel.title": "Diesen Lauf abbrechen?",
+ 	"managedRuns.confirm.cancel.description": "Es beginnt keine neue Arbeit. Arbeitsverzeichnisse bleiben, bis sie aufgeräumt werden.",
+ 	"managedRuns.confirm.cancel.keep": "Weiterlaufen lassen",
+@@ -3796,6 +3804,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "Der Lauf konnte nicht auf {{at}} neu aufgebaut werden, wo {{target}} jetzt steht: {{reason}}. Es wurde nichts angewendet, und der Lauf bleibt auf {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Setzen Sie {{target}} auf {{base}} zurück und geben Sie das Paket frei; oder geben Sie erneut frei, sobald {{target}} eine Korrektur enthält, damit der Lauf noch einmal neu aufgebaut wird; oder brechen Sie den Lauf ab.",
+ 	"managedRuns.applyHint.otherMode": "Die Vorprüfung hat diesen Modus abgelehnt. Eine Freigabe als {{mode}} erstellt nur einen Ergebnis-Branch und lässt {{target}} unverändert.",
++	"managedRuns.applyHint.approveA3": "Als A3 freigeben…",
+ 	"managedRuns.action.approveMigration": "Planversion freigeben",
+ 	"managedRuns.confirm.approveMigration.title": "Diese Planversion freigeben?",
+ 	"managedRuns.confirm.approveMigration.description": "Der Lauf ändert sich wie unter der neuen Planversion aufgeführt. Geänderte und hinzugefügte Aufgaben starten Worker-Sitzungen und nutzen deine Agenten-Abos.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index b80b09b9e1..1d8c658406 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3592,12 +3592,14 @@
+ 	"managedRuns.phase.cancelled": "Cancelled",
+ 	"managedRuns.detail.loading": "Loading run…",
+ 	"managedRuns.detail.target": "Target: {{ref}}",
++	"managedRuns.detail.appliedA3": "Applied as the result branch {{branch}}; {{ref}} was not touched.",
+ 	"managedRuns.detail.waitReason": "Waiting for: {{reason}}",
+ 	"managedRuns.detail.holdReason": "On hold: {{reason}}",
+ 	"managedRuns.detail.blocked": "Not possible right now",
+ 	"managedRuns.actions.label": "Run actions",
+ 	"managedRuns.action.approvePlan": "Approve plan",
+ 	"managedRuns.action.approveApply": "Approve apply",
++	"managedRuns.action.approveApplyA3": "Make the result branch",
+ 	"managedRuns.action.cancel": "Cancel run",
+ 	"managedRuns.action.cleanup": "Clean up work trees",
+ 	"managedRuns.cleanup.result": "Removed {{removed}}, kept {{kept}}.",
+@@ -3646,6 +3648,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "Worker sessions start and use your agent subscriptions.",
+ 	"managedRuns.confirm.approveApply.title": "Apply this run?",
+ 	"managedRuns.confirm.approveApply.description": "The final package is applied to {{ref}}. This screen cannot undo it.",
++	"managedRuns.confirm.approveApplyA3.description": "Only the result branch {{branch}} is made at the package's tip; {{ref}} is not touched. This screen cannot undo it.",
++	"managedRuns.applyMode.label": "How to apply",
++	"managedRuns.applyMode.target": "Apply to {{ref}}",
++	"managedRuns.applyMode.targetHint": "The package's mode ({{mode}}): {{ref}} moves to the package's tip.",
++	"managedRuns.applyMode.a3": "Only a result branch (A3)",
++	"managedRuns.applyMode.a3Hint": "{{branch}} is made at the package's tip and {{ref}} stays as it is; merge it yourself when you want it.",
+ 	"managedRuns.confirm.cancel.title": "Cancel this run?",
+ 	"managedRuns.confirm.cancel.description": "No new work starts. Work trees stay until they are cleaned up.",
+ 	"managedRuns.confirm.cancel.keep": "Keep running",
+@@ -3777,6 +3785,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "The run could not be rebuilt on {{at}}, where {{target}} is now: {{reason}}. Nothing was applied, and the run stays on {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Put {{target}} back at {{base}} and approve the package; or, once {{target}} holds a fix, approve again to rebuild once more; or cancel the run.",
+ 	"managedRuns.applyHint.otherMode": "The pre-check refused this mode. Approving as {{mode}} makes only a result branch and leaves {{target}} as it is.",
++	"managedRuns.applyHint.approveA3": "Approve as A3…",
+ 	"managedRuns.action.approveMigration": "Approve plan version",
+ 	"managedRuns.confirm.approveMigration.title": "Approve this plan version?",
+ 	"managedRuns.confirm.approveMigration.description": "The run changes as listed under the new plan version. Changed and added tasks start worker sessions and use your agent subscriptions.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 73458fe2fa..0500e4eb30 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3680,12 +3680,14 @@
+ 	"managedRuns.phase.cancelled": "Cancelada",
+ 	"managedRuns.detail.loading": "Cargando ejecución…",
+ 	"managedRuns.detail.target": "Destino: {{ref}}",
++	"managedRuns.detail.appliedA3": "Aplicado como la rama de resultado {{branch}}; {{ref}} no se tocó.",
+ 	"managedRuns.detail.waitReason": "Esperando: {{reason}}",
+ 	"managedRuns.detail.holdReason": "En pausa: {{reason}}",
+ 	"managedRuns.detail.blocked": "No es posible ahora",
+ 	"managedRuns.actions.label": "Acciones de la ejecución",
+ 	"managedRuns.action.approvePlan": "Aprobar plan",
+ 	"managedRuns.action.approveApply": "Aprobar aplicación",
++	"managedRuns.action.approveApplyA3": "Crear la rama de resultado",
+ 	"managedRuns.action.cancel": "Cancelar ejecución",
+ 	"managedRuns.action.cleanup": "Limpiar árboles de trabajo",
+ 	"managedRuns.cleanup.result": "Eliminados: {{removed}}; conservados: {{kept}}.",
+@@ -3734,6 +3736,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "Se inician sesiones de trabajo que usan tus suscripciones de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "¿Aplicar esta ejecución?",
+ 	"managedRuns.confirm.approveApply.description": "El paquete final se aplica a {{ref}}. Esta pantalla no puede deshacerlo.",
++	"managedRuns.confirm.approveApplyA3.description": "Solo se crea la rama de resultado {{branch}} en la punta del paquete; {{ref}} no se toca. Esta pantalla no puede deshacerlo.",
++	"managedRuns.applyMode.label": "Cómo aplicar",
++	"managedRuns.applyMode.target": "Aplicar a {{ref}}",
++	"managedRuns.applyMode.targetHint": "El modo del paquete ({{mode}}): {{ref}} pasa a la punta del paquete.",
++	"managedRuns.applyMode.a3": "Solo una rama de resultado (A3)",
++	"managedRuns.applyMode.a3Hint": "{{branch}} se crea en la punta del paquete y {{ref}} queda como está; fusiónela usted cuando la quiera.",
+ 	"managedRuns.confirm.cancel.title": "¿Cancelar esta ejecución?",
+ 	"managedRuns.confirm.cancel.description": "No se inicia trabajo nuevo. Los árboles de trabajo permanecen hasta que se limpien.",
+ 	"managedRuns.confirm.cancel.keep": "Seguir ejecutando",
+@@ -3865,6 +3873,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "No se pudo reconstruir la ejecución sobre {{at}}, donde está ahora {{target}}: {{reason}}. No se aplicó nada y la ejecución sigue sobre {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Vuelve a poner {{target}} en {{base}} y aprueba el paquete; o, cuando {{target}} tenga una corrección, aprueba de nuevo para reconstruir una vez más; o cancela la ejecución.",
+ 	"managedRuns.applyHint.otherMode": "La comprobación previa rechazó este modo. Aprobar como {{mode}} solo crea una rama de resultado y deja {{target}} como está.",
++	"managedRuns.applyHint.approveA3": "Aprobar como A3…",
+ 	"managedRuns.action.approveMigration": "Aprobar versión del plan",
+ 	"managedRuns.confirm.approveMigration.title": "¿Aprobar esta versión del plan?",
+ 	"managedRuns.confirm.approveMigration.description": "La ejecución cambia como se indica en la nueva versión del plan. Las tareas modificadas y añadidas inician sesiones de trabajo y usan tus suscripciones de agentes.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index a4e0ed6c65..3357159765 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3680,12 +3680,14 @@
+ 	"managedRuns.phase.cancelled": "Annulée",
+ 	"managedRuns.detail.loading": "Chargement de l'exécution…",
+ 	"managedRuns.detail.target": "Cible : {{ref}}",
++	"managedRuns.detail.appliedA3": "Appliqué comme branche de résultat {{branch}} ; {{ref}} n'a pas été modifié.",
+ 	"managedRuns.detail.waitReason": "En attente de : {{reason}}",
+ 	"managedRuns.detail.holdReason": "En suspens : {{reason}}",
+ 	"managedRuns.detail.blocked": "Impossible pour l'instant",
+ 	"managedRuns.actions.label": "Actions de l'exécution",
+ 	"managedRuns.action.approvePlan": "Approuver le plan",
+ 	"managedRuns.action.approveApply": "Approuver l'application",
++	"managedRuns.action.approveApplyA3": "Créer la branche de résultat",
+ 	"managedRuns.action.cancel": "Annuler l'exécution",
+ 	"managedRuns.action.cleanup": "Nettoyer les arbres de travail",
+ 	"managedRuns.cleanup.result": "Supprimés : {{removed}} ; conservés : {{kept}}.",
+@@ -3734,6 +3736,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "Des sessions de travail démarrent et utilisent vos abonnements d'agents.",
+ 	"managedRuns.confirm.approveApply.title": "Appliquer cette exécution ?",
+ 	"managedRuns.confirm.approveApply.description": "Le paquet final est appliqué à {{ref}}. Cet écran ne permet pas de l'annuler.",
++	"managedRuns.confirm.approveApplyA3.description": "Seule la branche de résultat {{branch}} est créée à la pointe du paquet ; {{ref}} n'est pas modifié. Cet écran ne permet pas de l'annuler.",
++	"managedRuns.applyMode.label": "Mode d'application",
++	"managedRuns.applyMode.target": "Appliquer à {{ref}}",
++	"managedRuns.applyMode.targetHint": "Le mode du paquet ({{mode}}) : {{ref}} est déplacé à la pointe du paquet.",
++	"managedRuns.applyMode.a3": "Seulement une branche de résultat (A3)",
++	"managedRuns.applyMode.a3Hint": "{{branch}} est créée à la pointe du paquet et {{ref}} reste tel quel ; fusionnez-la vous-même quand vous le souhaitez.",
+ 	"managedRuns.confirm.cancel.title": "Annuler cette exécution ?",
+ 	"managedRuns.confirm.cancel.description": "Aucun nouveau travail ne démarre. Les arbres de travail restent jusqu'à leur nettoyage.",
+ 	"managedRuns.confirm.cancel.keep": "Laisser tourner",
+@@ -3865,6 +3873,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "L’exécution n’a pas pu être reconstruite sur {{at}}, où se trouve maintenant {{target}} : {{reason}}. Rien n’a été appliqué et l’exécution reste sur {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Remettez {{target}} sur {{base}} et approuvez le paquet ; ou, quand {{target}} contient une correction, approuvez de nouveau pour reconstruire une fois de plus ; ou annulez l’exécution.",
+ 	"managedRuns.applyHint.otherMode": "La vérification préalable a refusé ce mode. Approuver en {{mode}} crée seulement une branche de résultat et laisse {{target}} tel quel.",
++	"managedRuns.applyHint.approveA3": "Approuver en A3…",
+ 	"managedRuns.action.approveMigration": "Approuver la version du plan",
+ 	"managedRuns.confirm.approveMigration.title": "Approuver cette version du plan ?",
+ 	"managedRuns.confirm.approveMigration.description": "L’exécution change comme indiqué sous la nouvelle version du plan. Les tâches modifiées et ajoutées démarrent des sessions de travail et utilisent vos abonnements d'agents.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 5deb3dc2cb..5d63c4c068 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3611,12 +3611,14 @@
+ 	"managedRuns.phase.cancelled": "キャンセル済み",
+ 	"managedRuns.detail.loading": "実行を読み込んでいます…",
+ 	"managedRuns.detail.target": "対象: {{ref}}",
++	"managedRuns.detail.appliedA3": "結果ブランチ {{branch}} として適用しました。{{ref}} は変更していません。",
+ 	"managedRuns.detail.waitReason": "待機理由: {{reason}}",
+ 	"managedRuns.detail.holdReason": "保留理由: {{reason}}",
+ 	"managedRuns.detail.blocked": "現在はできません",
+ 	"managedRuns.actions.label": "実行の操作",
+ 	"managedRuns.action.approvePlan": "計画を承認",
+ 	"managedRuns.action.approveApply": "適用を承認",
++	"managedRuns.action.approveApplyA3": "結果ブランチを作成",
+ 	"managedRuns.action.cancel": "実行をキャンセル",
+ 	"managedRuns.action.cleanup": "作業ツリーを整理",
+ 	"managedRuns.cleanup.result": "削除 {{removed}}、保持 {{kept}}。",
+@@ -3665,6 +3667,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "ワーカーセッションが開始され、エージェントのサブスクリプションを使用します。",
+ 	"managedRuns.confirm.approveApply.title": "この実行を適用しますか?",
+ 	"managedRuns.confirm.approveApply.description": "最終パッケージが {{ref}} に適用されます。この画面では元に戻せません。",
++	"managedRuns.confirm.approveApplyA3.description": "パッケージの先端に結果ブランチ {{branch}} だけを作り、{{ref}} は変更しません。この画面では元に戻せません。",
++	"managedRuns.applyMode.label": "適用方法",
++	"managedRuns.applyMode.target": "{{ref}} に適用",
++	"managedRuns.applyMode.targetHint": "パッケージの方式（{{mode}}）: {{ref}} をパッケージの先端に移します。",
++	"managedRuns.applyMode.a3": "結果ブランチのみ（A3）",
++	"managedRuns.applyMode.a3Hint": "パッケージの先端に {{branch}} を作り、{{ref}} はそのままです。必要なときにご自身でマージしてください。",
+ 	"managedRuns.confirm.cancel.title": "この実行をキャンセルしますか?",
+ 	"managedRuns.confirm.cancel.description": "新しい作業は開始されません。作業ツリーは整理するまで残ります。",
+ 	"managedRuns.confirm.cancel.keep": "実行を続ける",
+@@ -3796,6 +3804,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "{{target}} が今ある {{at}} の上に Run を作り直せませんでした: {{reason}}。何も適用しておらず、Run は {{base}} の上のままです。",
+ 	"managedRuns.applyHint.rebaseFailedNext": "{{target}} を {{base}} に戻してパッケージを承認するか、{{target}} に修正を入れてから再承認してもう一度作り直すか、Run をキャンセルしてください。",
+ 	"managedRuns.applyHint.otherMode": "事前チェックがこの方式を拒否しました。{{mode}} で承認すると結果ブランチだけを作り、{{target}} はそのままです。",
++	"managedRuns.applyHint.approveA3": "A3 で承認…",
+ 	"managedRuns.action.approveMigration": "計画の新バージョンを承認",
+ 	"managedRuns.confirm.approveMigration.title": "この計画バージョンを承認しますか?",
+ 	"managedRuns.confirm.approveMigration.description": "Run は新しい計画バージョンの欄に示されたとおりに変わります。変更されたタスクと追加されたタスクはワーカーセッションを開始し、エージェントのサブスクリプションを使用します。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 30f57caacf..ed0c2d00d8 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3611,12 +3611,14 @@
+ 	"managedRuns.phase.cancelled": "취소됨",
+ 	"managedRuns.detail.loading": "실행을 불러오는 중…",
+ 	"managedRuns.detail.target": "대상: {{ref}}",
++	"managedRuns.detail.appliedA3": "결과 브랜치 {{branch}}(으)로 적용됨. {{ref}}은(는) 건드리지 않았습니다.",
+ 	"managedRuns.detail.waitReason": "대기 이유: {{reason}}",
+ 	"managedRuns.detail.holdReason": "보류 이유: {{reason}}",
+ 	"managedRuns.detail.blocked": "지금은 할 수 없는 것",
+ 	"managedRuns.actions.label": "실행 동작",
+ 	"managedRuns.action.approvePlan": "계획 승인",
+ 	"managedRuns.action.approveApply": "적용 승인",
++	"managedRuns.action.approveApplyA3": "결과 브랜치 만들기",
+ 	"managedRuns.action.cancel": "실행 취소",
+ 	"managedRuns.action.cleanup": "작업 트리 정리",
+ 	"managedRuns.cleanup.result": "삭제 {{removed}}, 유지 {{kept}}.",
+@@ -3665,6 +3667,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "worker 세션이 시작되고 에이전트 구독 사용량을 씁니다.",
+ 	"managedRuns.confirm.approveApply.title": "이 실행을 적용할까요?",
+ 	"managedRuns.confirm.approveApply.description": "최종 패키지가 {{ref}}에 적용됩니다. 이 화면에서는 되돌릴 수 없습니다.",
++	"managedRuns.confirm.approveApplyA3.description": "패키지의 끝 commit에 결과 브랜치 {{branch}}만 만들고 {{ref}}은(는) 건드리지 않습니다. 이 화면에서는 되돌릴 수 없습니다.",
++	"managedRuns.applyMode.label": "적용 방식",
++	"managedRuns.applyMode.target": "{{ref}}에 적용",
++	"managedRuns.applyMode.targetHint": "패키지의 방식({{mode}}): {{ref}}이(가) 패키지의 끝 commit으로 옮겨집니다.",
++	"managedRuns.applyMode.a3": "결과 브랜치만 (A3)",
++	"managedRuns.applyMode.a3Hint": "패키지의 끝 commit에 {{branch}}을(를) 만들고 {{ref}}은(는) 그대로 둡니다. 원할 때 직접 병합하세요.",
+ 	"managedRuns.confirm.cancel.title": "이 실행을 취소할까요?",
+ 	"managedRuns.confirm.cancel.description": "새 작업이 시작되지 않습니다. 작업 트리는 정리할 때까지 남습니다.",
+ 	"managedRuns.confirm.cancel.keep": "계속 실행",
+@@ -3796,6 +3804,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "{{target}}이(가) 지금 있는 {{at}} 위에 Run을 다시 만들지 못했습니다: {{reason}}. 아무것도 적용하지 않았고 Run은 {{base}} 위에 그대로 있습니다.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "{{target}}을(를) {{base}}(으)로 되돌리고 패키지를 승인하거나, {{target}}에 고친 commit을 올린 뒤 다시 승인해 한 번 더 다시 만들게 하거나, Run을 취소하세요.",
+ 	"managedRuns.applyHint.otherMode": "사전 점검이 이 방식을 거부했습니다. {{mode}}(으)로 승인하면 결과 브랜치만 만들고 {{target}}은(는) 그대로 둡니다.",
++	"managedRuns.applyHint.approveA3": "A3로 승인…",
+ 	"managedRuns.action.approveMigration": "계획 새 버전 승인",
+ 	"managedRuns.confirm.approveMigration.title": "이 계획 버전을 승인할까요?",
+ 	"managedRuns.confirm.approveMigration.description": "Run이 새 계획 버전 구역에 적힌 대로 바뀝니다. 바뀐 태스크와 새 태스크는 worker 세션을 시작하고 에이전트 구독 사용량을 씁니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 1bbd773b5d..4d42a16e56 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3680,12 +3680,14 @@
+ 	"managedRuns.phase.cancelled": "Cancelada",
+ 	"managedRuns.detail.loading": "Carregando execução…",
+ 	"managedRuns.detail.target": "Destino: {{ref}}",
++	"managedRuns.detail.appliedA3": "Aplicado como o branch de resultado {{branch}}; {{ref}} não foi alterado.",
+ 	"managedRuns.detail.waitReason": "Aguardando: {{reason}}",
+ 	"managedRuns.detail.holdReason": "Em espera: {{reason}}",
+ 	"managedRuns.detail.blocked": "Não é possível agora",
+ 	"managedRuns.actions.label": "Ações da execução",
+ 	"managedRuns.action.approvePlan": "Aprovar plano",
+ 	"managedRuns.action.approveApply": "Aprovar aplicação",
++	"managedRuns.action.approveApplyA3": "Criar o branch de resultado",
+ 	"managedRuns.action.cancel": "Cancelar execução",
+ 	"managedRuns.action.cleanup": "Limpar árvores de trabalho",
+ 	"managedRuns.cleanup.result": "Removidas: {{removed}}; mantidas: {{kept}}.",
+@@ -3734,6 +3736,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "As sessões de trabalho começam e usam suas assinaturas de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "Aplicar esta execução?",
+ 	"managedRuns.confirm.approveApply.description": "O pacote final é aplicado a {{ref}}. Esta tela não pode desfazer isso.",
++	"managedRuns.confirm.approveApplyA3.description": "Apenas o branch de resultado {{branch}} é criado na ponta do pacote; {{ref}} não é alterado. Esta tela não pode desfazer isso.",
++	"managedRuns.applyMode.label": "Como aplicar",
++	"managedRuns.applyMode.target": "Aplicar a {{ref}}",
++	"managedRuns.applyMode.targetHint": "O modo do pacote ({{mode}}): {{ref}} passa para a ponta do pacote.",
++	"managedRuns.applyMode.a3": "Apenas um branch de resultado (A3)",
++	"managedRuns.applyMode.a3Hint": "{{branch}} é criado na ponta do pacote e {{ref}} fica como está; faça o merge você mesmo quando quiser.",
+ 	"managedRuns.confirm.cancel.title": "Cancelar esta execução?",
+ 	"managedRuns.confirm.cancel.description": "Nenhum trabalho novo começa. As árvores de trabalho ficam até serem limpas.",
+ 	"managedRuns.confirm.cancel.keep": "Continuar executando",
+@@ -3865,6 +3873,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "Não foi possível reconstruir a execução sobre {{at}}, onde {{target}} está agora: {{reason}}. Nada foi aplicado e a execução continua sobre {{base}}.",
+ 	"managedRuns.applyHint.rebaseFailedNext": "Volte {{target}} para {{base}} e aprove o pacote; ou, quando {{target}} tiver uma correção, aprove de novo para reconstruir mais uma vez; ou cancele a execução.",
+ 	"managedRuns.applyHint.otherMode": "A verificação prévia recusou este modo. Aprovar como {{mode}} cria apenas um branch de resultado e deixa {{target}} como está.",
++	"managedRuns.applyHint.approveA3": "Aprovar como A3…",
+ 	"managedRuns.action.approveMigration": "Aprovar versão do plano",
+ 	"managedRuns.confirm.approveMigration.title": "Aprovar esta versão do plano?",
+ 	"managedRuns.confirm.approveMigration.description": "A execução muda conforme listado na nova versão do plano. As tarefas alteradas e adicionadas iniciam sessões de trabalho e usam suas assinaturas de agentes.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index a1041989fa..06846a3966 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3593,12 +3593,14 @@
+ 	"managedRuns.phase.cancelled": "已取消",
+ 	"managedRuns.detail.loading": "正在加载运行…",
+ 	"managedRuns.detail.target": "目标: {{ref}}",
++	"managedRuns.detail.appliedA3": "已作为结果分支 {{branch}} 应用；{{ref}} 未被改动。",
+ 	"managedRuns.detail.waitReason": "等待原因: {{reason}}",
+ 	"managedRuns.detail.holdReason": "搁置原因: {{reason}}",
+ 	"managedRuns.detail.blocked": "当前无法执行",
+ 	"managedRuns.actions.label": "运行操作",
+ 	"managedRuns.action.approvePlan": "批准计划",
+ 	"managedRuns.action.approveApply": "批准应用",
++	"managedRuns.action.approveApplyA3": "创建结果分支",
+ 	"managedRuns.action.cancel": "取消运行",
+ 	"managedRuns.action.cleanup": "清理工作树",
+ 	"managedRuns.cleanup.result": "已删除 {{removed}},保留 {{kept}}。",
+@@ -3647,6 +3649,12 @@
+ 	"managedRuns.confirm.approvePlan.description": "工作会话将启动并使用你的代理订阅额度。",
+ 	"managedRuns.confirm.approveApply.title": "应用此运行?",
+ 	"managedRuns.confirm.approveApply.description": "最终包将应用到 {{ref}}。此界面无法撤销。",
++	"managedRuns.confirm.approveApplyA3.description": "只在包的末端提交创建结果分支 {{branch}}，不改动 {{ref}}。此界面无法撤销。",
++	"managedRuns.applyMode.label": "应用方式",
++	"managedRuns.applyMode.target": "应用到 {{ref}}",
++	"managedRuns.applyMode.targetHint": "包的方式（{{mode}}）：{{ref}} 移到包的末端提交。",
++	"managedRuns.applyMode.a3": "仅结果分支（A3）",
++	"managedRuns.applyMode.a3Hint": "在包的末端提交创建 {{branch}}，{{ref}} 保持不变；需要时请自行合并。",
+ 	"managedRuns.confirm.cancel.title": "取消此运行?",
+ 	"managedRuns.confirm.cancel.description": "不会再开始新的工作。工作树会保留到清理为止。",
+ 	"managedRuns.confirm.cancel.keep": "继续运行",
+@@ -3778,6 +3786,7 @@
+ 	"managedRuns.applyHint.rebaseFailed": "无法在 {{target}} 现在所在的 {{at}} 上重建此运行：{{reason}}。没有应用任何内容，此运行仍基于 {{base}}。",
+ 	"managedRuns.applyHint.rebaseFailedNext": "将 {{target}} 移回 {{base}} 并批准此包；或在 {{target}} 包含修复后重新批准，再重建一次；或取消此运行。",
+ 	"managedRuns.applyHint.otherMode": "预检查拒绝了此方式。以 {{mode}} 批准只会创建结果分支，{{target}} 保持不变。",
++	"managedRuns.applyHint.approveA3": "以 A3 批准…",
+ 	"managedRuns.action.approveMigration": "批准新计划版本",
+ 	"managedRuns.confirm.approveMigration.title": "批准此计划版本?",
+ 	"managedRuns.confirm.approveMigration.description": "此运行将按新计划版本一栏所列发生变化。已更改和新增的任务会启动工作会话并使用你的代理订阅额度。",

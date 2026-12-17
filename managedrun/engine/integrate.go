@@ -551,7 +551,7 @@ func (c *Controller) apply(ctx context.Context, st *runState) (bool, error) {
 	r := st.proj.Run
 	aa, pkg := r.ApplyApproved, r.FinalPackage
 	req := apply.Request{Repo: c.d.Repo, TargetRef: st.plan.Base.TargetRef, ExpectedOld: aa.ExpectedTargetSHA, New: pkg.Tip,
-		Mode: aa.Mode, ResultBranch: resultBranch(st.runID)}
+		Mode: aa.Mode, ResultBranch: fact.ResultBranch(st.runID)}
 	applier := apply.Applier{Git: c.d.Git}
 	mode, _, merr := applier.Resolve(ctx, req)
 	failWith := func(pl fact.ApplyResultPayload) (bool, error) {
@@ -603,8 +603,6 @@ func (c *Controller) apply(ctx context.Context, st *runState) (bool, error) {
 	}
 	return true, c.recordApplied(ctx, st, mode, target, old, res)
 }
-
-func resultBranch(runID string) string { return "refs/heads/ao/result/" + runID }
 
 // targetMovedHint is the next step after an apply refused for a moved target.
 func targetMovedHint(target, base, at string) string {
@@ -806,7 +804,7 @@ func (c *Controller) finishDoneApply(ctx context.Context, st *runState) (bool, e
 		}
 		mode := strings.TrimPrefix(rec.IdemKey, prefix)
 		req := apply.Request{Repo: c.d.Repo, TargetRef: st.plan.Base.TargetRef, ExpectedOld: r.FinalPackage.ExpectedTargetSHA,
-			New: r.FinalPackage.Tip, Mode: mode, ResultBranch: resultBranch(st.runID)}
+			New: r.FinalPackage.Tip, Mode: mode, ResultBranch: fact.ResultBranch(st.runID)}
 		return true, c.recordApplied(ctx, st, mode, rec.Target, rec.Old, c.recheckApply(ctx, apply.Applier{Git: c.d.Git}, req, mode))
 	}
 	return false, nil

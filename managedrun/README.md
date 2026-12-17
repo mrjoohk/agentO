@@ -228,7 +228,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | 불명 효과 | `recovering`에서 멈추고 `ResolveEffect`(done/not_done)를 기다린다 | — |
 | 회전(AO) | 미커밋 상태 가운데 무시 규칙 밖의 파일만 새 작업 트리로 옮긴다. 빌드 출력 같은 무시된 파일은 옮기지 않는다. 작업 트리 경로가 바뀐다(`RepairSent.Workspace`) | — |
 | CLI 리뷰어 | `clireview`의 기본 명령(Claude `-p` 허용·거부 목록, Codex `exec --sandbox read-only`)가운데 Claude는 B12 실측에서 실제 `claude -p`로 리뷰했다(1차는 `rd/evaluation_plan.md` 6.7). Codex 리뷰어 명령은 가짜 CLI로만 시험했다. CLI가 쓰기를 막지 못해도 엔진이 리뷰 뒤 snapshot·설정을 비교해 리뷰를 무효로 한다 | Codex 리뷰어의 실측, 실제 리뷰어 오류에서의 재리뷰 확인 |
-| daemon 안의 관리 실행 | 서비스·API(B16), 계획 에이전트(B18: `engine.DraftPlan`, `/api/v1/managed-run-plans`), 화면(B10: Run 목록·상세, 승인·결정, 계획 요청, 변경 내용·근거·지침 보기 — `rd/b10_ui_design.md`), Run 단위 결정 알림(적용 승인·Run 보류), 세션 없는 결정(계획 승인·계획 새 버전 승인)의 알림(b51, CL-118: Run 목록의 `decisions`, 사이드바의 수, OS 알림)이 있다. 화면과 알림은 폴링이다 | 관리 실행 SSE, 계획 요청의 질문 알림, 실제 앱에서 OS 알림 확인 |
+| daemon 안의 관리 실행 | 서비스·API(B16), 계획 에이전트(B18: `engine.DraftPlan`, `/api/v1/managed-run-plans`), 화면(B10: Run 목록·상세, 승인·결정(적용 승인은 패키지의 방식이나 결과 브랜치만인 A3 중 고름: 2026-12-17, CL-141), 계획 요청, 변경 내용·근거·지침 보기 — `rd/b10_ui_design.md`), Run 단위 결정 알림(적용 승인·Run 보류), 세션 없는 결정(계획 승인·계획 새 버전 승인)의 알림(b51, CL-118: Run 목록의 `decisions`, 사이드바의 수, OS 알림)이 있다. 화면과 알림은 폴링이다 | 관리 실행 SSE, 계획 요청의 질문 알림, 실제 앱에서 OS 알림 확인 |
 | 시간 | 세션·검증 시간은 worker가 보고한 값과 측정값의 합. 실제 벽시계 대기 규칙(§11.3)은 adapter 몫 | — |
 
 ## 8. 실행 원칙

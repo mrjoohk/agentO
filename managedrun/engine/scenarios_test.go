@@ -487,12 +487,20 @@ func TestE2EApplyDirtyOverlapThenA3(t *testing.T) {
 	if h := pr.Run.ApplyHint; h == nil || h.Kind != fact.ApplyHintOtherMode || h.Mode != "A3" || !strings.Contains(h.Text, "refs/heads/ao/result/"+run) {
 		t.Fatalf("hint after the pre-check: %+v", h)
 	}
+	branch := pr.Run.ResultBranch
+	if branch != "refs/heads/ao/result/"+run {
+		t.Fatalf("the run names the result branch %q", branch)
+	}
 	if err := w.approveApply(run, "A3"); err != nil {
 		t.Fatal(err)
 	}
 	pr = w.settle(run)
-	if !pr.Run.Applied || w.repo.Git("rev-parse", "ao/result/"+run) != pr.Run.Manifest.Tip || w.repo.Head() != w.base {
+	if !pr.Run.Applied || w.repo.Git("rev-parse", branch) != pr.Run.Manifest.Tip || w.repo.Head() != w.base {
 		t.Fatalf("A3: %+v", pr.Run)
+	}
+	// The applied run still names the branch the apply made.
+	if pr.Run.ResultBranch != branch || pr.Run.ApplyApproved == nil || pr.Run.ApplyApproved.Mode != "A3" {
+		t.Fatalf("applied as A3: branch %q, approval %+v", pr.Run.ResultBranch, pr.Run.ApplyApproved)
 	}
 	if !strings.Contains(w.repo.Git("diff"), "my unsaved edit") {
 		t.Fatal("the owner's edit must be untouched")
