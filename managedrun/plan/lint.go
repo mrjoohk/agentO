@@ -37,6 +37,21 @@ const (
 	severityWarn           Severity = "warning"
 )
 
+// Codes of the engine's repository check of a plan's base (draft 2.1 and
+// F06, AT77). Managed work trees do not check out submodules, and they get
+// Git LFS files only through the lfs filter.
+const (
+	// CodeSubmoduleScope: a write scope at or inside a submodule; a change
+	// there cannot be carried.
+	CodeSubmoduleScope = "E-SUBMODULE"
+	// CodeLFS: the base stores files with Git LFS and this PC cannot check
+	// them out (no git-lfs, no lfs filter, or objects not here).
+	CodeLFS = "E-LFS"
+	// CodeSubmodules: the base has submodules; workers and validations see
+	// their folders empty.
+	CodeSubmodules = "W-SUBMODULE"
+)
+
 // Severity of a lint issue.
 type Severity string
 

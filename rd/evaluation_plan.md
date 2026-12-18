@@ -132,7 +132,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT74 | 위험 항목이 모두 있는 최종 후보 | L1, L2 | `TestBuildDeterministic`, `TestRenderShowsNone`, `TestGuidanceDigestIsPartOfThePackage`, `TestE2EAbandonFinishesRun`(포기한 태스크) | 부분 | 모든 위험 종류를 한 Run에서 만드는 E2E 없음. 실제 Run에서 `scope_extensions`·`abandoned_tasks`·`test_count_changes`가 함께 표시됨(B12 3차, 6.9절) |
 | AT75 | 메모리 anchor 변경 | — | — | 후속 | 메모리(P1) |
 | AT76 | BudgetGrant | L1, L2 | `TestGrantRaisesCap`, `TestGrantBudgetKeepsPlanDigest`, `TestE2ERestartKeepsBudget`, `TestE2EGrantBudgetRetryGrantsOnce` | 통과 | — |
-| AT77 | 긴 경로·submodule·LFS | L1 | `TestSafeArgsPerPlatform`(Windows 긴 경로 설정) | 후속 | Windows에서 관리 실행의 git과 worker 환경에 `core.longpaths=true`, 잠금 탐침에 `\\?\`를 쓰지만 실측은 L4. 미추적 submodule은 후보에서 제외. LFS(clean filter)는 미검증 |
+| AT77 | 긴 경로·submodule·LFS | L1 | `TestSafeArgsPerPlatform`(Windows 긴 경로 설정), `TestE2ELongPathRepository`, `TestE2ELFSRepository`, `TestPlanSaysWhyLFSCannotComeIn`, `TestDraftSaysWhyLFSCannotComeIn`, `TestSubmoduleRepository`, `TestSubmodulesNamesOnlyGitlinks` | 통과 | 이 PC(Windows)의 실제 git·git-lfs로 확인(6.90, CL-146). 긴 경로(300자 넘음)와 LFS(포인터로 저장, 작업 트리에는 내용)는 적용과 정리, 다음 Run까지 성공한다. LFS를 받을 수 없으면(git-lfs·filter·객체 없음) 계획 오류 `E-LFS`, 초안은 에이전트를 돌리지 않는다. submodule은 명시적 미지원이다: 경고 `W-SUBMODULE`, submodule 안의 쓰기 범위는 오류 `E-SUBMODULE`, 그 폴더에 쓴 것은 제외(중첩 저장소)로 보인다 |
 | AT78 | 허용 목록 밖 provider, 민감 경로 | L1 | `TestLintPolicy` | 부분 | 민감 경로 제외는 후속. B12 4차(6.10절)에서 Codex worker(auto)가 작업 트리 밖의 AO 데이터 폴더(소유자 설정, 검증 로그, 원장 DB)와 저장소 밖 소유자 검사 스크립트를 읽었다(`b12_runbook.md` F12). 2026-11-16에 읽기 격리(데이터·소유자 폴더에 sandbox 계정 거부 ACL)를 적용했고 5~7차 실측에서 유지됐다(6.11, 6.12, 6.15절). 사용자 홈의 CLI 자격 증명 파일 거부는 남음 |
 | AT79 | 두 Run의 worker 합이 host 상한(B17) | L1, L2, L3 | `TestHostGateWorkersAcrossRuns`(AO 게이트), `TestHostGateHoldsWorkUntilAdmitted`(엔진), `TestHostWorkerLimitAcrossProjects`(서비스: 두 프로젝트) | 통과 | 두 프로젝트의 Run을 서비스에서 함께 돌려, 슬롯 1개일 때 두 번째 프로젝트의 Run이 `host_workers`로 기다렸다가 스스로 이어 가는 것을 확인(2026-11-19). 실제 Run에서의 host 대기는 보지 못함 |
 | AT80 | host 검증 1개씩, 끝나면 기다리는 Run을 깨움 | L1, L2 | `TestHostGateValidationSlot`, `TestHostGateHoldsWorkUntilAdmitted`(반환 누락 없음) | 통과 | — |
@@ -159,9 +159,9 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 
 | 상태 | 개수 | AT |
 |---|---|---|
-| 통과 | 73 | AT01, AT02, AT03, AT06, AT07, AT08, AT10, AT11, AT12, AT13, AT14, AT15, AT16, AT17, AT18, AT20, AT21, AT22, AT23, AT27, AT28, AT29, AT30, AT37, AT38, AT39, AT40, AT41, AT42, AT43, AT44, AT45, AT46, AT48, AT50, AT52, AT54, AT55, AT56, AT57, AT58, AT59, AT60, AT62, AT63, AT64, AT65, AT67, AT68, AT69, AT70, AT71, AT72, AT73, AT76, AT79, AT80, AT81, AT82, AT83, AT84, AT85, AT86, AT87, AT88, AT89, AT90, AT91, AT92, AT93, AT94, AT95, AT96 |
+| 통과 | 74 | AT01, AT02, AT03, AT06, AT07, AT08, AT10, AT11, AT12, AT13, AT14, AT15, AT16, AT17, AT18, AT20, AT21, AT22, AT23, AT27, AT28, AT29, AT30, AT37, AT38, AT39, AT40, AT41, AT42, AT43, AT44, AT45, AT46, AT48, AT50, AT52, AT54, AT55, AT56, AT57, AT58, AT59, AT60, AT62, AT63, AT64, AT65, AT67, AT68, AT69, AT70, AT71, AT72, AT73, AT76, AT77, AT79, AT80, AT81, AT82, AT83, AT84, AT85, AT86, AT87, AT88, AT89, AT90, AT91, AT92, AT93, AT94, AT95, AT96 |
 | 부분 | 17 | AT04, AT05, AT09, AT19, AT24, AT26, AT31, AT32, AT33, AT36, AT47, AT49, AT51, AT53, AT61, AT74, AT78 |
-| 후속 | 4 | AT25, AT66, AT75, AT77 |
+| 후속 | 3 | AT25, AT66, AT75 |
 | AO | 2 | AT34, AT35 |
 | 합계 | 96 | |
 
@@ -1679,3 +1679,18 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 다른 기기(휴대폰·tunnel)에서의 실제 접속(LAN listener를 여는 것은 네트워크 노출이라 하지 않음), 목록의 수(알림의 안 읽음·미해결 수, 세션 목록의 보관 수)에서 관리 세션 빼기 |
 
 진척: B11 86 → 90(구현자 판단: "남은 것"의 AO 기존 원격 경로 공백이 시험 근거로 끝남. 다른 기기의 실제 접속과 artifact 원격 다운로드가 남음). Σ 3026 → 3034, 94.81%. 수용 시험 그대로(85%: AT26은 listener 쪽 앞 절반 때문에 부분 그대로).
+
+### 6.90 긴 경로·submodule·LFS 저장소 (2026-12-18, 새 PC)
+
+결정은 CL-146. B06의 남은 공백 AT77("긴 경로·submodule·LFS 저장소, Run 종료 뒤 정리 → 작업 공간·검증 workspace 생성 성공 또는 명시적 미지원, 정리 뒤 다른 Run 자원 영향 없음")을 이 PC(Windows, Git 2.56.1, git-lfs 3.8.1)의 실제 git으로 봤다. 엔진만 바꿨고 AO 변경과 구독 사용은 없다. 무거운 실행은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 처음 실험 | 세 저장소로 Run 전체를 돌렸다. (1) 긴 경로(작업 트리까지 300자 넘음): 적용까지 그대로 됨. (2) LFS(저장소에 lfs filter, 객체는 이 PC): 작업 트리에는 내용, 후보·대상에는 포인터, 사용자 작업 트리에는 내용, 적용 뒤 깨끗함. (3) submodule: worker가 쓰기 범위 안의 `vendor/sub/new.txt`에 썼는데 후보에서 알림 없이 빠지고 그대로 적용됨(작업 트리는 submodule을 checkout하지 않고, git은 그 폴더 안을 보지 않는다) |
+| 엔진 시험(새 6개) | `TestE2ELongPathRepository`: Windows에서 경로가 260자를 넘는지 확인하고 freeze·gate·검증·통합·적용, 적용 뒤 정리에서 그 Run의 작업 트리만 지워지고 적용을 기다리는 다음 Run의 작업 트리는 남아 다음 Run이 적용됨. `TestE2ELFSRepository`: worker가 작업 트리에서 내용을 보고, 후보·대상은 포인터, 사용자 작업 트리는 내용, 적용 뒤 깨끗함, 정리 뒤 다음 Run과 저장소의 LFS 객체 3개가 남음. `TestPlanSaysWhyLFSCannotComeIn`: 모두 있으면 승인 가능, git-lfs 없음·객체 없음·filter 없음은 각각 이유를 말하는 `E-LFS`로 승인 불가. `TestDraftSaysWhyLFSCannotComeIn`: filter가 없으면 초안은 계획 에이전트를 한 번도 돌리지 않고 이유를 `Failure`로, filter를 되돌리면 계획이 나옴. `TestSubmoduleRepository`: 범위 `vendor/sub`·`vendor/sub/new.txt`·`vendor/sub/**/*.c`는 `E-SUBMODULE`, `vendor/**`는 허용, 모든 계획에 `W-SUBMODULE`. `vendor/**` 범위의 Run에서 worker가 submodule 폴더에 쓴 것은 gate 제외(`nested_repository`)로 보이고 대상에 가지 않으며 gitlink는 그대로. worker가 submodule을 checkout해 자기 commit으로 옮긴 경우도 같은 제외로 보이고 적용됨(전에는 freeze가 F-INFRA 보류로 멈췄다). `TestSubmodulesNamesOnlyGitlinks`(gitx): `.gitmodules`가 이름 대도 gitlink가 아니면 submodule이 아님, 공백이 있는 경로, `.gitmodules`가 없으면 없음 |
+| 변이 확인 | 14건 모두 시험이 잡음: submodule 없다고 함, 이름만 있으면 submodule, submodule 폴더를 보지 않음, gitlink 머리줄 실패, submodule 자신만 오류, 넓은 범위도 오류, 경고 빼기, 저장소 검사 빼기, LFS 사용을 못 봄, git-lfs 없음·filter 없음·객체 없음을 허용, 객체가 늘 있다고 함, 초안이 에이전트를 그대로 돌림. 처음 놓친 1건("와일드카드도 고정 부분으로")은 같은 결과를 내는 변이였다: submodule 경로에는 와일드카드가 없으므로 고정 부분 계산이 필요 없었다. 코드를 범위 그대로 비교하게 줄이고, 그 자리에 "넓은 범위도 오류" 변이를 넣어 잡았다. 되돌린 파일의 해시가 원래와 같음 |
+| 엔진 전체 | `go vet`·gofmt 깨끗. 모든 패키지 기본 방식 통과(`engine` 848.3초), `MANAGEDRUN_ASYNC_CHECKS=1` 통과(895.2초), 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 통과(862.1초) |
+| AO | AO 사본을 맞춤(`diff -rq` 같음). AO 코드 변경이 없어 새 patch는 없다(patch 59개 그대로). `package_check.sh e16e6f002 5a52e9c66f`: patch 59개 적용, tree가 작업 트리 HEAD와 같음, 새 엔진으로 빌드, 서비스(101.4초)·HTTP(9.6초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-18 16:23) |
+| 하지 않은 것 | submodule을 작업 트리에 checkout하기(명시적 미지원으로 둠), LFS 객체를 관리 실행이 대신 받기(네트워크·credential이 필요해 소유자 몫), AO 실제 daemon과 실제 worker로의 확인(구독 사용) |
+
+진척: B06 98 → 99(구현자 판단: "남은 것"의 긴 경로·LFS가 시험 근거로 끝남. 실제 Run의 백그라운드 검증·리뷰와 후보 검증 병렬 확인이 남음). Σ 3034 → 3036, 94.88%. 수용 시험 85% → 86%(AT77 후속 → 통과: 통과 74, 부분 17, 후속 3, AO 2).

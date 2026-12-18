@@ -827,6 +827,46 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝.
 
+### CL-146 긴 경로·submodule·LFS 저장소 (B06, AT77, 2026-12-18)
+
+사용자 결정: CL-145의 커밋·push 뒤 "다음 단계 진행". `HANDOFF.md` "다음 우선"의 승인 없이 할 수 있는 마지막 항목, B06의 "긴 경로·LFS(AT77)"를 했다. AT77의 기준은 "작업 공간·검증 workspace 생성 성공 또는 명시적 미지원, 정리 뒤 다른 Run 자원 영향 없음"이다(초안 2.1·F06·F18). 아래는 구현자가 정한 것이다.
+
+먼저 이 PC(Windows, Git 2.56.1, git-lfs 3.8.1)에서 세 종류의 저장소로 Run 전체(작업 트리, freeze, gate, 검증, 통합, A1 적용)를 돌려 지금의 동작을 봤다.
+- **긴 경로:** 깊은 파일(작업 트리 경로까지 300자 넘음)이 적용까지 그대로 됐다. 관리 실행의 git은 Windows에서 `core.longpaths=true`로 돌고(SafeArgs), Go의 파일 호출도 긴 경로를 받는다.
+- **LFS:** git-lfs와 lfs filter 설정이 있고 객체가 이 PC에 있으면 됐다. 작업 트리에는 내용이 들어오고, 후보와 대상에는 LFS 포인터로 저장되고, 사용자 작업 트리에는 내용이 들어갔다(`hash-object --path`가 clean filter를 탄다).
+- **submodule:** 작업 트리(`git worktree add`)는 submodule을 checkout하지 않는다. worker가 submodule 폴더 안에 쓴 파일은 git의 어느 목록에도 나오지 않아, 후보에서 알림 없이 빠졌다. 쓰기 범위에 그 파일이 있었는데도 Run은 그대로 적용까지 갔다.
+
+1. **긴 경로는 지원한다.** 코드 변경은 없다. 시험이 근거다: Windows에서 260자를 넘는지 확인하고, 적용 뒤 정리와 다음 Run까지 본다.
+2. **저장소 점검은 계획 검사 안에서 한다**(`checkPlan` → `checkRepo`). Run 만들기, 계획 제안, 계획 새 버전, 계획 에이전트의 초안이 모두 이 검사를 지난다. 결과는 계획 보고(lint)의 오류·경고로 나온다. 계획 승인 화면과 계획 에이전트가 같은 것을 본다. 오류가 있으면 승인할 수 없다.
+3. **submodule은 명시적 미지원이다.**
+   - 기준 commit에 submodule이 있으면 모든 계획에 경고 `W-SUBMODULE`가 붙는다. 관리 작업 트리는 그 폴더를 비워 두고(worker와 검증이 빈 폴더를 본다), 그 안의 변경은 옮기지 않는다는 내용이다.
+   - 쓰기 범위가 submodule 경로이거나 그 아래 경로로 시작하면(`vendor/sub`, `vendor/sub/**`) 오류 `E-SUBMODULE`다. 그 태스크는 그 변경을 낼 수 없기 때문이다.
+   - submodule을 감싸는 넓은 범위(`vendor/**`, `**`)는 오류가 아니다. 그 범위의 다른 파일은 정상이다.
+   - submodule 목록은 기준 commit의 `.gitmodules`가 이름 대는 경로 가운데 tree에서 gitlink(160000)인 것이다. 작업 트리의 `.gitmodules`는 worker가 고칠 수 있으므로 쓰지 않는다.
+4. **submodule 폴더에 쓴 것은 보이게 한다.** freeze가 기준 commit의 submodule 폴더가 비어 있지 않으면 그 submodule의 변경으로 센다. gate는 이것을 "중첩 저장소"(`nested_repository`)로 제외 목록에 보인다. gate 결과는 바뀌지 않고, 옮기지 않는다는 것만 보인다. worker가 submodule을 checkout해 다른 commit으로 옮긴 경우(gitlink 변경)도 같은 제외로 보인다.
+5. **고친 결함: gitlink 변경이 freeze를 멈췄다.** `cat-file --batch`가 gitlink에 `<oid> submodule` 두 칸 머리줄을 주는데, `ReadBlobs`가 이것을 잘못된 머리줄로 보고 실패했다. worker가 submodule의 commit을 옮기면 태스크가 F-INFRA 보류에 걸렸다. 이제 내용 없음으로 읽는다.
+6. **LFS는 지원하되 조건이 있다.** 기준 commit의 속성 파일 가운데 `filter=lfs`가 있으면 LFS를 쓰는 저장소로 본다(`git grep`). 아래 셋 가운데 하나라도 빠지면 오류 `E-LFS`이고, 무엇이 왜 빠졌는지 말한다.
+   - git-lfs: 없으면 작업 트리가 파일을 받지 못한다.
+   - 저장소의 lfs filter 설정(`git lfs install`): 없으면 작업 트리에 포인터가 들어오고, 바뀐 LFS 파일이 일반 파일로 commit된다.
+   - 기준 commit의 LFS 객체가 이 PC에 있음: 없으면 작업 트리를 만들 때 LFS 서버에서 받아야 한다. 관리 작업 트리는 받지 않는다.
+   - 객체 확인은 `git lfs ls-files --long`의 oid로 `git lfs env`의 저장 폴더에 파일이 있는지만 본다. `git lfs fsck`는 모든 객체를 해시하고 깨진 객체를 옮기므로(부작용) 쓰지 않았다.
+7. **계획 에이전트는 LFS 문제에 돌리지 않는다.** 초안(`DraftPlan`)은 에이전트를 돌리기 전에 LFS를 본다. 문제가 있으면 에이전트를 한 번도 돌리지 않고 `Failure`로 이유를 돌려준다. 계획을 고쳐서 풀리는 문제가 아니므로, 재시도는 구독 사용만 낭비한다. submodule 범위 오류는 계획을 고쳐 풀 수 있으므로 초안 재시도의 피드백으로 남긴다.
+8. **정리.** 긴 경로·LFS 저장소에서 적용이 끝난 Run을 정리하면 그 Run의 작업 트리가 지워진다. 적용을 기다리는 다음 Run의 작업 트리와 저장소의 LFS 객체는 남고, 다음 Run이 그대로 적용된다. 다른 Run의 남은 것을 건드리지 않는 일반 경우는 기존 정리 시험(CL-119·CL-126)이 본다.
+
+- 엔진:
+  - `gitx.Submodules`, `gitx.LFSStatus`(새 파일 `gitx/repofeatures.go`).
+  - `collectChanges`의 submodule 폴더, `ReadBlobs`의 gitlink.
+  - `engine/repocheck.go`(`checkRepo`, `lfsProblem`, `inSubmodule`)와 `checkPlan`·`DraftPlan` 연결.
+  - lint 코드 `E-SUBMODULE`·`E-LFS`·`W-SUBMODULE`(`plan/lint.go`).
+- AO 변경은 없다. 계획 보고는 화면이 이미 코드와 내용을 그대로 보인다.
+- 확인: `evaluation_plan.md` 6.90.
+- 남긴 것:
+  - submodule을 작업 트리에 checkout하기(로컬 `.git/modules`에서 받기). 지금은 명시적 미지원이다.
+  - LFS 객체를 관리 실행이 대신 받기(`git lfs fetch`): 네트워크와 credential이 필요해 소유자가 한다.
+  - Windows에서 260자를 넘는 경로를 받지 못하는 검증 도구는 그 도구의 한계로 남는다(검증 실패로 보인다).
+
+상태: 구현·시험 끝.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

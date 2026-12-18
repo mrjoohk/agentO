@@ -243,6 +243,11 @@ func ReadBlobs(ctx context.Context, r Runner, dir string, names []string) (map[s
 			continue
 		}
 		f := strings.Fields(trimmed)
+		if len(f) == 2 && f[1] == "submodule" {
+			// "<oid> submodule": a gitlink names a commit of another
+			// repository; there is no content to read.
+			continue
+		}
 		if len(f) != 3 {
 			return nil, fmt.Errorf("gitx: cat-file --batch: bad header %q", header)
 		}

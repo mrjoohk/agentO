@@ -29,7 +29,7 @@
 | A-02 | 관리 worker로 쓸 CLI는 Windows에서 Chat 모드를 지원한다 | B00, AT51 | 미확인(소스상 claude-code·codex Chat 드라이버 있음) | 그 CLI는 관리 worker 배정에서 제외 |
 | A-03 | 대표 프로젝트는 시험 결과를 JUnit XML로 낼 수 있다 | B00 | 미확인 | 검사 단위 비교만 하고 시험 단위 기준선·flaky는 표시만(REQ-022, REQ-023) |
 | A-04 | 기준 SHA에 만든 로컬 브랜치로 AO spawn을 하면 그 commit에서 시작한다 | B05 실측 | 코드 읽기상 가능 | SEAM-01에 BaseSHA 인자 추가 |
-| A-05 | 작업 공간·검증 snapshot을 같은 저장소의 worktree로 만들 수 있다(긴 경로 포함) | AT77 | Linux에서 확인, Windows 미확인 | 짧은 경로(D23). 0.1.1: Windows에서 관리 실행의 git과 worker 환경에 `core.longpaths=true`를 두고 잠금 탐침은 `\\?\` 경로를 쓴다. Windows 실측 B00 |
+| A-05 | 작업 공간·검증 snapshot을 같은 저장소의 worktree로 만들 수 있다(긴 경로 포함) | AT77 | Linux에서 확인, Windows 확인(2026-12-18, 6.90: 300자 넘는 경로가 적용·정리까지 됨. LFS는 git-lfs·filter·객체가 있을 때, submodule은 checkout하지 않음을 계획 검사가 알림, CL-146) | 짧은 경로(D23). 0.1.1: Windows에서 관리 실행의 git과 worker 환경에 `core.longpaths=true`를 두고 잠금 탐침은 `\\?\` 경로를 쓴다. Windows 실측 B00 |
 | A-06 | 사실 수는 Run당 수천 건 이하라 매 도출을 전체 사실 재생으로 해도 된다 | 대표 Run 측정 | 추정 | 도출 결과 캐시 + seq 증분 |
 | A-07 | 리뷰어(CLI)가 지적에 path·line·인용을 낼 수 있다 | 리뷰 프롬프트 시험 | 미확인 | 인용 검증 대신 경로 검증만(REQ-025) |
 | A-08 | 사용자의 git 설정에 push 차단을 무력화하는 더 긴 `pushInsteadOf` 규칙이 없다 | 사전 점검에서 `git config --get-regexp`, 새 세션(시작·회전·인계·리뷰어)을 열기 전 `git remote get-url --push --all`, turn·리뷰 뒤 감시 대상 설정 비교 | 원격은 해소(0.1.1: 원격 URL 전체를 접두어로 한 차단 규칙, 확인 실패면 보류. 0.1.2: 규칙은 URL의 비밀번호 앞까지, turn·리뷰 중에 더해진 규칙은 보류). 명령줄 URL은 미확인 | 사전 점검 경고, 자격 증명 도우미 초기화·ref 감시로 보완(REQ-016, REQ-036). 0.1.0의 '`insteadOf`'는 잘못 짚은 것이었다: push에서 차단을 이기는 것은 더 긴 `pushInsteadOf`다 |

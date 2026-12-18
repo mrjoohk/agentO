@@ -89,6 +89,9 @@ func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requir
 			}
 		}
 	}
+	if err := c.checkRepo(ctx, p, &rep); err != nil {
+		return nil, rep, "", err
+	}
 	pd, err := plan.Digest(p)
 	if err != nil {
 		return nil, rep, "", err

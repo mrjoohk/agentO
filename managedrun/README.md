@@ -10,7 +10,7 @@ AgentO 설계 초안 v0.2(`reference/agent_orchestrator_design_draft_v0_2.md`)�
 ## 1. 흐름
 
 ```
-CreateRun ─ 계획 검사(plan.Lint) ─ PlanProposed
+CreateRun ─ 계획 검사(plan.Lint, 기준 commit의 submodule·LFS 점검) ─ PlanProposed
 ApprovePlan ─ digest·request revision·정책 버전 결박 ─ PlanApproved
 Step 반복(engine.RunUntilQuiescent)
   재조정 → (기록 전에 끝난 적용 기록) → 기준선 검증 → (구독 한도 재개) → (적용) → 통합 검증
@@ -225,6 +225,8 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | 공유 `.git`의 hook·설정 | 관리 실행 자신의 git은 hook·fsmonitor를 쓰지 않는다. worker가 turn·리뷰 중에 기본 hook 디렉터리에 더한 hook, 감시 대상 키, `info/attributes`는 감지해 보류한다. `core.hooksPath`가 원래 가리키던 다른 디렉터리의 내용과 사용자 전역 설정 파일의 변경은 감지하지 않는다 | CLI 권한 프로필(OQ-09) |
 | AO `cloud` 모듈 | `cloud`는 작업 공간 밖에서(자기 폴더만 빌드 컨텍스트로) 빌드하고 backend를 고정 버전의 원격 replace로 받는다. 그 버전은 managedrun을 쓰지 않아 지금은 문제가 없지만, managedrun을 쓰는 backend로 고정을 옮기면 `managedrun v0.0.0-00010101000000-000000000000`를 받을 수 없으므로 cloud에도 require·replace(또는 managedrun 공개 버전)가 필요하다(B01 리뷰) | AO 연결을 올릴 때 |
 | clean filter | 후보는 게이트가 읽은 바이트를 `git add`와 같은 변환으로 저장한다. filter(LFS 등)가 바꾼 저장 내용 자체는 검사하지 않는다 | — |
+| submodule | 관리 작업 트리는 submodule을 checkout하지 않는다(폴더가 빈다). 계획 검사가 경고하고(`W-SUBMODULE`) submodule 안의 쓰기 범위를 거부한다(`E-SUBMODULE`). 그 폴더에 쓴 것과 gitlink 변경은 후보에서 제외(중첩 저장소)로 보인다(CL-146) | 로컬 `.git/modules`에서 checkout |
+| Git LFS·긴 경로 | LFS는 git-lfs, 저장소의 lfs filter, 기준 commit의 객체가 이 PC에 있으면 된다(후보·대상에는 포인터, 작업 트리에는 내용). 하나라도 없으면 계획 오류 `E-LFS`이고 초안은 계획 에이전트를 돌리지 않는다. 긴 경로는 Windows에서 `core.longpaths`로 된다. 260자를 넘는 경로를 받지 못하는 검증 도구는 그 도구의 한계로 남는다(CL-146) | LFS 객체를 대신 받기(소유자 몫) |
 | 불명 효과 | `recovering`에서 멈추고 `ResolveEffect`(done/not_done)를 기다린다 | — |
 | 회전(AO) | 미커밋 상태 가운데 무시 규칙 밖의 파일만 새 작업 트리로 옮긴다. 빌드 출력 같은 무시된 파일은 옮기지 않는다. 작업 트리 경로가 바뀐다(`RepairSent.Workspace`) | — |
 | CLI 리뷰어 | `clireview`의 기본 명령(Claude `-p` 허용·거부 목록, Codex `exec --sandbox read-only`)가운데 Claude는 B12 실측에서 실제 `claude -p`로 리뷰했다(1차는 `rd/evaluation_plan.md` 6.7). Codex 리뷰어 명령은 가짜 CLI로만 시험했다. CLI가 쓰기를 막지 못해도 엔진이 리뷰 뒤 snapshot·설정을 비교해 리뷰를 무효로 한다 | Codex 리뷰어의 실측, 실제 리뷰어 오류에서의 재리뷰 확인 |

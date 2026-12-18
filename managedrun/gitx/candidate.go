@@ -252,6 +252,24 @@ func collectChanges(ctx context.Context, r Runner, in FreezeInput) ([]Change, er
 			order = append(order, p)
 		}
 	}
+	// A work tree does not check out submodules, and git does not look
+	// into their folders: what a worker wrote there is in no listing above.
+	// A submodule folder that is not empty counts as a change of the
+	// submodule, so the gate shows it as not carried instead of losing it
+	// unseen (AT77).
+	subs, err := Submodules(ctx, r, ws, base)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range subs {
+		if _, dup := byPath[s]; dup {
+			continue
+		}
+		if entries, err := os.ReadDir(filepath.Join(ws, filepath.FromSlash(s))); err == nil && len(entries) > 0 {
+			byPath[s] = &Change{Path: s, Status: ChangeModified}
+			order = append(order, s)
+		}
+	}
 	sort.Strings(order)
 	var baseNames []string
 	for _, p := range order {

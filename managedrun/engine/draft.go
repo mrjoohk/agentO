@@ -158,6 +158,16 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 	if readAt == "" {
 		readAt = d.BaseSHA
 	}
+	// LFS files that cannot come into a work tree are the repository's
+	// problem, not the plan's: say so before the agent runs, whose attempts
+	// could not fix it (AT77).
+	lfs, err := gitx.LFSStatus(ctx, c.d.Git, c.d.Repo, readAt)
+	if err != nil && !lfs.Used {
+		return DraftOutcome{}, err
+	}
+	if why := lfsProblem(lfs, err); why != "" {
+		return DraftOutcome{Request: req, Failure: "the base stores files with Git LFS, but " + why}, nil
+	}
 	tree, err := gitx.ListTree(ctx, c.d.Git, c.d.Repo, readAt)
 	if err != nil {
 		return DraftOutcome{}, err
