@@ -22,12 +22,15 @@ import (
 
 // Step moves the run forward by one transition group and reports whether
 // it recorded any fact. The order is fixed (rd/if_decomposition.md 3):
-// reconcile, finished apply, phase stop, baseline, quota resume, apply,
-// rebuild on a moved target, integration validation and its follow-up, integration, routing, producer
+// background check sweep, reconcile, finished apply, guidance, policy and
+// unmanaged observation, queue turn or phase stop, open-turn guard,
+// baseline, plan migration, quota resume, apply, rebuild on a moved target,
+// integration validation and its follow-up, integration, routing, producer
 // reopen follow-up, stale follow-up, reservation, task progress,
 // finalization. Because every transition is recorded before the next
 // starts, a restart continues from the facts alone. While the integration
-// validation runs in the background, only the task progress goes on.
+// validation runs in the background or waits for the host, only the task
+// progress goes on.
 //
 // A transition that fails for a reason other than the stores (a git error,
 // a missing work tree, a port error) is recorded as a hold of the task or

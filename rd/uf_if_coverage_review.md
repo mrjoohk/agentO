@@ -1,10 +1,12 @@
 # UF·IF 커버리지 검토 — managedrun 0.1
 
-문서 버전: 0.2.0  
+문서 버전: 0.3.0  
 작성일: 2026-10-29 (KST)  
-개정일: 2026-10-30 (KST)  
+개정일: 2026-10-30, 2026-12-17 (KST)  
 입력: `requirements.md`(REQ-001~050), `if_list.md`(IF-01~19), `uf.md`(UF-01~37), `managedrun/` 코드와 시험, 독립 리뷰 2건과 그 수정에 대한 집중 리뷰(6절)  
 관련 문서: `evaluation_plan.md`(수용 시험 대응)
+
+0.3.0(2026-12-17): 2·3절의 상태와 비고, 4절의 시험 수, 7절을 그날의 코드에 맞췄다(CL-143). 5·6절은 0.1·0.2 때의 기록이라 그대로 둔다. 수용 시험마다의 지금 상태는 `evaluation_plan.md` 4절이 정본이고, 이 문서의 REQ 상태는 그 표와 코드에서 다시 매겼다.
 
 ## 1. 방법
 
@@ -13,6 +15,7 @@
 3. 문서에 적힌 패키지 함수 이름(`pkg.Func`)도 코드의 공개 이름과 대조했다.
 4. 상태는 '이 버전의 managedrun이 요구를 만족하는가'로 매겼다. 시험은 Linux에서 race 검사까지, 사용자 PC의 Windows에서 race 없이 전체를 실행했다(2026-10-30, `evaluation_plan.md` 6.1절).
 5. 0.2.0: 구현을 모르는 리뷰어 두 명이 제어 로직과 git·이식성을 따로 검토했다. 그 수정(환경·push 차단)을 또 다른 리뷰어가 집중 검토했다. 찾은 결함마다 실패하는 시험을 먼저 만들고 고쳤다(6절). 고친 뒤 Linux에서 `go test -race`가 통과한다(시험 함수 245개 가운데 Windows 전용 1개는 Linux에서 빌드되지 않는다).
+6. 0.3.0: 이 문서와 `uf.md`·`if_list.md`·`if_decomposition.md`에 적힌 시험 이름과 패키지 이름을 코드와 스크립트로 다시 대조했다. 이름은 모두 코드에 있다(이 문서의 시험 179개 가운데 AO 쪽 시험도 AO 저장소에 있다). 엔진 모듈의 시험 함수는 440개로 늘었고, 그 가운데 189개는 `uf.md`의 어느 UF에도 적혀 있지 않다(4절). 상태는 `evaluation_plan.md` 4절의 수용 시험과 코드로 다시 매겼다. race는 이번에 돌리지 못했다(이 PC에 C 컴파일러·WSL이 없다, CL-142).
 
 상태 기호: **충족** = managedrun이 요구를 구현하고 시험이 수용 기준을 확인한다. **부분** = 일부만. **AO** = AO adapter 몫. **후속** = 이 버전에 없음.
 
@@ -30,23 +33,23 @@
 | REQ-008 | 사실 기반 상태, 단일 기록 모듈 | IF-09, IF-18 | UF-09, UF-10 | `TestAppendOwnership`, `TestDeriveDeterministic`, `TestDeriveRoutingBetweenFacts` | 충족 | 기록 모듈 검사는 저장소가 `Module` 값을 보는 수준. 한 프로세스의 engine이 `fact.New`로 소유 모듈을 채운다 |
 | REQ-009 | 허용 동작·차단 사유 | IF-18 | UF-11 | `TestDerivePhases`, `TestDeriveAllowedActions`, `TestE2EAbandonFinishesRun`, `TestReopenRefusedAfterApproveOrCancel` | 충족 | Run 보류·미결 효과에도 해제 명령을 표시. 포기 태스크의 재오픈, '모두 포기' 대기 이유, 적용 중 재오픈 제외(6절 C7·C10) |
 | REQ-010 | Ready 도출 | IF-05, IF-12 | UF-10, UF-12 | `TestDeriveDependencyKinds`, `TestE2EParallelAndDependent` | 충족 | — |
-| REQ-011 | 선택 순서·동시성 상한 | IF-05 | UF-12 | `TestSelectPriority`, `TestSelectCapacity`, `TestSelectAccountLimit` | 충족 | 실제 동시 실행은 AO 비동기 worker |
-| REQ-012 | 취소와 임계 효과 | IF-04 | UF-35, UF-36 | `TestE2ECancel`, `TestE2ECancelBeforeApply`, `TestE2ECancelAfterApplyCrash` | 충족 | 작업 공간 정리는 하지 않음 |
+| REQ-011 | 선택 순서·동시성 상한 | IF-05 | UF-12 | `TestSelectPriority`, `TestSelectCapacity`, `TestSelectAccountLimit` | 충족 | 실제 동시 실행은 `TurnPoller` worker(AO 세션)로 한다(B16, CL-57). 실제 daemon·Codex worker로 두 turn이 겹침(AT03) |
+| REQ-012 | 취소와 임계 효과 | IF-04 | UF-35, UF-36 | `TestE2ECancel`, `TestE2ECancelBeforeApply`, `TestE2ECancelAfterApplyCrash` | 충족 | 취소는 작업 공간을 지우지 않는다. 정리는 끝난 Run의 `cleanup_run`(B19, AT20). 도는 검증 검사는 취소 때 바로 멈춘다(CL-128) |
 | REQ-013 | EffectRecord와 재조정 | IF-05, IF-16 | UF-14 | `TestE2ECrashAfterWorkspaceCreate`, `TestE2ECrashDuringIntegrationReconciles`, `TestE2ECrashDuringApplyReconciles`, `TestE2ECrashAfterSnapshotRef`, `TestE2ECrashAfterRollbackRefMove`, `TestE2ECrashBeforeAttribution`, `TestE2EResolveEffectRetry` | 충족 | 두 사실 사이 장애의 후속을 사실에서 다시 계산(6절 C3~C5) |
-| REQ-014 | 명령 receipt | IF-04 | UF-35, UF-37 | `TestApprovePlanReceipt`, `TestApprovePlanReceiptConflict`, `TestE2EGrantBudgetRetryGrantsOnce`, `TestCreateRunIdempotent`, `TestAnswerClarificationStaleRecordsNothing` | 충족 | 사실에 명령 ID를 담아 부분 실패 뒤 재시도도 1회(6절 C6). 사실과 receipt의 한 트랜잭션은 AO SQLite 몫 |
-| REQ-015 | 정확한 기준 SHA 작업 공간 | IF-05 | UF-36 | `TestE2EParallelAndDependent`, `TestE2ECrashAfterWorkspaceCreate` | 부분 | 단독 구현(`GitWorkspaces`)은 충족. AO spawn 경로는 SEAM-01·05 |
+| REQ-014 | 명령 receipt | IF-04 | UF-35, UF-37 | `TestApprovePlanReceipt`, `TestApprovePlanReceiptConflict`, `TestE2EGrantBudgetRetryGrantsOnce`, `TestCreateRunIdempotent`, `TestAnswerClarificationStaleRecordsNothing` | 충족 | 사실에 명령 ID를 담아 부분 실패 뒤 재시도도 1회(6절 C6). 사실과 receipt는 한 트랜잭션이 아니다: receipt를 잃은 명령을 다시 보내면 원장의 그 명령 ID의 사실로 성공을 돌려주고 receipt를 남긴다(CL-94) |
+| REQ-015 | 정확한 기준 SHA 작업 공간 | IF-05 | UF-36 | `TestE2EParallelAndDependent`, `TestE2ECrashAfterWorkspaceCreate` | 충족 | 단독 구현(`GitWorkspaces`). AO 경로(SEAM-01·05)는 기준 SHA에 attempt 브랜치를 먼저 만들고(이미 있으면 같은 SHA인지 확인) 그 브랜치로 세션을 띄운다(B15a 세션 어댑터 `ensureBranch`, OQ-01의 방법). 실제 daemon·Codex worker 실측(B12)에서 쓰였다 |
 | REQ-016 | worker 환경·push 차단 | IF-02, IF-05, IF-19 | UF-15, UF-16 | `TestPushBlockedEndToEnd`, `TestPushBlockBeatsUserPushInsteadOf`, `TestCheckPushBlockedFindsChanges`, `TestCheckPushBlockedOddRemotes`, `TestCredentialHelpersReset`, `TestPreflightRedactsAndDigests`, `TestPreflightWatchesPrograms`, `TestWorkerEnvBlanksSecrets`, `TestSafeArgsReachChildGit`, `TestE2EPushGuardBypassHolds`, `TestE2EPushGuardKeepsCredentialsOut`, `TestE2EGuardHoldsOnAddedProgramsAndRules`, `TestE2ESessionsGetManagedEnvironment`, `TestE2ERestartAfterStartKeepsWorker`, `TestE2EStartHoldsWhenRuleBeatsPushBlock`, `TestE2EChecksGetManagedEnvironment`, `TestExecRunnerIgnoresWorkerHooks` | 충족 | 검증 명령·관리 실행의 git에도 적용(6절 G5·G13). git credential helper 초기화(초안 §8.4, 구현에서 빠져 있던 것을 추가). 새 세션(회전·인계·리뷰어)마다 환경·확인·기준, 감시 대상 설정·attributes·hook이 더해지면 보류, retry는 세션 회전(6.3절 R1~R4·R7, CL-47). turn 안의 설정 변경 + 즉시 push, `-c`·`send-pack`·SSH 키·`gh` keyring 경로는 감지만 하거나 막지 못함(CL-44, OQ-08). Windows 실측 B00 |
 | REQ-017 | 후보 고정 | IF-06 | UF-17 | `TestFreezeCommittedAndUncommitted`, `TestFreezeExcludesAndKeepsWorkerState`, `TestFreezeRmCachedIsScanned`, `TestFreezeFileDirectorySwap`, `TestFreezeAutoCRLF`, `TestE2ESingleTaskToApply`(gc 뒤 증거), `TestE2ECrashAfterSnapshotRef` | 충족 | 게이트가 읽은 바이트만 후보에(6절 G1) |
 | REQ-018 | 범위 게이트 | IF-06 | UF-02, UF-18 | `TestEvaluateScope`, `TestE2EGateScopeAndSecret`, `TestE2EScopeExtensionApproved` | 충족 | 범위 확장 승인(D11) 포함 |
 | REQ-019 | 무결성 게이트 | IF-06, IF-07 | UF-18, UF-20, UF-21 | `TestEvaluateProtected`, `TestEvaluateSkipMarkers`, `TestEvaluateCRLFNotAdded`, `TestEvaluateUnscanned`, `TestRunCountDecrease` | 충족 | CRLF 작업 트리에서 기존 줄을 추가로 보지 않음(6절 G3). E2E는 비밀 경로만 |
 | REQ-020 | 비밀·대용량·빌드 출력 | IF-06 | UF-17, UF-18 | `TestEvaluateSecrets`, `TestEvaluateExclusions`, `TestEvaluateUTF16Scanned`, `TestEvaluateBinarySecret`, `TestFreezeSecretBlocks`, `TestFreezeUnreadLargeFile` | 충족 | 읽지 못한 큰 파일은 막음, UTF-16·이진도 검사(6절 G2). clean filter가 바꾼 결과는 검사하지 않음(7절) |
-| REQ-021 | 실제 명령 실행과 결박 | IF-07, IF-09 | UF-21 | `TestRunPassFail`, `TestRunTimeoutKillsProcess`, `TestRunExitCodeWithPassingReport`, `TestRunBackgroundChild`, `TestRunCancelledByCaller`, `TestE2ERepairThenAdopt` | 충족 | 실패 종료는 JUnit과 무관하게 판정에 반영(6절 G4). Windows 트리 종료는 B00에서 처음 실행, 정상 종료 뒤 Windows 자식 정리는 Job Object 후속 |
-| REQ-022 | 기준선 차이 판정 | IF-07 | UF-19~21 | `TestCompare`, `TestRunBaselineDiff`, `TestE2EPreexistingFailureIsNotTaskFailure` | 충족 | 기준선은 승인 뒤 실행(계획 화면 표시는 후속) |
+| REQ-021 | 실제 명령 실행과 결박 | IF-07, IF-09 | UF-21 | `TestRunPassFail`, `TestRunTimeoutKillsProcess`, `TestRunExitCodeWithPassingReport`, `TestRunBackgroundChild`, `TestRunCancelledByCaller`, `TestE2ERepairThenAdopt` | 충족 | 실패 종료는 JUnit과 무관하게 판정에 반영(6절 G4). Windows는 검사마다 Job Object(2026-11-19, 6.39), 검사는 Job에 들어간 뒤에야 돈다(2026-12-17, CL-140). worker 세션 프로세스는 AO 몫(AT19 부분) |
+| REQ-022 | 기준선 차이 판정 | IF-07 | UF-19~21 | `TestCompare`, `TestRunBaselineDiff`, `TestE2EPreexistingFailureIsNotTaskFailure` | 충족 | 기준선은 계획 승인 전에 돌고 승인 화면의 근거 구역에 기존 실패가 보인다(CL-87, AT37) |
 | REQ-023 | 불안정 시험 | IF-07 | UF-21 | `TestRunFlakyRequiredBlocked`, `TestRunFlakyQuarantined`, `TestRunFlakyNextToPreexisting`, `TestFlaky` | 충족 | 재실행을 첫 실행과 비교(6절 G4) |
 | REQ-024 | 검증 재사용 | IF-07 | UF-22 | `TestRunReuse`, `TestE2ESingleTaskToApply` | 충족 | — |
 | REQ-025 | 리뷰 입력·triage·사후 무결성 | IF-08 | UF-23 | `TestTriageMisquote`, `TestTriageReviewerPaths`, `TestCheckIntegrity`, `TestE2EReviewFindingRepair`, `TestE2EReviewerTamperInvalidates` | 충족 | 리뷰어 경로 정리(6절 G9) |
-| REQ-026 | 이의 | IF-08 | UF-23 | `TestDisputeLifecycle` | 부분 | 처분 상태 전이만. engine 명령·재심 세션 없음 |
-| REQ-027 | 실패 분류와 경로 | IF-10 | UF-24, UF-25 | `TestClassifyTable`, `TestDecideTable`, `TestE2EContractDefectReopensProducer` | 충족 | F-MERGE는 해결 worker가 없어 보류 |
+| REQ-026 | 이의 | IF-08 | UF-23 | `TestDisputeLifecycle` | 충족 | 보고의 `contract_concerns` → F-DISPUTE → 그 지적만 재리뷰 1회, 유지되면 최종 패키지의 `unresolved_disputes`(AT60, 2026-11-16) |
+| REQ-027 | 실패 분류와 경로 | IF-10 | UF-24, UF-25 | `TestClassifyTable`, `TestDecideTable`, `TestE2EContractDefectReopensProducer` | 충족 | F-MERGE: 처음 통합(append)의 충돌은 새 attempt가 푼다(CL-104). 재작업 항목의 교체 충돌과 대상 이동 뒤 재구성 충돌은 보류 |
 | REQ-028 | 실패 서명·반복 보류 | IF-10 | UF-25, UF-26 | `TestSignatureDiffersByTest`, `TestE2ESameSignatureHolds` | 충족 | — |
 | REQ-029 | RepairBrief | IF-10 | UF-27 | `TestBriefDeterministic`, `TestBriefSizeCap`, `TestE2ERepairThenAdopt` | 충족 | — |
 | REQ-030 | 입력 대기 세션 전송 보류 | IF-10 | UF-36 | `TestE2EDeferredRepairOnBlockedSession` | 충족 | 세션 상태 신호는 AO(SEAM-03) |
@@ -61,15 +64,15 @@
 | REQ-039 | 적용 승인 결박 | IF-13 | UF-35 | `TestApproveApplyIgnoresUnrelatedFacts`, `TestApproveApplyBeforePackage` | 충족 | — |
 | REQ-040 | 적용 모드·사전·사후 점검 | IF-13 | UF-34 | `TestApplyA1`~`A3`, `TestApplyDirtyOverlap`, `TestApplyIgnoredFileInTheWay`, `TestApplyGlobLikePaths`, `TestE2EApplyDirtyOverlapThenA3`, `TestE2EAutoCRLFRepository` | 충족 | 무시 파일 보호, pathspec 없는 사후 대조(6절 G7·G8). Windows 잠금 탐침 실측 B00 |
 | REQ-041 | 오래된 승인 거부 | IF-13 | UF-34, UF-35 | `TestE2EStaleApplyTarget`, `TestE2EStaleApplyIsRetryable`, `TestE2ERebase*` | 충족 | 대상 이동 뒤 재구성·재검증(§8.5)은 2026-11-20에 넣었다(evaluation_plan 6.42) |
-| REQ-042 | 단일 prompter | IF-19 | — | — | AO | SEAM-03 |
-| REQ-043 | 비관리 활동 탐지 | IF-19 | — | — | AO | SEAM-02 |
-| REQ-044 | 프로젝트 동시성 | IF-04 | UF-35 | `TestCreateRunTargetBusy`, `TestTargetBusyNamesActiveRun` | 부분 | 거부와 활성 Run ID만. 대기열·순번·자동 시작은 AO |
-| REQ-045 | 계정 회로·인계 결정 | IF-15 | UF-11, UF-25, UF-28 | `TestDecideHandoff`, `TestDecideQuotaRepeatHolds`, `TestE2EQuotaWaitsAndResumes`, `TestE2EQuotaPastResetDoesNotLoop`, `TestE2EContextRotates` | 부분 | 회로·대기·재개·회전, 반복 보류는 충족. 다른 binding 인계 실행과 '태스크별 인계 결정 사실'은 후속 |
-| REQ-046 | 결정 요청 알림 | IF-19 | — | — | AO | SEAM-10. 투영의 `allowed_actions`가 입력 |
-| REQ-047 | replay 없는 재연결 | IF-18 | UF-09 | `TestListAfter`, `TestDeriveDeterministic` | 부분 | seq 이후 조회는 있음. 보존 범위·전체 재조회 규칙은 AO |
-| REQ-048 | 원격 기본 OFF | IF-19 | — | — | AO | managedrun은 listener가 없다 |
-| REQ-049 | 메모리 노후화 | IF-17 | — | — | 후속 | P1 |
-| REQ-050 | 기존 AO 동작 보존 | IF-19 | — | — | AO | AO 연결 때 기존 시험 전체 |
+| REQ-042 | 단일 prompter | IF-19 | — | — | 부분 | AO patch로 넣음(SEAM-03: `sendOnce` 억제, 자동 리뷰·주입 끄기, 엔진 표시 없는 입력 거부). AO 시험 통과, 실제 daemon·CLI로는 미확인(AT47) |
+| REQ-043 | 비관리 활동 탐지 | IF-19 | — | — | 부분 | 열린 Run에 비관리 세션·대상 브랜치 직접 commit을 경고로 남기고 최종 패키지·화면에 보인다(CL-92, AT49). 실제 관리 밖 세션의 경고는 미확인 |
+| REQ-044 | 프로젝트 동시성 | IF-04 | UF-35 | `TestCreateRunTargetBusy`, `TestTargetBusyNamesActiveRun` | 충족 | `CreateRunInput.Queue`면 줄을 서고 만든 순서대로 차례가 온다, 없으면 `TargetBusyError{ActiveRun}`(CL-91, AT63, 실제 daemon 6.29) |
+| REQ-045 | 계정 회로·인계 결정 | IF-15 | UF-11, UF-25, UF-28 | `TestDecideHandoff`, `TestDecideQuotaRepeatHolds`, `TestE2EQuotaWaitsAndResumes`, `TestE2EQuotaPastResetDoesNotLoop`, `TestE2EContextRotates` | 충족 | 회로·새 배정 중지·재개·반복 보류에 더해 다른 binding으로의 인계와 태스크별 인계 결정 사실(`RouteDecided`의 대상·이유)이 있다(CL-84, AT16·AT52). 인계 뒤 새 세션의 체크포인트 재개는 실측 전(AT53) |
+| REQ-046 | 결정 요청 알림 | IF-19 | — | — | 부분 | Run 단위 결정 알림(B16, CL-60), 세션 없는 결정 알림(b51, CL-118), 계획 요청의 질문 알림(b60, CL-133), 변경 스트림(b59, CL-132), 답을 기다리는 worker 요청 표시(b65, CL-138). 입력 대기 시간 산정과 실제 앱의 알림 확인은 남음(AT51) |
+| REQ-047 | replay 없는 재연결 | IF-18 | UF-09 | `TestListAfter`, `TestDeriveDeterministic` | 충족 | seq 이후 조회와 snapshot·receipt만으로 복원, 앞선 cursor는 reset(AT65·AT29). 실제 인증 listener를 통한 단절·재접속은 미실행 |
+| REQ-048 | 원격 기본 OFF | IF-19 | — | — | 부분 | 관리 실행 경로는 소유자 grant 없이 원격 호출자에게 모두 거부, 원격 승인은 불가(B11, CL-79~83, AT27 통과). listener·tunnel이 자동으로 열리지 않는 것은 AO의 기존 보장이고 시험하지 않음(AT26) |
+| REQ-049 | 메모리 노후화 | IF-17 | — | — | 후속 | P1(B14, AT75) |
+| REQ-050 | 기존 AO 동작 보존 | IF-19 | — | — | 부분 | 관리 실행이 건드린 AO 패키지의 기존 시험 전체가 최종 트리에서 통과(6.70). 나머지 AO 패키지와 실제 단일 작업·PR 흐름은 미확인(AT36) |
 
 집계(위 표에서 센 값):
 
@@ -85,29 +88,29 @@
 
 | IF | 경계 | 구현 | UF | 상태 |
 |---|---|---|---|---|
-| IF-01 | 접수 → 계획 | 요구 ID·revision만(`plan.Requirements`, `ReviseRequest`) | UF-05 | 부분(RequestPackage는 AO) |
-| IF-02 | 사전 점검 → 계획 | `gitx.CheckVersion`, `envguard.RunPreflight`, `envguard.CheckPushBlocked` | UF-15, UF-16 | 충족(PlannerBrief는 AO) |
+| IF-01 | 접수 → 계획 | 요구 ID·revision(`plan.Requirements`, `ReviseRequest`), 계획 에이전트의 요청(`planner.Request`, B18) | UF-05 | 충족(요청 화면과 계획 요청 경로는 AO) |
+| IF-02 | 사전 점검 → 계획 | `gitx.CheckVersion`, `envguard.RunPreflight`, `envguard.CheckPushBlocked`, 계획 에이전트 brief(`planner.Brief`, B18) | UF-15, UF-16 | 충족 |
 | IF-03 | 계획 → 검증 | `plan.Parse`, `Lint`, `Digest` | UF-02~08 | 충족 |
 | IF-04 | 명령 → Run 제어 | `engine` 명령 전부, receipt | UF-35, UF-37 | 충족 |
-| IF-05 | 배정 → 작업 공간·worker | `sched.Select`, `engine.start`, port `Workspace`·`Worker` | UF-12, UF-14, UF-15, UF-36 | 충족(AO spawn은 SEAM-01) |
+| IF-05 | 배정 → 작업 공간·worker | `sched.Select`, `engine.start`, port `Workspace`·`Worker`, AO 세션 어댑터(B15a) | UF-12, UF-14, UF-15, UF-36 | 충족 |
 | IF-06 | worker → 후보 고정 | push 차단 재확인, `gitx.FreezeCandidate`(게이트가 읽은 바이트), `gate.Evaluate`, 계약 결함 보고 | UF-15, UF-17, UF-18 | 충족 |
 | IF-07 | 후보 → 검증 | `validate.Runner` | UF-19~22 | 충족 |
-| IF-08 | 후보·검증 → 리뷰 | port `Reviewer`, `review.Triage`, `CheckIntegrity` | UF-23 | 부분(이의·재심 미연결) |
+| IF-08 | 후보·검증 → 리뷰 | port `Reviewer`(AO 세션·CLI 리뷰어 `clireview`), `review.Triage`, `CheckIntegrity`, 이의 재리뷰(F-DISPUTE) | UF-23 | 충족(이의·재심 연결: AT60) |
 | IF-09 | 게이트 결과 → 채택 | `engine.adopt` | UF-36 | 충족 |
 | IF-10 | 실패 → 라우터 → worker | `router`, `engine.route`·`sendRepair` | UF-24~27 | 충족 |
-| IF-11 | 채택 → 통합 | `manifest.Integrator`, `engine.integrate` | UF-29~31 | 충족(F-MERGE 해결자 없음) |
+| IF-11 | 채택 → 통합 | `manifest.Integrator`, `engine.integrate`, 통합 충돌 해결 attempt(CL-104) | UF-29~31 | 충족(처음 통합의 충돌만 해결 worker. 교체·재구성 충돌은 보류) |
 | IF-12 | 통합 → 하류 기준점 | `fact.Derive`, `sched.Select`, `engine.settleIntegration`(귀속·되돌림) | UF-10, UF-12, UF-30, UF-32, UF-36 | 충족 |
 | IF-13 | 통합 → 승인 → 적용 | `finalpkg`, `ApproveApply`, `apply.Applier` | UF-33~35 | 충족 |
-| IF-14 | 변경 요청 → 계획 이행 | 승인 전 `ProposePlan`만 | — | 후속(B09) |
-| IF-15 | provider 신호 → 한도·인계 | 회로, `resumeAfterQuota`, `router.DecideHandoff`(미연결) | UF-11, UF-28 | 부분 |
+| IF-14 | 변경 요청 → 계획 이행 | 승인 전 `ProposePlan`, 승인된 Run의 이행 제안·미리보기·안전 지점·`PlanMigrated`(AT45, CL-97~103), 계획 에이전트의 이행안(b63, CL-136) | — | 충족(실제 계획 에이전트의 이행안은 실측 전) |
+| IF-15 | provider 신호 → 한도·인계 | 회로, `resumeAfterQuota`, `router.DecideHandoff`와 인계 실행(CL-84) | UF-11, UF-28 | 충족(실제 한도에서의 인계는 실측 전) |
 | IF-16 | 효과 ↔ 재조정기 | `effect`, `engine.reconcile`, `ResolveEffect` | UF-14 | 충족 |
-| IF-17 | 메모리 | 없음 | — | 후속 |
+| IF-17 | 메모리 | 없음 | — | 후속(P1, B14) |
 | IF-18 | 원장 → 투영 | `fact.Derive`, `Store.List(after)` | UF-09~11 | 충족 |
-| IF-19 | 관리 실행 ↔ AO | AO 쪽 `managedrunsession`(Workspace·Worker·EnvOverlay, B15a). 리뷰어·회전·데몬 연결은 B15b | UF-36 | 부분 |
+| IF-19 | 관리 실행 ↔ AO | AO 쪽 `managedrunsession`(Workspace·Worker·EnvOverlay, B15a), 리뷰어·회전(B15b), daemon 연결·API·화면(B16, B10) | UF-36 | 충족(Claude worker의 ACP 실행은 미확인) |
 
 ## 4. UF → 시험
 
-모든 UF에 시험이 있고, 코드의 시험 함수 245개가 모두 어느 UF에 배정됐다. UF-37(receipt 저장소)은 UF-35의 명령 시험이 함께 확인한다. UF별 시험 이름은 `uf.md`에 있다. 한 시험이 여러 UF에 적히기도 해서 아래 합은 245보다 크다.
+0.2.0(2026-10-30) 때는 모든 UF에 시험이 있고, 코드의 시험 함수 245개가 모두 어느 UF에 배정됐다. UF-37(receipt 저장소)은 UF-35의 명령 시험이 함께 확인한다. UF별 시험 이름은 `uf.md`에 있다. 한 시험이 여러 UF에 적히기도 해서 아래 합은 245보다 크다. 아래 첫 표는 그때의 수다.
 
 | 묶음 | UF | `uf.md`에 적힌 단위 시험 수 | `uf.md`에 적힌 engine 시험 수 |
 |---|---|---|---|
@@ -124,6 +127,37 @@
 | Run 제어 | UF-35~37 | 2 | 69 |
 
 engine 시험(E2E·명령)은 주로 UF-35·UF-36에 모아 적었고, 특정 규칙을 확인하는 것은 그 UF에도 적었다(예: `TestE2EPushGuardBypassHolds`는 UF-15와 UF-36). 실제로는 여러 UF를 함께 지난다(예: `TestE2EIntegrationAttribution`은 UF-21, UF-25, UF-30을 함께 확인한다).
+
+0.3.0(2026-12-17): 엔진 모듈의 시험 함수는 440개다(도우미 `TestHelperProcess` 제외). `uf.md`에 적힌 시험 251개는 모두 코드에 있지만, 그 뒤에 더한 189개는 어느 UF에도 적혀 있지 않다. UF 설계(`uf.md`)를 늘린 것이 아니라 B 단계(AO 연결, 계획 에이전트, host 게이트, 계획 이행, 정리, 비동기 검증 등)에서 더한 기능의 시험이라서다. 그 기능과 시험의 대응은 `evaluation_plan.md` 4절(수용 시험)과 6.x(단계별 확인)에 있다. `semeval`은 P0 밖 트랙(의미 평가기)이다.
+
+| 패키지 | 시험 함수 | `uf.md`에 적힌 것 | 적히지 않은 것 |
+|---|---|---|---|
+| `apply` | 12 | 12 | 0 |
+| `budget` | 5 | 5 | 0 |
+| `clireview` | 4 | 0 | 4 |
+| `digest` | 5 | 5 | 0 |
+| `effect` | 8 | 7 | 1 |
+| `engine` | 167 | 74 | 93 |
+| `envguard` | 11 | 11 | 0 |
+| `fact` | 16 | 15 | 1 |
+| `finalpkg` | 3 | 2 | 1 |
+| `gate` | 12 | 10 | 2 |
+| `gitx` | 31 | 28 | 3 |
+| `guidance` | 3 | 0 | 3 |
+| `hostcap` | 3 | 0 | 3 |
+| `manifest` | 7 | 7 | 0 |
+| `pathglob` | 4 | 4 | 0 |
+| `plan` | 28 | 24 | 4 |
+| `planner` | 5 | 1 | 4 |
+| `review` | 12 | 6 | 6 |
+| `router` | 14 | 12 | 2 |
+| `sched` | 5 | 5 | 0 |
+| `semeval` | 43 | 0 | 43 |
+| `semeval/evalset` | 5 | 0 | 5 |
+| `storetest` | 2 | 2 | 0 |
+| `testresult` | 6 | 6 | 0 |
+| `validate` | 29 | 15 | 14 |
+| 합계 | 440 | 251 | 189 |
 
 ## 5. 구현 직후 자체 검토에서 찾아 고친 것 (0.1.0)
 
@@ -235,23 +269,25 @@ engine 시험(E2E·명령)은 주로 UF-35·UF-36에 모아 적었고, 특정 �
 
 ## 7. 남은 빈틈
 
+0.2.0 때 남은 빈틈이다. 마지막 칸은 0.3.0(2026-12-17)의 상태로 고쳤다: 닫힌 것은 "충족"과 그 근거, 남은 것은 담당이나 이유.
+
 | 빈틈 | 관련 | 담당 단계 |
 |---|---|---|
-| 이의·재심 흐름의 engine 명령 | REQ-026, AT60 | 후속(B08 확장) |
-| 다른 binding 인계 실행과 인계 결정 사실 | REQ-045, AT16, AT52 | B11 |
-| 통합 충돌 해결 worker | REQ-027(F-MERGE) | 후속 |
-| 계획 이행(승인 뒤 새 계획 버전) | IF-14, AT45 | B09 |
+| 이의·재심 흐름의 engine 명령 | REQ-026, AT60 | 충족(2026-11-16, F-DISPUTE 재리뷰, AT60) |
+| 다른 binding 인계 실행과 인계 결정 사실 | REQ-045, AT16, AT52 | 충족(2026-11-19, CL-84, AT16·AT52). 실제 한도에서의 인계는 실측 전 |
+| 통합 충돌 해결 worker | REQ-027(F-MERGE) | 처음 통합(append)의 충돌은 충족(2026-11-28, CL-104). 재작업 항목의 교체 충돌과 대상 이동 뒤 재구성 충돌은 보류(설계가 먼저) |
+| 계획 이행(승인 뒤 새 계획 버전) | IF-14, AT45 | 충족(2026-11-28, b44, CL-97~103, AT45). 계획 에이전트의 이행안(2026-12-16, b63, CL-136) |
 | 대상 이동 뒤 매니페스트 rebase·재검증 | REQ-041, §8.5 | 충족(2026-11-20, 시험: `TestE2EStaleApplyTarget`, `TestE2ERebase*`). 실제 daemon 미확인, 충돌 해결 worker와 §8.6 선택적 동기화 지점은 없음 |
-| 프로젝트 대기열 | REQ-044, AT63 | AO adapter |
-| code 의존 소비자 stale | REQ-037 | 후속 |
-| 취소 뒤 작업 공간 정리 | AT20 | 후속 |
+| 프로젝트 대기열 | REQ-044, AT63 | 충족(엔진 `CreateRunInput.Queue`, CL-91, AT63, 실제 daemon 6.29) |
+| code 의존 소비자 stale | REQ-037 | 후속(규칙 추가: README 7절) |
+| 취소 뒤 작업 공간 정리 | AT20 | 충족(B19 `cleanup_run`, CL-119·CL-126, AT20) |
 | 경로 NFC 정규화 | 초안 §10.4 | 후속 |
-| 기준선을 계획 화면에 표시(승인 전 기준선) | AT37 | 후속 |
-| 실제 동시 worker 실행 | AT03 | AO 연결(B01~) |
-| Windows에서 검사가 끝난 뒤 남은 자식 프로세스 정리(Job Object) | REQ-021, AT19 | 후속 |
+| 기준선을 계획 화면에 표시(승인 전 기준선) | AT37 | 충족(CL-87, AT37) |
+| 실제 동시 worker 실행 | AT03 | 충족(`TurnPoller`, CL-57, 실제 daemon·Codex worker: B12 2차, AT03) |
+| Windows에서 검사가 끝난 뒤 남은 자식 프로세스 정리(Job Object) | REQ-021, AT19 | 충족(2026-11-19, 6.39). 시작 직후 띄운 자식도 Job 안(2026-12-17, CL-140). worker 세션 프로세스는 AO 몫(AT19 부분) |
 | push 차단의 남은 우회: turn 안의 설정 변경 + 즉시 push(감지만), worker 명령의 `-c`·환경 재설정, `send-pack`, SSH 키, `gh` keyring 토큰의 API 게시 | REQ-016, AT48 | OQ-08(더 강한 차단 선택 사항), 게시 CLI 거부 규칙은 AO |
-| worker 대기가 비동기가 되면(AO 연결) 한 worker의 turn 중에 다른 태스크의 검증 checkout이 그 worker가 막 넣은 filter를 실행할 수 있다(그 git에는 push 차단이 있고 키는 비어 있다). 지금은 `Worker.Wait`가 turn 동안 Step을 붙잡아 이 틈이 없다 | REQ-016 | AO 연결 때 Step 시작마다 감시 대상 설정 비교 |
+| worker 대기가 비동기가 되면(AO 연결) 한 worker의 turn 중에 다른 태스크의 검증 checkout이 그 worker가 막 넣은 filter를 실행할 수 있다(그 git에는 push 차단이 있고 키는 비어 있다). 지금은 `Worker.Wait`가 turn 동안 Step을 붙잡아 이 틈이 없다 | REQ-016 | 충족(CL-57: 도는 turn이 있으면 Step마다 처음에 그 작업 트리의 감시 대상 설정을 세션 기준과 비교해 더해진 줄이 있으면 Run 보류, `TestE2EConfigAddedDuringOpenTurnHoldsRun`) |
 | 사용자가 나중에 실행하는 git이 worker가 공유 `.git`에 남긴 것을 실행: 기본 hook 디렉터리의 hook, 감시 대상 키, `info/attributes`는 더해지면 보류한다. `core.hooksPath`가 원래 가리키던 다른 디렉터리의 내용과 사용자 전역 설정 파일의 변경은 감지하지 않는다 | REQ-016 | OQ-09, AO 연결 때 CLI 권한 프로필 |
 | clean filter(LFS 등)가 바꾼 저장 내용은 게이트가 검사하지 않는다(게이트는 filter 전 바이트를 검사) | REQ-020 | 후속 |
-| 사실과 receipt를 한 트랜잭션으로 | REQ-014 | AO SQLite 저장소(SEAM-08) |
-| AO와 함께 Windows에서 빌드·실행(Chat worker, `AO_DATA_DIR`) | 전반 | B00 나머지(`scripts\b00_ao_windows.cmd`부터) |
+| 사실과 receipt를 한 트랜잭션으로 | REQ-014 | 한 트랜잭션은 아니다: receipt를 잃은 명령의 재전송을 원장의 사실로 성공시킨다(CL-94, `TestCommandWithALostReceiptSucceedsWhenSentAgain`) |
+| AO와 함께 Windows에서 빌드·실행(Chat worker, `AO_DATA_DIR`) | 전반 | 충족(B00, B12 실측 12회, `package_check.sh`) |
