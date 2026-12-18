@@ -1732,3 +1732,19 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 설치 파일로 둘 다 설치한 상태(시작 메뉴, 제거 항목, 알림의 AppUserModelID), fork의 클라우드 로그인, macOS·Linux 포장, 서명 |
 
 진척: B12 78 → 84(Electron 포장과 AT35). Σ 3048, 95.25%. 수용 시험 87%(AT35 통과).
+
+### 6.93 전체 회귀 다시: b71까지 (2026-12-19, 새 PC)
+
+사용자가 다음 단계로 "전체 회귀 다시"를 골랐다. 마지막 전체 회귀는 12-15의 b57(6.74)이었고, 그 뒤 patch 14개(b58~b71)가 더해졌다. 구독 사용 없음. 작업공간 자원 예약(CPU 6)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 회귀 스크립트 | `b71_verify_windows.cmd` = b57에 단계 10개: b69·b70의 이름 붙인 시험(AO 세션 경로의 원격 grant, 서비스의 관리 세션 grant, 세션 목록의 숨김), `service/session` 전체 묶음(이 PC의 알려진 Windows 실패 2개는 건너뛰고 기준 commit에서 실패하는지 대조), `terminal` 전체, 화면 시험 파일 넷 추가(변경 스트림·계획 버전 훅, i18n 둘), variant 시험 세 단계(`app-variant`·`daemon-launch`, `cloud-auth`·`telemetry-policy-file`의 fork 시험, `forge.config`의 variant 시험. 이 파일들의 기존 Windows 실패는 이름으로 골라 피함), 엔진 전체를 세 번째 방식(`MANAGEDRUN_ASYNC_CHECKS=1`, `MANAGEDRUN_RUN_VALIDATIONS=3`)으로. go vet에 `service/session`·`terminal`을 더함 |
+| 첫 실행(멈춤) | 12-19 00:05에 Git Bash에서 띄웠다. 00:30에 기준 commit 대조 단계의 `findstr … ^| find /c /v ""`가 멈췄다. Git Bash가 물려준 PATH에서 Git의 GNU `find`가 Windows `find`보다 앞이라, `find /c`가 C 드라이브 전체를 훑었다. 00:47에 그 실행의 프로세스 트리를 멈추고, 스크립트가 `%SystemRoot%\System32\find.exe`를 부르게 고쳤다(b57은 PowerShell의 `Start-Process`로 띄워 드러나지 않았다). 그때까지의 단계는 모두 통과였고, 다만 세션 매니저의 시간 민감 시험 하나(`TestSpawn_AfterStartPromptReservesCallerDeadlineForFallbackDelivery`, 기한 100 ms)가 다른 세션의 작업과 겹친 부하에서 세 번 다 실패했다 |
+| 다시 실행(00:48 ~ 01:58, 70분) | **65단계 중 64 통과, 실패 1.** 시간 민감 시험 2개는 1번째 시도에 통과. AO 쪽 이름 붙인 단계와 전체 묶음(세션 매니저 231.8초, Chat 118.1초, HTTP, daemon, 세션 서비스 285.6초, 터미널, 저장소) 통과. 새 단계 모두 통과. 화면 typecheck, 화면 시험 9개 파일 325개, variant 시험 25개와 fork 시험·포장 설정 시험 통과. 엔진 모듈 전체 통과, 엔진 전체가 세 방식 모두 통과(837.2초, 834.3초, 836.1초). 기준 commit 대조: 도메인 2, Chat 4, HTTP 4, daemon 1, 세션 서비스 2(새로 넣은 대조)는 모두 기준에서도 실패 |
+| 실패 1 | 기준 commit 대조 "알려진 세션 매니저 실패 7건이 기준 commit에서도 실패": 처음 6건, 다시 5건만 실패. 기준에서 통과한 것은 `TestSend_NoEnterNudgeAfterTheOperatorTypes`(6.74와 같은 시험)와 이번에 더해 `TestSpawnAsyncChat_PublishesStartChecklist`. 기준 commit의 원본 코드라 이번 변경과 관계없다 |
+| 흔들림 확인 | 회귀 뒤 세 시험을 따로 10번씩(`-count=10`, 자원 예약 CPU 4): `TestSpawnAsyncChat_PublishesStartChecklist`는 지금 트리와 기준 모두 10/10 통과(따로 돌리면 실패하지 않으므로 "알려진 실패" 목록에 맞지 않는다), `TestSend_NoEnterNudgeAfterTheOperatorTypes`는 지금 트리 0/10, 기준 1/10 통과(같은 메시지 "Send calls = 3, want 1"), `TestSpawn_AfterStartPromptReservesCallerDeadlineForFallbackDelivery`는 지금 트리 8/10, 기준 9/10 통과(같은 메시지 "context deadline exceeded"). 두 트리의 비율이 같아 b58~b71이 만든 실패는 아니다 |
+| "Access is denied" | 1줄. 기준 commit 대조에서 알려진 HTTP 실패 `TestBridgeStatusConcurrentSecurePairing`의 rename 메시지(6.70·6.74와 같은 자리) |
+| 하지 않은 것 | 기준 commit 대조에서 흔들리는 원본 시험의 처리(실패 0 목표의 판정에 닿는 사용자 결정), 실제 단일 작업·PR 흐름의 실기 확인(AT36) |
+
+진척: 값 그대로. B12의 남은 것 "전체 회귀의 반복 확인"은 실패 0이 아니어서 채우지 않았다(6.72와 같은 기준). Σ 3048, 95.25%. 수용 시험 87%.
