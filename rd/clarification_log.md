@@ -774,6 +774,59 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝.
 
+### CL-145 관리 세션에 대한 AO 기존 원격 경로의 범위 (B11, 2026-12-18)
+
+사용자 결정: CL-144의 커밋·push 뒤 "다음 단계 진행". `HANDOFF.md` "다음 우선"의 승인 없이 할 수 있는 다음 항목, B11의 남은 공백 "관리 세션에 대한 AO 기존 원격 경로의 범위 검사"를 했다. 아래는 구현자가 정한 것이다.
+
+배경: CL-79~83은 관리 실행 경로(`/managed-runs` 등)에만 걸려 있었다(`b11_remote_contract_design.md` 7절). 관리 세션(worker·리뷰어·계획 에이전트의 AO 세션, `SessionRecord.IsManagedRun`)은 AO의 기존 세션 경로로도 닿는다. 그 경로는 관리 실행의 grant를 보지 않았다. 그래서 원격 접근이 꺼져 있어도, 페어링된 기기는 관리 세션의 대화·작업 공간을 읽을 수 있었다. 작업 공간 파일 쓰기(`PUT .../workspace/file`), 종료·복원, 그 작업 공간의 shell, 세션 브라우저 조작도 할 수 있었다. 입력(turn)만 단일 prompter 규칙(CL-56)이 막고 있었다.
+
+1. **범위.** 원격 호출자가 AO의 기존 경로로 관리 세션에 닿는 길은 모두 관리 실행의 grant를 따른다. 원격 호출자는 인증 listener로 들어온 요청이다(`requestscope.IsLAN`, CL-79와 같은 표시).
+   - 경로나 preview host가 세션을 가리키는 경로: 세션 자체, 대화·곁가지, 작업 공간, preview·artifact, 리뷰, 브라우저, 작업 공간 변경 스트림. `/api/v1/sessions/{id}/…`, `/api/v1/orchestrators/{id}`, preview·artifact host가 여기에 든다.
+   - 세션 목록(`/sessions`, `/orchestrators`)
+   - 대화 검색
+   - 알림 목록과 알림 스트림
+   - shell 터미널(열기·목록·이름 바꾸기·닫기)
+   - 변경 스트림(`/events`)
+   - 터미널 mux(열기와 세션 변경 구독)
+2. **판정은 관리 실행 서비스 한 곳에서 한다** (`Service.RemoteSession(projectID, change)`).
+   - 원격이 꺼져 있으면 403 `MANAGED_RUN_REMOTE_DISABLED`.
+   - grant 밖 프로젝트의 관리 세션은 없는 세션이다. AO가 없는 세션에 쓰는 답과 같은 404 `SESSION_NOT_FOUND`로, 존재를 알리지 않는다(CL-80).
+   - 읽기는 grant로 된다(`view`는 켜면 기본).
+   - 변경은 grant와 무관하게 403 `MANAGED_RUN_REMOTE_UNSUPPORTED`.
+   - AO 쪽은 한 구조체(`controllers.RemoteManagedSessions`)가 이 판정을 각 경로에 붙인다. 관리 실행 서비스가 없으면 원격 접근이 꺼진 것으로 본다.
+3. **변경은 `operate`로도 안 된다.** 관리 세션은 Run이 몬다. 세션 안에서 일어나는 일은 Run이 원장에 남기지만, Run 옆에서 한 변경은 어느 원장에도 없다(파일 쓰기, shell, 종료, 복원, 브라우저 조작). 원격 호출자는 Run의 명령(`operate`: 취소, 보류 해제, 질문 답변)으로 Run을 바꾼다. 이 PC의 소유자(로컬)는 그대로다.
+4. **읽기와 변경을 가르는 규칙.**
+   - GET·HEAD는 읽기다. 본문이 읽을 대상을 담는 POST 두 개도 읽기다(`workspace/diffs`, `workspace/history/selection`). 그 밖은 변경이다.
+   - 세션 브라우저(`browser/live`, `agent-browser/*`)는 GET이라도 변경이다. 입력·이동·탭을 세션 브라우저에 보내기 때문이다.
+   - CORS preflight(OPTIONS)는 그대로 지나간다.
+5. **목록과 스트림에서는 보이지 않는 관리 세션을 뺀다.**
+   - 세션이 관리 세션인지는 바뀌지 않으므로 요청·스트림마다 한 번 찾는다.
+   - grant는 관리 세션의 항목·이벤트마다 다시 읽는다. CL-82의 "요청마다"를 긴 스트림에서는 "이벤트마다"로 적용한 것이다. 그래서 grant를 거두면 열려 있는 스트림에서도 바로 빠진다.
+   - 찾을 수 없는 세션(지워진 세션, 저장소 오류)은 원격 호출자에게 보이지 않는다. 판정이 실패하면 닫힌 쪽을 택했다.
+   - 변경 스트림은 건너뛴 이벤트 뒤로 replay 커서를 따로 옮긴다. 한 묶음이 모두 빠져도 같은 묶음을 다시 읽지 않는다.
+6. **터미널 mux.**
+   - 원격 연결은 관리 세션의 터미널과 그 작업 공간에 연 shell에 붙지 못한다. 키 입력이 곧 변경이기 때문이다. 오류 frame으로 답한다.
+   - 세션 변경 구독은 보이지 않는 관리 세션을 뺀다. 판정은 저장소와 설정을 읽으므로 broadcaster의 goroutine에서 하지 않고 연결별 goroutine에서 한다. 1024개 넘게 밀리면 연결을 닫는다(변경 스트림과 같다).
+   - 로컬 연결은 이 길을 지나지 않는다.
+7. **바뀌지 않는 것.**
+   - 관리 세션이 아닌 세션과 로컬 호출자.
+   - AO의 일반 원격 기능은 관리 세션을 가리키지 않으므로 이 계약 밖이다: 프로젝트 범위 shell(`projectId`만), 폴더 이름 조회(`/fs/dirs`), PR 등.
+
+- AO: `b69_managedrun_remote_session_scope.patch`.
+  - 서비스: `RemoteSession`.
+  - 컨트롤러: `RemoteManagedSessions`, `RemoteShellTerminal`. 세션·대화 검색·알림·shell 컨트롤러의 필터와 검사.
+  - HTTP: 미들웨어 `managedSessionRemoteMiddleware`(preview host 앞), 변경 스트림 필터, `guardTerminals`.
+  - 터미널: `Manager.SetRemoteGuard`.
+  - 시험 2개.
+- 확인: `evaluation_plan.md` 6.89.
+- 남긴 것:
+  - 목록의 수(알림의 안 읽음·미해결 수, 세션 목록의 보관 수)에는 관리 세션이 그대로 들어간다. 몇 개인지만 드러난다.
+  - 다른 기기에서의 실제 접속(휴대폰·tunnel).
+  - artifact 원격 다운로드.
+  - 기기별 주체(P1).
+
+상태: 구현·시험 끝.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

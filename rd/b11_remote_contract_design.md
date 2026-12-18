@@ -1,7 +1,7 @@
 # B11 — 원격 권한·재연결 계약
 
-문서 버전: 0.1.0
-작성일: 2026-11-19 (KST)
+문서 버전: 0.2.0
+작성일: 2026-11-19 (KST), 2026-12-18 8절(CL-145)
 근거: 초안 v0.2 §14(원격 접속을 위한 현재 구현 범위), D07·D26, AT26·27·29·30·65·70, `clarification_log.md` CL-59·CL-79~83
 
 ## 1. 목적과 범위
@@ -83,6 +83,33 @@ loopback의 무인증 listener로 들어온 요청은 로컬 소유자다(초안
 - 실제 인증 listener(Connect Mobile을 켜고 bearer로 호출)를 통한 왕복은 해 보지 않았다. 시험은 listener 표시를 붙인 요청으로 한다(초안 14.2의 "loopback 시험").
 - listener 자체가 기본으로 열리지 않는다는 것(AT26의 앞 절반)과 인증(AT27의 "무인증")은 AO의 기존 보장이고 여기서 시험하지 않았다.
 - 주체는 기기별이 아니다. 기기 하나만 막을 수 없고, grant를 거두면 모든 원격 기기가 함께 막힌다.
-- 관리 세션에 대한 AO의 기존 원격 경로(터미널 접속, 세션 조회, SSE)는 이 계약 밖이다. 관리 세션으로의 입력은 단일 prompter 규칙(CL-56)이 원격에서도 막지만, 조회는 AO의 기존 권한을 따른다.
+- ~~관리 세션에 대한 AO의 기존 원격 경로(터미널 접속, 세션 조회, SSE)는 이 계약 밖이다.~~ 2026-12-18 8절(CL-145): 그 경로들도 이 grant를 따른다.
 - 계획 요청을 원격에서 내면(`operate`) 그 Run을 만드는 주체는 지금 로컬 주체로 기록된다(계획 작업에 호출자 주체를 싣지 않았다).
 - 화면에 원격 상태 표시가 없다.
+
+## 8. 관리 세션에 대한 AO 기존 경로 (2026-12-18, CL-145)
+
+7절의 한계 하나를 없앴다. 관리 세션(worker·리뷰어·계획 에이전트의 AO 세션)은 AO의 기존 세션 경로로도 닿는다. 그 경로가 원격 호출자에게 3절의 grant를 따르게 했다. 전에는 원격 접근이 꺼져 있어도 페어링된 기기가 관리 세션을 읽을 수 있었다. 작업 공간 파일 쓰기, 종료, 그 작업 공간의 shell 같은 변경도 할 수 있었다.
+
+| 원격 호출자가 관리 세션에 | 원격 OFF | grant 밖 프로젝트 | grant 안 |
+|---|---|---|---|
+| 읽기(GET·HEAD, 읽는 POST 2개) | 403 `MANAGED_RUN_REMOTE_DISABLED` | 404 `SESSION_NOT_FOUND`(없는 세션과 같은 답) | 됨 |
+| 변경(그 밖의 메서드, 세션 브라우저, shell·터미널 접속) | 403 `MANAGED_RUN_REMOTE_DISABLED` | 404 `SESSION_NOT_FOUND` | 403 `MANAGED_RUN_REMOTE_UNSUPPORTED`(`operate`로도) |
+| 목록·검색·알림·스트림 | 빠짐 | 빠짐 | 보임 |
+
+변경은 `operate`로도 안 된다. Run 옆에서 한 변경은 원장에 없기 때문이다. 원격에서 Run을 바꾸는 길은 Run의 명령(3절)뿐이다. 관리 세션이 아닌 세션과 로컬 호출자는 바뀌지 않는다.
+
+| 위치 (AO) | 내용 |
+|---|---|
+| `service/managedrun/remote.go` | `RemoteSession(projectID, change)`: 판정 한 곳 |
+| `httpd/controllers/managed_session_remote.go` | `RemoteManagedSessions`: `Decide`·`DecideID`(경로), `Visibility`(목록·스트림: 세션이 관리 세션인지는 한 번 찾고, grant는 항목마다 다시 읽음, 찾을 수 없으면 보이지 않음) |
+| `httpd/managed_session_remote.go` | 미들웨어(경로 `/api/v1/sessions/{id}/…`·`/api/v1/orchestrators/{id}`, preview·artifact host), 읽기와 변경의 구분, 터미널 mux 연결 |
+| 세션·대화 검색·알림·shell 컨트롤러, `httpd/events.go` | 목록·스트림 필터, shell 열기·이름 바꾸기·닫기 검사 |
+| `terminal/manager.go` | `SetRemoteGuard`: 원격 연결의 터미널 열기 검사와 세션 변경 구독 필터(broadcaster 밖의 연결별 goroutine) |
+| patch | `upstream/patches/b69_managedrun_remote_session_scope.patch` |
+
+시험: `TestRemoteSessionFollowsTheGrant`(서비스), `TestManagedRunSessionsKeepToTheRemoteGrant`(실제 router와 실제 관리 실행 서비스, LAN 표시 요청: 경로·preview host·목록·검색·알림 목록과 스트림·shell·변경 스트림의 replay와 live·터미널 mux). 결과는 `evaluation_plan.md` 6.89.
+
+남은 한계:
+- 목록의 수(알림의 안 읽음·미해결 수, 세션 목록의 보관 수)에는 관리 세션이 그대로 들어간다.
+- AO의 일반 원격 기능은 관리 세션을 가리키지 않아 이 계약 밖이다: 프로젝트 범위 shell, 폴더 이름 조회(`/fs/dirs`).

@@ -198,7 +198,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | B18 | 계획 에이전트(`engine.DraftPlan`, `/api/v1/managed-run-plans`) | `b18_plan_agent_design.md` |
 | B19 | 끝난 Run의 정리(`cleanup_run`: 작업 트리, attempt 브랜치, 검증용 작업 트리) | `b19_cleanup_design.md` |
 | B10 | 화면(Run 목록·상세, 승인·결정, 계획 요청, 근거 보기, 정리 결과) | `b10_ui_design.md` |
-| B11 | 원격 권한·재연결 계약(기본 OFF, 원격 승인 불가) | `b11_remote_contract_design.md` |
+| B11 | 원격 권한·재연결 계약(기본 OFF, 원격 승인 불가. 관리 세션에 닿는 AO 기존 경로도 같은 grant를 따르고 원격 변경은 받지 않는다: CL-145) | `b11_remote_contract_design.md` |
 | B09 | 실행 중 계획 이행(AT45), 통합 충돌 해결 worker(CL-104), 지침 재고정(CL-117) | `at45_plan_migration_design.md`, `clarification_log.md` |
 | B15 | worker 읽기 격리 검토(F12), 권한 상승 막기(F14), sandbox 밖에서 허용받은 것의 기록(F15, CL-116) | `f12_worker_read_isolation.md`, `f14_escalation_review.md` |
 

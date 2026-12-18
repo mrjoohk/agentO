@@ -1,0 +1,1255 @@
+diff --git a/backend/internal/httpd/api.go b/backend/internal/httpd/api.go
+index 3e30ebd178..81ef290a89 100644
+--- a/backend/internal/httpd/api.go
++++ b/backend/internal/httpd/api.go
+@@ -158,6 +158,9 @@ type API struct {
+ 	linkPreview   *controllers.LinkPreviewController
+ 	github        *controllers.GitHubController
+ 	events        *EventsController
++	// remote keeps callers of the authenticated listener to the managed run
++	// grant on AO's own session routes (CL-145).
++	remote *controllers.RemoteManagedSessions
+ }
+ 
+ // NewAPI constructs the API surface from its dependencies. cfg carries the
+@@ -170,9 +173,11 @@ func NewAPI(cfg config.Config, deps APIDeps) *API {
+ // newAPIWithLogger carries the daemon logger to controllers that emit service
+ // errors, so their logs use the same configured handler as the rest of HTTP.
+ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
++	remote := controllers.NewRemoteManagedSessions(deps.Sessions, deps.ManagedRuns)
+ 	return &API{
+-		cfg:  cfg,
+-		deps: deps,
++		cfg:    cfg,
++		deps:   deps,
++		remote: remote,
+ 		agents: &controllers.AgentsController{
+ 			Catalog: deps.Agents,
+ 		},
+@@ -195,6 +200,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
+ 			ShellPreviewCapabilities: deps.ShellPreviewCapabilities,
+ 			AgentBrowser:             agentBrowserURL(cfg.AgentBrowserURL),
+ 			AgentBrowserToken:        cfg.AgentBrowserToken,
++			Remote:                   remote,
+ 		},
+ 		automations:   &controllers.AutomationsController{Svc: deps.Automations},
+ 		managedRuns:   &controllers.ManagedRunsController{Svc: deps.ManagedRuns},
+@@ -202,14 +208,14 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
+ 		usage:         &controllers.UsageController{Svc: deps.UsageSummary, Log: loggerOrDefault(log), Memory: deps.SessionMemory, Steps: deps.SessionSteps, Pressure: memoryPressure(deps.SessionMemory)},
+ 		prs:           &controllers.PRsController{Svc: deps.PRs},
+ 		reviews:       &controllers.ReviewsController{Svc: deps.Reviews},
+-		notifications: &controllers.NotificationsController{Svc: deps.Notifications, Stream: deps.NotificationStream},
++		notifications: &controllers.NotificationsController{Svc: deps.Notifications, Stream: deps.NotificationStream, Remote: remote},
+ 		reports:       &controllers.ReportsController{Svc: deps.Reports},
+ 		push:          &controllers.PushController{Registry: deps.Push},
+ 		imports:       &controllers.ImportController{Svc: deps.Import},
+ 		fs:            &controllers.FSController{Svc: deps.Directories},
+-		shellTerms:    &controllers.ShellTerminalsController{Svc: deps.ShellTerminals},
++		shellTerms:    &controllers.ShellTerminalsController{Svc: deps.ShellTerminals, Remote: remote},
+ 		cues:          &controllers.CuesController{Svc: deps.Cues},
+-		conversations: &controllers.ConversationsController{Svc: deps.Conversations, Renders: attachmentstore.New(cfg.DataDir), Search: deps.ConversationSearch},
++		conversations: &controllers.ConversationsController{Svc: deps.Conversations, Renders: attachmentstore.New(cfg.DataDir), Search: deps.ConversationSearch, Remote: remote},
+ 		settings:      &controllers.SettingsController{Svc: deps.Settings},
+ 		dev:           &controllers.DevController{Import: deps.DevImport},
+ 		browser:       &controllers.BrowserController{Svc: deps.Browser},
+@@ -221,7 +227,7 @@ func newAPIWithLogger(cfg config.Config, deps APIDeps, log *slog.Logger) *API {
+ 		agentAuth:     &controllers.AgentAuthController{Svc: deps.AgentAuth},
+ 		linkPreview:   &controllers.LinkPreviewController{Svc: deps.LinkPreview},
+ 		github:        &controllers.GitHubController{Svc: deps.GitHub},
+-		events:        &EventsController{Source: deps.CDC, Live: deps.Events},
++		events:        &EventsController{Source: deps.CDC, Live: deps.Events, Remote: remote},
+ 	}
+ }
+ 
+diff --git a/backend/internal/httpd/controllers/conversations.go b/backend/internal/httpd/controllers/conversations.go
+index 17566f46af..c716657d10 100644
+--- a/backend/internal/httpd/controllers/conversations.go
++++ b/backend/internal/httpd/controllers/conversations.go
+@@ -97,6 +97,8 @@ type ConversationsController struct {
+ 	Renders *attachmentstore.Store
+ 	// Search serves chat search. Nil answers the search route 501.
+ 	Search ConversationSearch
++	// Remote keeps a remote caller's search to the managed run grant (CL-145).
++	Remote *RemoteManagedSessions
+ }
+ 
+ // Register mounts the conversation routes under a session.
+diff --git a/backend/internal/httpd/controllers/managed_session_remote.go b/backend/internal/httpd/controllers/managed_session_remote.go
+new file mode 100644
+index 0000000000..ae7e6534bb
+--- /dev/null
++++ b/backend/internal/httpd/controllers/managed_session_remote.go
+@@ -0,0 +1,125 @@
++package controllers
++
++import (
++	"context"
++	"sync"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++)
++
++// ManagedSessionRemote is the managed run module's answer for a remote caller
++// that reaches one of its sessions through AO's own routes (CL-145):
++// managedrunsvc.Service.RemoteSession.
++type ManagedSessionRemote interface {
++	RemoteSession(ctx context.Context, projectID string, change bool) error
++}
++
++// RemoteManagedSessions keeps a caller of the authenticated listener to the
++// managed run grant wherever AO's own routes reach a session the managed run
++// engine drives: a route that names the session, the session lists, the
++// conversation search, notifications, the change streams, shells and
++// terminals (B11, CL-145). Other sessions, and every local caller, are not
++// affected. A nil RemoteManagedSessions checks nothing.
++type RemoteManagedSessions struct {
++	// Lookup finds a session by ID.
++	Lookup func(ctx context.Context, id domain.SessionID) (domain.Session, error)
++	// Runs decides; nil means remote access to managed runs is off.
++	Runs ManagedSessionRemote
++}
++
++// NewRemoteManagedSessions builds the check from the session service and the
++// managed run service. Without a session service there is nothing to check.
++func NewRemoteManagedSessions(sessions SessionService, runs ManagedRunService) *RemoteManagedSessions {
++	if sessions == nil {
++		return nil
++	}
++	g := &RemoteManagedSessions{Lookup: sessions.Get}
++	if r, ok := runs.(ManagedSessionRemote); ok && r != nil {
++		g.Runs = r
++	}
++	return g
++}
++
++// Decide returns nil when the caller may go on with rec: a local caller, a
++// session no managed run drives, or a remote read the grant allows.
++func (g *RemoteManagedSessions) Decide(ctx context.Context, rec domain.SessionRecord, change bool) error {
++	if g == nil || !requestscope.IsLAN(ctx) || !rec.IsManagedRun() {
++		return nil
++	}
++	return g.decide(ctx, string(rec.ProjectID), change)
++}
++
++func (g *RemoteManagedSessions) decide(ctx context.Context, projectID string, change bool) error {
++	if g.Runs == nil {
++		return apierr.Forbidden("MANAGED_RUN_REMOTE_DISABLED", "Remote access to managed runs is off on this host")
++	}
++	return g.Runs.RemoteSession(managedrunsvc.WithRemoteCaller(ctx), projectID, change)
++}
++
++// DecideID is Decide for a session named by ID. An ID that names no session
++// is left to the route, which answers as it always does.
++func (g *RemoteManagedSessions) DecideID(ctx context.Context, id string, change bool) error {
++	if g == nil || g.Lookup == nil || id == "" || !requestscope.IsLAN(ctx) {
++		return nil
++	}
++	s, err := g.Lookup(ctx, domain.SessionID(id))
++	if err != nil {
++		return nil
++	}
++	return g.Decide(ctx, s.SessionRecord, change)
++}
++
++// Visibility returns whether the caller may see a session, by ID, in a list
++// or a stream. A session no managed run drives is always visible. Whether a
++// session is a managed run's never changes, so it is looked up once per
++// call of Visibility; the grant is read again for every managed session, so
++// a long stream stops showing a project as soon as the owner takes it back.
++// A session that cannot be looked up is not shown to a remote caller.
++func (g *RemoteManagedSessions) Visibility(ctx context.Context) func(sessionID string) bool {
++	if g == nil || g.Lookup == nil || !requestscope.IsLAN(ctx) {
++		return func(string) bool { return true }
++	}
++	type mark struct {
++		managed bool
++		project string
++	}
++	var mu sync.Mutex
++	marks := map[string]mark{}
++	return func(id string) bool {
++		if id == "" {
++			return true
++		}
++		mu.Lock()
++		m, ok := marks[id]
++		mu.Unlock()
++		if !ok {
++			s, err := g.Lookup(ctx, domain.SessionID(id))
++			if err != nil {
++				return false
++			}
++			m = mark{managed: s.IsManagedRun(), project: string(s.ProjectID)}
++			mu.Lock()
++			marks[id] = m
++			mu.Unlock()
++		}
++		return !m.managed || g.decide(ctx, m.project, false) == nil
++	}
++}
++
++// visibleSessions drops from a list the managed run sessions a remote caller
++// may not see.
++func (g *RemoteManagedSessions) visibleSessions(ctx context.Context, in []domain.Session) []domain.Session {
++	if g == nil || !requestscope.IsLAN(ctx) {
++		return in
++	}
++	out := make([]domain.Session, 0, len(in))
++	for _, s := range in {
++		if g.Decide(ctx, s.SessionRecord, false) == nil {
++			out = append(out, s)
++		}
++	}
++	return out
++}
+diff --git a/backend/internal/httpd/controllers/notifications.go b/backend/internal/httpd/controllers/notifications.go
+index 9d623a2d7a..180b580908 100644
+--- a/backend/internal/httpd/controllers/notifications.go
++++ b/backend/internal/httpd/controllers/notifications.go
+@@ -36,6 +36,9 @@ type NotificationStream interface {
+ type NotificationsController struct {
+ 	Svc    NotificationService
+ 	Stream NotificationStream
++	// Remote keeps a remote caller's notifications to the managed run grant
++	// (CL-145).
++	Remote *RemoteManagedSessions
+ }
+ 
+ // Register mounts bounded notification REST routes on the supplied router.
+@@ -67,8 +70,15 @@ func (c *NotificationsController) list(w http.ResponseWriter, r *http.Request) {
+ 		envelope.WriteError(w, r, err)
+ 		return
+ 	}
++	visible := c.Remote.Visibility(r.Context())
++	shown := page.Notifications[:0:0]
++	for _, n := range page.Notifications {
++		if visible(string(n.SessionID)) {
++			shown = append(shown, n)
++		}
++	}
+ 	envelope.WriteJSON(w, http.StatusOK, ListNotificationsResponse{
+-		Notifications:   notificationResponses(page.Notifications),
++		Notifications:   notificationResponses(shown),
+ 		NextCursor:      page.NextCursor,
+ 		UnreadCount:     page.UnreadCount,
+ 		UnresolvedCount: page.UnresolvedCount,
+@@ -177,6 +187,7 @@ func (c *NotificationsController) stream(w http.ResponseWriter, r *http.Request)
+ 	flusher.Flush()
+ 	heartbeat := time.NewTicker(10 * time.Second)
+ 	defer heartbeat.Stop()
++	visible := c.Remote.Visibility(r.Context())
+ 
+ 	for {
+ 		select {
+@@ -191,6 +202,9 @@ func (c *NotificationsController) stream(w http.ResponseWriter, r *http.Request)
+ 			if !ok {
+ 				return
+ 			}
++			if !visible(string(event.Record.SessionID)) {
++				continue
++			}
+ 			if err := writeNotificationSSE(w, flusher, event); err != nil {
+ 				return
+ 			}
+diff --git a/backend/internal/httpd/controllers/search.go b/backend/internal/httpd/controllers/search.go
+index cee506d9fb..9b8bb5f052 100644
+--- a/backend/internal/httpd/controllers/search.go
++++ b/backend/internal/httpd/controllers/search.go
+@@ -32,7 +32,11 @@ func (c *ConversationsController) searchConversations(w http.ResponseWriter, r *
+ 		return
+ 	}
+ 	resp := ConversationSearchResponse{Results: make([]ConversationSearchHitResponse, 0, len(hits))}
++	visible := c.Remote.Visibility(r.Context())
+ 	for _, hit := range hits {
++		if !visible(hit.SessionID) {
++			continue
++		}
+ 		resp.Results = append(resp.Results, ConversationSearchHitResponse{
+ 			MessageID: hit.MessageID,
+ 			SessionID: hit.SessionID,
+diff --git a/backend/internal/httpd/controllers/sessions.go b/backend/internal/httpd/controllers/sessions.go
+index 08d93101e9..b15abff833 100644
+--- a/backend/internal/httpd/controllers/sessions.go
++++ b/backend/internal/httpd/controllers/sessions.go
+@@ -204,6 +204,8 @@ type SessionsController struct {
+ 	AgentBrowserToken string
+ 	// ArtifactVersions serves artifact version history; nil leaves those routes unimplemented.
+ 	ArtifactVersions ArtifactVersionService
++	// Remote keeps a remote caller's lists to the managed run grant (CL-145).
++	Remote *RemoteManagedSessions
+ }
+ 
+ // Register mounts the session routes on the supplied router.
+@@ -304,7 +306,7 @@ func (c *SessionsController) list(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	envelope.WriteJSON(w, http.StatusOK, ListSessionsResponse{
+-		Sessions:   sessionViews(r, page.Sessions),
++		Sessions:   sessionViews(r, c.Remote.visibleSessions(r.Context(), page.Sessions)),
+ 		NextCursor: page.NextCursor,
+ 		Archived:   archiveSummaryView(page.Archived),
+ 	})
+@@ -2646,7 +2648,7 @@ func (c *SessionsController) listOrchestrators(w http.ResponseWriter, r *http.Re
+ 		envelope.WriteError(w, r, err)
+ 		return
+ 	}
+-	envelope.WriteJSON(w, http.StatusOK, ListSessionsResponse{Sessions: sessionViews(r, sessions)})
++	envelope.WriteJSON(w, http.StatusOK, ListSessionsResponse{Sessions: sessionViews(r, c.Remote.visibleSessions(r.Context(), sessions))})
+ }
+ 
+ func (c *SessionsController) getOrchestrator(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/shell_terminals.go b/backend/internal/httpd/controllers/shell_terminals.go
+index 4a0c0c46f8..cac058ac89 100644
+--- a/backend/internal/httpd/controllers/shell_terminals.go
++++ b/backend/internal/httpd/controllers/shell_terminals.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
+ 	shelltermsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/shellterm"
+ )
+ 
+@@ -29,6 +30,9 @@ type ShellTerminalService interface {
+ // the user opens by hand, independent of any agent session.
+ type ShellTerminalsController struct {
+ 	Svc ShellTerminalService
++	// Remote keeps a remote caller out of shells in a managed run session's
++	// workspace (CL-145).
++	Remote *RemoteManagedSessions
+ }
+ 
+ // Register mounts the bounded shell terminal REST routes.
+@@ -49,6 +53,14 @@ func (c *ShellTerminalsController) list(w http.ResponseWriter, r *http.Request)
+ 		envelope.WriteError(w, r, err)
+ 		return
+ 	}
++	visible := c.Remote.Visibility(r.Context())
++	shown := terminals[:0:0]
++	for _, t := range terminals {
++		if t.SessionID == "" || visible(string(t.SessionID)) {
++			shown = append(shown, t)
++		}
++	}
++	terminals = shown
+ 	envelope.WriteJSON(w, http.StatusOK, ListShellTerminalsResponse{
+ 		ShellTerminals: shellTerminalResponses(terminals),
+ 	})
+@@ -66,6 +78,11 @@ func (c *ShellTerminalsController) open(w http.ResponseWriter, r *http.Request)
+ 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_JSON", "Invalid JSON body", nil)
+ 		return
+ 	}
++	// A shell in a managed run session's workspace changes that session.
++	if err := c.Remote.DecideID(r.Context(), req.SessionID, true); err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
+ 	terminal, err := c.Svc.OpenShellTerminal(r.Context(), shelltermsvc.OpenShellTerminalInput{
+ 		ProjectID:     domain.ProjectID(req.ProjectID),
+ 		SessionID:     domain.SessionID(req.SessionID),
+@@ -97,6 +114,10 @@ func (c *ShellTerminalsController) rename(w http.ResponseWriter, r *http.Request
+ 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "SHELL_TERMINAL_ID_INVALID", "Invalid shell terminal id", nil)
+ 		return
+ 	}
++	if err := c.remoteShell(r.Context(), handleID); err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
+ 	terminal, err := c.Svc.RenameShellTerminal(r.Context(), handleID, req.Title)
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+@@ -117,6 +138,10 @@ func (c *ShellTerminalsController) close(w http.ResponseWriter, r *http.Request)
+ 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "SHELL_TERMINAL_ID_INVALID", "Invalid shell terminal id", nil)
+ 		return
+ 	}
++	if err := c.remoteShell(r.Context(), handleID); err != nil {
++		envelope.WriteError(w, r, err)
++		return
++	}
+ 	if err := c.Svc.CloseShellTerminal(r.Context(), handleID); err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+@@ -124,6 +149,32 @@ func (c *ShellTerminalsController) close(w http.ResponseWriter, r *http.Request)
+ 	w.WriteHeader(http.StatusNoContent)
+ }
+ 
++// remoteShell refuses a remote caller a change to a shell that was opened in
++// a managed run session's workspace.
++func (c *ShellTerminalsController) remoteShell(ctx context.Context, handleID string) error {
++	return RemoteShellTerminal(ctx, c.Remote, c.Svc, handleID)
++}
++
++// RemoteShellTerminal decides whether a remote caller may change or attach to
++// the shell with handleID: not when it was opened in the workspace of a
++// managed run session (CL-145). Shells and IDs it does not know are left to
++// their routes.
++func RemoteShellTerminal(ctx context.Context, g *RemoteManagedSessions, shells ShellTerminalService, handleID string) error {
++	if g == nil || shells == nil || handleID == "" || !requestscope.IsLAN(ctx) {
++		return nil
++	}
++	terminals, err := shells.ListShellTerminalsForCurrentAppRun(ctx)
++	if err != nil {
++		return nil
++	}
++	for _, t := range terminals {
++		if t.HandleID == handleID {
++			return g.DecideID(ctx, string(t.SessionID), true)
++		}
++	}
++	return nil
++}
++
+ func shellTerminalResponses(in []shelltermsvc.ShellTerminal) []ShellTerminalResponse {
+ 	out := make([]ShellTerminalResponse, 0, len(in))
+ 	for _, t := range in {
+diff --git a/backend/internal/httpd/events.go b/backend/internal/httpd/events.go
+index 47552f8d00..a049db91ee 100644
+--- a/backend/internal/httpd/events.go
++++ b/backend/internal/httpd/events.go
+@@ -12,6 +12,7 @@ import (
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apispec"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
+ 
+ 	"time"
+@@ -32,6 +33,9 @@ type cdcSubscriber interface {
+ type EventsController struct {
+ 	Source cdc.Source
+ 	Live   cdcSubscriber
++	// Remote leaves out, for a remote caller, the events of managed run
++	// sessions the managed run grant does not show it (CL-145).
++	Remote *controllers.RemoteManagedSessions
+ }
+ 
+ // Register mounts the CDC SSE stream route.
+@@ -111,7 +115,8 @@ func (c *EventsController) stream(w http.ResponseWriter, r *http.Request) {
+ 	flusher.Flush()
+ 
+ 	sentSeq := after
+-	if err := c.replay(ctx, w, flusher, &sentSeq); err != nil {
++	visible := c.Remote.Visibility(ctx)
++	if err := c.replay(ctx, w, flusher, &sentSeq, visible); err != nil {
+ 		return
+ 	}
+ 
+@@ -138,6 +143,9 @@ func (c *EventsController) stream(w http.ResponseWriter, r *http.Request) {
+ 		case <-ctx.Done():
+ 			return
+ 		case e := <-live:
++			if !visible(e.SessionID) {
++				continue
++			}
+ 			if err := writeSSEEvent(w, flusher, e, &sentSeq); err != nil {
+ 				return
+ 			}
+@@ -145,9 +153,10 @@ func (c *EventsController) stream(w http.ResponseWriter, r *http.Request) {
+ 	}
+ }
+ 
+-func (c *EventsController) replay(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, sentSeq *int64) error {
++func (c *EventsController) replay(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, sentSeq *int64, visible func(string) bool) error {
++	cursor := *sentSeq
+ 	for {
+-		events, err := c.Source.EventsAfter(ctx, *sentSeq, eventsReplayBatch)
++		events, err := c.Source.EventsAfter(ctx, cursor, eventsReplayBatch)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -155,6 +164,12 @@ func (c *EventsController) replay(ctx context.Context, w http.ResponseWriter, fl
+ 			return nil
+ 		}
+ 		for _, e := range events {
++			if e.Seq > cursor {
++				cursor = e.Seq
++			}
++			if !visible(e.SessionID) {
++				continue
++			}
+ 			if err := writeSSEEvent(w, flusher, e, sentSeq); err != nil {
+ 				return err
+ 			}
+diff --git a/backend/internal/httpd/managed_session_remote.go b/backend/internal/httpd/managed_session_remote.go
+new file mode 100644
+index 0000000000..21fb53ccfd
+--- /dev/null
++++ b/backend/internal/httpd/managed_session_remote.go
+@@ -0,0 +1,110 @@
++package httpd
++
++import (
++	"context"
++	"net/http"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
++	previewutil "github.com/aoagents/agent-orchestrator/backend/internal/preview"
++	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
++)
++
++// managedSessionRemoteMiddleware keeps a caller of the authenticated listener
++// to the managed run grant on every route that names a managed run session
++// by its path or its preview host (CL-145): the session itself, its
++// conversation and side chats, its workspace, previews, artifacts, reviews,
++// its browser and its change streams. A read needs the grant; a change is
++// refused whatever the grant says. Local callers, sessions no managed run
++// drives, and IDs that name no session pass untouched.
++func managedSessionRemoteMiddleware(g *controllers.RemoteManagedSessions) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		if g == nil {
++			return next
++		}
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if !requestscope.IsLAN(r.Context()) || r.Method == http.MethodOptions {
++				next.ServeHTTP(w, r)
++				return
++			}
++			id := sessionNamedBy(r)
++			if id == "" {
++				next.ServeHTTP(w, r)
++				return
++			}
++			if err := g.DecideID(r.Context(), id, changesSession(r)); err != nil {
++				envelope.WriteError(w, r, err)
++				return
++			}
++			next.ServeHTTP(w, r)
++		})
++	}
++}
++
++// sessionNamedBy returns the session a request names by its preview host or
++// its path, or "".
++func sessionNamedBy(r *http.Request) string {
++	for _, fromHost := range []func(string) (domain.SessionID, bool){
++		previewutil.SessionIDFromHost, previewutil.SessionIDFromArtifactHost, previewutil.SessionIDFromInlineArtifactHost,
++	} {
++		if id, ok := fromHost(r.Host); ok && id != "" {
++			return string(id)
++		}
++	}
++	for _, prefix := range []string{"/api/v1/sessions/", "/api/v1/orchestrators/"} {
++		if rest, ok := strings.CutPrefix(r.URL.Path, prefix); ok {
++			id, _, _ := strings.Cut(rest, "/")
++			return id
++		}
++	}
++	return ""
++}
++
++// readPOSTs are the session routes that read with a POST (the body carries
++// what to read).
++var readPOSTs = []string{"/workspace/diffs", "/workspace/history/selection"}
++
++// changesSession reports whether a request changes the session it names.
++// Reads are GET and HEAD, and the few POSTs that only read. The session's
++// browser is a change even when it is opened with a GET: the live view and
++// the agent browser proxy carry input, navigation and tabs to it.
++func changesSession(r *http.Request) bool {
++	path := strings.TrimSuffix(r.URL.Path, "/")
++	if strings.HasSuffix(path, "/browser/live") || strings.Contains(path+"/", "/agent-browser/") {
++		return true
++	}
++	switch r.Method {
++	case http.MethodGet, http.MethodHead:
++		return false
++	case http.MethodPost:
++		for _, suffix := range readPOSTs {
++			if strings.HasPrefix(path, "/api/v1/sessions/") && strings.HasSuffix(path, suffix) {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++// guardTerminals keeps a remote caller of the terminal stream off a managed
++// run session's terminals and the shells opened in its workspace, and out of
++// the session changes the stream forwards for sessions it may not see.
++func guardTerminals(mgr *terminal.Manager, g *controllers.RemoteManagedSessions, shells controllers.ShellTerminalService) {
++	if mgr == nil || g == nil {
++		return
++	}
++	mgr.SetRemoteGuard(func(ctx context.Context, terminalID string) error {
++		if err := g.DecideID(ctx, terminalID, true); err != nil {
++			return err
++		}
++		return controllers.RemoteShellTerminal(ctx, g, shells, terminalID)
++	}, func(ctx context.Context) func(string) bool {
++		if !requestscope.IsLAN(ctx) {
++			return nil
++		}
++		return g.Visibility(ctx)
++	})
++}
+diff --git a/backend/internal/httpd/managed_session_remote_test.go b/backend/internal/httpd/managed_session_remote_test.go
+new file mode 100644
+index 0000000000..e97bc1b3a0
+--- /dev/null
++++ b/backend/internal/httpd/managed_session_remote_test.go
+@@ -0,0 +1,444 @@
++package httpd
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/coder/websocket"
++	"github.com/coder/websocket/wsjson"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
++	"github.com/aoagents/agent-orchestrator/backend/internal/config"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
++	previewutil "github.com/aoagents/agent-orchestrator/backend/internal/preview"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	notificationsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/notification"
++	sessionsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/session"
++	shelltermsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/shellterm"
++	"github.com/aoagents/agent-orchestrator/backend/internal/terminal"
++	"github.com/aoagents/agent-orchestrator/managedrun/effect"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// The sessions of this test: a managed run's worker in the granted project
++// "mer", one in the project "oth", and the owner's own session in "oth".
++var remoteTestSessions = []domain.Session{
++	{SessionRecord: domain.SessionRecord{ID: "mgr-mer", ProjectID: "mer", ClientRequestID: domain.ManagedRunRequestPrefix + "run-1:T01"}},
++	{SessionRecord: domain.SessionRecord{ID: "mgr-oth", ProjectID: "oth", ClientRequestID: domain.ManagedRunRequestPrefix + "run-2:T01"}},
++	{SessionRecord: domain.SessionRecord{ID: "own-oth", ProjectID: "oth"}},
++}
++
++type remoteSessionStore struct{ controllers.SessionService }
++
++func (remoteSessionStore) Get(_ context.Context, id domain.SessionID) (domain.Session, error) {
++	for _, s := range remoteTestSessions {
++		if s.ID == id {
++			return s, nil
++		}
++	}
++	return domain.Session{}, apierr.NotFound("SESSION_NOT_FOUND", "Unknown session")
++}
++func (remoteSessionStore) List(context.Context, sessionsvc.ListFilter) ([]domain.Session, error) {
++	return remoteTestSessions, nil
++}
++func (remoteSessionStore) ListPage(context.Context, sessionsvc.ListFilter) (sessionsvc.ListPage, error) {
++	return sessionsvc.ListPage{Sessions: remoteTestSessions}, nil
++}
++
++type remoteShells struct{ opened atomic.Int32 }
++
++func (s *remoteShells) OpenShellTerminal(context.Context, shelltermsvc.OpenShellTerminalInput) (shelltermsvc.ShellTerminal, error) {
++	s.opened.Add(1)
++	return shelltermsvc.ShellTerminal{HandleID: "sh-new"}, nil
++}
++func (*remoteShells) ListShellTerminalsForCurrentAppRun(context.Context) ([]shelltermsvc.ShellTerminal, error) {
++	return []shelltermsvc.ShellTerminal{{HandleID: "sh-mgr-mer", SessionID: "mgr-mer"}, {HandleID: "sh-mgr-oth", SessionID: "mgr-oth"},
++		{HandleID: "sh-own-oth", SessionID: "own-oth"}, {HandleID: "sh-free"}}, nil
++}
++func (*remoteShells) RenameShellTerminal(context.Context, string, string) (shelltermsvc.ShellTerminal, error) {
++	return shelltermsvc.ShellTerminal{}, nil
++}
++func (*remoteShells) CloseShellTerminal(context.Context, string) error { return nil }
++
++type remoteSearch struct{}
++
++func (remoteSearch) SearchConversationMessages(context.Context, string) ([]domain.ChatSearchHit, error) {
++	// m4's session is no longer in the store.
++	return []domain.ChatSearchHit{{MessageID: "m1", SessionID: "mgr-mer"}, {MessageID: "m2", SessionID: "mgr-oth"}, {MessageID: "m3", SessionID: "own-oth"},
++		{MessageID: "m4", SessionID: "gone"}}, nil
++}
++
++type remoteNotifications struct {
++	controllers.NotificationService
++}
++
++func (remoteNotifications) List(context.Context, notificationsvc.ListFilter) (notificationsvc.ListPage, error) {
++	var out []notificationsvc.Notification
++	for i, id := range []domain.SessionID{"mgr-mer", "mgr-oth", "own-oth", ""} {
++		out = append(out, notificationsvc.Notification{NotificationRecord: domain.NotificationRecord{ID: string(rune('a' + i)), SessionID: id, Title: "n-" + string(id)}})
++	}
++	return notificationsvc.ListPage{Notifications: out}, nil
++}
++
++// remoteNotificationStream hands each stream the notifications queued on it.
++type remoteNotificationStream struct{ ch chan domain.NotificationEvent }
++
++func (s remoteNotificationStream) Subscribe(domain.ProjectID) (<-chan domain.NotificationEvent, func()) {
++	return s.ch, func() {}
++}
++
++// remoteChanges is the change log and its live broadcast.
++type remoteChanges struct {
++	mu   sync.Mutex
++	subs []func(cdc.Event)
++}
++
++var remoteTestEvents = []cdc.Event{
++	{Seq: 1, ProjectID: "mer", SessionID: "mgr-mer", Type: cdc.EventSessionUpdated, Payload: json.RawMessage(`{}`)},
++	{Seq: 2, ProjectID: "oth", SessionID: "mgr-oth", Type: cdc.EventSessionUpdated, Payload: json.RawMessage(`{}`)},
++	{Seq: 3, ProjectID: "oth", SessionID: "own-oth", Type: cdc.EventSessionUpdated, Payload: json.RawMessage(`{}`)},
++}
++
++func (*remoteChanges) EventsAfter(_ context.Context, after int64, _ int) ([]cdc.Event, error) {
++	var out []cdc.Event
++	for _, e := range remoteTestEvents {
++		if e.Seq > after {
++			out = append(out, e)
++		}
++	}
++	return out, nil
++}
++func (*remoteChanges) LatestSeq(context.Context) (int64, error) { return 3, nil }
++func (c *remoteChanges) Subscribe(fn func(cdc.Event)) func() {
++	c.mu.Lock()
++	c.subs = append(c.subs, fn)
++	c.mu.Unlock()
++	return func() {}
++}
++func (c *remoteChanges) publish(e cdc.Event) {
++	c.mu.Lock()
++	subs := append([]func(cdc.Event){}, c.subs...)
++	c.mu.Unlock()
++	for _, fn := range subs {
++		fn(e)
++	}
++}
++
++// TestManagedRunSessionsKeepToTheRemoteGrant sends requests the way the
++// authenticated listener does (with its LAN mark) to AO's own session routes
++// and streams, behind the real router and the real managed run service
++// (B11, CL-145). A managed run's session is reached with the managed run
++// grant: not at all while remote access is off, not outside the granted
++// projects (it does not exist there), read only inside them, and never
++// changed. The owner's own sessions and local callers are not affected.
++func TestManagedRunSessionsKeepToTheRemoteGrant(t *testing.T) {
++	grant := managedrunsvc.RemoteConfig{}
++	var grantMu sync.Mutex
++	setGrant := func(g managedrunsvc.RemoteConfig) { grantMu.Lock(); grant = g; grantMu.Unlock() }
++	runs, err := managedrunsvc.New(managedrunsvc.Deps{
++		DataDir: t.TempDir(), Config: managedrunsvc.Config{Projects: map[string]managedrunsvc.ProjectConfig{}},
++		Facts: fact.NewMemStore(nil), Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
++		Projects: lanTestProjects{path: t.TempDir()}, Git: gitx.ExecRunner{},
++		Agents: func(string, string, managedrunsvc.ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++			return nil, nil, nil, errors.New("no agents in this test")
++		},
++		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) { grantMu.Lock(); defer grantMu.Unlock(); return grant, nil },
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	shells := &remoteShells{}
++	changes := &remoteChanges{}
++	notices := remoteNotificationStream{ch: make(chan domain.NotificationEvent, 8)}
++	mgr := terminal.NewManager(&boundarySource{}, changes, discardLogger())
++	defer mgr.Close()
++	router := NewRouterWithControl(config.Config{}, discardLogger(), mgr, APIDeps{
++		Sessions: remoteSessionStore{}, ManagedRuns: runs, ShellTerminals: shells, ConversationSearch: remoteSearch{},
++		Notifications: remoteNotifications{}, NotificationStream: notices, CDC: changes, Events: changes,
++	}, ControlDeps{})
++	remote := lanControlBlock(router)
++	call := func(h http.Handler, method, path, body string) (int, string) {
++		t.Helper()
++		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
++		if body != "" {
++			req.Header.Set("Content-Type", "application/json")
++		}
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, req)
++		return rec.Code, rec.Body.String()
++	}
++	refusedWith := func(t *testing.T, h http.Handler, method, path, body string, status int, code string) {
++		t.Helper()
++		got, resp := call(h, method, path, body)
++		if got != status || !strings.Contains(resp, `"`+code+`"`) {
++			t.Fatalf("%s %s: %d %s (want %d %s)", method, path, got, resp, status, code)
++		}
++	}
++	notRefused := func(t *testing.T, h http.Handler, method, path, body string) {
++		t.Helper()
++		if _, resp := call(h, method, path, body); strings.Contains(resp, "MANAGED_RUN_") || strings.Contains(resp, "SESSION_NOT_FOUND") {
++			t.Fatalf("%s %s was refused: %s", method, path, resp)
++		}
++	}
++	ids := func(body, field string) []string {
++		var out []string
++		for _, part := range strings.Split(body, `"`+field+`":"`)[1:] {
++			out = append(out, part[:strings.Index(part, `"`)])
++		}
++		return out
++	}
++	same := func(got []string, want ...string) bool { return strings.Join(got, ",") == strings.Join(want, ",") }
++
++	// A change to a managed run session, by its path, by its preview host,
++	// by its browser, or through a shell in its workspace.
++	changesOf := func(id string) [][3]string {
++		return [][3]string{
++			{http.MethodPut, "/api/v1/sessions/" + id + "/workspace/file", `{"path":"a.txt","content":"x"}`},
++			{http.MethodPost, "/api/v1/sessions/" + id + "/kill", ""},
++			{http.MethodPost, "/api/v1/sessions/" + id + "/restore", ""},
++			{http.MethodPatch, "/api/v1/sessions/" + id, `{"displayName":"x"}`},
++			{http.MethodPost, "/api/v1/sessions/" + id + "/conversation/interrupt", ""},
++			{http.MethodPost, "/api/v1/sessions/" + id + "/artifact-versions/restore", `{}`},
++			{http.MethodGet, "/api/v1/sessions/" + id + "/browser/live", ""},
++			{http.MethodGet, "/api/v1/sessions/" + id + "/agent-browser/json", ""},
++			{http.MethodPost, "/api/v1/shell-terminals", `{"sessionId":"` + id + `"}`},
++			{http.MethodDelete, "/api/v1/shell-terminals/sh-" + id, ""},
++		}
++	}
++	readsOf := func(id string) [][3]string {
++		return [][3]string{
++			{http.MethodGet, "/api/v1/sessions/" + id, ""},
++			{http.MethodGet, "/api/v1/sessions/" + id + "/conversation", ""},
++			{http.MethodGet, "/api/v1/sessions/" + id + "/workspace/files", ""},
++			{http.MethodPost, "/api/v1/sessions/" + id + "/workspace/diffs", `{"paths":[]}`},
++		}
++	}
++
++	t.Run("remote access off", func(t *testing.T) {
++		setGrant(managedrunsvc.RemoteConfig{})
++		for _, id := range []string{"mgr-mer", "mgr-oth"} {
++			for _, c := range append(readsOf(id), changesOf(id)...) {
++				refusedWith(t, remote, c[0], c[1], c[2], http.StatusForbidden, "MANAGED_RUN_REMOTE_DISABLED")
++			}
++		}
++		// The preview hosts name the session too.
++		for _, build := range []func(string, domain.SessionID, string) (string, error){previewutil.FileURL, previewutil.ArtifactFileURL} {
++			raw, err := build("http://localhost:3001", "mgr-mer", "index.html")
++			if err != nil {
++				t.Fatal(err)
++			}
++			u, err := url.Parse(raw)
++			if err != nil {
++				t.Fatal(err)
++			}
++			req := httptest.NewRequest(http.MethodGet, u.Path, nil)
++			req.Host = u.Host
++			rec := httptest.NewRecorder()
++			remote.ServeHTTP(rec, req)
++			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "MANAGED_RUN_REMOTE_DISABLED") {
++				t.Fatalf("the preview host %s of a managed session: %d %s", u.Host, rec.Code, rec.Body.String())
++			}
++		}
++		// The owner's own session is AO's as before.
++		for _, c := range append(readsOf("own-oth"), changesOf("own-oth")...) {
++			notRefused(t, remote, c[0], c[1], c[2])
++		}
++		_, body := call(remote, http.MethodGet, "/api/v1/sessions", "")
++		if got := ids(body, "id"); !same(got, "own-oth") {
++			t.Fatalf("remote session list while off: %v", got)
++		}
++	})
++
++	t.Run("the local owner", func(t *testing.T) {
++		for _, id := range []string{"mgr-mer", "mgr-oth"} {
++			for _, c := range append(readsOf(id), changesOf(id)...) {
++				notRefused(t, router, c[0], c[1], c[2])
++			}
++		}
++		_, body := call(router, http.MethodGet, "/api/v1/sessions", "")
++		if got := ids(body, "id"); !same(got, "mgr-mer", "mgr-oth", "own-oth") {
++			t.Fatalf("local session list: %v", got)
++		}
++	})
++
++	t.Run("one project granted", func(t *testing.T) {
++		setGrant(managedrunsvc.RemoteConfig{Enabled: true, Projects: []string{"mer"}, Capabilities: []string{managedrunsvc.CapOperate}})
++		opened := shells.opened.Load()
++		for _, c := range readsOf("mgr-mer") {
++			notRefused(t, remote, c[0], c[1], c[2])
++		}
++		// Even with operate: the run's commands change a run, not this route.
++		for _, c := range changesOf("mgr-mer") {
++			refusedWith(t, remote, c[0], c[1], c[2], http.StatusForbidden, "MANAGED_RUN_REMOTE_UNSUPPORTED")
++		}
++		// The other project's managed session does not exist for the caller.
++		for _, c := range append(readsOf("mgr-oth"), changesOf("mgr-oth")...) {
++			refusedWith(t, remote, c[0], c[1], c[2], http.StatusNotFound, "SESSION_NOT_FOUND")
++		}
++		if shells.opened.Load() != opened {
++			t.Fatal("a remote caller opened a shell in a managed session's workspace")
++		}
++		// Lists and search show the granted managed session and the owner's.
++		for _, tc := range []struct{ path, field string }{
++			{"/api/v1/sessions", "id"}, {"/api/v1/orchestrators", "id"},
++		} {
++			_, body := call(remote, http.MethodGet, tc.path, "")
++			if got := ids(body, tc.field); !same(got, "mgr-mer", "own-oth") {
++				t.Fatalf("remote %s: %v", tc.path, got)
++			}
++		}
++		// A session that cannot be looked up is not shown to a remote caller.
++		_, body := call(remote, http.MethodGet, "/api/v1/conversations/search?query=x", "")
++		if got := ids(body, "messageId"); !same(got, "m1", "m3") {
++			t.Fatalf("remote search: %v %s", got, body)
++		}
++		_, body = call(remote, http.MethodGet, "/api/v1/shell-terminals", "")
++		if got := ids(body, "handleId"); !same(got, "sh-mgr-mer", "sh-own-oth", "sh-free") {
++			t.Fatalf("remote shells: %v", got)
++		}
++		_, body = call(remote, http.MethodGet, "/api/v1/notifications", "")
++		if got := ids(body, "title"); !same(got, "n-mgr-mer", "n-own-oth", "n-") {
++			t.Fatalf("remote notifications: %v %s", got, body)
++		}
++		// A shell in a session the run does not drive opens as before.
++		notRefused(t, remote, http.MethodPost, "/api/v1/shell-terminals", `{"sessionId":"own-oth"}`)
++		if shells.opened.Load() != opened+1 {
++			t.Fatal("the owner's own session lost its remote shell")
++		}
++		// Locally the lists are whole.
++		_, body = call(router, http.MethodGet, "/api/v1/conversations/search?query=x", "")
++		if got := ids(body, "messageId"); !same(got, "m1", "m2", "m3", "m4") {
++			t.Fatalf("local search: %v", got)
++		}
++	})
++
++	t.Run("the change and notification streams", func(t *testing.T) {
++		setGrant(managedrunsvc.RemoteConfig{Enabled: true, Projects: []string{"mer"}})
++		// stream reads a stream for a moment; live is sent once the stream
++		// has subscribed.
++		stream := func(h http.Handler, path, field string, live func()) []string {
++			ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
++			defer cancel()
++			req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
++			rec := httptest.NewRecorder()
++			done := make(chan struct{})
++			go func() { defer close(done); h.ServeHTTP(rec, req) }()
++			time.Sleep(150 * time.Millisecond)
++			live()
++			<-done
++			return ids(rec.Body.String(), field)
++		}
++		// The log replays seq 1..3; seq 4 and 5 come live.
++		publish := func() {
++			changes.publish(cdc.Event{Seq: 4, ProjectID: "oth", SessionID: "mgr-oth", Type: cdc.EventSessionUpdated, Payload: json.RawMessage(`{}`)})
++			changes.publish(cdc.Event{Seq: 5, ProjectID: "mer", SessionID: "mgr-mer", Type: cdc.EventSessionUpdated, Payload: json.RawMessage(`{}`)})
++		}
++		if got := stream(remote, "/api/v1/events?after=0", "sessionId", publish); !same(got, "mgr-mer", "own-oth", "mgr-mer") {
++			t.Fatalf("remote change stream: %v", got)
++		}
++		if got := stream(router, "/api/v1/events?after=0", "sessionId", publish); !same(got, "mgr-mer", "mgr-oth", "own-oth", "mgr-oth", "mgr-mer") {
++			t.Fatalf("local change stream: %v", got)
++		}
++		notify := func() {
++			for _, id := range []domain.SessionID{"mgr-oth", "own-oth", "mgr-mer"} {
++				notices.ch <- domain.NotificationEvent{Kind: domain.NotificationCreated, Record: domain.NotificationRecord{ID: "x", SessionID: id, Title: "n-" + string(id)}}
++			}
++		}
++		if got := stream(remote, "/api/v1/notifications/stream", "title", notify); !same(got, "n-own-oth", "n-mgr-mer") {
++			t.Fatalf("remote notification stream: %v", got)
++		}
++		if got := stream(router, "/api/v1/notifications/stream", "title", notify); !same(got, "n-mgr-oth", "n-own-oth", "n-mgr-mer") {
++			t.Fatalf("local notification stream: %v", got)
++		}
++		// The grant is taken back: the next stream leaves out the run's
++		// sessions.
++		setGrant(managedrunsvc.RemoteConfig{})
++		if got := stream(remote, "/api/v1/events?after=0", "sessionId", func() {}); !same(got, "own-oth") {
++			t.Fatalf("remote change stream after the grant was taken back: %v", got)
++		}
++	})
++
++	t.Run("the terminal stream", func(t *testing.T) {
++		setGrant(managedrunsvc.RemoteConfig{Enabled: true, Projects: []string{"mer"}, Capabilities: []string{managedrunsvc.CapOperate}})
++		srv := httptest.NewServer(remote)
++		defer srv.Close()
++		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer cancel()
++		conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/mux", nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer conn.Close(websocket.StatusNormalClosure, "")
++		type frame struct {
++			Ch, ID, Type, Error string
++			Session             *struct{ SessionID string }
++		}
++		next := func(ch string, types ...string) frame {
++			t.Helper()
++			for {
++				var f frame
++				if err := wsjson.Read(ctx, conn, &f); err != nil {
++					t.Fatalf("waiting for %s %v: %v", ch, types, err)
++				}
++				if f.Ch == ch && (len(types) == 0 || strings.Contains(","+strings.Join(types, ",")+",", ","+f.Type+",")) {
++					return f
++				}
++			}
++		}
++		// A shell in the granted managed session's workspace and the session
++		// itself: refused. A free shell: attached.
++		for _, id := range []string{"sh-mgr-mer", "mgr-mer"} {
++			if err := wsjson.Write(ctx, conn, map[string]any{"ch": "terminal", "type": "open", "id": id, "cols": 80, "rows": 24}); err != nil {
++				t.Fatal(err)
++			}
++			if f := next("terminal", "opened", "error"); f.Type != "error" || f.ID != id || !strings.Contains(f.Error, "managed run") {
++				t.Fatalf("remote open of %s: %+v", id, f)
++			}
++		}
++		if err := wsjson.Write(ctx, conn, map[string]any{"ch": "terminal", "type": "open", "id": "sh-free", "cols": 80, "rows": 24}); err != nil {
++			t.Fatal(err)
++		}
++		if f := next("terminal", "opened", "error"); f.Type != "opened" || f.ID != "sh-free" {
++			t.Fatalf("remote open of a free shell: %+v", f)
++		}
++		// Session changes: the other project's managed session is left out.
++		changes.mu.Lock()
++		before := len(changes.subs)
++		changes.mu.Unlock()
++		if err := wsjson.Write(ctx, conn, map[string]any{"ch": "subscribe", "type": "subscribe"}); err != nil {
++			t.Fatal(err)
++		}
++		deadline := time.Now().Add(2 * time.Second)
++		for {
++			changes.mu.Lock()
++			n := len(changes.subs)
++			changes.mu.Unlock()
++			if n > before || time.Now().After(deadline) {
++				break
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++		for _, e := range []cdc.Event{remoteTestEvents[1], remoteTestEvents[2], remoteTestEvents[0]} {
++			changes.publish(e)
++		}
++		for _, want := range []string{"own-oth", "mgr-mer"} {
++			if f := next("sessions"); f.Session == nil || f.Session.SessionID != want {
++				t.Fatalf("remote session change: %+v (want %s)", f, want)
++			}
++		}
++	})
++}
+diff --git a/backend/internal/httpd/router.go b/backend/internal/httpd/router.go
+index 1f6713fac2..7de0c8747f 100644
+--- a/backend/internal/httpd/router.go
++++ b/backend/internal/httpd/router.go
+@@ -59,6 +59,8 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
+ 	r.Use(codexAccountOriginMiddleware(cfg.AllowedOrigins))
+ 	r.Use(mobileControlOriginMiddleware(cfg.AllowedOrigins))
+ 	r.Use(corsMiddleware(cfg.AllowedOrigins))
++	// Before the preview hosts: they name a session too.
++	r.Use(managedSessionRemoteMiddleware(api.remote))
+ 	r.Use(previewOriginMiddleware(api.sessions))
+ 
+ 	// JSON envelopes for unmatched routes / methods — chi's defaults are
+@@ -68,6 +70,7 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
+ 	r.MethodNotAllowed(methodNotAllowedJSON)
+ 
+ 	mountHealth(r, cfg)
++	guardTerminals(termMgr, api.remote, deps.ShellTerminals)
+ 	mountTerminalMux(r, termMgr, log, cfg.AllowedOrigins)
+ 	mountControl(r, control)
+ 	mountTelemetry(r, cfg, deps.Telemetry)
+diff --git a/backend/internal/service/managedrun/remote.go b/backend/internal/service/managedrun/remote.go
+index 6bf5dbf199..aa529c9bff 100644
+--- a/backend/internal/service/managedrun/remote.go
++++ b/backend/internal/service/managedrun/remote.go
+@@ -186,6 +186,35 @@ func (a access) command(cmdType string) error {
+ 	return a.operate()
+ }
+ 
++// RemoteSession decides what a remote caller may do with a session the
++// managed run engine drives (a worker, reviewer or planning agent session)
++// when it reaches that session through AO's own routes rather than the
++// managed run API: the conversation, the workspace, the session lists, the
++// change streams, shells and terminals (CL-145).
++//
++//   - remote access off: refused, as on the managed run routes;
++//   - a project outside the grant: the session does not exist for the
++//     caller, as a run of that project does not;
++//   - reading it: allowed with the grant;
++//   - changing it (a file written in its workspace, a shell there, its
++//     browser, a kill, a restore): refused whatever the grant says. The run
++//     drives its sessions and records what happens in them; a change made
++//     beside the run is in no ledger, and a remote caller changes a run with
++//     the run's own commands (operate).
++func (s *Service) RemoteSession(ctx context.Context, projectID string, change bool) error {
++	a, err := s.access(ctx)
++	if err != nil || !a.remote {
++		return err
++	}
++	if !a.sees(projectID) {
++		return apierr.NotFound("SESSION_NOT_FOUND", "Unknown session")
++	}
++	if change {
++		return apierr.Forbidden("MANAGED_RUN_REMOTE_UNSUPPORTED", "A managed run drives this session; change it on the owning desktop or with the run's commands")
++	}
++	return nil
++}
++
+ // RemoteStatus reports whether remote callers reach managed runs, and what
+ // they may do. It answers a remote caller even while access is off.
+ func (s *Service) RemoteStatus(_ context.Context) RemoteStatus {
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 270d5df200..0e59d8bcdd 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -285,6 +285,40 @@ func TestRemoteGrantIsReadPerRequest(t *testing.T) {
+ 	}
+ }
+ 
++// CL-145: a remote caller that reaches a managed run's session through AO's
++// own routes gets the same answer as on the run's routes: nothing while
++// remote access is off, no such session outside the granted projects, a read
++// inside them, and never a change, whatever the grant says. The local owner
++// is not affected, and the grant is read again for every request.
++func TestRemoteSessionFollowsTheGrant(t *testing.T) {
++	f, grant := remoteFixture(t)
++	remote := WithRemoteCaller(context.Background())
++	for _, change := range []bool{false, true} {
++		if err := f.svc.RemoteSession(context.Background(), "mer", change); err != nil {
++			t.Fatalf("the local owner, change %v: %v", change, err)
++		}
++	}
++	if err := f.svc.RemoteSession(remote, "mer", false); apiCode(err) != "MANAGED_RUN_REMOTE_DISABLED" {
++		t.Fatalf("remote read while off: %v", err)
++	}
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}, Capabilities: []string{CapOperate}}
++	if err := f.svc.RemoteSession(remote, "mer", false); err != nil {
++		t.Fatalf("remote read of a granted project: %v", err)
++	}
++	if err := f.svc.RemoteSession(remote, "mer", true); apiCode(err) != "MANAGED_RUN_REMOTE_UNSUPPORTED" {
++		t.Fatalf("remote change with operate: %v", err)
++	}
++	for _, change := range []bool{false, true} {
++		if err := f.svc.RemoteSession(remote, "oth", change); apiCode(err) != "SESSION_NOT_FOUND" {
++			t.Fatalf("a session of a project outside the grant, change %v: %v", change, err)
++		}
++	}
++	*grant = RemoteConfig{}
++	if err := f.svc.RemoteSession(remote, "mer", false); apiCode(err) != "MANAGED_RUN_REMOTE_DISABLED" {
++		t.Fatalf("after the grant was taken back: %v", err)
++	}
++}
++
+ // AT29, AT65, AT70: a client that reconnects asks with the last fact
+ // sequence it saw. Nothing comes back while the run stands still; after any
+ // change the whole current state does, the same for a local and a remote
+diff --git a/backend/internal/terminal/manager.go b/backend/internal/terminal/manager.go
+index 06f79e5be2..377ccd19a0 100644
+--- a/backend/internal/terminal/manager.go
++++ b/backend/internal/terminal/manager.go
+@@ -73,6 +73,13 @@ type Manager struct {
+ 	inputLeaseMu sync.RWMutex
+ 	inputLease   sessionguard.InputLease
+ 
++	// remoteOpen and remoteVisible keep a remote caller off the terminals of
++	// sessions it may not reach, and out of their changes (set by the HTTP
++	// layer; nil checks nothing).
++	remoteMu      sync.RWMutex
++	remoteOpen    func(ctx context.Context, terminalID string) error
++	remoteVisible func(ctx context.Context) func(sessionID string) bool
++
+ 	// inputMu guards inputBlocked and lastInputAt. It is held only briefly, never
+ 	// across a pane write.
+ 	inputMu      sync.Mutex
+@@ -129,6 +136,27 @@ func (m *Manager) SetSessionInputLease(lease sessionguard.InputLease) {
+ 	m.inputLeaseMu.Unlock()
+ }
+ 
++// remoteSessionBacklog bounds the session changes waiting for a remote
++// connection's visibility check.
++const remoteSessionBacklog = 1024
++
++// SetRemoteGuard late-binds the checks for callers of the authenticated
++// listener: open decides whether a connection may attach to a terminal (an
++// error refuses the open); visible returns, for a connection, whether it is
++// told about a session's changes, or nil when it is told about all of them.
++// Both get the connection's request context.
++func (m *Manager) SetRemoteGuard(open func(ctx context.Context, terminalID string) error, visible func(ctx context.Context) func(sessionID string) bool) {
++	m.remoteMu.Lock()
++	m.remoteOpen, m.remoteVisible = open, visible
++	m.remoteMu.Unlock()
++}
++
++func (m *Manager) remoteGuard() (func(context.Context, string) error, func(context.Context) func(string) bool) {
++	m.remoteMu.RLock()
++	defer m.remoteMu.RUnlock()
++	return m.remoteOpen, m.remoteVisible
++}
++
+ func (m *Manager) acquireSessionInput(id string) (func(), bool) {
+ 	m.inputLeaseMu.RLock()
+ 	lease := m.inputLease
+@@ -648,6 +676,12 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string) {
+ 		return // already open on this conn; avoid a duplicate attach
+ 	}
+ 	c.mu.Unlock()
++	if open, _ := c.mgr.remoteGuard(); open != nil {
++		if err := open(c.ctx, id); err != nil {
++			c.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgError, Error: err.Error()})
++			return
++		}
++	}
+ 
+ 	// a is captured by onExit before assignment; safe because the attach loop —
+ 	// the only thing that fires onExit — starts after the registration below.
+@@ -724,7 +758,7 @@ func (c *connState) handleSubscribe(msg clientMsg) {
+ 	}
+ 	c.mu.Unlock()
+ 
+-	unsub := c.mgr.events.Subscribe(func(e cdc.Event) {
++	forward := func(e cdc.Event) {
+ 		c.enqueue(serverMsg{
+ 			Ch:   chSessions,
+ 			Type: msgSnapshot,
+@@ -735,7 +769,38 @@ func (c *connState) handleSubscribe(msg clientMsg) {
+ 				EventType: string(e.Type),
+ 			},
+ 		})
+-	})
++	}
++	deliver := forward
++	var visible func(string) bool
++	if _, v := c.mgr.remoteGuard(); v != nil {
++		visible = v(c.ctx)
++	}
++	if visible != nil {
++		// Deciding may read the store and the settings: never in the
++		// broadcaster's goroutine. A remote connection that falls this far
++		// behind is closed, as the event stream is; it resubscribes.
++		pending := make(chan cdc.Event, remoteSessionBacklog)
++		go func() {
++			for {
++				select {
++				case <-c.ctx.Done():
++					return
++				case e := <-pending:
++					if visible(e.SessionID) {
++						forward(e)
++					}
++				}
++			}
++		}()
++		deliver = func(e cdc.Event) {
++			select {
++			case pending <- e:
++			default:
++				c.cancel()
++			}
++		}
++	}
++	unsub := c.mgr.events.Subscribe(deliver)
+ 	c.mu.Lock()
+ 	c.unsubEvts = unsub
+ 	c.mu.Unlock()

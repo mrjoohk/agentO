@@ -81,8 +81,8 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT23 | 적용 직후 기록 전 장애 | L2 | `TestE2ECrashDuringApplyReconciles`(A2), `TestE2EApplyIsVerifiedAgainAfterARestart`·`TestE2EApplyThatDiffersAfterARestartIsNotVerified`(A1), `TestE2EApplyFaultLeavesTheTargetAndCanBeRetried`(A1 장애 주입) | 통과 | 재시작한 daemon이 결과를 다시 대조해 `verified`를 정한다(CL-93). A3의 같은 장애 주입은 없음 |
 | AT24 | 승인 위조 요청 | L2 | `TestApprovePlanReceiptConflict`(주체가 receipt에 결박) | 부분 | 인증과 owner context는 AO 게이트웨이 |
 | AT25 | 메모리의 악성 지시 | — | — | 후속 | 메모리(P1) |
-| AT26 | remote 기본 비활성 | L2, L3 | `TestRemoteAccessIsOffByDefault`, `TestManagedRunRemoteContractThroughHTTP`, `TestManagedRunRemoteContractThroughTheRealLANListener` | 부분 | 관리 실행 경로는 소유자 grant 없이는 인증된 원격 호출자에게도 전부 거부(B11, 6.18·6.32절). listener·tunnel이 자동으로 열리지 않는다는 것은 AO의 기존 보장이고 여기서 시험하지 않음 |
-| AT27 | 무인증·교차 접근 | L2, L3 | `TestRemoteCallerSeesOnlyGrantedProjects`, `TestManagedRunRemoteContractThroughHTTP`, `TestManagedRunRemoteContractThroughTheRealLANListener` | 통과 | 실제 인증 listener를 거친 요청으로 확인(6.32): credential이 없거나 틀리면 모든 관리 실행 경로가 401(반복하면 잠금 429)이고 응답에 Run 정보가 없다. 인증된 원격 호출자도 다른 프로젝트의 Run·명령·URL 직접 호출은 404. terminal upgrade·SSE replay는 관리 실행 경로에 없다(AO의 기존 경로) |
+| AT26 | remote 기본 비활성 | L2, L3 | `TestRemoteAccessIsOffByDefault`, `TestManagedRunRemoteContractThroughHTTP`, `TestManagedRunRemoteContractThroughTheRealLANListener`, `TestManagedRunSessionsKeepToTheRemoteGrant` | 부분 | 관리 실행 경로는 소유자 grant 없이는 인증된 원격 호출자에게도 전부 거부(B11, 6.18·6.32절). listener·tunnel이 자동으로 열리지 않는다는 것은 AO의 기존 보장이고 여기서 시험하지 않음. 관리 세션에 닿는 AO 기존 경로도 원격 OFF면 거부(6.89) |
+| AT27 | 무인증·교차 접근 | L2, L3 | `TestRemoteCallerSeesOnlyGrantedProjects`, `TestManagedRunRemoteContractThroughHTTP`, `TestManagedRunRemoteContractThroughTheRealLANListener`, `TestRemoteSessionFollowsTheGrant`, `TestManagedRunSessionsKeepToTheRemoteGrant` | 통과 | 실제 인증 listener를 거친 요청으로 확인(6.32): credential이 없거나 틀리면 모든 관리 실행 경로가 401(반복하면 잠금 429)이고 응답에 Run 정보가 없다. 인증된 원격 호출자도 다른 프로젝트의 Run·명령·URL 직접 호출은 404. terminal upgrade·SSE replay는 관리 실행 경로에 없다(AO의 기존 경로). 그 AO 기존 경로(세션·터미널·변경 스트림 등)도 관리 세션에는 같은 grant를 따른다: 다른 프로젝트의 관리 세션은 404, 원격 변경은 거부(6.89, CL-145) |
 | AT28 | 같은 command ID / 다른 payload | L2 | `TestApprovePlanReceipt`, `TestApprovePlanReceiptConflict`, `TestProposePlanAfterRequestRevision`, `TestE2EGrantBudgetRetryGrantsOnce`, `TestCreateRunIdempotent` | 통과 | 부분 실패 뒤 같은 ID 재시도도 사실 1회 |
 | AT29 | 원격 단절·재접속 | L2, L3 | `TestChangesSinceTheLastSeenFact`, `TestManagedRunRemoteContractThroughHTTP`, `TestE2ECrashAfterWorkspaceCreate`(효과 멱등) | 통과 | seq 기반 재연결 조회로 상태 전체를 맞춘다(이벤트 replay 없음). 실제 인증 listener를 통한 단절·재접속은 미실행 |
 | AT30 | 권한 회수·credential 회전 | L2, L3 | `TestRemoteGrantIsReadPerRequest`, `TestManagedRunRemoteContractThroughTheRealLANListener` | 통과 | grant를 거두면 다음 원격 요청부터 거부, 연결 비밀번호를 바꾸면 옛 비밀번호는 바로 401(실제 listener). 기기별 회수는 기기별 credential이 생긴 뒤(P1) |
@@ -706,7 +706,7 @@ patch `b36_managedrun_remote_real_listener_test.patch`(b35 위 증분, 시험 1�
 | 인증된 원격 호출자 | 원격 OFF면 403 `MANAGED_RUN_REMOTE_DISABLED`, 상태 조회는 `disabled`. 프로젝트 mer만 grant하면 목록에 mer의 Run만, mer의 상세·계획·변경 내용·근거는 200, oth의 Run은 조회·명령 모두 404. view만으로는 취소 403, operate로도 승인은 403 `MANAGED_RUN_REMOTE_UNSUPPORTED`, operate면 취소는 된다 |
 | 회수·회전 | grant를 거두면 다음 요청부터 403. 비밀번호를 바꾸면 옛 비밀번호는 401, 새 비밀번호로 조회. 다른 host ID를 기대하는 요청은 421 |
 | 실행 | 2회 반복 통과, `internal/httpd` 전체 통과 |
-| 하지 않은 것 | 다른 기기에서의 실제 접속(휴대폰·tunnel), 기기별 credential과 회수(P1), 관리 세션에 대한 AO 기존 원격 경로(세션·터미널)의 범위 검사 |
+| 하지 않은 것 | 다른 기기에서의 실제 접속(휴대폰·tunnel), 기기별 credential과 회수(P1), ~~관리 세션에 대한 AO 기존 원격 경로(세션·터미널)의 범위 검사~~(12-18 6.89에서 함) |
 
 ### 6.33 처음부터 다시 만드는 빌드 확인 (2026-11-19, 사용자 PC)
 
@@ -1664,3 +1664,18 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | worker가 도는 실제 Run과 실제 host 대기에서의 확인(구독 사용), 화면의 용량 대기에 자원 보이기 |
 
 진척: 값 그대로(B06 후속, CL-139처럼). Σ 3026, 94.56%. 수용 시험 그대로(85%).
+
+### 6.89 관리 세션에 닿는 AO 기존 원격 경로의 범위 (2026-12-18, 새 PC)
+
+결정은 CL-145. B11의 남은 공백: CL-79~83의 grant는 관리 실행 경로에만 걸려 있었다. 관리 세션(worker·리뷰어·계획 에이전트의 AO 세션)은 AO의 기존 경로로도 닿는다. 그래서 원격이 꺼져 있어도 페어링된 기기가 관리 세션을 읽을 수 있었다. 작업 공간 파일 쓰기, 종료·복원, 그 작업 공간의 shell, 세션 브라우저 조작도 할 수 있었다. 이제 그 경로들이 같은 grant를 따른다: 원격 OFF면 거부, grant 밖 프로젝트의 관리 세션은 없는 세션, 읽기만 되고 변경은 `operate`로도 거부. AO patch `b69_managedrun_remote_session_scope.patch`(14개 파일). 엔진 변경과 구독 사용은 없다. 무거운 실행은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 서비스 시험(새 1개) | `TestRemoteSessionFollowsTheGrant`: 로컬은 읽기·변경 모두 됨. 원격 OFF면 `MANAGED_RUN_REMOTE_DISABLED`. mer만 grant(`operate` 포함)하면 mer는 읽기만 되고 변경은 `MANAGED_RUN_REMOTE_UNSUPPORTED`, oth는 읽기·변경 모두 `SESSION_NOT_FOUND`. grant를 거두면 다음 요청부터 다시 거부 |
+| HTTP 시험(새 1개) | `TestManagedRunSessionsKeepToTheRemoteGrant`: 실제 router(`NewRouterWithControl`)와 실제 관리 실행 서비스에 LAN 표시를 붙인 요청을 보낸다. 세션은 mer·oth의 관리 세션과 oth의 소유자 세션이다. (1) 원격 OFF: 두 관리 세션의 읽기 4가지(세션, 대화, 작업 공간 파일 목록, 읽는 POST `workspace/diffs`)와 변경 10가지가 모두 403 `MANAGED_RUN_REMOTE_DISABLED`. 변경 10가지는 작업 공간 파일 쓰기, 종료, 복원, 이름 바꾸기, 대화 중단, artifact 복원, `browser/live`, `agent-browser/*`, 그 세션의 shell 열기, 그 작업 공간 shell 닫기다. preview host와 artifact host도 같다. 소유자 세션은 모두 그대로, 세션 목록에는 소유자 세션만. (2) 로컬: 모두 그대로, 목록은 셋 다. (3) mer grant(`operate`): mer 읽기는 되고 변경 10가지는 403 `MANAGED_RUN_REMOTE_UNSUPPORTED`, shell은 열리지 않음. oth 관리 세션은 읽기·변경 모두 404 `SESSION_NOT_FOUND`. 세션 목록·`/orchestrators`·대화 검색·shell 목록·알림 목록에서 oth 관리 세션이 빠짐. 저장소에서 찾을 수 없는 세션의 검색 결과도 원격에는 빠지고 로컬에는 보임. 소유자 세션의 shell은 원격에서도 열림. (4) 변경 스트림 `/events`: replay(seq 1~3)와 live(seq 4·5) 모두 oth 관리 세션을 뺌(로컬은 다 받음). 알림 스트림도 같음. grant를 거두면 다음 스트림은 소유자 세션만. (5) 터미널 mux(실제 WebSocket): mer 관리 세션과 그 작업 공간 shell은 열기가 오류 frame, 세션이 없는 shell은 열림. 세션 변경 구독에서 oth 관리 세션이 빠짐. 3회 반복 통과 |
+| 변이 확인 | 23건 모두 시험이 잡음. 21건은 처음부터 잡혔다. shell 목록 필터 빼기는 처음 형태가 빌드를 깨서 컴파일되는 형태로 다시 넣어 잡았다. "찾을 수 없는 세션을 보여 줌"은 처음에 놓쳐, 시험에 그 경우를 더한 뒤에 잡혔다. 23건: 미들웨어 빼기, 모든 요청을 읽기로, 읽는 POST를 변경으로, 브라우저를 읽기로, preview host를 보지 않음, 세션 목록·`/orchestrators`·검색·알림 목록·알림 스트림·shell 목록 필터 빼기, shell 열기·닫기 검사 빼기, 변경 스트림의 replay·live 필터 빼기, 터미널 검사 연결 빼기, 터미널의 shell 조회 빼기, 터미널 열기 검사 빼기, 터미널 변경 구독 필터 빼기, 판정 연결 빼기, 찾을 수 없는 세션 보이기, 서비스의 변경 허용, 서비스의 프로젝트 검사 빼기. 되돌린 파일의 해시가 원래와 같음 |
+| AO 패키지 | gofmt·`go vet` 깨끗. `internal/httpd`, `apispec`, `specgen`, `envelope`, `internal/terminal`, `internal/service/managedrun`(122.5초) 통과. `httpd/controllers`는 알려진 무관 Windows 실패 4개만(`TestListDirsRejectsRelativeAndMissingPaths`, `TestBridgeStatusConcurrentSecurePairing`, `TestArtifactFileRouteServesOnlyRegularFilesInsideTheDirectory`, `TestProjectsAPI_Clone`: 회귀 스크립트의 `HTTP_KNOWN`과 같음) |
+| AO | patch 작업 트리 HEAD `5a52e9c66f`(b69), tree `d30ea191…`. `package_check.sh e16e6f002 5a52e9c66f`: patch 59개 적용, tree가 작업 트리 HEAD와 같음, 빌드, 서비스(101.3초)·HTTP(9.5초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-18 14:59). 실제 daemon(loopback만)에서 세션 목록 200, `managed-run-remote` `disabled`, Run 7개, `/events` 스트림이 그대로 옴(이 PC에는 열린 세션이 없어 관리 세션 하나를 보지는 못함) |
+| 하지 않은 것 | 다른 기기(휴대폰·tunnel)에서의 실제 접속(LAN listener를 여는 것은 네트워크 노출이라 하지 않음), 목록의 수(알림의 안 읽음·미해결 수, 세션 목록의 보관 수)에서 관리 세션 빼기 |
+
+진척: B11 86 → 90(구현자 판단: "남은 것"의 AO 기존 원격 경로 공백이 시험 근거로 끝남. 다른 기기의 실제 접속과 artifact 원격 다운로드가 남음). Σ 3026 → 3034, 94.81%. 수용 시험 그대로(85%: AT26은 listener 쪽 앞 절반 때문에 부분 그대로).
