@@ -15,11 +15,23 @@ import (
 // fakeGate refuses the kinds in deny and counts the validation slots it
 // handed out and got back.
 type fakeGate struct {
-	mu       sync.Mutex
-	deny     map[engine.WorkKind]string
-	detail   string // the refusals' detail, "test refusal" when empty
+	mu     sync.Mutex
+	deny   map[engine.WorkKind]string
+	detail string // the refusals' detail, "test refusal" when empty
+	// resource, when set, is what every refusal waits for; else the
+	// resource of the reason, as AO's gate says it.
+	resource string
 	requests []engine.HostRequest
 	open     int // validation slots not released
+}
+
+// resourceOf is what a refusal of reason waits for.
+func (g *fakeGate) resourceOf(reason string) string {
+	if g.resource != "" {
+		return g.resource
+	}
+	return map[string]string{"host_workers": engine.ResourceWorkerSlots, "host_validations": engine.ResourceValidationSlots,
+		"host_memory": engine.ResourceMemory}[reason]
 }
 
 func (g *fakeGate) Admit(_ context.Context, req engine.HostRequest) engine.HostDecision {
@@ -31,7 +43,7 @@ func (g *fakeGate) Admit(_ context.Context, req engine.HostRequest) engine.HostD
 		if d == "" {
 			d = "test refusal"
 		}
-		return engine.HostDecision{Reason: r, Detail: d}
+		return engine.HostDecision{Reason: r, Detail: d, Resource: g.resourceOf(r)}
 	}
 	if req.Kind != engine.WorkValidation {
 		return engine.HostDecision{OK: true}
@@ -91,7 +103,8 @@ func TestHostGateHoldsWorkUntilAdmitted(t *testing.T) {
 		t.Fatalf("work ran or held while refused: phase %s", pr.Run.Phase)
 	}
 	ws := w.c.HostWaits(run, pr)
-	if v := waitsOf(ws, engine.WorkValidation); len(v) != 1 || v[0].TaskID != "" || v[0].Reason != "host_validations" || v[0].Scope != engine.WaitScopeHost {
+	if v := waitsOf(ws, engine.WorkValidation); len(v) != 1 || v[0].TaskID != "" || v[0].Reason != "host_validations" || v[0].Scope != engine.WaitScopeHost ||
+		v[0].Resource != engine.ResourceValidationSlots {
 		t.Fatalf("baseline wait: %+v", ws)
 	}
 
@@ -104,7 +117,9 @@ func TestHostGateHoldsWorkUntilAdmitted(t *testing.T) {
 	}
 	ws = w.c.HostWaits(run, pr)
 	starts := waitsOf(ws, engine.WorkStart)
-	if len(starts) != 2 || starts[0].Reason != "host_workers" || starts[1].Reason != "host_workers" || pr.Task("T01").State != fact.StateReady {
+	// The second waits behind the first, for what the first waits for.
+	if len(starts) != 2 || starts[0].Reason != "host_workers" || starts[1].Reason != "host_workers" || pr.Task("T01").State != fact.StateReady ||
+		starts[0].Resource != engine.ResourceWorkerSlots || starts[1].Resource != engine.ResourceWorkerSlots {
 		t.Fatalf("start waits: %+v", ws)
 	}
 	if v := waitsOf(ws, engine.WorkValidation); len(v) != 0 {
@@ -126,7 +141,7 @@ func TestHostGateHoldsWorkUntilAdmitted(t *testing.T) {
 		}
 	}
 	ws = w.c.HostWaits(run, pr)
-	if r := waitsOf(ws, engine.WorkReview); len(r) != 2 || r[0].Reason != "host_memory" {
+	if r := waitsOf(ws, engine.WorkReview); len(r) != 2 || r[0].Reason != "host_memory" || r[0].Resource != engine.ResourceMemory {
 		t.Fatalf("review waits: %+v", ws)
 	}
 	if s := waitsOf(ws, engine.WorkStart); len(s) != 0 {
@@ -225,6 +240,10 @@ func TestHostWaitsShowRunLimits(t *testing.T) {
 		for _, hw := range w.c.HostWaits(run, pr) {
 			if hw.Scope == engine.WaitScopeRun && hw.Reason == "worker_capacity" && hw.Kind == engine.WorkStart {
 				seen = true
+				// A limit of the run's own waits for no host resource.
+				if hw.Resource != "" {
+					t.Fatalf("run-scope wait with a resource: %+v", hw)
+				}
 			}
 		}
 		if !progressed {
@@ -299,6 +318,20 @@ func TestWaitsChangedTellsTheHost(t *testing.T) {
 		t.Fatalf("%d calls after the reason changed, want 2", n)
 	}
 
+	// The same reason, waiting for another resource: told.
+	g.mu.Lock()
+	g.resource = engine.ResourceValidationSlots
+	g.mu.Unlock()
+	if _, err := w.step(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(); n != 3 {
+		t.Fatalf("%d calls after the resource changed, want 3", n)
+	}
+	g.mu.Lock()
+	g.resource = ""
+	g.mu.Unlock()
+
 	// The baseline admitted (its wait ends) and the start refused (a new
 	// wait): both told, once each, however often the start is asked.
 	g.set(map[engine.WorkKind]string{engine.WorkStart: "host_workers"})
@@ -312,8 +345,22 @@ func TestWaitsChangedTellsTheHost(t *testing.T) {
 	if s := waitsOf(ws, engine.WorkStart); len(s) != 1 || len(waitsOf(ws, engine.WorkValidation)) != 0 {
 		t.Fatalf("waits: %+v", ws)
 	}
-	if n := count(); n != 4 {
-		t.Fatalf("%d calls after the baseline and the refused start, want 4", n)
+	if n := count(); n != 5 {
+		t.Fatalf("%d calls after the baseline and the refused start, want 5", n)
+	}
+
+	// The start waits for another resource, for the same reason: told.
+	g.mu.Lock()
+	g.resource = engine.ResourceMemory
+	g.mu.Unlock()
+	if _, err := w.step(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if s := waitsOf(w.c.HostWaits(run, pr), engine.WorkStart); len(s) != 1 || s[0].Resource != engine.ResourceMemory {
+		t.Fatalf("start wait: %+v", s)
+	}
+	if n := count(); n != 6 {
+		t.Fatalf("%d calls after the start's resource changed, want 6", n)
 	}
 
 	// Everything admitted: the start's wait ends; the work after it waits
@@ -326,8 +373,8 @@ func TestWaitsChangedTellsTheHost(t *testing.T) {
 	if ws := w.c.HostWaits(run, pr); len(ws) != 0 {
 		t.Fatalf("waits after the run: %+v", ws)
 	}
-	if n := count(); n != 5 {
-		t.Fatalf("%d calls at the end, want 5", n)
+	if n := count(); n != 7 {
+		t.Fatalf("%d calls at the end, want 7", n)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -757,6 +804,10 @@ func TestReviewsGoOnWhileTheIntegrationWaitsForAValidationSlot(t *testing.T) {
 					ws := t02Waits()
 					return pr.Task("T01").State == fact.StateIntegrated && integrationWaits() && len(ws) == 1 && ws[0].Reason == engine.ReasonIntegrationFirst
 				})
+				// Behind the integration, a wait waits for what the integration waits for.
+				if ws := t02Waits(); ws[0].Resource != engine.ResourceMemory {
+					t.Fatalf("T02's wait behind the integration: %+v", ws)
+				}
 				// Now the integration waits for the resource of the case.
 				reason = tc.reason
 				g.waitFor(tc.reason, tc.resource)
@@ -787,7 +838,7 @@ func TestReviewsGoOnWhileTheIntegrationWaitsForAValidationSlot(t *testing.T) {
 						t.Fatalf("T02's review asked the host %d more times while the integration waited for %q", n-asked, tc.resource)
 					}
 					if st := pr.Task("T02").State; st != fact.StateReviewing || len(t02) != 1 || t02[0].Kind != engine.WorkReview ||
-						t02[0].Scope != engine.WaitScopeRun || t02[0].Reason != engine.ReasonIntegrationFirst {
+						t02[0].Scope != engine.WaitScopeRun || t02[0].Reason != engine.ReasonIntegrationFirst || t02[0].Resource != tc.resource {
 						t.Fatalf("T02 is %s with waits %+v; want reviewing behind the integration", st, t02)
 					}
 				}

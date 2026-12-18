@@ -1694,3 +1694,20 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | submodule을 작업 트리에 checkout하기(명시적 미지원으로 둠), LFS 객체를 관리 실행이 대신 받기(네트워크·credential이 필요해 소유자 몫), AO 실제 daemon과 실제 worker로의 확인(구독 사용) |
 
 진척: B06 98 → 99(구현자 판단: "남은 것"의 긴 경로·LFS가 시험 근거로 끝남. 실제 Run의 백그라운드 검증·리뷰와 후보 검증 병렬 확인이 남음). Σ 3034 → 3036, 94.88%. 수용 시험 85% → 86%(AT77 후속 → 통과: 통과 74, 부분 17, 후속 3, AO 2).
+
+### 6.91 작은 후속 셋: 원격 수의 관리 세션, 용량 대기의 자원, UF 문서 (2026-12-18, 새 PC)
+
+결정은 CL-147. 다음 우선 항목이 모두 결정·허락을 기다려서, 사용자가 "작은 후속부터"를 골랐다. AO patch `b70_managedrun_remote_counts_wait_resource.patch`(20개 파일)와 엔진 변경. 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 원격 수(시험) | 세션 서비스 `TestListPageHidesBeforePagingAndCounting`: `Hide`가 쪽 나누기 전에 빼므로 쪽 크기 2에 남은 두 세션이 다 들어가고 다음 쪽이 없으며, 보관 수는 숨긴 프로젝트를 빼고 센다. `Hide`가 없으면 그대로. HTTP `TestManagedRunSessionsKeepToTheRemoteGrant`에 더함: 원격 OFF면 `/sessions?active=true`의 보관 수가 소유자 세션만(1, oth 1), 알림 수는 2/2. mer grant면 보관 수 2(mer 1, oth 1), 알림 수 3/3. 로컬은 보관 수 3, 알림 수 4/4 |
+| 용량 대기의 자원(시험) | 엔진: `TestHostGateHoldsWorkUntilAdmitted`에서 기준선 대기는 검증 슬롯, 시작 대기 둘(앞 태스크 뒤 것 포함)은 worker 슬롯, 리뷰 대기는 메모리. `TestHostWaitsShowRunLimits`에서 Run 한도 대기는 자원 없음. `TestWaitsChangedTellsTheHost`에서 이유가 같아도 자원이 바뀌면 host에 알림(검증 대기와 시작 대기 각각), 알림 수 2 → 3, 5 → 6. CL-144 시험에서 통합 검증 뒤의 대기는 통합 검증이 기다리는 자원(메모리, 그리고 경우마다의 자원). AO: DTO `resource`(enum)를 더하고 OpenAPI·schema를 다시 만듦(차이는 그 필드뿐). 화면 시험: 용량 대기 세 줄이 "T03 host_workers · waits for a worker slot — …", "T04 integration_first · waits for memory — …", "T05 worker_capacity"(자원 없음) |
+| 변이 확인 | 14건 모두 시험이 잡음: 서비스가 `Hide`를 무시, 목록·`/orchestrators`가 숨기지 않음, 아무것도 숨기지 않음, 알림 수를 다시 세지 않음, 숨긴 알림을 세지 않음, API spec에서 `resource` 빼기(내장 spec이 낡았다고 시험이 잡음), host 대기·통합 검증 뒤 대기·시작 대기·앞 태스크 뒤 시작 대기의 자원 빼기, 대기 비교와 시작 대기 비교에서 자원 빼기, 화면에서 자원 숨기기. 되돌린 파일의 해시가 원래와 같음 |
+| AO 패키지 | gofmt·`go vet` 깨끗. `internal/httpd`, `apispec`, `specgen`, `envelope`, `internal/service/managedrun`, `internal/terminal` 통과. `httpd/controllers`는 알려진 Windows 실패 4개만. `service/session`은 이 PC의 Windows 실패 2개(`TestWorkspaceLocationReportsUnreadableWorkspace`: 권한으로 읽지 못하게 만들 수 없음, `TestWorkspaceFileRevisionLiveReadAvoidsGitAndChecksRevision`: symlink 권한)만이고, b69 상태의 작업 트리에서도 같게 실패한다. 화면 typecheck, `ManagedRunsView.test.tsx` 58개, i18n 시험 22개 통과 |
+| UF 문서 | `uf.md` 0.3.3: UF-06(엔진의 저장소 점검), UF-16(`Submodules`·`LFSStatus`), UF-17(submodule 폴더, gitlink)의 규칙과 시험. B 단계 시험은 CL-143대로 UF에 배정하지 않음. 커버리지 검토 0.3.1: 시험 함수 447, `uf.md`에 적힌 것 257, 적히지 않은 것 190(`TestMain`은 이번부터 세지 않음) |
+| 엔진 전체 | `go vet`·gofmt 깨끗. 모든 패키지 기본 방식 통과(`engine` 892.7초), `MANAGEDRUN_ASYNC_CHECKS=1` 통과(857.0초), 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 통과(1528.3초: 같은 때 AO 시험을 함께 돌린 부하) |
+| AO | AO 사본을 맞춤(`diff -rq` 같음). patch 작업 트리 HEAD `f33329a0b1`(b70), tree `98c1792b…`. `package_check.sh e16e6f002 f33329a0b1`: patch 60개 적용, tree가 작업 트리 HEAD와 같음, 빌드, 서비스(171.1초)·HTTP(11.4초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-18 18:49) |
+| 하지 않은 것 | host 게이트 패널의 대기 목록에 자원 보이기, 실제 daemon에서 원격 기기로의 확인(LAN listener를 열지 않음) |
+
+진척: 값 그대로(B11의 남은 것 하나와 문서 후속). Σ 3036, 94.88%. 수용 시험 그대로(86%).

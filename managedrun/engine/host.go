@@ -82,13 +82,19 @@ const (
 // HostWait is a task (or the run, TaskID "") that waits for capacity. It is
 // an observation, not a fact (CL-68): the derived state does not change.
 type HostWait struct {
-	TaskID string    `json:"task_id,omitempty"`
-	Kind   WorkKind  `json:"kind"`
-	Scope  string    `json:"scope"`
-	Reason string    `json:"reason"`
-	Detail string    `json:"detail,omitempty"`
-	Since  time.Time `json:"since"`
-	Seen   time.Time `json:"seen"`
+	TaskID string   `json:"task_id,omitempty"`
+	Kind   WorkKind `json:"kind"`
+	Scope  string   `json:"scope"`
+	Reason string   `json:"reason"`
+	Detail string   `json:"detail,omitempty"`
+	// Resource is what the wait waits for (ResourceWorkerSlots,
+	// ResourceValidationSlots, ResourceMemory), as the host gate said it; a
+	// wait behind the run's integration validation waits for what that
+	// validation waits for. Empty for a limit of the run's own and when the
+	// gate does not say.
+	Resource string    `json:"resource,omitempty"`
+	Since    time.Time `json:"since"`
+	Seen     time.Time `json:"seen"`
 }
 
 // ReasonIntegrationFirst is the run-scope wait of a task's resume,
@@ -128,7 +134,7 @@ func (b *waitBook) runWaits(run string) map[string]HostWait {
 }
 
 // set records w. It reports whether the run's waits changed: w is a new
-// wait, or the wait's reason changed.
+// wait, or the wait's reason or resource changed.
 func (b *waitBook) set(run string, w HostWait) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -141,7 +147,7 @@ func (b *waitBook) set(run string, w HostWait) bool {
 		w.Since = w.Seen
 	}
 	m[k] = w
-	return !ok || old.Reason != w.Reason
+	return !ok || old.Reason != w.Reason || old.Resource != w.Resource
 }
 
 // setOnly records w as the only wait of its task and kind: a wait of the
@@ -208,7 +214,7 @@ func (b *waitBook) clear(run, task string, kind WorkKind) bool {
 
 // replaceStarts sets the worker_start waits of run to ws, keeping the
 // start time of waits that continue. It reports whether the run's waits
-// changed: a wait started or ended, or a reason changed.
+// changed: a wait started or ended, or a reason or resource changed.
 func (b *waitBook) replaceStarts(run string, ws []HostWait) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -225,7 +231,7 @@ func (b *waitBook) replaceStarts(run string, ws []HostWait) bool {
 		k := waitKey(w.TaskID, w.Kind, w.Scope)
 		if o, ok := old[k]; ok {
 			w.Since = o.Since
-			changed = changed || o.Reason != w.Reason
+			changed = changed || o.Reason != w.Reason || o.Resource != w.Resource
 			delete(old, k)
 		} else if prev, ok := m[k]; ok {
 			w.Since = prev.Since
@@ -337,8 +343,9 @@ func (c *Controller) admit(ctx context.Context, st *runState, req HostRequest) H
 	req.ProjectID = st.proj.Run.ProjectID
 	if st.integrationFirst && req.TaskID != "" {
 		if !takesNot(st.integrationWaitsFor, req.Kind) {
-			d := HostDecision{Reason: ReasonIntegrationFirst, Detail: integrationFirstDetail(st.integrationWaitsFor)}
-			c.waitsChanged(st.runID, c.waits.setOnly(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeRun, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()}))
+			d := HostDecision{Reason: ReasonIntegrationFirst, Detail: integrationFirstDetail(st.integrationWaitsFor), Resource: st.integrationWaitsFor}
+			c.waitsChanged(st.runID, c.waits.setOnly(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeRun, Reason: d.Reason, Detail: d.Detail,
+				Resource: d.Resource, Seen: c.d.Clock()}))
 			return d
 		}
 		// The request does not take what the validation waits for: it asks
@@ -353,7 +360,8 @@ func (c *Controller) admit(ctx context.Context, st *runState, req HostRequest) H
 	if req.TaskID == "" {
 		st.runRefusal = d.Resource
 	}
-	c.waitsChanged(st.runID, c.waits.set(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeHost, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()}))
+	c.waitsChanged(st.runID, c.waits.set(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeHost, Reason: d.Reason, Detail: d.Detail,
+		Resource: d.Resource, Seen: c.d.Clock()}))
 	return d
 }
 

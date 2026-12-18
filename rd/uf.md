@@ -1,8 +1,8 @@
 # UF 블록 — managedrun 0.1
 
-문서 버전: 0.3.2  
+문서 버전: 0.3.3  
 작성일: 2026-10-29 (KST)  
-개정일: 2026-11-02 (KST)  
+개정일: 2026-12-18 (KST)  
 입력: `if_decomposition.md`, `requirements.md`  
 다음 문서: `uf_if_coverage_review.md`, `evaluation_plan.md`
 
@@ -13,6 +13,8 @@
 0.3.1 변경: 저장소 계약 시험 `storetest`(UF-09, UF-14, UF-37)를 더했다. AO SQLite 저장소(B01, SEAM-08)가 메모리 저장소와 같은 계약을 통과하는지 이 시험으로 확인한다. 시험 칸에 코드의 시험 함수 242개를 모두 배정했다(`storetest.Engine` 시나리오 포함).
 
 0.3.2 변경: AO 세션 연결(B15a)에 맞춰 UF-36에 규칙 8(작업 공간 경로는 Create 뒤에 정해질 수 있다, 재조정 때 경로를 다시 묻는다), 규칙 9(글로 남은 완료 보고 해석 `ParseCompletionReport`), 규칙 10(`RequestWorker`: 전달로 판단하는 시작, 요청 ID로 하는 대기)을 더했다. 독립 리뷰의 지적을 반영했다(`b15_session_port_design.md` 7절, CL-50~52). 시험 칸에 코드의 시험 함수 245개를 모두 배정했다.
+
+0.3.3 변경(2026-12-18): 긴 경로·submodule·LFS 저장소(CL-146, AT77)에 맞춰 바꿨다. UF-06에 엔진의 저장소 점검(규칙 5), UF-16에 `Submodules`·`LFSStatus`, UF-17 규칙 1·2에 submodule 폴더와 gitlink를 더했다. B 단계 기능의 시험은 CL-143대로 UF에 배정하지 않는다(CL-147): AO 연결, 계획 에이전트, host 게이트, 계획 이행, 정리, 비동기 검증·리뷰, 원격은 UF 블록이 없는 기능이다. 기능과 시험의 대응은 `evaluation_plan.md` 4절·6.x가 정본이다.
 
 UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록마다 위치(패키지·함수), 연결 IF·REQ, 입력·출력, 규칙, 오류, 결정성, 시험을 둔다. 시험 칸의 이름은 `managedrun` 안의 Go 시험 함수다.
 
@@ -90,7 +92,8 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
   2. 병렬 가능한 쌍의 패턴이 하나라도 겹치면 W-SCOPE-OVERLAP(`Report.Overlaps`에 쌍과 패턴).
   3. 자원 R의 경로와 겹치는 범위를 가진 병렬 가능한 두 태스크가 둘 다 R을 선언하지 않았으면 E-RESOURCE-UNDECLARED.
   4. 선언한 자원이 `resources`에 없으면 E-RESOURCE-UNKNOWN. `**`(또는 `**/*`) 범위는 W-SCOPE-BROAD.
-- 시험: `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestLintResourceDeclaredBoth`, `TestLintIgnoreCase`, `TestGraphCriticalPath`
+  5. 엔진의 저장소 점검(0.3.3, `engine.checkRepo`, 계획 검사마다): 기준 commit에 submodule(UF-16)이 있으면 W-SUBMODULE(관리 작업 트리는 그 폴더를 비워 두고 그 안의 변경을 옮기지 않는다). 쓰기 범위가 submodule 경로이거나 그 아래 경로로 시작하면 E-SUBMODULE. 기준 commit이 LFS를 쓰는데(UF-16) git-lfs, 저장소의 lfs filter, 이 PC의 객체 가운데 하나라도 없으면 E-LFS(무엇이 왜 없는지). 계획 에이전트의 초안은 LFS 문제면 에이전트를 돌리지 않고 이유를 돌려준다.
+- 시험: `TestLintScopeOverlap`, `TestLintResourceUndeclared`, `TestLintResourceDeclaredBoth`, `TestLintIgnoreCase`, `TestGraphCriticalPath`, `TestSubmoduleRepository`, `TestPlanSaysWhyLFSCannotComeIn`, `TestDraftSaysWhyLFSCannotComeIn`
 
 ### UF-07 정책 검사와 권고
 - 위치: `plan.Lint`(정책 규칙)
@@ -221,8 +224,8 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 ### UF-16 git 실행 port와 버전 확인
 - 위치: `gitx.Runner`, `gitx.ExecRunner`, `gitx.CheckVersion(ctx, r, min string) (Version, error)`
 - 연결: IF-02, IF-19 · REQ-033
-- 규칙: `Cmd{Dir, Args, Env, Stdin, OK []int}`. 허용하지 않은 0이 아닌 종료는 `*gitx.ExitError{Code, Stderr}`. 기본 환경에 `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=Never`, `LC_ALL=C`. 버전은 `git version 2.45.1.windows.1` 형식도 읽는다. 2.40 미만은 `ErrGitTooOld`. `ExecRunner`는(0.3.0) 모든 명령 앞에 `gitx.SafeArgs`를 붙인다: `-c core.fsmonitor=false`, `-c core.hooksPath=<있을 수 없는 경로>`(POSIX는 `/dev/null`, Windows는 실행 중인 실행 파일 아래 — 상대 경로가 되는 `NUL`이 아니다), Windows는 `-c core.longpaths=true`, 그리고 일반 push 차단 규칙(`url.ao-push-blocked::.pushInsteadOf`, UF-15 규칙 3의 일반 접두어). git은 `-c` 설정을 자신이 실행하는 프로그램에 넘기므로(`GIT_CONFIG_PARAMETERS`) filter나 merge driver 안의 git push도 막힌다. 상속 환경에서 저장소 변수를 빼고(`WithoutRepoVars`), `gitx.SecretVars`를 비운다. worker가 쓴 hook·fsmonitor가 관리 실행 프로세스에서 돌지 않고, worker가 설정한 filter는 키를 보지 못한다. credential helper는 비우지 않는다(부분 클론의 누락 객체 받기에 필요할 수 있다). AO adapter의 Runner(`internal/process`)도 같은 인자와 변수를 써야 한다.
-- 시험: `TestParseVersion`, `TestCheckVersion`, `TestExecRunnerExitError`, `TestExecRunnerDropsRepoVars`, `TestExecRunnerIgnoresWorkerHooks`, `TestSafeArgsPerPlatform`, `TestSafeArgsReachChildGit`
+- 규칙: `Cmd{Dir, Args, Env, Stdin, OK []int}`. 허용하지 않은 0이 아닌 종료는 `*gitx.ExitError{Code, Stderr}`. 기본 환경에 `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=Never`, `LC_ALL=C`. 버전은 `git version 2.45.1.windows.1` 형식도 읽는다. 2.40 미만은 `ErrGitTooOld`. `ExecRunner`는(0.3.0) 모든 명령 앞에 `gitx.SafeArgs`를 붙인다: `-c core.fsmonitor=false`, `-c core.hooksPath=<있을 수 없는 경로>`(POSIX는 `/dev/null`, Windows는 실행 중인 실행 파일 아래 — 상대 경로가 되는 `NUL`이 아니다), Windows는 `-c core.longpaths=true`, 그리고 일반 push 차단 규칙(`url.ao-push-blocked::.pushInsteadOf`, UF-15 규칙 3의 일반 접두어). git은 `-c` 설정을 자신이 실행하는 프로그램에 넘기므로(`GIT_CONFIG_PARAMETERS`) filter나 merge driver 안의 git push도 막힌다. 상속 환경에서 저장소 변수를 빼고(`WithoutRepoVars`), `gitx.SecretVars`를 비운다. worker가 쓴 hook·fsmonitor가 관리 실행 프로세스에서 돌지 않고, worker가 설정한 filter는 키를 보지 못한다. credential helper는 비우지 않는다(부분 클론의 누락 객체 받기에 필요할 수 있다). AO adapter의 Runner(`internal/process`)도 같은 인자와 변수를 써야 한다. 저장소 특성(0.3.3): `Submodules(rev)`는 rev의 `.gitmodules`가 이름 대는 경로 가운데 tree에서 gitlink(160000)인 것(작업 트리의 `.gitmodules`는 worker가 고칠 수 있어 쓰지 않는다). `LFSStatus(rev)`는 rev의 속성 파일에 `filter=lfs`가 있는지, `git lfs`가 도는지, 저장소에 lfs filter가 설정됐는지, rev의 LFS 객체가 `git lfs env`의 저장 폴더에 있는지(`lfs ls-files --long`의 oid로 파일만 본다. `lfs fsck`는 모든 객체를 해시하고 깨진 객체를 옮기므로 쓰지 않는다).
+- 시험: `TestParseVersion`, `TestCheckVersion`, `TestExecRunnerExitError`, `TestExecRunnerDropsRepoVars`, `TestExecRunnerIgnoresWorkerHooks`, `TestSafeArgsPerPlatform`, `TestSafeArgsReachChildGit`, `TestSubmodulesNamesOnlyGitlinks`, `TestE2ELongPathRepository`, `TestE2ELFSRepository`
 
 ## 후보와 게이트
 
@@ -231,15 +234,15 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 - 연결: IF-06 · REQ-017, REQ-020
 - 입력: 작업 공간 경로, 기준 SHA, 게이트 평가 함수, commit 메시지, 작성자·시각, 임시 디렉터리, 읽기 상한(`ReadLimit`, 기본 8 MiB), worker의 guard 환경(`Env`)
 - 규칙:
-  1. 바뀐 경로 = `git diff --name-status -z --no-renames <base> --`(worker commit·staged·미커밋) ∪ `git ls-files --others --exclude-standard -z`(무시되지 않은 미추적). `git rm --cached`로 index에서만 뺀 파일(작업 트리에 있고 무시되지 않음)은 삭제가 아니라 수정으로 본다.
-  2. 경로마다 기준·새 내용을 읽는다(기준은 `cat-file --batch`, 새 내용은 작업 공간 파일을 `ReadLimit`까지). 상한보다 큰 파일은 `Unread`(게이트가 막는다). 삭제는 작업 트리를 보지 않는다. symlink·크기·mode는 `Lstat`(POSIX는 실행 비트, Windows는 기준 mode 유지 — `indexMode`).
+  1. 바뀐 경로 = `git diff --name-status -z --no-renames <base> --`(worker commit·staged·미커밋) ∪ `git ls-files --others --exclude-standard -z`(무시되지 않은 미추적). `git rm --cached`로 index에서만 뺀 파일(작업 트리에 있고 무시되지 않음)은 삭제가 아니라 수정으로 본다. 작업 트리는 submodule을 checkout하지 않고 git은 그 폴더 안을 보지 않으므로, 기준의 submodule(UF-16) 폴더가 비어 있지 않으면 그 submodule의 변경으로 센다(0.3.3): 디렉터리라 게이트가 `nested_repository`로 제외하고 후보에 들어가지 않는다.
+  2. 경로마다 기준·새 내용을 읽는다(기준은 `cat-file --batch`. gitlink는 `<oid> submodule` 머리줄이며 읽을 내용이 없다 — 0.3.3, 전에는 이것이 고정을 멈췄다, 새 내용은 작업 공간 파일을 `ReadLimit`까지). 상한보다 큰 파일은 `Unread`(게이트가 막는다). 삭제는 작업 트리를 보지 않는다. symlink·크기·mode는 `Lstat`(POSIX는 실행 비트, Windows는 기준 mode 유지 — `indexMode`).
   3. 게이트(UF-18)가 정한 포함 경로만 임시 index(`GIT_INDEX_FILE`)에 반영한다: `read-tree <base>` → 삭제는 `update-index --force-remove -z --stdin` → 나머지는 게이트가 읽은 바로 그 바이트를 `hash-object -w --stdin --path=<경로>`로 저장하고(`git add`와 같은 변환: `core.autocrlf`, filter) `update-index -z --index-info`로 넣는다. 작업 트리를 다시 읽지 않으므로 게이트가 보지 않은 내용은 후보에 들어가지 않는다. 삭제를 먼저 해서 파일↔디렉터리 교체도 된다(0.3.0, 이전에는 `update-index --add --remove`가 파일을 다시 읽었다).
   4. 비밀이 있으면 commit을 만들지 않는다(`Outcome=blocked_secret`).
   5. `write-tree` → `commit-tree -p <base>`(작성자·시각 고정) → 후보 commit. engine은 turn을 닫은 완료 보고의 시각을 쓴다: 같은 작업 트리를 다시 고정하면(장애 뒤) 같은 commit이다. ref 갱신은 engine이 효과로 한다.
   6. worker의 HEAD·index·브랜치는 바꾸지 않는다. 명령은 `FreezeInput.Env`와 `-c core.fsmonitor=false`로 돈다.
   7. `rev-parse --is-inside-work-tree`의 출력이 `true`가 아니면 `ErrNotAWorktree`. 기준 SHA와 같은 이름의 파일이 있어도 `--`로 경로와 구분한다.
 - 오류: git 실행 오류, `ErrNotAWorktree`
-- 시험: `TestFreezeCommittedAndUncommitted`, `TestFreezeExcludesAndKeepsWorkerState`, `TestFreezeSecretBlocks`, `TestFreezeDeletion`, `TestFreezeRmCachedIsScanned`, `TestFreezeIgnoredRemoval`, `TestFreezeFileDirectorySwap`, `TestFreezeFileNamedLikeBase`, `TestFreezeUnreadLargeFile`, `TestFreezeAutoCRLF`, `TestIndexMode`
+- 시험: `TestFreezeCommittedAndUncommitted`, `TestFreezeExcludesAndKeepsWorkerState`, `TestFreezeSecretBlocks`, `TestFreezeDeletion`, `TestFreezeRmCachedIsScanned`, `TestFreezeIgnoredRemoval`, `TestFreezeFileDirectorySwap`, `TestFreezeFileNamedLikeBase`, `TestFreezeUnreadLargeFile`, `TestFreezeAutoCRLF`, `TestIndexMode`, `TestSubmoduleRepository`(submodule 폴더에 쓴 것과 worker가 옮긴 gitlink), `TestE2ELFSRepository`(clean filter로 포인터 저장)
 
 ### UF-18 게이트 평가
 - 위치: `gate.Evaluate(changes []Change, pol Policy, sc Scope) Result`, `gate.DefaultPolicy()`

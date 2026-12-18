@@ -1,0 +1,571 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 3ad919e56f..1bf65b8722 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18875,6 +18875,15 @@ components:
+           type: string
+         reason:
+           type: string
++        resource:
++          description: What the wait waits for, as the host gate said it; a wait behind
++            the run's integration validation waits for what that validation waits
++            for. Absent for a limit of the run's own and when the gate does not say.
++          enum:
++          - worker_slots
++          - validation_slots
++          - memory
++          type: string
+         scope:
+           enum:
+           - host
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 2da9009b15..cf35c5399a 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4106,13 +4106,14 @@ type ManagedRunRemoteResponse struct {
+ // ManagedRunHostWait is a task (or the run, without taskId) that waits for
+ // capacity: the host gate (scope host) or a limit of its own run (scope run).
+ type ManagedRunHostWait struct {
+-	TaskID string    `json:"taskId,omitempty"`
+-	Kind   string    `json:"kind" enum:"worker_start,worker_resume,validation,review"`
+-	Scope  string    `json:"scope" enum:"host,run"`
+-	Reason string    `json:"reason"`
+-	Detail string    `json:"detail,omitempty"`
+-	Since  time.Time `json:"since"`
+-	Seen   time.Time `json:"seen"`
++	TaskID   string    `json:"taskId,omitempty"`
++	Kind     string    `json:"kind" enum:"worker_start,worker_resume,validation,review"`
++	Scope    string    `json:"scope" enum:"host,run"`
++	Reason   string    `json:"reason"`
++	Detail   string    `json:"detail,omitempty"`
++	Resource string    `json:"resource,omitempty" enum:"worker_slots,validation_slots,memory" description:"What the wait waits for, as the host gate said it; a wait behind the run's integration validation waits for what that validation waits for. Absent for a limit of the run's own and when the gate does not say."`
++	Since    time.Time `json:"since"`
++	Seen     time.Time `json:"seen"`
+ }
+ 
+ // ManagedRunWorkerWait is a request of a managed run's worker that waits for
+diff --git a/backend/internal/httpd/controllers/managed_session_remote.go b/backend/internal/httpd/controllers/managed_session_remote.go
+index ae7e6534bb..d2ead31187 100644
+--- a/backend/internal/httpd/controllers/managed_session_remote.go
++++ b/backend/internal/httpd/controllers/managed_session_remote.go
+@@ -109,17 +109,34 @@ func (g *RemoteManagedSessions) Visibility(ctx context.Context) func(sessionID s
+ 	}
+ }
+ 
+-// visibleSessions drops from a list the managed run sessions a remote caller
+-// may not see.
+-func (g *RemoteManagedSessions) visibleSessions(ctx context.Context, in []domain.Session) []domain.Session {
+-	if g == nil || !requestscope.IsLAN(ctx) {
+-		return in
++// Hidden returns, for a remote caller, which sessions a session list leaves
++// out: the managed run sessions the grant does not show it. The session
++// service applies it before paging and before counting the archive, so a
++// page keeps its size and the archive's counts name no hidden session. The
++// grant is read once per project in a call. Nil for a local caller.
++func (g *RemoteManagedSessions) Hidden(ctx context.Context) func(domain.SessionRecord) bool {
++	if !g.remote(ctx) {
++		return nil
+ 	}
+-	out := make([]domain.Session, 0, len(in))
+-	for _, s := range in {
+-		if g.Decide(ctx, s.SessionRecord, false) == nil {
+-			out = append(out, s)
++	var mu sync.Mutex
++	decided := map[domain.ProjectID]bool{}
++	return func(rec domain.SessionRecord) bool {
++		if !rec.IsManagedRun() {
++			return false
+ 		}
++		mu.Lock()
++		defer mu.Unlock()
++		hidden, ok := decided[rec.ProjectID]
++		if !ok {
++			hidden = g.decide(ctx, string(rec.ProjectID), false) != nil
++			decided[rec.ProjectID] = hidden
++		}
++		return hidden
+ 	}
+-	return out
++}
++
++// remote reports whether the check applies to ctx: a caller of the
++// authenticated listener.
++func (g *RemoteManagedSessions) remote(ctx context.Context) bool {
++	return g != nil && requestscope.IsLAN(ctx)
+ }
+diff --git a/backend/internal/httpd/controllers/notifications.go b/backend/internal/httpd/controllers/notifications.go
+index 180b580908..232a7de093 100644
+--- a/backend/internal/httpd/controllers/notifications.go
++++ b/backend/internal/httpd/controllers/notifications.go
+@@ -77,14 +77,56 @@ func (c *NotificationsController) list(w http.ResponseWriter, r *http.Request) {
+ 			shown = append(shown, n)
+ 		}
+ 	}
++	unread, unresolved := page.UnreadCount, page.UnresolvedCount
++	if c.Remote.remote(r.Context()) {
++		// The counts are of every notification: a remote caller's leave out
++		// the ones it may not see.
++		for _, count := range []struct {
++			status notificationsvc.ListStatus
++			n      *int
++		}{{notificationsvc.ListUnread, &unread}, {notificationsvc.ListUnresolved, &unresolved}} {
++			hidden, err := c.hiddenNotifications(r.Context(), count.status, visible)
++			if err != nil {
++				envelope.WriteError(w, r, err)
++				return
++			}
++			*count.n = max(0, *count.n-hidden)
++		}
++	}
+ 	envelope.WriteJSON(w, http.StatusOK, ListNotificationsResponse{
+ 		Notifications:   notificationResponses(shown),
+ 		NextCursor:      page.NextCursor,
+-		UnreadCount:     page.UnreadCount,
+-		UnresolvedCount: page.UnresolvedCount,
++		UnreadCount:     unread,
++		UnresolvedCount: unresolved,
+ 	})
+ }
+ 
++// maxCountPages bounds the pages read to count the notifications a remote
++// caller may not see.
++const maxCountPages = 20
++
++// hiddenNotifications counts the notifications of a status a remote caller
++// may not see.
++func (c *NotificationsController) hiddenNotifications(ctx context.Context, status notificationsvc.ListStatus, visible func(string) bool) (int, error) {
++	hidden, cursor := 0, ""
++	for range maxCountPages {
++		page, err := c.Svc.List(ctx, notificationsvc.ListFilter{Status: status, Limit: notificationsvc.MaxListLimit, Cursor: cursor})
++		if err != nil {
++			return 0, err
++		}
++		for _, n := range page.Notifications {
++			if !visible(string(n.SessionID)) {
++				hidden++
++			}
++		}
++		if page.NextCursor == "" {
++			break
++		}
++		cursor = page.NextCursor
++	}
++	return hidden, nil
++}
++
+ func (c *NotificationsController) markRead(w http.ResponseWriter, r *http.Request) {
+ 	if c.Svc == nil {
+ 		apispec.NotImplemented(w, r, "PATCH", "/api/v1/notifications/{id}")
+diff --git a/backend/internal/httpd/controllers/sessions.go b/backend/internal/httpd/controllers/sessions.go
+index b15abff833..4cb615fdc0 100644
+--- a/backend/internal/httpd/controllers/sessions.go
++++ b/backend/internal/httpd/controllers/sessions.go
+@@ -300,13 +300,14 @@ func (c *SessionsController) list(w http.ResponseWriter, r *http.Request) {
+ 		envelope.WriteAPIError(w, r, http.StatusBadRequest, "bad_request", "INVALID_QUERY", err.Error(), nil)
+ 		return
+ 	}
++	filter.Hide = c.Remote.Hidden(r.Context())
+ 	page, err := c.Svc.ListPage(r.Context(), filter)
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+ 	}
+ 	envelope.WriteJSON(w, http.StatusOK, ListSessionsResponse{
+-		Sessions:   sessionViews(r, c.Remote.visibleSessions(r.Context(), page.Sessions)),
++		Sessions:   sessionViews(r, page.Sessions),
+ 		NextCursor: page.NextCursor,
+ 		Archived:   archiveSummaryView(page.Archived),
+ 	})
+@@ -2643,12 +2644,12 @@ func (c *SessionsController) listOrchestrators(w http.ResponseWriter, r *http.Re
+ 		apispec.NotImplemented(w, r, "GET", "/api/v1/orchestrators")
+ 		return
+ 	}
+-	sessions, err := c.Svc.List(r.Context(), sessionsvc.ListFilter{OrchestratorOnly: true})
++	sessions, err := c.Svc.List(r.Context(), sessionsvc.ListFilter{OrchestratorOnly: true, Hide: c.Remote.Hidden(r.Context())})
+ 	if err != nil {
+ 		envelope.WriteError(w, r, err)
+ 		return
+ 	}
+-	envelope.WriteJSON(w, http.StatusOK, ListSessionsResponse{Sessions: sessionViews(r, c.Remote.visibleSessions(r.Context(), sessions))})
++	envelope.WriteJSON(w, http.StatusOK, ListSessionsResponse{Sessions: sessionViews(r, sessions)})
+ }
+ 
+ func (c *SessionsController) getOrchestrator(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/managed_session_remote_test.go b/backend/internal/httpd/managed_session_remote_test.go
+index e97bc1b3a0..e9316a47bc 100644
+--- a/backend/internal/httpd/managed_session_remote_test.go
++++ b/backend/internal/httpd/managed_session_remote_test.go
+@@ -42,6 +42,15 @@ var remoteTestSessions = []domain.Session{
+ 	{SessionRecord: domain.SessionRecord{ID: "own-oth", ProjectID: "oth"}},
+ }
+ 
++// The terminated sessions an active-only list counts as its archive.
++var remoteArchivedSessions = []domain.Session{
++	{SessionRecord: domain.SessionRecord{ID: "mgr-mer-old", ProjectID: "mer", IsTerminated: true, ClientRequestID: domain.ManagedRunRequestPrefix + "run-0:T01"}},
++	{SessionRecord: domain.SessionRecord{ID: "mgr-oth-old", ProjectID: "oth", IsTerminated: true, ClientRequestID: domain.ManagedRunRequestPrefix + "run-9:T01"}},
++	{SessionRecord: domain.SessionRecord{ID: "own-oth-old", ProjectID: "oth", IsTerminated: true}},
++}
++
++// remoteSessionStore lists like the session service: Hide leaves sessions
++// out of the list and of the archive count.
+ type remoteSessionStore struct{ controllers.SessionService }
+ 
+ func (remoteSessionStore) Get(_ context.Context, id domain.SessionID) (domain.Session, error) {
+@@ -52,11 +61,27 @@ func (remoteSessionStore) Get(_ context.Context, id domain.SessionID) (domain.Se
+ 	}
+ 	return domain.Session{}, apierr.NotFound("SESSION_NOT_FOUND", "Unknown session")
+ }
+-func (remoteSessionStore) List(context.Context, sessionsvc.ListFilter) ([]domain.Session, error) {
+-	return remoteTestSessions, nil
++func (s remoteSessionStore) List(ctx context.Context, filter sessionsvc.ListFilter) ([]domain.Session, error) {
++	page, err := s.ListPage(ctx, filter)
++	return page.Sessions, err
+ }
+-func (remoteSessionStore) ListPage(context.Context, sessionsvc.ListFilter) (sessionsvc.ListPage, error) {
+-	return sessionsvc.ListPage{Sessions: remoteTestSessions}, nil
++func (remoteSessionStore) ListPage(_ context.Context, filter sessionsvc.ListFilter) (sessionsvc.ListPage, error) {
++	var page sessionsvc.ListPage
++	for _, x := range remoteTestSessions {
++		if filter.Hide == nil || !filter.Hide(x.SessionRecord) {
++			page.Sessions = append(page.Sessions, x)
++		}
++	}
++	if filter.Active != nil && *filter.Active {
++		page.Archived = &sessionsvc.ArchiveSummary{ByProject: map[domain.ProjectID]int{}}
++		for _, x := range remoteArchivedSessions {
++			if filter.Hide == nil || !filter.Hide(x.SessionRecord) {
++				page.Archived.Total++
++				page.Archived.ByProject[x.ProjectID]++
++			}
++		}
++	}
++	return page, nil
+ }
+ 
+ type remoteShells struct{ opened atomic.Int32 }
+@@ -91,7 +116,7 @@ func (remoteNotifications) List(context.Context, notificationsvc.ListFilter) (no
+ 	for i, id := range []domain.SessionID{"mgr-mer", "mgr-oth", "own-oth", ""} {
+ 		out = append(out, notificationsvc.Notification{NotificationRecord: domain.NotificationRecord{ID: string(rune('a' + i)), SessionID: id, Title: "n-" + string(id)}})
+ 	}
+-	return notificationsvc.ListPage{Notifications: out}, nil
++	return notificationsvc.ListPage{Notifications: out, UnreadCount: len(out), UnresolvedCount: len(out)}, nil
+ }
+ 
+ // remoteNotificationStream hands each stream the notifications queued on it.
+@@ -261,6 +286,13 @@ func TestManagedRunSessionsKeepToTheRemoteGrant(t *testing.T) {
+ 		if got := ids(body, "id"); !same(got, "own-oth") {
+ 			t.Fatalf("remote session list while off: %v", got)
+ 		}
++		// The counts name no managed run session either.
++		if _, body := call(remote, http.MethodGet, "/api/v1/sessions?active=true", ""); !strings.Contains(body, `"archived":{"total":1,"byProject":{"oth":1}}`) {
++			t.Fatalf("remote archive while off: %s", body)
++		}
++		if _, body := call(remote, http.MethodGet, "/api/v1/notifications", ""); !strings.Contains(body, `"unreadCount":2,"unresolvedCount":2`) {
++			t.Fatalf("remote notification counts while off: %s", body)
++		}
+ 	})
+ 
+ 	t.Run("the local owner", func(t *testing.T) {
+@@ -273,6 +305,12 @@ func TestManagedRunSessionsKeepToTheRemoteGrant(t *testing.T) {
+ 		if got := ids(body, "id"); !same(got, "mgr-mer", "mgr-oth", "own-oth") {
+ 			t.Fatalf("local session list: %v", got)
+ 		}
++		if _, body := call(router, http.MethodGet, "/api/v1/sessions?active=true", ""); !strings.Contains(body, `"archived":{"total":3,"byProject":{"mer":1,"oth":2}}`) {
++			t.Fatalf("local archive: %s", body)
++		}
++		if _, body := call(router, http.MethodGet, "/api/v1/notifications", ""); !strings.Contains(body, `"unreadCount":4,"unresolvedCount":4`) {
++			t.Fatalf("local notification counts: %s", body)
++		}
+ 	})
+ 
+ 	t.Run("one project granted", func(t *testing.T) {
+@@ -311,9 +349,12 @@ func TestManagedRunSessionsKeepToTheRemoteGrant(t *testing.T) {
+ 			t.Fatalf("remote shells: %v", got)
+ 		}
+ 		_, body = call(remote, http.MethodGet, "/api/v1/notifications", "")
+-		if got := ids(body, "title"); !same(got, "n-mgr-mer", "n-own-oth", "n-") {
++		if got := ids(body, "title"); !same(got, "n-mgr-mer", "n-own-oth", "n-") || !strings.Contains(body, `"unreadCount":3,"unresolvedCount":3`) {
+ 			t.Fatalf("remote notifications: %v %s", got, body)
+ 		}
++		if _, body := call(remote, http.MethodGet, "/api/v1/sessions?active=true", ""); !strings.Contains(body, `"archived":{"total":2,"byProject":{"mer":1,"oth":1}}`) {
++			t.Fatalf("remote archive: %s", body)
++		}
+ 		// A shell in a session the run does not drive opens as before.
+ 		notRefused(t, remote, http.MethodPost, "/api/v1/shell-terminals", `{"sessionId":"own-oth"}`)
+ 		if shells.opened.Load() != opened+1 {
+diff --git a/backend/internal/service/session/list_page.go b/backend/internal/service/session/list_page.go
+index f4b5ae8f6d..8f529ec480 100644
+--- a/backend/internal/service/session/list_page.go
++++ b/backend/internal/service/session/list_page.go
+@@ -46,6 +46,9 @@ func selectSessionRecords(recs []domain.SessionRecord, filter ListFilter) ([]dom
+ 		anyState.Active = nil
+ 	}
+ 	for _, rec := range recs {
++		if filter.Hide != nil && filter.Hide(rec) {
++			continue
++		}
+ 		if matchesSessionFilter(rec, filter) {
+ 			matched = append(matched, rec)
+ 			continue
+diff --git a/backend/internal/service/session/list_page_test.go b/backend/internal/service/session/list_page_test.go
+index 5f3fd1e601..06856eeb8e 100644
+--- a/backend/internal/service/session/list_page_test.go
++++ b/backend/internal/service/session/list_page_test.go
+@@ -178,6 +178,41 @@ func TestListPageSummarisesTheArchiveBehindAnActiveList(t *testing.T) {
+ 	}
+ }
+ 
++// Hide leaves sessions out before paging and before the archive count: a
++// page keeps its size and the summary names no hidden session (a remote
++// caller and the managed run grant, CL-145).
++func TestListPageHidesBeforePagingAndCounting(t *testing.T) {
++	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
++	st := newFakeStore()
++	for i, project := range []domain.ProjectID{"ao", "ao", "web"} {
++		id := fmt.Sprintf("live-%d", i)
++		st.sessions[domain.SessionID(id)] = domain.SessionRecord{ID: domain.SessionID(id), ProjectID: project, Kind: domain.KindWorker,
++			CreatedAt: now.Add(time.Duration(i) * time.Minute), UpdatedAt: now.Add(time.Duration(i) * time.Minute)}
++	}
++	st.sessions["ao-old"] = archivedRecord("ao-old", "ao", now)
++	st.sessions["web-old"] = archivedRecord("web-old", "web", now)
++	svc := &Service{store: st}
++	hideWeb := func(rec domain.SessionRecord) bool { return rec.ProjectID == "web" }
++
++	page, err := svc.ListPage(context.Background(), ListFilter{Active: boolPtr(true), Limit: 2, Hide: hideWeb})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := pageIDs(page); !reflect.DeepEqual(got, []string{"live-1", "live-0"}) || page.NextCursor != "" {
++		t.Fatalf("page %v cursor %q, want both ao sessions and no next page", got, page.NextCursor)
++	}
++	if want := (&ArchiveSummary{Total: 1, ByProject: map[domain.ProjectID]int{"ao": 1}}); !reflect.DeepEqual(page.Archived, want) {
++		t.Fatalf("archive summary = %+v, want %+v", page.Archived, want)
++	}
++	all, err := svc.ListPage(context.Background(), ListFilter{Active: boolPtr(true)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(all.Sessions) != 3 || all.Archived.Total != 2 {
++		t.Fatalf("without Hide: %v %+v", pageIDs(all), all.Archived)
++	}
++}
++
+ func TestListPageRejectsBadPagingInput(t *testing.T) {
+ 	svc := &Service{store: newFakeStore()}
+ 	cursor := encodeSessionCursor(listPageKey{id: "a-1", updatedAt: time.Now().UTC()})
+diff --git a/backend/internal/service/session/service.go b/backend/internal/service/session/service.go
+index bd346605ff..cbe9aa3488 100644
+--- a/backend/internal/service/session/service.go
++++ b/backend/internal/service/session/service.go
+@@ -75,6 +75,10 @@ type ListFilter struct {
+ 	// order, as before paging.
+ 	Limit  int
+ 	Cursor string
++	// Hide leaves out the sessions the caller may not see, before paging and
++	// before the archive count, so neither a page nor the count shows them
++	// (a remote caller and the managed run grant, CL-145). Nil hides none.
++	Hide func(domain.SessionRecord) bool
+ }
+ 
+ // commander is the command-side surface Service delegates to: the
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index d08cd87be8..175437823c 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6538,6 +6538,11 @@ export interface components {
+             /** @enum {string} */
+             kind: "worker_start" | "worker_resume" | "validation" | "review";
+             reason: string;
++            /**
++             * @description What the wait waits for, as the host gate said it; a wait behind the run's integration validation waits for what that validation waits for. Absent for a limit of the run's own and when the gate does not say.
++             * @enum {string}
++             */
++            resource?: "worker_slots" | "validation_slots" | "memory";
+             /** @enum {string} */
+             scope: "host" | "run";
+             /** Format: date-time */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 047dd68323..70bd05e875 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -471,7 +471,11 @@ describe("ManagedRunsView", () => {
+ 		mocks.runs = [summary("run-a", "running", { pendingDecisions: 1, hostWaits: 1 })];
+ 		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run", "resolve_hold"], { blocked_reasons: ["approve_apply: final package not ready"] }, {
+ 			pendingDecisions: [{ scope: "task", taskId: "T02", kind: "hold", reason: "the same failure twice", allowedActions: ["resolve_hold"] }],
+-			hostWaits: [{ taskId: "T03", kind: "worker_start", scope: "host", reason: "host_workers", detail: "2 of 2 worker slots in use", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" }],
++			hostWaits: [
++				{ taskId: "T03", kind: "worker_start", scope: "host", reason: "host_workers", detail: "2 of 2 worker slots in use", resource: "worker_slots", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
++				{ taskId: "T04", kind: "review", scope: "run", reason: "integration_first", detail: "the run's integration validation waits for memory", resource: "memory", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
++				{ taskId: "T05", kind: "worker_start", scope: "run", reason: "worker_capacity", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
++			],
+ 		});
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
+@@ -481,7 +485,13 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.getByText(/cannot be made on this screen yet/)).toBeInTheDocument();
+ 		// A task the engine offers no decision for has no decision buttons.
+ 		expect(screen.queryByRole("group", { name: "Decide T02" })).not.toBeInTheDocument();
+-		expect(screen.getByRole("region", { name: "Capacity waits" })).toHaveTextContent("T03 host_workers — 2 of 2 worker slots in use");
++		// Each wait says what it waits for, when the gate said it (CL-144); a limit of the run's own says nothing.
++		const waits = within(screen.getByRole("region", { name: "Capacity waits" })).getAllByRole("listitem").map((item) => item.textContent);
++		expect(waits).toEqual([
++			"T03 host_workers · waits for a worker slot — 2 of 2 worker slots in use",
++			"T04 integration_first · waits for memory — the run's integration validation waits for memory",
++			"T05 worker_capacity",
++		]);
+ 		expect(screen.getByText("approve_apply: final package not ready")).toBeInTheDocument();
+ 	});
+ 
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index c34153db7f..626ab63ea1 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -79,6 +79,13 @@ function phaseVariant(phase: string): "warning" | "success" | "neutral" | "outli
+ 
+ const ALL_PROJECTS = "__all__";
+ 
++// What a capacity wait waits for, as the host gate said it (CL-144).
++const capacityResourceKeys = {
++	worker_slots: "managedRuns.capacity.resource.worker_slots",
++	validation_slots: "managedRuns.capacity.resource.validation_slots",
++	memory: "managedRuns.capacity.resource.memory",
++} as const;
++
+ /**
+  * The managed runs of all projects, or of one: projectId comes from the
+  * route (?project=...), so a project's own pages can link to its runs, and
+@@ -379,7 +386,13 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				<section aria-label={t("managedRuns.capacity.title")}>
+ 					<h3 className="mb-2 text-xs font-medium">{t("managedRuns.capacity.title")}</h3>
+ 					<ul className="list-none space-y-1 p-0 text-muted-foreground">
+-						{hostWaits.map((wait) => <li key={`${wait.taskId ?? ""}-${wait.kind}-${wait.reason}`}><span className="font-mono text-foreground">{wait.taskId ?? run.id}</span>{" "}<span className="font-mono">{wait.reason}</span>{wait.detail ? ` — ${wait.detail}` : ""}</li>)}
++						{hostWaits.map((wait) => (
++							<li key={`${wait.taskId ?? ""}-${wait.kind}-${wait.reason}`}>
++								<span className="font-mono text-foreground">{wait.taskId ?? run.id}</span> <span className="font-mono">{wait.reason}</span>
++								{wait.resource ? <span>{` · ${t("managedRuns.capacity.waitsFor", { resource: t(capacityResourceKeys[wait.resource]) })}`}</span> : null}
++								{wait.detail ? ` — ${wait.detail}` : ""}
++							</li>
++						))}
+ 					</ul>
+ 				</section>
+ 			) : null}
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 04b0204efe..b5f85fde83 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3640,6 +3640,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} braucht eine Entscheidung ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Diese Entscheidungen sind auf diesem Bildschirm noch nicht möglich. Nutze die Befehlszeile oder die API.",
+ 	"managedRuns.capacity.title": "Warten auf Kapazität",
++	"managedRuns.capacity.waitsFor": "wartet auf {{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "einen Worker-Platz",
++	"managedRuns.capacity.resource.validation_slots": "einen Validierungsplatz",
++	"managedRuns.capacity.resource.memory": "Arbeitsspeicher",
+ 	"managedRuns.running.validation": "Wird validiert",
+ 	"managedRuns.running.review": "Wird geprüft",
+ 	"managedRuns.running.both": "Wird validiert und geprüft",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 1d8c658406..ed398763a3 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3621,6 +3621,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} needs a decision ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "These decisions cannot be made on this screen yet. Use the command line or the API.",
+ 	"managedRuns.capacity.title": "Capacity waits",
++	"managedRuns.capacity.waitsFor": "waits for {{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "a worker slot",
++	"managedRuns.capacity.resource.validation_slots": "a validation slot",
++	"managedRuns.capacity.resource.memory": "memory",
+ 	"managedRuns.running.validation": "Validating",
+ 	"managedRuns.running.review": "Reviewing",
+ 	"managedRuns.running.both": "Validating and reviewing",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 0500e4eb30..ccbbb35148 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3709,6 +3709,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} necesita una decisión ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Estas decisiones aún no se pueden tomar en esta pantalla. Usa la línea de comandos o la API.",
+ 	"managedRuns.capacity.title": "Esperas de capacidad",
++	"managedRuns.capacity.waitsFor": "espera {{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "un hueco de worker",
++	"managedRuns.capacity.resource.validation_slots": "un hueco de validación",
++	"managedRuns.capacity.resource.memory": "memoria",
+ 	"managedRuns.running.validation": "Validando",
+ 	"managedRuns.running.review": "Revisando",
+ 	"managedRuns.running.both": "Validando y revisando",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 3357159765..4d641cdf45 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3709,6 +3709,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} attend une décision ({{kind}}) : {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Ces décisions ne sont pas encore possibles sur cet écran. Utilisez la ligne de commande ou l'API.",
+ 	"managedRuns.capacity.title": "Attentes de capacité",
++	"managedRuns.capacity.waitsFor": "attend {{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "une place de worker",
++	"managedRuns.capacity.resource.validation_slots": "une place de validation",
++	"managedRuns.capacity.resource.memory": "de la mémoire",
+ 	"managedRuns.running.validation": "Validation en cours",
+ 	"managedRuns.running.review": "Revue en cours",
+ 	"managedRuns.running.both": "Validation et revue en cours",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 5d63c4c068..4816d5e676 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3640,6 +3640,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} は決定が必要です ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "これらの決定はまだこの画面ではできません。コマンドラインまたは API を使ってください。",
+ 	"managedRuns.capacity.title": "容量待ち",
++	"managedRuns.capacity.waitsFor": "待つもの: {{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "ワーカー枠",
++	"managedRuns.capacity.resource.validation_slots": "検証枠",
++	"managedRuns.capacity.resource.memory": "メモリ",
+ 	"managedRuns.running.validation": "検証中",
+ 	"managedRuns.running.review": "レビュー中",
+ 	"managedRuns.running.both": "検証・レビュー中",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index ed0c2d00d8..5c327367b2 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3640,6 +3640,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}}에 결정이 필요합니다 ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "이 결정들은 아직 이 화면에서 할 수 없습니다. 명령줄이나 API를 쓰세요.",
+ 	"managedRuns.capacity.title": "용량 대기",
++	"managedRuns.capacity.waitsFor": "기다리는 자원: {{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "worker 슬롯",
++	"managedRuns.capacity.resource.validation_slots": "검증 슬롯",
++	"managedRuns.capacity.resource.memory": "메모리",
+ 	"managedRuns.running.validation": "검증 중",
+ 	"managedRuns.running.review": "리뷰 중",
+ 	"managedRuns.running.both": "검증·리뷰 중",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 4d42a16e56..f09246a668 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3709,6 +3709,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} precisa de uma decisão ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "Estas decisões ainda não podem ser tomadas nesta tela. Use a linha de comando ou a API.",
+ 	"managedRuns.capacity.title": "Esperas por capacidade",
++	"managedRuns.capacity.waitsFor": "aguarda {{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "uma vaga de worker",
++	"managedRuns.capacity.resource.validation_slots": "uma vaga de validação",
++	"managedRuns.capacity.resource.memory": "memória",
+ 	"managedRuns.running.validation": "Validando",
+ 	"managedRuns.running.review": "Revisando",
+ 	"managedRuns.running.both": "Validando e revisando",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 06846a3966..50bcb3f3c0 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3622,6 +3622,10 @@
+ 	"managedRuns.taskDecisions.item": "{{task}} 需要决定 ({{kind}}): {{reason}}",
+ 	"managedRuns.taskDecisions.hint": "这些决定暂时无法在此界面完成。请使用命令行或 API。",
+ 	"managedRuns.capacity.title": "容量等待",
++	"managedRuns.capacity.waitsFor": "等待：{{resource}}",
++	"managedRuns.capacity.resource.worker_slots": "工作进程槽位",
++	"managedRuns.capacity.resource.validation_slots": "验证槽位",
++	"managedRuns.capacity.resource.memory": "内存",
+ 	"managedRuns.running.validation": "验证中",
+ 	"managedRuns.running.review": "审查中",
+ 	"managedRuns.running.both": "验证和审查中",

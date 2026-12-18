@@ -196,7 +196,7 @@ type HostGate interface {
 
 ## 7. 조회 API (CL-68)
 
-- `GET /api/v1/managed-runs/{runId}`: `projection` 옆에 `hostWaits: [{taskId?, kind, scope, reason, detail?, since, seen}]`. `taskId`가 없으면 Run 단위 검증(기준선·통합·최종)이다. 도출 결과(`projection` 안의 `state`, `wait_reason`, `allowed_actions`, `blocked_reasons`)는 바꾸지 않는다. 엔진은 대기를 메모리에 들고 있다가, 읽을 때 태스크의 지금 도출 상태와 맞는 것만 돌려준다(시작 대기는 ready, 재개는 재개 대기 중, 검증은 validating, 리뷰는 reviewing; Run 단위는 Run이 보류·종료가 아닐 때).
+- `GET /api/v1/managed-runs/{runId}`: `projection` 옆에 `hostWaits: [{taskId?, kind, scope, reason, detail?, resource?, since, seen}]`. `resource`(2026-12-18, CL-147)는 그 대기가 기다리는 자원(`worker_slots`, `validation_slots`, `memory`)으로 게이트의 답에서 온다. 통합 검증 뒤의 대기는 통합 검증이 기다리는 자원이고, Run 자신의 한도에는 없다. `taskId`가 없으면 Run 단위 검증(기준선·통합·최종)이다. 도출 결과(`projection` 안의 `state`, `wait_reason`, `allowed_actions`, `blocked_reasons`)는 바꾸지 않는다. 엔진은 대기를 메모리에 들고 있다가, 읽을 때 태스크의 지금 도출 상태와 맞는 것만 돌려준다(시작 대기는 ready, 재개는 재개 대기 중, 검증은 validating, 리뷰는 reviewing; Run 단위는 Run이 보류·종료가 아닐 때).
 - `GET /api/v1/managed-runs`의 요약에 `hostWaits` 개수.
 - 새 경로 `GET /api/v1/managed-run-host`: `{maxWorkers, workersInUse, maxValidations, validationsInUse, memoryGate, minAvailableMb, minCommitFreeMb, memory?: {availableMb, totalMb, commitLimitMb, commitFreeMb, measuredAt, probe, error?}, unsettledMb, pressure, pressureAt?, waiting: [{runId, taskId?, kind, reason, detail?, since}]}`. `{runId}` 경로와 겹치지 않게 별도 이름으로 둔다. 조회만이라 LAN에서도 받는다(CL-59의 조회 규칙).
 - 스펙: B16과 같은 방식(`go generate ./internal/httpd/apispec/...`, `TestRouteSpecParity`). 프런트 `schema.ts`는 B10과 함께.

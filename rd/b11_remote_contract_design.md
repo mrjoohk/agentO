@@ -111,5 +111,5 @@ loopback의 무인증 listener로 들어온 요청은 로컬 소유자다(초안
 시험: `TestRemoteSessionFollowsTheGrant`(서비스), `TestManagedRunSessionsKeepToTheRemoteGrant`(실제 router와 실제 관리 실행 서비스, LAN 표시 요청: 경로·preview host·목록·검색·알림 목록과 스트림·shell·변경 스트림의 replay와 live·터미널 mux). 결과는 `evaluation_plan.md` 6.89.
 
 남은 한계:
-- 목록의 수(알림의 안 읽음·미해결 수, 세션 목록의 보관 수)에는 관리 세션이 그대로 들어간다.
+- ~~목록의 수(알림의 안 읽음·미해결 수, 세션 목록의 보관 수)에는 관리 세션이 그대로 들어간다.~~ 2026-12-18 CL-147: 세션 목록은 서비스가 쪽 나누기와 보관 수 세기 전에 숨기고(`ListFilter.Hide`), 알림 수는 원격 호출자에게 다시 센다(100개씩 20쪽까지).
 - AO의 일반 원격 기능은 관리 세션을 가리키지 않아 이 계약 밖이다: 프로젝트 범위 shell, 폴더 이름 조회(`/fs/dirs`).

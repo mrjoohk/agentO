@@ -533,7 +533,7 @@ func (c *Controller) reserve(ctx context.Context, st *runState) (bool, error) {
 	for _, s := range sel.Selected {
 		if refused != nil {
 			waits = append(waits, HostWait{TaskID: s.TaskID, Kind: WorkStart, Scope: WaitScopeHost, Reason: refused.Reason,
-				Detail: "behind an earlier task: " + refused.Detail, Seen: now})
+				Detail: "behind an earlier task: " + refused.Detail, Resource: refused.Resource, Seen: now})
 			continue
 		}
 		if c.d.Host != nil {
@@ -541,7 +541,7 @@ func (c *Controller) reserve(ctx context.Context, st *runState) (bool, error) {
 				Binding: s.Binding, Run: runCount(st.proj, admitted)})
 			if !d.OK {
 				refused = &d
-				waits = append(waits, HostWait{TaskID: s.TaskID, Kind: WorkStart, Scope: WaitScopeHost, Reason: d.Reason, Detail: d.Detail, Seen: now})
+				waits = append(waits, HostWait{TaskID: s.TaskID, Kind: WorkStart, Scope: WaitScopeHost, Reason: d.Reason, Detail: d.Detail, Resource: d.Resource, Seen: now})
 				continue
 			}
 		}
