@@ -131,7 +131,7 @@ Windows에서는 git 프로세스 시작이 느려(백신 실시간 검사 등) 
 | 문장 coverage(같은 실행) | 65.5%(`fact`) ~ 100.0%(`guidance`). `engine` 85.1% |
 | AO와 함께 | AO v0.14.7 위의 patch 45개(b01 … b55). `scripts/package_check.sh`가 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(12-11 통과, `rd/evaluation_plan.md` 6.71) |
 | 실제 실행 | B12 실측 12회(실제 Codex worker, 실제 Claude 리뷰어. 1차는 계획 승인부터 로컬 적용까지: `rd/evaluation_plan.md` 6.7. 12차는 6.56. 절차는 `rd/b12_runbook.md`) |
-| 수용 시험 | 96개 가운데 통과 73, 부분 17, 후속 4, AO 2(`rd/evaluation_plan.md` 5절). P0 진척 93%(`rd/progress.md`) |
+| 수용 시험 | 96개 가운데 통과 75, 부분 17, 후속 3, AO 1(`rd/evaluation_plan.md` 5절). P0 진척 95%(`rd/progress.md`) |
 | 다시 하지 않은 것 | Linux 실행, `go test -race`, `GOOS=darwin go vet`은 B15b(11-12) 뒤 다시 하지 않았다. 그 뒤에 더한 시험은 Windows에서만 돌렸다 |
 
 이전 기록(이 모듈을 처음 만들 때부터 B16까지):

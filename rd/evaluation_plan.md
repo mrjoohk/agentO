@@ -90,7 +90,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT32 | 동시 최종 승인 | L2 | `TestApproveApplyIgnoresUnrelatedFacts`(두 번째 승인 거부) | 부분 | 한 프로세스 안의 직렬화만. 여러 프로세스는 SQLite 트랜잭션(L3) |
 | AT33 | 미저장 editor buffer | L1, L2, L4 | `TestApplyDirtyOverlap`, `TestApplyLocked`, `TestDefaultLockProbeSharingViolation`(Windows 전용), `TestE2EApplyDirtyOverlapThenA3` | 부분 | 디스크에 없는 편집기 버퍼는 알 수 없다. 공유 모드 0 핸들 잠금 탐침은 Windows 실기 통과(2026-10-30) |
 | AT34 | 새 hook/plugin/CLI 업데이트 | — | — | AO | — |
-| AT35 | 원본 앱과 fork 동시 실행 | — | — | AO | — |
+| AT35 | 원본 앱과 fork 동시 실행 | L1, L4 | `app-variant.test.ts`, `forge.config.test.ts`(variant), 경로 함수 시험(`daemon-launch`, `telemetry-policy-file`, `cloud-auth`), 6.92절의 동시 실행 실측 | 통과 | 빌드 variant(CL-148)로 fork가 이름·app ID·실행 파일·상태 폴더(`~/.ao/agento`)·DB·포트(3021)·파이프·`ao-app://`·업데이트 채널(없음)을 원본과 나눈다. 원본을 띄운 채로 fork를 띄워 둘 다 따로 돌았다. 설치 파일로 둘 다 설치한 상태(시작 메뉴, 제거 항목, 알림의 AppUserModelID)는 확인 안 함 |
 | AT36 | 기존 단일 작업·PR 회귀 | L3 | `b54_verify_windows.cmd`의 AO 전체 suite 단계(lifecycle, session manager, Chat, domain, HTTP, daemon, 저장소) | 부분 | 관리 실행이 건드린 AO 패키지의 기존 시험 전체가 최종 트리에서 통과: 12-11에는 엔진·화면까지 한 번의 실행으로 실패 0(6.70, 그 앞은 6.35). 알려진 Windows 실패 18건은 기준 commit에서도 실패함을 같은 실행에서 확인. AO의 나머지 패키지 전체와 실제 단일 작업·PR 흐름의 실기 확인은 하지 않음 |
 | AT37 | 기준선에서 이미 실패하는 시험 | L2, L3 | `TestE2EPreexistingFailureIsNotTaskFailure`, `TestE2EBaselineRunsBeforeThePlanApproval`, `TestE2EBaselineFollowsTheBaseOfTheProposedPlan`, `TestBaselineIsInTheEvidenceBeforeThePlanApproval`(AO 서비스), `ManagedRunsView.test.tsx` | 통과 | 기준선이 계획 승인 전에 돌아 승인 화면의 근거 구역에 기존 실패가 이름과 함께 보인다(CL-87). 태스크 실패로 세지 않고 최종 패키지의 위험 요약에도 남는다 |
 | AT38 | flaky 시험 | L1 | `TestRunFlakyRequiredBlocked`, `TestRunFlakyQuarantined`, `TestRunFlakyNextToPreexisting`, `TestFlaky`, `TestDecideTable` | 통과 | E2E 없음 |
@@ -159,10 +159,10 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 
 | 상태 | 개수 | AT |
 |---|---|---|
-| 통과 | 74 | AT01, AT02, AT03, AT06, AT07, AT08, AT10, AT11, AT12, AT13, AT14, AT15, AT16, AT17, AT18, AT20, AT21, AT22, AT23, AT27, AT28, AT29, AT30, AT37, AT38, AT39, AT40, AT41, AT42, AT43, AT44, AT45, AT46, AT48, AT50, AT52, AT54, AT55, AT56, AT57, AT58, AT59, AT60, AT62, AT63, AT64, AT65, AT67, AT68, AT69, AT70, AT71, AT72, AT73, AT76, AT77, AT79, AT80, AT81, AT82, AT83, AT84, AT85, AT86, AT87, AT88, AT89, AT90, AT91, AT92, AT93, AT94, AT95, AT96 |
+| 통과 | 75 | AT01, AT02, AT03, AT06, AT07, AT08, AT10, AT11, AT12, AT13, AT14, AT15, AT16, AT17, AT18, AT20, AT21, AT22, AT23, AT27, AT28, AT29, AT30, AT35, AT37, AT38, AT39, AT40, AT41, AT42, AT43, AT44, AT45, AT46, AT48, AT50, AT52, AT54, AT55, AT56, AT57, AT58, AT59, AT60, AT62, AT63, AT64, AT65, AT67, AT68, AT69, AT70, AT71, AT72, AT73, AT76, AT77, AT79, AT80, AT81, AT82, AT83, AT84, AT85, AT86, AT87, AT88, AT89, AT90, AT91, AT92, AT93, AT94, AT95, AT96 |
 | 부분 | 17 | AT04, AT05, AT09, AT19, AT24, AT26, AT31, AT32, AT33, AT36, AT47, AT49, AT51, AT53, AT61, AT74, AT78 |
 | 후속 | 3 | AT25, AT66, AT75 |
-| AO | 2 | AT34, AT35 |
+| AO | 1 | AT34 |
 | 합계 | 96 | |
 
 ## 6. Windows 실기 점검(B00, 사용자 PC)
@@ -1711,3 +1711,24 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | host 게이트 패널의 대기 목록에 자원 보이기, 실제 daemon에서 원격 기기로의 확인(LAN listener를 열지 않음) |
 
 진척: 값 그대로(B11의 남은 것 하나와 문서 후속). Σ 3036, 94.88%. 수용 시험 그대로(86%).
+
+### 6.92 fork 앱의 정체성: Electron 포장과 원본과의 동시 실행 (2026-12-18, 새 PC)
+
+결정은 CL-148. 사용자가 다음 단계로 "Electron 포장·데이터 분리"를 골랐다. AO patch `b71_managedrun_fork_app_identity.patch`(14개 파일). 구독 사용 없음. 포장에 필요한 파일은 사용자 허락을 받고 받았다. 빌드와 확인은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 정체성(시험) | `app-variant.test.ts` 13개: 원본의 값이 이전에 박혀 있던 값과 같음(이름, app ID, 실행 파일, 설치 파일 이름, `~/.ao`·`~/.ao/dev`, 개발 포트 3002, 업데이트, scheme, tmux). fork는 이름·app ID·실행 파일·설치 파일 이름·tmux가 원본과 다름. 상태 폴더 넷이 서로 다르고 모두 `~/.ao` 아래. 파이프 이름이 되는 폴더 끝 이름 넷이 서로 다름. 포트 넷이 서로 다르고 모바일 브리지 3011과도 다름. fork는 업데이트 없음, scheme 없음. 표는 바꿀 수 없음. 모르는 이름은 빌드 실패(`toString` 포함). 경로 함수: daemon 시작 폴더, desktop 데이터 폴더, 클라우드 로그인 폴더가 fork에서 `~/.ao/agento`(개발 `~/.ao/agento-dev`). `registerCloudProtocol`은 fork에서 scheme을 등록도 해제도 하지 않음. Forge 설정: fork 빌드는 이름 `AgentO`, 실행 파일 `agento`, app ID와 NSIS 설정이 fork 것, scheme·publisher 없음, 세 운영체제 모두 `app-update.yml` 없음. 원본 빌드는 그대로 |
+| 변이 확인 | 22건 모두 시험이 잡음: fork가 원본 폴더 쓰기, fork 개발 폴더가 원본 개발판 파이프와 겹침, fork가 원본 포트 3001이나 모바일 브리지 3011 쓰기, fork에 업데이트 켜기, fork가 scheme 갖기, tmux 서버 같이 쓰기, 원본 app ID 쓰기, 모르는 이름을 원본으로 받기, prototype 이름을 variant로 받기, 개발 실행이 포장 폴더 쓰기, 표가 바뀔 수 있게 하기, daemon을 `~/.ao`에서 시작, desktop 데이터·클라우드 로그인 폴더가 variant 무시, fork가 scheme 등록, fork가 업데이트 feed 싣기, fork가 원본에 publish, 번들이 scheme 갖기, 설치 파일이 원본 app ID나 원본 파일 이름 쓰기, 번들이 원본 이름 쓰기. 되돌린 파일의 해시가 원래와 같음. main 프로세스의 배선(포트·환경·폴더·업데이트 막기)은 시험이 아니라 아래 실측으로 확인 |
+| 화면 쪽 시험 | typecheck 통과. 바꾼 시험 파일들의 새 시험 모두 통과. 같은 파일들의 기존 실패 11건(`cloud-auth` 2, `telemetry-policy-file` 6, `forge.config`의 macOS 서명 3)은 b70 상태로 되돌려 돌려도 똑같이 실패함을 확인: POSIX 경로 기대, symlink·권한, macOS 경로 |
+| fork 포장 | `AO_APP_VARIANT=agento npm run make`(약 8분): `out/AgentO-win32-x64/agento.exe`(폴더 668 MB)와 `out/make/AgentO Setup 0.13.0.exe`(192.5 MB). 실행 파일 정보 FileDescription·ProductName `AgentO`. 서명 없음(로그의 signtool 줄과 달리 NotSigned). 자원에 `app-update.yml` 없음. main 번들에 variant `agento`가 굳음 |
+| 받은 것 | Electron 44.7.0 win32-x64(GitHub, 158 MB), Node.js 22.23.2 win-x64(nodejs.org, 36 MB), agent-browser 0.38.1(GitHub, 18 MB), ACP 런타임 npm 패키지 104개(npm registry), NSIS 3.0.4.1·nsis-resources 3.4.1·7zip(electron-builder-binaries, 약 3 MB), Electron 44.7.0 헤더(artifacts.electronjs.org, 1.7 MB). `better-sqlite3` 12.11.1은 Electron 44(ABI 149)용 미리 빌드된 파일이 없어 이 PC의 MSVC 14.51(Visual Studio 2026, 이미 설치됨)로 컴파일 |
+| 원본 포장 | 기준 commit `e16e6f0022`의 깨끗한 worktree에서 `npm run package`. `node_modules`는 다시 받지 않으려고 fork checkout의 것을 항목별 junction으로 잇고, 포장에 들어가는 세 패키지만 복사. Packager가 junction을 symlink로 다시 만들려다 권한 오류(EPERM)가 나서, 그 worktree의 Forge 설정에만 `derefSymlinks: true` 한 줄을 더함(앱 코드는 기준 그대로). 자원의 `app-update.yml`은 `Untrivial-ai/agent-orchestrator` |
+| 동시 실행(실측) | 원본을 먼저 띄우고, 도는 중에 fork를 띄움. 두 앱 모두 `AO_HARNESS_UPDATE_CHECKS=off`로 띄움(이 PC의 CLI를 건드리지 않게). 원본은 첫 실행의 업데이트 질문 대신 "꺼 둠" 설정을 미리 씀. 창 제목 `Orchestrator.inc` / `AgentO`. daemon은 원본 포트 3001, fork 포트 3021이고, `/healthz`가 각자 자기 번들의 `ao.exe`. 상태 폴더 `~/.ao`와 `~/.ao/agento`가 따로(각각 data, electron, `running.json`, `app-state.json`). DB 둘: `~/.ao/data/ao.db`(표 62개)와 `~/.ao/agento/data/ao.db`(표 65개, `managedrun_*` 셋은 fork에만). 관리 실행 API는 3021만 200(3001은 404). 파이프는 원본 `ao-supervise`·`ao-browser`·`ao-browser-stream--ao`, fork `ao-supervise-agento`·`ao-browser-agento`·`ao-browser-stream-agento`. `ao-app://`는 원본 exe를 가리킴. 원본 로그에는 "Checking for update"가 있고 fork 로그에는 없음. fork 폴더의 `update-settings.json`은 화면의 설정 폼이 쓴 기본값(`enabled: false`)이고 업데이트 확인과 무관 |
+| 단일 실행 | 둘 다 도는 중에 fork와 원본을 하나씩 더 띄우면 둘 다 바로 끝남(코드 0). 처음 두 앱과 daemon 둘은 그대로 |
+| 끝내기 | 두 앱을 끄자 daemon도 15초 안에 멈춤(포트·파이프 남지 않음) |
+| 정리 | 사용자 결정: 시험 데이터 `~/.ao`는 휴지통으로, 원본이 등록한 `ao-app://`는 `.reg`로 내보낸 뒤 지움, 원본 빌드용 worktree는 junction을 먼저 떼어 낸 뒤 지움(대상 `node_modules`는 그대로임을 확인). AO checkout의 `better-sqlite3` 빌드 결과는 지워 빌드 전 상태로 되돌림. fork 빌드 결과(`frontend/out`, git이 무시함)는 남김 |
+| AO | patch 작업 트리 HEAD `0afea995df`(b71), tree `c0457ac7…`. `package_check.sh e16e6f002 0afea995df`: patch 61개 적용, tree가 작업 트리 HEAD와 같음, 빌드, 서비스(99.6초)·HTTP(14.7초) 시험 통과, PACKAGE CHECK OK. 화면 쪽만 바뀌어 `ao.exe`는 다시 빌드하지 않음. 바꾼 시험 파일 다섯을 마지막에 다시 돌려 101건 중 90건 통과, 실패는 위의 기존 11건뿐 |
+| 하지 않은 것 | 설치 파일로 둘 다 설치한 상태(시작 메뉴, 제거 항목, 알림의 AppUserModelID), fork의 클라우드 로그인, macOS·Linux 포장, 서명 |
+
+진척: B12 78 → 84(Electron 포장과 AT35). Σ 3048, 95.25%. 수용 시험 87%(AT35 통과).

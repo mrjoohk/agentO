@@ -475,3 +475,30 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 - 알게 된 것: 원장의 명령 ID 열 이름은 `command`다(`managedrun_facts`: seq, run_id, type, module, task_id, attempt_id, principal, command, cause, at, payload). Browser 도구의 요청 기록 앞 숫자는 시각이 아니라 요청 번호다: 순서만 믿는다. `host.csv`는 지우지 않으면 지난 실측의 표본이 이어진다.
 - 원인(12-01 밤, `evaluation_plan.md` 6.57): 갱신 지연은 문서가 `hidden`이 되면 화면의 주기 조회가 멈추는 것이다(Browser 창은 마지막으로 건드린 30초쯤 뒤 `hidden`). b48부터는 다시 건드리는 순간 읽는다. 첫 클릭은 보이지 않는 창이 프레임을 그리지 않아 닫힌 대화상자의 덮개가 남은 것이다. 보이지 않는 창으로 화면 실측을 할 때: 대화상자를 닫은 뒤 다음 버튼을 누르기 전에 화면 캡처를 한 번 하고, 화면의 시각을 재려면 30초 안에 한 번씩 페이지를 건드린다. 정리 대화상자에는 b48부터 진행 표시가 있다.
 - b48 화면의 확인(12-02, `evaluation_plan.md` 6.58, 구독 사용 없음): 사용자 승인으로 origin을 다시 허용해(pid 31352) 이 Run의 상세를 열었다. 다시 읽은 뒤에도 정리 기록이 보였고, 정리를 한 번 더 눌러 진행 표시(3.1초)와 새 결과("Removed 0, kept 2.", seq 67)를 봤다. 가려진 문서는 26.8초 뒤 조회가 멈췄고 다시 보인 1~2 ms 뒤 읽었다. origin은 기본으로 되돌렸다(pid 17588). 거두기 버튼은 다음 화면 실측에서 본다: 제안(`propose-migration`) 뒤 화면의 "Withdraw plan version" → 다시 제안 → "Approve plan version".
+
+## 23. AgentO 앱 포장 (CL-148) — 2026-12-18
+
+AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO와 이름, app ID, 실행 파일(`agento.exe`), 상태 폴더(`~/.ao/agento`: 데이터·DB·Electron 프로필), daemon 포트(3021), 파이프가 다르고, 업데이트 채널이 없다. 그래서 원본과 함께 설치하거나 돌려도 겹치지 않는다(6.92).
+
+1. 준비물:
+   - AO 작업본: patch 61개 적용, `frontend/node_modules` 설치됨.
+   - Go와 Node.
+   - Visual Studio의 C++ 빌드 도구(MSVC): `better-sqlite3`를 Electron 44용으로 컴파일한다. 미리 빌드된 파일이 없다. 이 PC에는 Visual Studio 2026이 있다.
+2. 처음 빌드는 인터넷에서 받는다(6.92). **받기 전에 사용자에게 묻는다.**
+   - 받는 것: Electron 158 MB, Node.js 36 MB, agent-browser 18 MB, ACP 런타임 npm 패키지, NSIS 도구, Electron 헤더.
+   - 다음부터는 캐시를 쓴다: `%LOCALAPPDATA%\electron\Cache`, `%LOCALAPPDATA%\electron-builder\Cache`, `~/.electron-gyp`.
+   - Claude 데스크톱 앱 안에서 돌린 빌드가 `%LOCALAPPDATA%`에 새로 만든 캐시 폴더는 그 앱만 본다. 다른 터미널에서 빌드하면 다시 받는다.
+3. 빌드(Git Bash, `frontend`에서, 작업공간 자원 예약으로, 약 8분):
+   ```
+   AO_APP_VARIANT=agento GOTOOLCHAIN=auto npm run make
+   ```
+   - `out/AgentO-win32-x64/agento.exe`: 설치 없이 실행.
+   - `out/make/AgentO Setup <버전>.exe`: 사용자 범위 설치 파일, 서명 없음.
+   - `AO_APP_VARIANT`를 빼면 원본 정체성으로 빌드된다. 모르는 값이면 빌드가 실패한다.
+4. 끝나면 `frontend/node_modules/better-sqlite3/build`를 지운다. Electron용으로 컴파일된 것이라 Node로 도는 시험에는 맞지 않는다. 다음 포장 때 다시 만들어진다.
+5. 새 버전은 다시 빌드해 설치한다. fork에는 업데이트 채널이 없다.
+6. 원본과 함께 실행을 다시 확인하려면:
+   - 원본은 기준 commit의 깨끗한 worktree에서 `npm run package`로 따로 빌드한다.
+   - `node_modules`를 junction으로 이으면 그 worktree의 Forge 설정에 `derefSymlinks: true`가 필요하다.
+   - 원본은 `~/.ao`를 만들고 `ao-app://`를 자기 exe로 등록한다. 끝나면 정리를 사용자에게 묻는다.
+7. 실측 daemon(`b12.ps1`)은 이 앱과 별개다. 여전히 `b12/bin/ao.exe`, `~/.ao-e2e`, 포트 3911을 쓴다.

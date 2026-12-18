@@ -15,7 +15,7 @@
 | C-04 | 자동 배포·임의 push 금지 | D10 | 계획 검사 E-PUBLISH, push 차단(REQ-016) |
 | C-05 | 방화벽 변경·공개 endpoint·tunnel·운영 배포를 하지 않는다. 무인증 primary listener를 노출하지 않는다 | 0.1.0 §0 | 원격은 기본 OFF(REQ-048) |
 | C-06 | 완료 판정은 실제 검증 증거에 의존한다 | D06 | worker 보고만으로 채택하지 않음(REQ-021) |
-| C-07 | AO 핵심 파일 변경은 접점 SEAM-01~SEAM-12로 한정한다 | 초안 §17.1, §17.3 | 도메인 로직은 managedrun과 신규 adapter에 |
+| C-07 | AO 핵심 파일 변경은 접점 SEAM-01~SEAM-13으로 한정한다 | 초안 §17.1, §17.3 | 도메인 로직은 managedrun과 신규 adapter에. SEAM-13(앱 정체성: Electron main의 상태 폴더·포트·업데이트·`ao-app://`, 포장 설정)은 2026-12-18 §17.3의 fork 분리 요구로 더함(CL-148) |
 | C-08 | Windows 11 개인 PC, 단일 사용자 | 초안 대상 | 경로·잠금·프로세스 트리 처리(REQ-040) |
 | C-09 | managedrun은 표준 라이브러리만 쓴다 | 이 작업 환경(모듈 프록시 차단), AO 의존성 최소화 | JCS·JUnit·glob을 직접 구현 |
 | C-10 | managedrun은 `backend/internal/*`를 import하지 않는다 | Go internal 규칙 | 포트(GitRunner, Worker, Reviewer, Validator)로 분리 |

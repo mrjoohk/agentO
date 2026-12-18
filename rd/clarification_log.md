@@ -908,6 +908,50 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝.
 
+### CL-148 fork 앱의 정체성: Electron 포장과 데이터 분리 (B12, AT35, 2026-12-18)
+
+사용자 결정: CL-147의 커밋·push 뒤 "다음 단계 고르기"에서 "Electron 포장·데이터 분리"를 골랐다. 이어서 세 가지를 정했다.
+- fork의 데이터 위치: `~/.ao/agento`. AO 규칙(앱 상태는 `~/.ao` 아래만)과 개발판(`~/.ao/dev`)의 방식을 따른다.
+- 포장에 필요한 파일을 받는 것: 처음 목록(Electron, Node.js, agent-browser, ACP 런타임 npm 패키지, NSIS 도구)에 더해, `better-sqlite3`를 이 PC의 MSVC로 컴파일하기 위한 Electron 44.7.0 헤더도 따로 허락했다.
+- 동시 실행 확인: 원본도 기준 commit에서 빌드해, 둘 다 설치 없이 실행한다.
+
+아래는 구현자가 정한 것이다.
+
+1. **정체성 한 곳.**
+   - 새 공용 모듈 `frontend/src/shared/app-variant.ts`의 `AppVariant` 하나가 한 빌드의 정체성을 정한다.
+   - 담는 것: 이름, app ID(설치 파일 appId = Windows AppUserModelID), 제품 이름, 실행 파일 이름, 설치 파일 이름, 상태 폴더(포장·개발), daemon 포트(포장·개발), 업데이트 채널 유무, `ao-app://` 소유, tmux socket 이름.
+   - 빌드 변수 `AO_APP_VARIANT`가 고른다. 없으면 원본이고 값이 이전과 하나도 다르지 않다. `agento`면 fork다. 다른 값이면 빌드가 실패한다.
+   - `vite.main.config.ts`가 이 값을 main 번들에 굳히고(`define`), `forge.config.ts`도 같은 변수를 읽는다. 포장된 앱은 실행 환경 변수를 보지 않으므로, 한 앱에 준 변수가 다른 앱을 옮기지 못한다.
+2. **fork의 값.**
+   - 이름·제품 이름 `AgentO`, app ID `dev.agento.desktop`, 실행 파일 `agento.exe`, 설치 파일 `AgentO Setup <버전>.exe`.
+   - 상태 폴더 `~/.ao/agento`(개발 실행은 `~/.ao/agento-dev`). Electron 프로필, daemon 데이터(DB), `running.json`, 브라우저 폴더, keep-alive 로그, 클라우드 로그인, 원격 목록이 모두 이 폴더를 따른다.
+   - daemon 포트 3021(개발 3022). 원본 3001·개발판 3002·모바일 브리지 기본값 3011과 겹치지 않는다. 포장된 fork도 개발판처럼 `AO_PORT`·`AO_RUN_FILE`·`AO_DATA_DIR`를 daemon에 준다. 사용자가 직접 준 값이 이긴다.
+   - Windows 파이프(supervise, browser, browser-stream)는 daemon이 `running.json` 폴더의 끝 이름으로 짓는다. 그래서 fork는 `-agento`가 붙는다. 개발 폴더를 `~/.ao/agento/dev`가 아니라 `~/.ao/agento-dev`로 정한 것도 이 때문이다(끝 이름이 원본 개발판의 `dev`와 같아지면 파이프가 겹친다).
+3. **업데이트 채널 없음.**
+   - fork는 `app-update.yml`을 싣지 않고 publisher도 없다. 외부 배포는 별도 요청이 있을 때 한다(설계 초안 17.3절).
+   - main은 자동 업데이트를 시작하지 않는다. 업데이트 확인·받기·설치 요청에는 개발 실행처럼 "지원 안 함"으로 답한다("This build has no update channel."). 기능 빌드 목록은 비어 있다.
+   - 그래서 원본의 릴리스가 fork를 덮어쓸 길이 없다.
+4. **`ao-app://`는 원본 것.**
+   - fork는 이 scheme을 등록하지도, 놓지도 않는다. 원본 앱의 클라우드 로그인 콜백과 결제 복귀 링크가 계속 원본에 닿게 하기 위해서다.
+   - fork의 클라우드 로그인은 개발판처럼 loopback 콜백을 쓴다. AO Cloud 계정이 없어 실제로는 확인하지 않았다.
+5. **접점 SEAM-13(앱 정체성).**
+   - Electron main과 포장 설정은 SEAM-01~12 밖이다. 설계 초안 17.3절의 요구(app ID·데이터 경로·업데이트 채널 분리) 자체라서, 설계가 정한 절차대로 접점에 더하고 이유를 남긴다(C-07).
+   - 고친 AO 파일: `forge.config.ts`, `vite.main.config.ts`, `src/main.ts`, `src/main/auto-updater.ts`, `src/main/cloud-auth.ts`, `src/main/remotes-main.ts`, `src/main/telemetry-policy-file.ts`, `src/shared/daemon-launch.ts`, 새 `src/shared/app-variant.ts`.
+6. **이 PC의 빌드 환경.**
+   - `better-sqlite3` 12.11.1은 Electron 44(ABI 149)용 미리 빌드된 파일이 없다(올라온 것은 ABI 146까지).
+   - 이 PC에 이미 있는 Visual Studio 2026 Community·Build Tools의 MSVC 14.51과 Windows SDK 10.0.26100으로 컴파일했다.
+   - 그동안 문서의 "이 PC에는 C 컴파일러가 없다"는 Go race(gcc 필요)에 대한 말이다. MSVC는 있지만 cgo에는 쓰지 못한다.
+
+- AO: `b71_managedrun_fork_app_identity.patch`(14개 파일).
+- 확인: `evaluation_plan.md` 6.92. AT35 → 통과.
+- 남긴 것:
+  - 설치 파일로 둘 다 설치한 상태: 시작 메뉴, 제거 항목, 알림의 AppUserModelID. 설치 파일은 만들었지만 설치하지 않았다.
+  - fork의 클라우드 로그인 실제 확인.
+  - `ao` CLI 연결: 사용자가 개발자 모드에서 켜면 원본과 같은 이름 `ao`로 연결된다. 바꾸기 전에 확인을 묻는다.
+  - 모바일 브리지: 둘 다 원격 접속을 켜면 기본 포트 3011이 겹친다. 원격은 기본 OFF다.
+
+상태: 구현·시험 끝.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.
