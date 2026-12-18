@@ -128,7 +128,10 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 			// (a resume, a candidate validation, a review), so that the
 			// validation is not passed by the run's own later work when
 			// capacity frees (the gate keeps the order of other runs only).
-			st.integrationFirst = true
+			// What the validation waits for decides what "else" is: while it
+			// waits for a validation slot alone, resumes and reviews, which
+			// take none, still ask (CL-144).
+			st.integrationFirst, st.integrationWaitsFor = true, st.runRefusal
 		default:
 			return run("integration validation", progressed, err)
 		}

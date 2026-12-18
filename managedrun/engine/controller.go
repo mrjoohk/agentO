@@ -290,8 +290,15 @@ type runState struct {
 	next *plan.Plan
 	// integrationFirst is set in a step whose integration validation the
 	// host gate refused: the run's tasks go on, but ask the host for
-	// nothing else in that step (admit).
-	integrationFirst bool
+	// nothing in that step that would take what the validation waits for
+	// (integrationWaitsFor, admit).
+	integrationFirst    bool
+	integrationWaitsFor string
+	// runRefusal is the resource of the latest refusal of a run-level
+	// request in this step (HostDecision.Resource). The state is loaded for
+	// each step, and a refused baseline ends its step: at the integration
+	// validation it is that validation's.
+	runRefusal string
 }
 
 // base is the commit the run's items are on: the plan base, or the commit

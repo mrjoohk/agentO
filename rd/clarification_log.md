@@ -754,6 +754,26 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 끝.
 
+### CL-144 통합 검증이 검증 슬롯만 기다리면 재개·리뷰는 host에 묻는다 (2026-12-18)
+
+사용자 결정: CL-143의 커밋·push 뒤 "다음 단계 진행해줘". `HANDOFF.md` "다음 우선"의 승인 없이 할 수 있는 첫 항목, CL-139가 남긴 "통합 검증이 host를 기다리는 이유에 따라 덜 막기"를 했다. 아래는 구현자가 정한 것이다.
+
+배경: CL-139부터 통합 검증이 host 용량을 기다리는 Step에서는 태스크가 나아가되, 그 Run은 host에 다른 것을 묻지 않는다. 태스크의 재개·후보 검증·리뷰는 run 범위 대기 `integration_first`로 통합 검증 뒤에서 기다린다. 이유를 가리지 않은 것은 엔진이 받는 거절 이유로 무엇을 기다리는지 알 수 없어서였다(CL-139 2). `host_queue`는 worker 슬롯·검증 슬롯·메모리 어느 차례에도 쓰인다. 그런데 AO 게이트에서 검증 슬롯은 검증만 쓴다: 리뷰는 메모리만, worker 재개는 worker 슬롯과 메모리를 본다. 그래서 통합 검증이 검증 슬롯만 기다리는 동안 리뷰·재개를 막을 까닭이 없다.
+
+1. **게이트가 기다리는 자원을 알린다.** 게이트의 답(`HostDecision`)에 `Resource`를 더했다: `worker_slots`, `validation_slots`, `memory`. 차례 때문의 거절(`host_queue`)은 앞 요청들이 기다리는 자원을 적는다. AO 게이트의 대응은 이렇다: `host_workers`와 worker 차례는 `worker_slots`, `host_validations`와 검증 차례는 `validation_slots`, `host_memory`·`host_memory_unknown`과 메모리 차례는 `memory`. 거절 이유 문자열은 그대로다(화면·기록이 바뀌지 않는다).
+2. **검증 슬롯만 기다리면 재개·리뷰는 묻는다.** 통합 검증이 거절된 Step에서 그 거절의 자원이 `validation_slots`이면 태스크의 재개(`worker_resume`)와 리뷰(`review`)는 host 게이트에 직접 묻는다. 게이트가 그 요청의 worker 슬롯·메모리를 따로 본다. 태스크의 후보 검증은 그대로 통합 검증 뒤에서 기다린다: 같은 슬롯을 다투기 때문이다.
+3. **메모리나 모르는 자원이면 CL-139 그대로.** 자원이 `memory`이거나 게이트가 말하지 않으면(빈 값: 자원을 알리지 않는 게이트) 모든 요청이 통합 검증 뒤에서 기다린다.
+4. **보이는 것.** 통합 검증 뒤에서 기다리던 요청이 host에 직접 물으면 그 `integration_first` 대기는 지운다. 남는 것은 host의 답(받음, 또는 host 범위 대기)뿐이다. `integration_first` 대기의 설명은 통합 검증이 무엇을 기다리는지 말한다("waits for a validation slot", "waits for memory", 모르면 "waits for host capacity").
+5. **남는 다툼.** 리뷰·재개도 메모리를 쓴다. 그래서 검증 슬롯이 빈 뒤에 통합 검증이 메모리 때문에 다시 거절될 수 있다. 그 Step부터는 3처럼 모두 뒤에서 기다린다. 게이트가 같은 Run 안의 순서를 보지 않는 것은 그대로다(CL-139 배경).
+6. **worker 시작은 해당 없음.** 통합 검증의 결과를 기다리는 동안은 예약하지 않는다(CL-135). 그래서 새 시작은 묻지 않고, 예약 때 이미 받은 시작은 그대로 한다.
+
+- 엔진: `HostDecision.Resource`와 상수 `ResourceWorkerSlots`·`ResourceValidationSlots`·`ResourceMemory`, `runState.integrationWaitsFor`·`runRefusal`, `admit`(`takesNot`, `integrationFirstDetail`, `waitBook.clearTaskReason`), Step의 통합 검증 분기.
+- AO: `b68_managedrun_host_wait_resource.patch`(`hostgate.go`의 거절마다 자원, 시험 1개).
+- 확인: `evaluation_plan.md` 6.88.
+- 남긴 것: worker가 도는 실제 Run과 실제 host 대기로의 확인(구독 사용), 화면의 용량 대기에 자원 보이기(지금은 이유와 설명으로 충분해 두지 않았다).
+
+상태: 구현·시험 끝.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

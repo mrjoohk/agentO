@@ -1,0 +1,123 @@
+diff --git a/backend/internal/service/managedrun/hostgate.go b/backend/internal/service/managedrun/hostgate.go
+index 6ca66b5dac..b4a86be721 100644
+--- a/backend/internal/service/managedrun/hostgate.go
++++ b/backend/internal/service/managedrun/hostgate.go
+@@ -163,25 +163,27 @@ func (g *hostGate) Admit(ctx context.Context, req engine.HostRequest) engine.Hos
+ 		}
+ 	}
+ 
+-	reason, detail := "", ""
+-	refuse := func(r, d string) {
++	// resource is what a refused request waits for (engine.HostDecision):
++	// a refusal for the order of earlier requests names what those wait for.
++	reason, detail, resource := "", "", ""
++	refuse := func(r, res, d string) {
+ 		if reason == "" {
+-			reason, detail = r, d
++			reason, resource, detail = r, res, d
+ 		}
+ 	}
+ 	switch {
+ 	case workerKind(req.Kind) && g.lim.maxWorkers > 0:
+ 		used := g.workersUsed()
+ 		if used+1 > g.lim.maxWorkers {
+-			refuse(ReasonHostWorkers, fmt.Sprintf("%d of %d worker slots in use", used, g.lim.maxWorkers))
++			refuse(ReasonHostWorkers, engine.ResourceWorkerSlots, fmt.Sprintf("%d of %d worker slots in use", used, g.lim.maxWorkers))
+ 		} else if used+olderWorkers+1 > g.lim.maxWorkers {
+-			refuse(ReasonHostQueue, fmt.Sprintf("%d earlier request(s) of other runs wait for a worker slot", olderWorkers))
++			refuse(ReasonHostQueue, engine.ResourceWorkerSlots, fmt.Sprintf("%d earlier request(s) of other runs wait for a worker slot", olderWorkers))
+ 		}
+ 	case req.Kind == engine.WorkValidation && g.lim.maxValidations > 0:
+ 		if g.validations+1 > g.lim.maxValidations {
+-			refuse(ReasonHostValidations, fmt.Sprintf("%d of %d validations running", g.validations, g.lim.maxValidations))
++			refuse(ReasonHostValidations, engine.ResourceValidationSlots, fmt.Sprintf("%d of %d validations running", g.validations, g.lim.maxValidations))
+ 		} else if g.validations+olderValidations+1 > g.lim.maxValidations {
+-			refuse(ReasonHostQueue, fmt.Sprintf("%d earlier validation(s) of other runs wait", olderValidations))
++			refuse(ReasonHostQueue, engine.ResourceValidationSlots, fmt.Sprintf("%d earlier validation(s) of other runs wait", olderValidations))
+ 		}
+ 	}
+ 	if reason == "" && g.lim.memory {
+@@ -189,7 +191,7 @@ func (g *hostGate) Admit(ctx context.Context, req engine.HostRequest) engine.Hos
+ 		g.last = snap
+ 		if !snap.Known() {
+ 			if g.lim.waitOnUnknown {
+-				refuse(ReasonHostMemoryUnknown, snap.Error)
++				refuse(ReasonHostMemoryUnknown, engine.ResourceMemory, snap.Error)
+ 			}
+ 		} else {
+ 			uns := g.unsettled(now)
+@@ -202,9 +204,9 @@ func (g *hostGate) Admit(ctx context.Context, req engine.HostRequest) engine.Hos
+ 				if snap.TotalMB > 0 && need+g.lim.minAvailable > snap.TotalMB {
+ 					d = fmt.Sprintf("never fits: estimate %d MB + floor %d MB > physical %d MB", need, g.lim.minAvailable, snap.TotalMB)
+ 				}
+-				refuse(ReasonHostMemory, d)
++				refuse(ReasonHostMemory, engine.ResourceMemory, d)
+ 			case avail-olderMB < g.lim.minAvailable || commit-olderMB < g.lim.minCommitFree:
+-				refuse(ReasonHostQueue, fmt.Sprintf("%d MB kept for earlier requests of other runs", olderMB))
++				refuse(ReasonHostQueue, engine.ResourceMemory, fmt.Sprintf("%d MB kept for earlier requests of other runs", olderMB))
+ 			}
+ 		}
+ 	}
+@@ -212,7 +214,7 @@ func (g *hostGate) Admit(ctx context.Context, req engine.HostRequest) engine.Hos
+ 	if reason != "" {
+ 		g.waiting[key] = &waiter{run: req.RunID, task: req.TaskID, kind: req.Kind, mb: need, first: first, asked: now, reason: reason, detail: detail}
+ 		g.mu.Unlock()
+-		return engine.HostDecision{Reason: reason, Detail: detail}
++		return engine.HostDecision{Reason: reason, Detail: detail, Resource: resource}
+ 	}
+ 	delete(g.waiting, key)
+ 	g.admitted++
+diff --git a/backend/internal/service/managedrun/hostgate_test.go b/backend/internal/service/managedrun/hostgate_test.go
+index 363039f2e8..c2160bd791 100644
+--- a/backend/internal/service/managedrun/hostgate_test.go
++++ b/backend/internal/service/managedrun/hostgate_test.go
+@@ -235,6 +235,49 @@ func TestHostGateResume(t *testing.T) {
+ 	want(t, w.admit("E", "T01", engine.WorkStart, engine.RunCount{}), false, ReasonHostWorkers)
+ }
+ 
++// Each refusal names what the request waits for, and a refusal for the
++// order of earlier requests names what those wait for: the engine lets a
++// run's resumes and reviews go on while its integration validation waits for
++// a validation slot alone (CL-144).
++func TestHostGateRefusalNamesTheResource(t *testing.T) {
++	res := func(t *testing.T, d engine.HostDecision, reason, resource string) {
++		t.Helper()
++		if d.OK || d.Reason != reason || d.Resource != resource {
++			t.Fatalf("decision %+v, want %s waiting for %s", d, reason, resource)
++		}
++	}
++	// Worker slots, and the order of other runs' waiting workers.
++	w := newGateWorld(t, Config{})
++	w.g.observe(context.Background(), projection("X", fact.PhaseRunning, fact.StateImplementing, fact.StateImplementing))
++	res(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), ReasonHostWorkers, engine.ResourceWorkerSlots)
++	w.tick(time.Second)
++	w.g.observe(context.Background(), projection("X", fact.PhaseRunning, fact.StateImplementing, fact.StateIntegrated))
++	res(t, w.admit("B", "T01", engine.WorkResume, engine.RunCount{Active: 1, ResumesPending: 1}), ReasonHostQueue, engine.ResourceWorkerSlots)
++
++	// Validation slots, and the order of other runs' waiting validations.
++	w = newGateWorld(t, Config{})
++	a := w.admit("A", "", engine.WorkValidation, engine.RunCount{})
++	want(t, a, true, "")
++	res(t, w.admit("B", "", engine.WorkValidation, engine.RunCount{}), ReasonHostValidations, engine.ResourceValidationSlots)
++	w.tick(time.Second)
++	a.Release()
++	res(t, w.admit("C", "", engine.WorkValidation, engine.RunCount{}), ReasonHostQueue, engine.ResourceValidationSlots)
++	// A review takes no validation slot: it is admitted meanwhile.
++	want(t, w.admit("C", "T01", engine.WorkReview, engine.RunCount{}), true, "")
++
++	// Memory, the order of other runs' waits for memory, and an unreadable
++	// memory the host waits on.
++	w = newGateWorld(t, Config{})
++	w.probe.S.AvailableMB = 5000
++	res(t, w.admit("A", "T01", engine.WorkStart, engine.RunCount{}), ReasonHostMemory, engine.ResourceMemory)
++	w.tick(time.Second)
++	w.probe.S.AvailableMB = 6000 // fits A (1000) or B (1000) above 4096, not both
++	res(t, w.admit("B", "T01", engine.WorkReview, engine.RunCount{}), ReasonHostQueue, engine.ResourceMemory)
++	w = newGateWorld(t, Config{Host: HostConfig{Memory: MemoryConfig{OnUnknown: OnUnknownWait}}})
++	w.probe.S = hostcap.Snapshot{Probe: hostcap.ProbeUnknown, Error: "no probe"}
++	res(t, w.admit("A", "T01", engine.WorkReview, engine.RunCount{}), ReasonHostMemoryUnknown, engine.ResourceMemory)
++}
++
+ // TestHostConfigCheck: the host settings are checked with the rest.
+ func TestHostConfigCheck(t *testing.T) {
+ 	base := ProjectConfig{WorkerBindings: map[string]string{"worker-cli": "codex"}, ReviewerBinding: "r",

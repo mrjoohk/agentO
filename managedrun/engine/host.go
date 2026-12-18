@@ -45,11 +45,23 @@ type HostRequest struct {
 	Run RunCount
 }
 
+// Resources a refused request waits for (HostDecision.Resource).
+const (
+	ResourceWorkerSlots     = "worker_slots"
+	ResourceValidationSlots = "validation_slots"
+	ResourceMemory          = "memory"
+)
+
 // HostDecision is the gate's answer.
 type HostDecision struct {
 	OK     bool
 	Reason string // host_workers, host_validations, host_memory, host_memory_unknown, host_queue
 	Detail string
+	// Resource is what a refused request waits for: worker slots,
+	// validation slots or memory. A refusal for the order of earlier
+	// requests (host_queue) names what those wait for. "" when the gate
+	// does not say: the run then takes it for any capacity.
+	Resource string
 	// Release returns a validation slot; nil for the other kinds.
 	Release func()
 }
@@ -81,9 +93,11 @@ type HostWait struct {
 
 // ReasonIntegrationFirst is the run-scope wait of a task's resume,
 // validation or review while the run's integration validation waits for
-// host capacity: the run asks the host for nothing else until that
-// validation is admitted, so its own later work does not take the capacity
-// first.
+// host capacity: the run asks the host for nothing that would take that
+// capacity until the validation is admitted, so its own later work does not
+// take it first. A validation slot is taken only by validations: while the
+// integration waits for one alone, the tasks' resumes and reviews ask the
+// host themselves (CL-144).
 const ReasonIntegrationFirst = "integration_first"
 
 // errHostWait ends a transition that the host gate did not admit: no
@@ -155,6 +169,21 @@ func (b *waitBook) clearReason(run, reason string) bool {
 	removed := false
 	for k, w := range b.waits[run] {
 		if w.Reason == reason {
+			delete(b.waits[run], k)
+			removed = true
+		}
+	}
+	return removed
+}
+
+// clearTaskReason removes the wait of task and kind that has reason. It
+// reports whether there was one.
+func (b *waitBook) clearTaskReason(run, task string, kind WorkKind, reason string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	removed := false
+	for k, w := range b.waits[run] {
+		if w.TaskID == task && w.Kind == kind && w.Reason == reason {
 			delete(b.waits[run], k)
 			removed = true
 		}
@@ -297,7 +326,9 @@ func runCount(pr fact.Projection, extra int) RunCount {
 
 // admit asks the host gate; a refusal is remembered as the task's wait.
 // While the run's integration validation waits for the host (in this step),
-// a task's request is not asked: it waits behind that validation.
+// a task's request that would take what the validation waits for is not
+// asked: it waits behind that validation. A refusal of a run-level request
+// is kept for the step (runRefusal).
 func (c *Controller) admit(ctx context.Context, st *runState, req HostRequest) HostDecision {
 	if c.d.Host == nil {
 		return HostDecision{OK: true}
@@ -305,17 +336,45 @@ func (c *Controller) admit(ctx context.Context, st *runState, req HostRequest) H
 	req.RunID = st.runID
 	req.ProjectID = st.proj.Run.ProjectID
 	if st.integrationFirst && req.TaskID != "" {
-		d := HostDecision{Reason: ReasonIntegrationFirst, Detail: "the run's integration validation waits for host capacity and goes first"}
-		c.waitsChanged(st.runID, c.waits.setOnly(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeRun, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()}))
-		return d
+		if !takesNot(st.integrationWaitsFor, req.Kind) {
+			d := HostDecision{Reason: ReasonIntegrationFirst, Detail: integrationFirstDetail(st.integrationWaitsFor)}
+			c.waitsChanged(st.runID, c.waits.setOnly(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeRun, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()}))
+			return d
+		}
+		// The request does not take what the validation waits for: it asks
+		// the host itself and no longer waits behind the validation.
+		c.waitsChanged(st.runID, c.waits.clearTaskReason(st.runID, req.TaskID, req.Kind, ReasonIntegrationFirst))
 	}
 	d := c.d.Host.Admit(ctx, req)
 	if d.OK {
 		c.waitsChanged(st.runID, c.waits.clear(st.runID, req.TaskID, req.Kind))
 		return d
 	}
+	if req.TaskID == "" {
+		st.runRefusal = d.Resource
+	}
 	c.waitsChanged(st.runID, c.waits.set(st.runID, HostWait{TaskID: req.TaskID, Kind: req.Kind, Scope: WaitScopeHost, Reason: d.Reason, Detail: d.Detail, Seen: c.d.Clock()}))
 	return d
+}
+
+// takesNot reports whether work of kind leaves alone the resource the
+// integration validation waits for: a validation slot is taken only by
+// validations. Memory, and a resource the gate did not name, every kind of
+// work may take.
+func takesNot(resource string, kind WorkKind) bool {
+	return resource == ResourceValidationSlots && kind != WorkValidation
+}
+
+// integrationFirstDetail says what the integration validation a task waits
+// behind waits for.
+func integrationFirstDetail(resource string) string {
+	switch resource {
+	case ResourceValidationSlots:
+		return "the run's integration validation waits for a validation slot and goes first"
+	case ResourceMemory:
+		return "the run's integration validation waits for memory and goes first"
+	}
+	return "the run's integration validation waits for host capacity and goes first"
 }
 
 // admitValidation admits a validation of profile pid for task ("" for a

@@ -1649,3 +1649,18 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | `uf.md`에 B 단계 시험을 UF별로 적기, `go test -race` |
 
 진척: 값 그대로(문서 정리는 진척에 세지 않는다). Σ 3026, 94.56%. 수용 시험 그대로(85%).
+
+### 6.88 통합 검증이 검증 슬롯만 기다리면 재개·리뷰는 host에 묻는다 (2026-12-18, 새 PC)
+
+결정은 CL-144. CL-139가 남긴 것: 통합 검증이 host를 기다리는 동안 그 Run은 host에 아무것도 묻지 않았다(이유를 가리지 않음). 이제 게이트가 거절마다 기다리는 자원(`HostDecision.Resource`)을 알리고, 엔진은 통합 검증이 검증 슬롯만 기다리면 태스크의 재개·리뷰를 host에 직접 묻게 하고 후보 검증만 뒤에 둔다. AO patch `b68_managedrun_host_wait_resource.patch`(게이트 2개 파일). 구독 사용 없음. 무거운 실행은 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 시험(새 2개) | `TestReviewsGoOnWhileTheIntegrationWaitsForAValidationSlot`(자원 4가지 × Step 안·백그라운드 = 8가지): T02의 리뷰를 게이트가 잠시 거절해 리뷰 단계에 두고, T01이 통합된 뒤 통합 검증이 먼저 메모리를 기다리면 T02의 리뷰는 run 범위 `integration_first` 대기 하나. 그다음 통합 검증이 (1) `host_validations`·검증 슬롯, (2) `host_queue`·검증 슬롯을 기다리면 T02의 리뷰가 host에 직접 묻고 대기는 host의 답 하나로 바뀌며, 거절을 풀면 리뷰를 받아 채택된다(통합 검증은 그대로 기다림, 검증된 버전 0). (3) `host_memory`·메모리, (4) `host_queue`·자원 모름이면 T02의 리뷰는 묻지 않고 `integration_first`로 기다린다. 끝까지 가면 적용 승인 대기, 매니페스트 2, 대기 없음. `TestWhatAsksWhileTheIntegrationWaits`(내부 시험): 검증 슬롯 대기 때 재개·리뷰만 묻고 검증은 묻지 않음, 메모리·모름이면 아무것도 묻지 않음, 대기 설명 |
+| AO 시험(새 1개) | `TestHostGateRefusalNamesTheResource`: worker 슬롯(`host_workers`, worker 차례), 검증 슬롯(`host_validations`, 검증 차례), 메모리(`host_memory`, 메모리 차례, 읽을 수 없는 메모리를 기다림)의 거절마다 자원. 검증 슬롯이 찬 동안 리뷰는 받아짐. 기존 `TestHostGate*` 통과 |
+| 변이 확인 | 7건 모두 시험이 잡음: 엔진 5건((1) 아무것도 묻지 않음 = CL-139 그대로, (2) 검증도 묻게 함, (3) Run 수준 거절의 자원을 기억하지 않음, (4) 직접 묻게 된 요청의 `integration_first` 대기를 지우지 않음, (5) 통합 검증 분기에서 자원을 넘기지 않음), AO 2건((1) 검증 차례를 메모리로, (2) 자원을 돌려주지 않음). 되돌린 파일의 해시가 원래와 같음. 시험이 잡지 못해 뺀 코드: 통합 검증 직전에 기억한 자원을 비우기(Run 상태는 Step마다 새로 읽고, 거절된 기준선은 그 Step을 끝낸다) |
+| 엔진 전체 | `go vet`·gofmt 깨끗. 모든 패키지 기본 방식 통과(`engine` 888.2초), `MANAGEDRUN_ASYNC_CHECKS=1` 통과(901.4초), 거기에 `MANAGEDRUN_RUN_VALIDATIONS=3` 통과(924.4초). 시간이 6.87 앞의 두 배쯤인 것은 부하 때문으로 본다: 그때 다른 프로젝트의 GPU 평가(CPU 3 예약)와 예약 밖의 Android 에뮬레이터가 돌았고, 시험이 끝난 뒤에도 CPU 부하가 69%였다 |
+| AO | AO 사본을 맞춤(`diff -rq` 같음). patch 작업 트리 HEAD `a40d2c04ee`(b68). `package_check.sh e16e6f002 a40d2c04ee`: patch 58개 적용, tree `9023aec5…`가 작업 트리 HEAD와 같음, 빌드, 서비스(102.9초)·HTTP(7.4초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-18 13:10) |
+| 하지 않은 것 | worker가 도는 실제 Run과 실제 host 대기에서의 확인(구독 사용), 화면의 용량 대기에 자원 보이기 |
+
+진척: 값 그대로(B06 후속, CL-139처럼). Σ 3026, 94.56%. 수용 시험 그대로(85%).
