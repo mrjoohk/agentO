@@ -65,6 +65,19 @@ func TestE2EStaleApplyTarget(t *testing.T) {
 		t.Fatalf("wait reason after the stale apply: %q", pr.Run.WaitReason)
 	}
 
+	// While the run rebuilt on main is validated again, the hint says the
+	// new package is still to come (B12 F24).
+	for i := 0; i < 20 && w.rebasedVersions(run) == 0; i++ {
+		if _, err := w.step(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pr, _ = w.c.Projection(ctx, run)
+	if h := pr.Run.ApplyHint; pr.Run.Phase == fact.PhaseAwaitingApplyApproval || h == nil || h.Kind != fact.ApplyHintRebased ||
+		!strings.Contains(h.Text, "is validated again; approve the new package when it is ready") {
+		t.Fatalf("hint while the rebuilt run is validated: phase %s, hint %+v", pr.Run.Phase, h)
+	}
+
 	// The run is rebuilt on main as it is now and comes back for approval.
 	pr = w.settle(run)
 	pkg := pr.Run.FinalPackage
@@ -75,7 +88,9 @@ func TestE2EStaleApplyTarget(t *testing.T) {
 	if w.repo.Git("rev-parse", pkg.Tip+"^") != mine || w.file(pkg.Tip, "NOTES.md") != "mine" || w.file(pkg.Tip, "src/t01.txt") != "2+2=4" {
 		t.Fatalf("rebuilt tip %s does not sit on the owner's commit", pkg.Tip)
 	}
-	if h := pr.Run.ApplyHint; h == nil || h.Kind != fact.ApplyHintRebased || h.Base != w.base || h.At != mine {
+	// Once the new package is there, the hint says so (B12 F24).
+	if h := pr.Run.ApplyHint; h == nil || h.Kind != fact.ApplyHintRebased || h.Base != w.base || h.At != mine ||
+		!strings.Contains(h.Text, "validated again; the new package is ready: approve it, or cancel the run") {
 		t.Fatalf("hint after the rebuild: %+v", h)
 	}
 	// The new package waits for its own approval: the failure was of the

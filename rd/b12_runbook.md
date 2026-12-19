@@ -366,7 +366,7 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F20 | 미리보기의 "끝낼 attempt"에 이미 통합된 attempt가 나온다 | **고침(11-28)**: 채택된 attempt는 "매니페스트에서 빼기"로만 나온다 |
 | F21 | 재구성 뒤 새 패키지가 준비돼도 대기 사유가 "apply_failed: …" | **고침(12-16, CL-135)**: 새 최종 패키지가 앞의 적용 실패를 지운다(안내 `apply_hint`는 그대로). 실제 daemon 확인(12-19 13차 실측, 6.95: 새 패키지에서 대기 사유가 비고 `apply_hint`만 남음) |
 | F22 | 이행으로 제거된 태스크의 작업 트리를 정리가 "not in the plan"으로 남김 | 고침(11-28): 정리는 attempt가 예약된 계획 버전의 태스크 정의를 쓴다(`definitionAt`). 고친 빌드로 7개 모두 제거 |
-| F24 | 재구성 뒤 새 패키지가 준비돼도 화면의 안내가 "when the new package is ready, approve it here"로 남아, 글만으로는 준비됐는지 모른다(버튼은 다시 보인다) | 고치지 않음(작음, 13차 실측 6.95). 적용되면 안내는 사라진다 |
+| F24 | 재구성 뒤 새 패키지가 준비돼도 화면의 안내가 "when the new package is ready, approve it here"로 남아, 글만으로는 준비됐는지 모른다(버튼은 다시 보인다) | 고침(12-19, b72, CL-150, 6.96: 엔진의 안내 문장과 화면이 Run의 단계를 따라, 적용 승인 대기면 "the new package is ready"). 시험 근거만: 실제 daemon에서 화면으로 보는 일은 다음에 대상을 움직이는 실측과 함께 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 

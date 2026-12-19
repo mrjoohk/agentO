@@ -1788,3 +1788,19 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 후보 검증 병렬(메모리 바닥에 막힘), 거두기 버튼, 계획 에이전트(질문 알림, 새 버전 요청), Electron 앱에서의 실행, 적용 도중 daemon 정지 |
 
 진척: B17 99 → 100(실제 Run의 host 대기: 메모리 대기와 Run의 worker 상한 대기를 화면과 원장으로 봄), B08 98 → 99(실제 daemon에 붙인 화면의 A3 승인과 F21), B12 86 → 87(host 대기 실측, 실제 worker·리뷰어 Run을 화면으로 끝까지). B06은 99 그대로(백그라운드 검증·리뷰는 봤지만 후보 검증 병렬은 보지 못함). Σ 3052 → 3057, 95.38% → 95.53%. 수용 시험 87% 그대로.
+
+### 6.96 재구성 뒤 새 패키지가 준비됐다는 안내: F24 (2026-12-19, 새 PC, CL-150)
+
+사용자가 13차 실측(6.95)의 커밋·push 뒤 다음 단계로 "F24 안내 글 고치기"를 골랐다. 결정은 CL-150. AO patch `b72_managedrun_rebuilt_package_ready.patch`(11개 파일). 구독 사용 없음. 시험은 작업공간 자원 예약(CPU 2~6)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 바꾼 것 | 엔진 `fact/derive.go`: 안내 `rebased`의 문장을 `rebasedHintText` 한 곳에서 만들고, Run 보기의 끝(`phase()`)에서 단계가 적용 승인 대기면 "…was rebuilt on it and validated again; the new package is ready: approve it, or cancel the run", 아니면 전과 같은 "…is validated again; approve the new package when it is ready, or cancel the run". 안내는 복사해 바꾼다. 화면 `ManagedRunsView.tsx`: 안내에 `packageReady`(허용 동작에 `approve_apply`)를 넘겨, 참이면 새 번역 키 `managedRuns.applyHint.rebasedReady`. 번역 8개 언어. API 모양 그대로(`api:spec`·`api:ts` 다시 만들지 않음) |
+| 엔진 시험 | `TestE2EStaleApplyTarget`에 둘을 더함: 재구성된 버전이 생긴 직후(단계가 적용 승인 대기가 아님) 문장이 "is validated again; approve the new package when it is ready", 새 패키지가 나온 뒤(적용 승인 대기) "validated again; the new package is ready: approve it, or cancel the run". 재구성 시험(`TestE2EStaleApplyTarget`, `TestE2ERebase…`)이 두 방식(기본, `MANAGEDRUN_ASYNC_CHECKS=1`) 모두 통과(26.1초, 27.4초). go vet·gofmt 통과 |
+| 엔진 모듈 | 첫 실행은 `go test ./...`를 기본 시간 한도(10분)로 돌려 `engine` 패키지가 세 방식 모두 10분에 끊겼다(회귀 스크립트는 `-timeout 90m`을 준다: 실행 스크립트의 실수). 그 실행에서 다른 패키지 24개는 모두 통과. `engine`만 `-timeout 90m`으로 다시: 세 방식(기본, 백그라운드 검사, 백그라운드 검사 + `MANAGEDRUN_RUN_VALIDATIONS=3`) 모두 통과(1061.5초, 1051.6초, 1059.4초) |
+| AO 서비스·HTTP | 엔진을 AO 사본에 맞춤(`robocopy /MIR`, `derive.go` 같음). 서비스 시험 `TestApplyRefusedForAMovedTargetRebuildsTheRun`이 새 패키지에서 API의 안내 문장에 "the new package is ready: approve it"이 있는지 봄. `service/managedrun` 전체 통과(132.6초), `httpd`의 관리 실행 시험(`ManagedRuns`·`ManagedRun`·`RouteSpecParity`·`MatchesEmbedded`) 통과 |
+| 화면 시험 | `ManagedRunsView.test.tsx` 58개 통과. 재구성 시험에 Run 하나를 더함: 재구성 중(`integrating`, `cancel_run`만)은 "…is validated again there; when the new package is ready, approve it here, or cancel the run."이고 승인 버튼 없음, 새 패키지가 나온 Run(`awaiting_apply_approval`, `approve_apply`)은 "The run was rebuilt on ba7007e355fa and validated again there; the new package is ready: approve it here, or cancel the run."이고 "when the new package is ready"가 없으며 "Approve apply"가 켜짐. typecheck 통과(exit 0), 번역 시험 2개 파일 22개 통과 |
+| AO patch | patch 작업 트리 HEAD `99aaee52fd`(b72), tree `1eeaf515…`. `package_check.sh e16e6f002 99aaee52fd`: patch 62개 적용, tree가 작업 트리 HEAD와 같음, 새 엔진으로 빌드, 서비스(80.9초)·HTTP(9.5초) 시험 통과, PACKAGE CHECK OK. `ao.exe` 다시 빌드(12-19 16:19) |
+| 하지 않은 것 | 실제 daemon에 붙인 화면에서 보기: 이 상태는 대상을 움직인 실제 Run이 있어야 생기고(worker를 돌리는 구독 사용), 화면을 붙이려면 개발 서버 origin 허용을 다시 물어야 한다. 다음에 대상을 움직이는 실측과 함께 한다 |
+
+진척: 값 그대로(F24는 13차 실측이 찾은 작은 결함이고 B12의 남은 것에 들어 있지 않았다). Σ 3057, 95.53%. 수용 시험 87%.

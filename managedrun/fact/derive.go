@@ -319,6 +319,7 @@ const (
 	ApplyHintTargetMoved = "target_moved"
 	// ApplyHintRebased: the run was rebuilt on the commit the target moved
 	// to (At, from Base) and is validated again; a new package follows.
+	// Its Text says whether that package is ready (B12 F24).
 	ApplyHintRebased = "rebased"
 	// ApplyHintRebaseFailed: the rebuild on At conflicted or did not pass
 	// (Reason); the run stays on Base.
@@ -529,6 +530,17 @@ func applyHint(runID string, pl ApplyResultPayload) *ApplyHint {
 	return nil
 }
 
+// rebasedHintText says the run was rebuilt on the commit the target moved
+// to, and what comes next: validation there, then the new package's
+// approval once the package is ready (B12 F24).
+func rebasedHintText(target, at string, ready bool) string {
+	moved := target + " moved to " + shortSHA(at) + ": the run was rebuilt on it and "
+	if ready {
+		return moved + "validated again; the new package is ready: approve it, or cancel the run"
+	}
+	return moved + "is validated again; approve the new package when it is ready, or cancel the run"
+}
+
 func shortSHA(sha string) string {
 	if len(sha) > 12 {
 		return sha[:12]
@@ -720,8 +732,7 @@ func (d *deriver) apply(f Fact) {
 		d.setManifest(pl)
 		if pl.RebasedFrom != "" {
 			r.ApplyHint = &ApplyHint{Kind: ApplyHintRebased, Target: r.TargetRef, Base: pl.RebasedFrom, At: pl.Base,
-				Text: r.TargetRef + " moved to " + shortSHA(pl.Base) + ": the run was rebuilt on it and is validated again; " +
-					"approve the new package when it is ready, or cancel the run"}
+				Text: rebasedHintText(r.TargetRef, pl.Base, false)}
 		}
 		for _, id := range pl.Items {
 			if t := d.tasks[id]; t != nil {
@@ -1310,6 +1321,14 @@ func (d *deriver) phase() {
 		}
 	}
 	r.AllowedActions, r.BlockedReasons = runActions(r, finalCurrent && allIntegrated)
+	// A run rebuilt on a moved target says whether its new package is there
+	// yet (B12 F24): the fact says it was rebuilt, the phase says whether the
+	// new package waits for its approval.
+	if h := r.ApplyHint; h != nil && h.Kind == ApplyHintRebased {
+		c := *h
+		c.Text = rebasedHintText(c.Target, c.At, r.Phase == PhaseAwaitingApplyApproval)
+		r.ApplyHint = &c
+	}
 	if m := r.Migration; m != nil && m.State == MigrationStateProposed {
 		switch r.Phase {
 		case PhaseApplied, PhaseCancelled, PhaseApplying, PhaseRecovering:

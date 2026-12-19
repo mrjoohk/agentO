@@ -982,6 +982,29 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝.
 
+### CL-150 재구성 뒤 새 패키지가 준비됐다고 말하는 안내 (B12 F24, 2026-12-19)
+
+사용자 결정: 13차 실측(6.95)의 커밋·push 뒤 "다음 단계 고르기"에서 "F24 안내 글 고치기"를 골랐다.
+
+아래는 구현자가 정한 것이다.
+
+1. **무엇이 문제였나.**
+   - 적용 승인 뒤 대상이 움직여 있으면 적용은 실패하고, Run은 움직인 commit 위에 다시 만들어져 다시 검증된다(CL-135). 그동안 Run의 안내 `apply_hint`는 종류 `rebased`다.
+   - 이 안내는 적용이 승인될 때까지 남는다. 그래서 새 패키지가 준비된 뒤에도 화면은 "when the new package is ready, approve it here"였다. `b12.ps1 status`가 보이는 엔진의 문장도 "approve the new package when it is ready"로 같았다.
+   - 승인 버튼은 다시 보이므로 동작은 맞았다. 글만 보면 아직 기다려야 하는지 알 수 없었다(13차 실측의 F24).
+2. **준비 여부는 Run의 단계로.**
+   - 안내가 생기는 사실(`ManifestRebuilt`의 `rebased_from`)은 그대로 두고, 문장만 지금 단계에 따른다.
+   - 엔진: Run 보기를 만들 때마다(`phase()` 끝), 종류가 `rebased`면 단계가 적용 승인 대기(`awaiting_apply_approval`)인지에 따라 `Text`를 고른다. 대기면 "…was rebuilt on it and validated again; the new package is ready: approve it, or cancel the run", 아니면 전과 같은 문장이다. 보기마다 다시 정하므로 단계가 돌아가면 문장도 돌아간다. 안내를 복사해 바꾸므로 사실에서 만든 값은 그대로다.
+   - 화면: 같은 안내에 허용 동작 `approve_apply`가 있으면 새 번역 키 `managedRuns.applyHint.rebasedReady`를 쓴다("…and validated again there; the new package is ready: approve it here, or cancel the run."). 허용 동작은 엔진에서 적용 승인 대기일 때만 `approve_apply`를 담으므로 엔진의 판단과 같다. 번역 8개 언어 모두에 넣었다.
+   - API 모양은 바뀌지 않는다(필드 추가 없음). 그래서 `api:spec`·`api:ts`를 다시 만들 필요가 없다.
+3. **제목은 그대로.** 안내의 제목 "The apply did not go through"는 앞의 적용에 대해 맞는 말이고, 새 패키지가 적용되면 안내는 사라진다(전과 같다).
+
+- 엔진: `managedrun/fact/derive.go`(`rebasedHintText`, `phase()` 끝), 시험 `managedrun/engine/rebase_test.go`.
+- AO: `b72_managedrun_rebuilt_package_ready.patch`(11개 파일: `ManagedRunsView.tsx`·시험, 번역 8개, 서비스 시험 `apply_hint_test.go`).
+- 확인: `evaluation_plan.md` 6.96.
+
+상태: 구현·시험 끝. 실제 daemon에서 화면으로 보는 일은 다음에 대상을 움직이는 실측과 함께 한다.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.
