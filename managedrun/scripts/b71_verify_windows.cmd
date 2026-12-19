@@ -10,6 +10,12 @@ rem Windows failures, checked at the base commit like the others) and the
 rem terminal manager, the screen's stream and plan version hooks, the i18n
 rem tests, the app variant tests, and the engine a third time with three
 rem validations at once in a run (MANAGEDRUN_RUN_VALIDATIONS=3).
+rem Since 2026-12-19 the known failures are checked one by one, in this tree
+rem and at the base commit. Some of them fail only part of the time on this
+rem PC, at the base commit as well (evaluation_plan 6.93), so each runs five
+rem times in each tree. A test that fails here must fail at least once at the
+rem base commit, which gets 95 more runs when its first five pass; a test that
+rem passes in both trees is not broken by the change either (6.94).
 rem B55-B57 on top of B54: validations and reviews in the background of the
 rem controller (the service turns both on) and the host wait tests that read
 rem the host status until it lists the waiter. The engine package runs a
@@ -44,7 +50,7 @@ rem tests that fail on Windows before any change: nine in the session manager
 rem and domain (b15a_verify_windows.cmd), and nine in the Chat service, HTTP
 rem and daemon packages (found 2026-11-12). They are skipped in the checkout
 rem and run at the base commit in a temporary work tree under %TEMP%, where
-rem each must fail too. Two session manager tests depend on timing and fail
+rem each must fail too, or pass in both trees. Two session manager tests depend on timing and fail
 rem only under load on a slow PC, at the base commit as well; they run alone,
 rem up to three times. Never pushes.
 rem Log: b71_verify_windows.log next to this file.
@@ -63,6 +69,8 @@ set "HTTP_KNOWN=^(TestListDirsRejectsRelativeAndMissingPaths|TestBridgeStatusCon
 set "DAEMON_KNOWN=^(TestStabilizeWorkingDirectoryChdirsToDataDir)$"
 set "AO_SHA=e16e6f002213131036762c7e045580ae6d69a99e"
 set "BASEWT=%TEMP%\ao-b71-base"
+set "KN=5"
+set "KN4=95"
 set "DOM_KNOWN=^(TestBuildHandoffNoteStaysUnderTheCapAndKeepsTheLatestTurn|TestHandoffNoteKeepsArtifactsWithinTheByteCap)$"
 set "SESS_KNOWN=^(TestWorkspaceLocationReportsUnreadableWorkspace|TestWorkspaceFileRevisionLiveReadAvoidsGitAndChecksRevision)$"
 set FAILS=0
@@ -187,14 +195,12 @@ if exist "%BASEWT%" git -C "%AO%" worktree remove --force "%BASEWT%" >> "%LOG%" 
 git -C "%AO%" worktree add --detach "%BASEWT%" %AO_SHA% >> "%LOG%" 2>&1
 call :mark %ERRORLEVEL% "temporary work tree at the base commit"
 if not exist "%BASEWT%\backend" goto :nobase
-pushd "%BASEWT%\backend"
-call :atbase "%SM_KNOWN%" ./internal/session_manager/ 7 sm "the 7 known session manager failures also fail at the base commit"
-call :atbase "%DOM_KNOWN%" ./internal/domain/ 2 dom "the 2 known domain failures also fail at the base commit"
-call :atbase "%CHAT_KNOWN%" ./internal/service/chat/ 4 chat "the 4 known Chat service failures also fail at the base commit"
-call :atbase "%HTTP_KNOWN%" ./internal/httpd/controllers/ 4 http "the 4 known HTTP failures also fail at the base commit"
-call :atbase "%DAEMON_KNOWN%" ./internal/daemon/ 1 daemon "the known daemon failure also fails at the base commit"
-call :atbase "%SESS_KNOWN%" ./internal/service/session/ 2 sess "the 2 known session service failures also fail at the base commit"
-popd
+call :atboth "%SM_KNOWN%" ./internal/session_manager/ sm "the 7 known session manager failures fail at the base commit too, or pass in both trees"
+call :atboth "%DOM_KNOWN%" ./internal/domain/ dom "the 2 known domain failures fail at the base commit too, or pass in both trees"
+call :atboth "%CHAT_KNOWN%" ./internal/service/chat/ chat "the 4 known Chat service failures fail at the base commit too, or pass in both trees"
+call :atboth "%HTTP_KNOWN%" ./internal/httpd/controllers/ http "the 4 known HTTP failures fail at the base commit too, or pass in both trees"
+call :atboth "%DAEMON_KNOWN%" ./internal/daemon/ daemon "the known daemon failure fails at the base commit too, or passes in both trees"
+call :atboth "%SESS_KNOWN%" ./internal/service/session/ sess "the 2 known session service failures fail at the base commit too, or pass in both trees"
 git -C "%AO%" worktree remove --force "%BASEWT%" >> "%LOG%" 2>&1
 :nobase
 
@@ -267,28 +273,78 @@ set /a FAILS+=1
 >> "%LOG%" echo [FAIL] the 2 timing tests of the session manager failed three times run alone
 exit /b 0
 
-:atbase
-rem %1 pattern, %2 package, %3 expected failures, %4 log tag, %5 label. Each
-rem known test must fail at the base commit, or the change is what breaks it.
+:atboth
+rem %1 pattern, %2 package, %3 log tag, %4 label. Each known test runs %KN%
+rem times in this tree and %KN% times at the base commit. A test that fails
+rem here and never at the base commit counts against the change, and so does
+rem a test that did not run in one of the trees.
+set "NAMES=%~1"
+set "NAMES=%NAMES:^=%"
+set "NAMES=%NAMES:(=%"
+set "NAMES=%NAMES:)=%"
+set "NAMES=%NAMES:$=%"
+set "NAMES=%NAMES:|= %"
+pushd "%AO%\backend"
+go test -count=%KN% -timeout 30m -v -run %1 %2 > "%HERE%b71_here_%~3.log" 2>&1
+popd
+pushd "%BASEWT%\backend"
+go test -count=%KN% -timeout 30m -v -run %1 %2 > "%HERE%b71_base_%~3.log" 2>&1
+popd
+type "%HERE%b71_here_%~3.log" >> "%LOG%"
+type "%HERE%b71_base_%~3.log" >> "%LOG%"
+set "BAD=0"
+for %%T in (%NAMES%) do call :atbothone %%T %2 %~3
+if not "%BAD%"=="0" goto :atbothfail
+>> "%LOG%" echo [OK] %~4
+exit /b 0
+:atbothfail
+set /a FAILS+=1
+>> "%LOG%" echo [FAIL %BAD% of them] %~4
+exit /b 0
+
+:atbothone
+rem %1 test, %2 package, %3 log tag.
+call :countrun "--- FAIL: %1 (" "%HERE%b71_here_%3.log" HF
+call :countrun "--- PASS: %1 (" "%HERE%b71_here_%3.log" HP
+call :countrun "--- FAIL: %1 (" "%HERE%b71_base_%3.log" BF
+call :countrun "--- PASS: %1 (" "%HERE%b71_base_%3.log" BP
+set /a HN=HF+HP
+set /a BN=BF+BP
+if "%HN%"=="0" goto :atbothmissing
+if "%BN%"=="0" goto :atbothmissing
+if not "%BF%"=="0" goto :atbothpre
+if "%HF%"=="0" goto :atbothpass
+rem It failed here and passed its first runs at the base commit: more runs
+rem there before it counts against the change.
+pushd "%BASEWT%\backend"
+go test -count=%KN4% -timeout 30m -v -run "^%1$" %2 > "%HERE%b71_base_%3_more.log" 2>&1
+popd
+type "%HERE%b71_base_%3_more.log" >> "%LOG%"
+call :countrun "--- FAIL: %1 (" "%HERE%b71_base_%3_more.log" BF2
+call :countrun "--- PASS: %1 (" "%HERE%b71_base_%3_more.log" BP2
+set /a BF+=BF2
+set /a BN+=BF2+BP2
+if not "%BF2%"=="0" goto :atbothpre
+set /a BAD+=1
+>> "%LOG%" echo [fails only here] %1: %HF% of %HN% runs failed here, none of %BN% at the base commit
+exit /b 0
+:atbothpre
+>> "%LOG%" echo [fails at the base commit too] %1: %HF% of %HN% runs failed here, %BF% of %BN% at the base commit
+exit /b 0
+:atbothpass
+>> "%LOG%" echo [passes in both trees] %1: %HP% of %HN% runs passed here, %BP% of %BN% at the base commit
+exit /b 0
+:atbothmissing
+set /a BAD+=1
+>> "%LOG%" echo [did not run] %1: %HN% runs here, %BN% at the base commit
+exit /b 0
+
+:countrun
+rem %1 line start, %2 file, %3 variable: how many lines of %2 start with %1.
 rem Windows find by its path: started from Git Bash, PATH has GNU find first,
 rem and "find /c" then walks the whole C: drive.
-set "BASETRY=1"
-:atbaseloop
-go test %T% -v -run %1 %2 > "%HERE%b71_base_%~4.log" 2>&1
-type "%HERE%b71_base_%~4.log" >> "%LOG%"
-set "NFAIL=0"
-for /f %%N in ('findstr /b /c:"--- FAIL: " "%HERE%b71_base_%~4.log" ^| %SystemRoot%\System32\find.exe /c /v ""') do set "NFAIL=%%N"
-if %NFAIL% GEQ %~3 goto :atbaseok
-if %BASETRY% GEQ 2 goto :atbasefail
-set /a BASETRY+=1
->> "%LOG%" echo [RETRY only %NFAIL% fail at base] %~5
-goto :atbaseloop
-:atbasefail
-set /a FAILS+=1
->> "%LOG%" echo [FAIL only %NFAIL% fail at base, twice] %~5
-exit /b 0
-:atbaseok
->> "%LOG%" echo [OK] %~5
+set "%3=0"
+for /f %%N in ('findstr /b /l /c:%1 %2 ^| %SystemRoot%\System32\find.exe /c /v ""') do set "%3=%%N"
 exit /b 0
 
 :suite
