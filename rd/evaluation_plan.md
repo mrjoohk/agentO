@@ -1763,3 +1763,28 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 단일 작업·PR 흐름의 실기 확인(AT36). 시간 민감 시험 2개의 처리는 그대로(따로, 최대 세 번) |
 
 진척: B12 84 → 86. 남은 것 "전체 회귀의 반복 확인(11-19의 엔진 시험 실행 파일 막힘이 다시 나오는지)"을 채움: 실패 0 전체 회귀가 6.70(옛 PC)에 이어 새 PC에서 두 번째이고, 엔진 시험 실행 파일이 세 번 모두 막히지 않았다. Σ 3048 → 3052, 95.25% → 95.38%. 수용 시험 87% 그대로(AT36은 부분 그대로).
+
+### 6.95 13차 실측: 실제 worker·리뷰어 Run을 화면으로, 메모리 대기, F21, 화면의 A3 (2026-12-19, 새 PC)
+
+사용자가 다음 단계로 "실제 Run 측정"을 골랐고, 범위는 "화면으로 Run 하나"였다. 개발 서버 origin 허용, 메모리 대기 동안 기다리기, 계획 승인, 대상 이동과 첫 적용 승인(미리 허락), A3 적용 승인을 단계마다 사용자가 정했다. 계획은 `templates/plan-nine.json`(태스크 4개, T03은 T01 뒤)이다. worker는 Codex, 리뷰어는 Claude다. 절차는 `b12_runbook.md` 24절, 기록은 `b12/logs/facts-run13-ui.txt`(사실 54건), `samples-run13-ui.jsonl`(2초 표본 213개), `sse-run13-ui.log`.
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | 앞 데이터(승인 전에 취소된 Run 7개)를 `C:\Users\user\.ao-e2e.pre13`으로 보관했다. `setup -MaxWorkers 2` 뒤 host 검증 상한을 1에서 2로 올렸다. `isolation-check` 5/5 통과. `start -AllowOrigin http://localhost:5199`로 띄우니 그 origin과 `app://renderer`는 200, `http://127.0.0.1:5199`·`http://localhost:5173`·`http://evil.example`는 403. `create -Plan nine` = `run-9f2092ff9fc1`, 기준 `adc82b5`. `ao.exe`는 12-18 18:49 빌드(그 뒤 Go 변경 없음) |
+| 기준선의 메모리 대기(실제 host 대기) | 이 PC의 다른 작업(다른 세션의 평가가 띄운 llama-server 약 9.2 GB, MuMu 에뮬레이터 10.5 GB) 때문에 commit 여유가 1~4 GB였다. 기준선 검증이 13:34:04부터 `host_memory`로 기다렸고, 화면의 "Capacity waits"에 자원과 수치가 나왔다("available … MB, commit free 1155 MB; this work 2000 MB, … floors 4096 / 8192 MB"). 목록 줄에는 "Waiting for capacity: 1", 머리줄에는 "Workers 0/2 · validations 0/2", 여유 MB, "Waiting: 1". 사용자 결정 "여유가 생길 때까지 대기". 13:35:52에 통과해 기준선이 pass로 끝났다(약 1분 48초 대기). 게이트는 commit 여유에서 작업 추정치 2000 MB를 뺀 값이 바닥 8192 MB 이상일 때 통과시키므로, 그 순간 여유가 약 10.2 GB를 넘었다 |
+| 계획 승인(화면) | 사용자 결정 "Claude가 화면에서 승인". 14:33:06 `PlanApproved`(명령 ID `b11113c1-…` = UUID, 화면에서 나간 명령). 화면 대화상자 "Approve this plan? Worker sessions start and use your agent subscriptions." |
+| 진행 | T01·T02 시작, T04는 Run의 worker 상한(2)으로 `worker_capacity` 대기(14:33:07 ~ 14:37:19). 태스크마다 worker turn 1회, 후보 검증 pass, 리뷰 approve(다른 provider), 통합. 리뷰는 백그라운드로 돌았다: 활동에 `review`가 뜨는 동안 다른 태스크가 나아갔다(예: T02 리뷰 14:36:22 ~ 32 동안 T03 구현). 리뷰 한 번에 7~10초. 첫 최종 패키지 14:40:09(`sha256:b41224df…`, tip `431c2dd`, 최종 검증 시험 10건 pass): 계획 승인부터 7분 |
+| 화면의 활동 표시(b58) | 목록 줄 "Reviewing", 상세의 태스크 줄 "reviewing · reviewer running", "Running now: Review T01 since 오후 2:34:48". 같은 화면의 "Capacity waits"에 "T02 host_memory — … just admitted 1000 MB …"(방금 통과한 리뷰의 몫)와 "T04 worker_capacity" |
+| 검증의 대기와 병렬(b61) | host 검증 상한이 2인데 두 검증이 겹친 표본은 0이다. commit 여유가 9~10.6 GB여서 검증(추정 2000 MB) 하나가 들어가면 다음은 메모리 바닥에 걸렸다: T02 후보 검증 `host_memory` 약 94초, T03 약 54초, 통합 검증도 여러 번. 후보 검증의 `integration_first`(통합 검증 먼저) 대기도 T02·T03·T04에 있었다. 후보 검증 병렬은 이 PC의 메모리에서는 **보지 못함** |
+| 변경 스트림(b59) | `GET /api/v1/managed-run-events`를 끝까지 받았다: `managed_run` 106건 = 사실마다 하나(seq 4~54, 51건, 빠짐 없음) + seq 없는 활동 신호 55건(백그라운드 검증·리뷰의 시작·끝), heartbeat 25초마다 |
+| 대상 이동과 Run 밖 활동 | 미리 허락받아 14:40:42에 시험 저장소 `main`에 README 한 줄 commit(`214f0f5`). 1초 뒤 `UnmanagedObserved`(target_commit), 화면에 "Activity outside this run … refs/heads/main moved from adc82b5b4750 to 214f0f5eda5c while the run was open" |
+| 첫 적용 승인(화면, 적용 안 됨이 목적) | 화면의 적용 대화상자는 "Apply to refs/heads/main"과 "Only a result branch (A3)"를 고르게 한다. 기본으로 승인(14:41:05, 명령 ID `d4ed69b5-…` = UUID) → `ApplyFailed`("failed before any change: … target is not at the approved base") → 1초 뒤 `ManifestRebuilt`(버전 5, 기준 `214f0f5`) → 기준선·통합·최종 검증 pass → 14:41:41 새 최종 패키지 `sha256:8fdd5440…`(tip `367b680`): 실패부터 36초. 화면에 "The apply did not go through … The run was rebuilt on 214f0f5eda5c and is validated again there; when the new package is ready, approve it here, or cancel the run" |
+| **F21 실제 확인** | 새 패키지가 준비된 뒤 Run의 대기 사유는 비었고(`apply_failed` 없음), 막힘 이유 없음, 허용 동작 `approve_apply`·`cancel_run`. 남은 것은 안내 `apply_hint`(kind `rebased`)뿐이다(CL-135가 정한 대로). `status`도 "적용 안내"와 "재구성 기준 214f0f5eda5c (계획 기준 adc82b5b4750)"만 보인다 |
+| 화면의 A3 적용(b67) | 사용자 결정 "결과 브랜치만(A3)로 승인". 대화상자에서 A3를 고르면 글이 "Only the result branch refs/heads/ao/result/run-9f2092ff9fc1 is made … refs/heads/main is not touched"로, 버튼이 "Make the result branch"로 바뀐다. 14:48:27 `ApplyApproved{mode A3}`(명령 ID `c8da6fe1-…` = UUID) → `ApplyCompleted{A3, verified}`: `refs/heads/ao/result/run-9f2092ff9fc1` = `367b680`, `main`은 `214f0f5` 그대로. 결과 브랜치를 내보내 pytest 10건 통과. 화면에 "Applied as the result branch …; refs/heads/main was not touched."이고 "did not go through" 안내는 사라졌다 |
+| 정리(화면) | `cleanup -DryRun`이 작업 트리 4개, 브랜치 4개, 검증용 작업 트리 1개를 지울 것이라 했다. 화면의 "Clean up work trees" → 대화상자에 진행 표시 "Working…" → 약 20초 뒤 "Removed 4, kept 0. / Attempt branches: removed 4, kept 0. / The validation work tree was removed. / Cleaned up 2026. 12. 19. 오후 2:49:27 …". 미리 보기와 같다. 남은 브랜치는 결과 브랜치와 `main`뿐 |
+| 되돌리기 | 개발 서버 종료 → `stop` → `start`(기본) → `http://localhost:5199`·`http://127.0.0.1:5199` 403, `app://renderer` 200 → `stop`. daemon은 꺼 두었다 |
+| 비용 | worker turn 4회(Codex), 리뷰 4회(Claude), 계획 에이전트 0회. 보류·재시도 0 |
+| 찾은 것 | F24(작음, 고치지 않음): 재구성 뒤 새 패키지가 준비돼도 화면의 안내가 "when the new package is ready, approve it here"로 남아 준비됐는지 글만으로는 모른다(버튼은 다시 보인다). 그 밖에 보이지 않는 Browser 창에서 닫은 대화상자의 덮개가 다음 클릭을 막았다(6.57과 같은 원인: 화면 캡처 한 번 뒤 풀림) |
+| 하지 않은 것 | 후보 검증 병렬(메모리 바닥에 막힘), 거두기 버튼, 계획 에이전트(질문 알림, 새 버전 요청), Electron 앱에서의 실행, 적용 도중 daemon 정지 |
+
+진척: B17 99 → 100(실제 Run의 host 대기: 메모리 대기와 Run의 worker 상한 대기를 화면과 원장으로 봄), B08 98 → 99(실제 daemon에 붙인 화면의 A3 승인과 F21), B12 86 → 87(host 대기 실측, 실제 worker·리뷰어 Run을 화면으로 끝까지). B06은 99 그대로(백그라운드 검증·리뷰는 봤지만 후보 검증 병렬은 보지 못함). Σ 3052 → 3057, 95.38% → 95.53%. 수용 시험 87% 그대로.

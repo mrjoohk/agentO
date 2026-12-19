@@ -364,8 +364,9 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 |---|---|---|
 | F19 | 도는 Run에서 이행 미리보기가 자주 바뀐다: 첫 승인이 `stale_precondition`(T03 통합), 제안~승인 사이의 v1 작업(T03·T04 완료, v1 패키지)은 버려졌다 | **고침(11-28, CL-103)**: 제안 중에는 그 버전이 바꿀 수 있는 태스크(`paused`: 변경·제거·변경 태스크에 닿는 태스크)가 새 일을 하지 않는다. 미리보기가 승인 전까지 바뀌지 않고 버려질 일에 구독을 쓰지 않는다. 거두기: `withdraw-migration`(효력 계획 재제안, 계획 라운드 아님). 실제 daemon은 미확인 |
 | F20 | 미리보기의 "끝낼 attempt"에 이미 통합된 attempt가 나온다 | **고침(11-28)**: 채택된 attempt는 "매니페스트에서 빼기"로만 나온다 |
-| F21 | 재구성 뒤 새 패키지가 준비돼도 대기 사유가 "apply_failed: …" | **고침(12-16, CL-135)**: 새 최종 패키지가 앞의 적용 실패를 지운다(안내 `apply_hint`는 그대로). 시험 근거, 실제 daemon은 미확인(적용 승인 필요) |
+| F21 | 재구성 뒤 새 패키지가 준비돼도 대기 사유가 "apply_failed: …" | **고침(12-16, CL-135)**: 새 최종 패키지가 앞의 적용 실패를 지운다(안내 `apply_hint`는 그대로). 실제 daemon 확인(12-19 13차 실측, 6.95: 새 패키지에서 대기 사유가 비고 `apply_hint`만 남음) |
 | F22 | 이행으로 제거된 태스크의 작업 트리를 정리가 "not in the plan"으로 남김 | 고침(11-28): 정리는 attempt가 예약된 계획 버전의 태스크 정의를 쓴다(`definitionAt`). 고친 빌드로 7개 모두 제거 |
+| F24 | 재구성 뒤 새 패키지가 준비돼도 화면의 안내가 "when the new package is ready, approve it here"로 남아, 글만으로는 준비됐는지 모른다(버튼은 다시 보인다) | 고치지 않음(작음, 13차 실측 6.95). 적용되면 안내는 사라진다 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -502,3 +503,29 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
    - `node_modules`를 junction으로 이으면 그 worktree의 Forge 설정에 `derefSymlinks: true`가 필요하다.
    - 원본은 `~/.ao`를 만들고 `ao-app://`를 자기 exe로 등록한다. 끝나면 정리를 사용자에게 묻는다.
 7. 실측 daemon(`b12.ps1`)은 이 앱과 별개다. 여전히 `b12/bin/ao.exe`, `~/.ao-e2e`, 포트 3911을 쓴다.
+
+## 24. 13차 실측(실제 worker·리뷰어 Run을 화면으로, 메모리 대기, F21, 화면의 A3) — 2026-12-19
+
+결과 표는 `evaluation_plan.md` 6.95절이다. 사용자가 "실제 Run 측정"에서 "화면으로 Run 하나"를 골랐다.
+
+준비:
+- 앞 데이터는 `C:\Users\user\.ao-e2e.pre13`으로 보관했다(승인 전에 취소된 Run 7개).
+- `setup -MaxWorkers 2` 뒤 `data\managedrun\config.json`의 `host.max_validations`를 2로 고쳤다(`setup`은 1로 쓴다).
+- `isolation-check`(5/5) → `start -AllowOrigin http://localhost:5199` → `register` → `create -Plan nine` = `run-9f2092ff9fc1`.
+- 이 PC의 새 세션에서는 `setup`·`start` 때마다 `$env:B12_CODEX_DIR`에 Codex 앱 bin(`%LOCALAPPDATA%\OpenAI\Codex\bin\a159911ff70742e9`)을 준다.
+
+절차(굵은 단계는 사용자에게 물었다):
+1. **origin 허용**, 개발 서버 `ao-renderer-web-daemon`, `http://localhost:5199/#/managed-runs`.
+2. 기준선이 `host_memory`로 기다리면 화면의 "Capacity waits"와 원장을 기록하고, **기다릴지** 묻는다. 다른 프로그램은 끄지 않는다.
+3. 기록 두 개를 백그라운드로 띄운다: 2초 표본(Run 상세의 활동·host 대기·태스크, OS의 commit 여유)과 변경 스트림(`curl -sN …/managed-run-events`에 시각을 붙임).
+4. **계획 승인**(화면). 리뷰 활동이 뜨면 화면을 캡처한다("Reviewing", "Running now").
+5. 최종 패키지가 나오면 **대상 이동**(시험 저장소 `main`에 README 한 줄 commit) → 화면의 Run 밖 활동 경고 → **첫 적용 승인**(기본 방식, 적용 안 됨이 목적) → 재구성 → 새 패키지에서 대기 사유가 비었는지(F21: `apply_hint`만 남음).
+6. **A3 적용 승인**(화면 대화상자의 "Only a result branch (A3)" → "Make the result branch") → 결과 브랜치를 내보내 pytest.
+7. `cleanup -DryRun` → 화면의 "Clean up work trees" → 결과 줄과 미리 보기 대조.
+8. 원장을 `b12\logs\facts-run13-ui.txt`로, 표본과 스트림을 `samples-run13-ui.jsonl`·`sse-run13-ui.log`로 옮긴다. 개발 서버 종료 → `stop` → `start`(기본)로 403 확인 → `stop`.
+
+알아 둘 것:
+- 메모리 게이트는 commit 여유에서 작업 추정치(검증 2000 MB)를 뺀 값이 바닥(8192 MB) 이상이어야 통과시킨다. 이 PC는 다른 세션의 작업과 에뮬레이터가 있으면 여유가 1~10 GB로 오르내린다. 그러면 검증이 한 번에 하나만 들어가 host 검증 상한 2의 병렬을 볼 수 없다.
+- 리뷰(Claude)는 한 번에 7~10초라 2초 표본에 잡힌다. 검증(pytest 1초 남짓)은 표본에 잘 잡히지 않는다: 원장의 시각을 쓴다.
+- 보이지 않는 Browser 창에서는 닫은 대화상자의 덮개가 남아 다음 클릭이 막힌다. 화면을 한 번 캡처한 뒤 누른다(6.57).
+- 원장 시각은 UTC다(KST = UTC+9).
