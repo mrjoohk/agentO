@@ -368,9 +368,9 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F22 | 이행으로 제거된 태스크의 작업 트리를 정리가 "not in the plan"으로 남김 | 고침(11-28): 정리는 attempt가 예약된 계획 버전의 태스크 정의를 쓴다(`definitionAt`). 고친 빌드로 7개 모두 제거 |
 | F24 | 재구성 뒤 새 패키지가 준비돼도 화면의 안내가 "when the new package is ready, approve it here"로 남아, 글만으로는 준비됐는지 모른다(버튼은 다시 보인다) | 고침(12-19, b72, CL-150, 6.96: 엔진의 안내 문장과 화면이 Run의 단계를 따라, 적용 승인 대기면 "the new package is ready"). 시험 근거만: 실제 daemon에서 화면으로 보는 일은 다음에 대상을 움직이는 실측과 함께 |
 | F25 | AgentO 설치 파일의 제거 항목 게시자와 `agento.exe`의 회사 이름이 원본의 "Agent Orchestrator"(`package.json`의 author를 그대로 씀) | 고침(12-20, b73, CL-152, 6.98: fork의 제거 항목 게시자, 설치 파일과 `agento.exe`의 회사 이름, deb 관리자가 "AgentO". 원본 빌드의 값은 그대로). 찾음은 12-19(6.97, 23절의 설치 확인) |
-| F26 | 재구성 뒤 화면의 "Changes"(diff API)가 처음 계획의 기준(`base_sha` `adc82b5`)과 비교해, 대상을 옮긴 주인의 commit(README +2)까지 "이 적용이 바꾸는 것"으로 보인다. 실제 적용은 새 기준(`ee1dd36`) 위의 파일 8개만 바꿨다 | 찾음(12-20, 14차 실측 6.99, 25절). 고칠지는 사용자 결정 |
-| F27 | 이행으로 끝난 attempt(T03 att-1)의 worker 세션이 적용·정리 뒤에도 `idle`로 남고, 그 Codex app-server 프로세스가 daemon을 끌 때까지 살아 있다. 정리는 지운 작업 트리의 세션만 끝낸다(남긴 작업 트리의 세션은 그대로) | 찾음(12-20, 6.99). 고칠지는 사용자 결정 |
-| F28 | 화면의 작은 것 둘: 새 버전 요청 뒤의 상태 문구 "A new plan version was requested…"가 거두기·승인·적용 뒤에도 남는다. AO 알림 창에 관리 세션 `b12-sample-1`(T01)의 "needs your input" 알림이 두 번 왔다(원인 미확인) | 찾음(12-20, 6.99) |
+| F26 | 재구성 뒤 화면의 "Changes"(diff API)가 처음 계획의 기준(`base_sha` `adc82b5`)과 비교해, 대상을 옮긴 주인의 commit(README +2)까지 "이 적용이 바꾸는 것"으로 보인다. 실제 적용은 새 기준(`ee1dd36`) 위의 파일 8개만 바꿨다 | **고침(12-20, b74, CL-153, 6.100)**: 변경은 그 tip을 만든 commit과 비교한다(최종 패키지의 `expected_target_sha`, 없으면 manifest의 기준). 시험이 대상 이동 뒤 주인의 파일이 빠지는 것을 본다. 실제 daemon에서는 다음 실측 때 |
+| F27 | 이행으로 끝난 attempt(T03 att-1)의 worker 세션이 적용·정리 뒤에도 `idle`로 남고, 그 Codex app-server 프로세스가 daemon을 끌 때까지 살아 있다. 정리는 지운 작업 트리의 세션만 끝낸다(남긴 작업 트리의 세션은 그대로) | **고침(12-20, b74, CL-153, 6.100)**: 정리가 작업 트리를 남기면 그 세션의 에이전트만 멈춘다(AO `ExitAgent`: 세션·대화·작업 트리는 남음, 일하는 세션은 그대로). 정리 기록 항목의 `agent`, 화면의 남긴 작업 트리 목록에 한 줄. 실제 daemon에서는 다음 실측 때 |
+| F28 | 화면의 작은 것 둘: 새 버전 요청 뒤의 상태 문구 "A new plan version was requested…"가 거두기·승인·적용 뒤에도 남는다. AO 알림 창에 관리 세션 `b12-sample-1`(T01)의 "needs your input" 알림이 두 번 왔다(원인 미확인) | **고침(12-20, b74, CL-153, 6.100)**: 문구는 제안이 오거나 거두어지거나 승인되거나, 계획이 바뀌거나, 요청이 실패하면 사라진다. 알림 두 번의 원인: Run의 적용 승인 결정이 첫 태스크 세션에 알림으로 보이는데(CL-60), 재구성으로 최종 패키지가 둘(seq 51, 59)이 되자 source key가 달라 앞의 알림이 닫히지 않았다. 이제 결정이 바뀌면 앞의 알림을 닫고 새로 보낸다(같은 세션에 다른 결정이 열려 있으면 닫지 않음) |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -486,7 +486,7 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO와 이름, app ID, 실행 파일(`agento.exe`), 상태 폴더(`~/.ao/agento`: 데이터·DB·Electron 프로필), daemon 포트(3021), 파이프가 다르고, 업데이트 채널이 없다. 그래서 원본과 함께 설치하거나 돌려도 겹치지 않는다(함께 실행 6.92, 함께 설치 6.97).
 
 1. 준비물:
-   - AO 작업본: patch 63개(b73까지) 적용, `frontend/node_modules` 설치됨.
+   - AO 작업본: patch 64개(b74까지) 적용, `frontend/node_modules` 설치됨.
    - Go와 Node.
    - Visual Studio의 C++ 빌드 도구(MSVC): `better-sqlite3`를 Electron 44용으로 컴파일한다. 미리 빌드된 파일이 없다. 이 PC에는 Visual Studio 2026이 있다.
 2. 처음 빌드는 인터넷에서 받는다(6.92). **받기 전에 사용자에게 묻는다.**

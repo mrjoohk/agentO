@@ -1873,3 +1873,25 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 - B16은 98 그대로: OS 알림을 보지 못했다.
 
 Σ 3073, 96.03%. 수용 시험 87% 그대로: AT45·AT96은 이미 통과였고 근거만 더했다.
+
+### 6.100 재구성 뒤 변경의 기준, 남긴 작업 트리의 에이전트, 남는 문구와 겹친 알림: F26·F27·F28 (2026-12-20, 새 PC, CL-153)
+
+사용자가 14차 실측(6.99)이 찾은 F26·F27·F28을 "세 가지 모두"로 골랐다. 결정은 CL-153이다.
+- 엔진 모듈: 정리가 남긴 작업 트리의 에이전트를 멈춘다.
+- AO patch: `b74_managedrun_rebuild_diff_kept_agent_notices.patch`(21개 파일).
+- 구독 사용 없음. 엔진 전체 시험, package_check, `ao.exe` 빌드는 작업공간 자원 예약(CPU 4, 4, 2)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| F26 바꾼 것 | 서비스 `Diff`의 기준: 최종 패키지가 있으면 그 `expected_target_sha`(패키지의 기준), 없으면 `manifest.base`, 둘 다 없으면 전처럼 `base_sha`. API 모양과 화면 그대로 |
+| F26 시험 | `TestApplyRefusedForAMovedTargetRebuildsTheRun`에 확인 셋을 더했다: 옮기기 전, 재구성 뒤, 적용 뒤의 `Diff`. 셋 다 최종 패키지의 변경이고, 기준이 맞다(옮기기 전에는 계획 기준, 뒤에는 옮긴 commit). 파일 목록이 옮기기 전과 같고, 주인의 `NOTES.md`가 목록에도 patch에도 없다. 고치기 전 `diff.go`로 돌리면 실패한다(기준이 계획 기준, 파일 2개). 고친 뒤 통과 |
+| F27 바꾼 것 | 엔진: 선택 인터페이스 `AgentStopper`, 정리가 작업 트리를 남기면 `stopKeptAgent`. 일하는 세션은 그대로 두고, 읽을 수 없거나 멈추지 못하면 이유를 남긴다. 정리 항목의 `agent`·`agent_reason`. AO 어댑터: `StopAgent`가 AO `ExitAgent`를 부른다(세션·대화·작업 트리는 남음). 그 사이 에이전트가 스스로 끝났으면 멈출 것이 없음으로 본다. daemon 연결: AO 세션 관리자가 필요한 메서드를 가졌는지 빌드 때 확인. 화면: 남긴 작업 트리 목록에 "에이전트를 멈췄다"·"아직 돈다: 이유"(8개 언어) |
+| F27 시험 | 엔진 `TestCleanupKeepsOrPreservesUnsavedWork`: dry run은 `would_stop`만 알리고 멈추지 않는다. 정리는 남긴 트리의 에이전트를 멈추고(`stopped`), 지운 트리는 따로 멈추지 않는다. 다시 정리하면 멈출 것이 없다. 엔진 `TestCleanupCancelledRun`: 일하는 세션은 `kept`·"still working"으로 멈추지 않는다. 멈추기 실패는 이유를 남긴다. 그 뒤 멈춘다. AO `TestStopAgentKeepsTheSessionAndItsWorkTree`: 세션이 없으면 아무것도 없다. 멈추면 세션은 끝나지 않고 에이전트만 끝나며(`exited`), 남긴 변경 그대로, 엔진에는 `gone`. 다시 부르면 AO를 부르지 않는다. 그 뒤 제거는 세션을 끝내고 트리를 지운다. 그 사이 스스로 끝난 에이전트는 오류가 아니다. AO가 거부하면 오류. `TestAOSessionsMarksEngineSends`: `ExitAgent`의 오류가 전달된다. 화면 시험 하나: 남긴 트리 둘에 각각 "멈췄다"와 "아직 돈다: 이유" |
+| F28 문구 | 화면의 "새 계획 버전 요청" 문구는 요청을 보낸 때의 Run 상태(계획 digest, 이행 상태·digest, 요청 가능 여부, 그 Run의 실패한 계획 요청)와 묶인다. 그 상태가 바뀌면 지워지고, 같은 상태로 돌아와도(거두기) 다시 나오지 않는다. 화면 시험 하나: 요청 → 문구 → 제안이 옴 → 사라짐 → 거두기 → 요청 버튼은 다시, 문구는 없음 |
+| F28 알림 | 원인: 14차 원장에 `FinalPackageBuilt`가 둘(seq 51, 재구성 뒤 59). 서비스는 Run의 적용 승인 결정을 첫 태스크 세션(T01, `b12-sample-1`)의 알림으로 보내고(CL-60), source key `…:run:apply:51`·`…:apply:59`가 달라 AO가 둘 다 새 알림으로 남겼다(AO는 같은 key의 읽지 않은 알림만 하나로 본다). 고침: 결정이 바뀌면 앞의 알림을 닫고 새로 보낸다. 같은 세션에 다른 결정이 열려 있으면 닫지 않는다. 시험 `TestServiceNotifiesRunDecisions`: 패키지가 다시 만들어지면 순서가 "알림 apply:20, 닫기, 알림 apply:26". Run 보류 중에 태스크가 다시 보류되면 닫지 않는다. 시험 `TestServiceNotifiesTaskDecisions`: 다시 보류된 태스크도 닫고 새로 보낸다 |
+| 시험 묶음 | 엔진 전체(`go test -timeout 90m ./...`) 25개 패키지 통과(engine 874.5초). AO: 세션 어댑터 패키지 전체 통과, daemon의 관리 실행 시험 통과, `go vet`(서비스·어댑터·daemon)과 `go build ./...` 통과. 화면: `ManagedRunsView.test.tsx` 60개 통과(58 → 60). i18n 두 시험과 새 버전 hook 시험 24개 통과. 타입 검사 통과 |
+| AO patch | patch 작업 트리 HEAD `820c38216d`(b74), tree `896f379c71fd7245790d4b80113e3df117e90269`. `package_check.sh e16e6f002 820c38216d`: patch 64개 적용, tree가 작업 트리 HEAD와 같다. `ao.exe` 빌드, 서비스(105.1초)·HTTP(9.7초) 시험 통과, PACKAGE CHECK OK |
+| 실측 빌드 | `b12/bin/ao.exe`를 b74와 CL-153의 엔진까지로 다시 빌드했다(12-20 12:50). 띄워 보지 않았다 |
+| 하지 않은 것 | 실제 daemon에서의 확인: 재구성 뒤 "Changes", 정리 뒤 남은 Codex 프로세스, 문구, 알림 수. 다음 화면 실측에서 본다. API 설명(`openapi.yaml`)의 정리 항목 문장은 바꾸지 않았다: 주요 필드만 적는 문장이고, 바꾸면 생성 스펙을 다시 만들어야 한다 |
+
+진척: 값 그대로. F26·F27·F28은 14차 실측이 찾은 작은 결함이고, 이번에 B09·B10의 남은 것에서 빠진다. 실제 daemon 확인은 다음 실측의 몫이다. Σ 3073, 96.03%. 수용 시험 87% 그대로.

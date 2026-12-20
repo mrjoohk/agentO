@@ -572,6 +572,9 @@ const (
 	CleanupKept        = "kept"
 	CleanupGone        = "gone"
 	CleanupWouldRemove = "would_remove"
+	// What a cleanup did with the agent of a kept work tree's session.
+	CleanupStopped   = "stopped"
+	CleanupWouldStop = "would_stop"
 )
 
 // CleanupItem is what a cleanup did with one attempt work tree.
@@ -602,6 +605,15 @@ type CleanupItem struct {
 	// BranchCommit, when the owner asked to preserve them.
 	BranchRef    string `json:"branch_ref,omitempty"`
 	BranchCommit string `json:"branch_commit,omitempty"`
+	// Agent is what the cleanup did with the agent process of a kept work
+	// tree's worker session (B12 F27): stopped (the session, its
+	// conversation and the work tree stay), kept (with AgentReason: the
+	// session is still working, or stopping it failed) or, in a dry run,
+	// would_stop. Empty when the work tree goes (its session ends with it),
+	// when no agent was running, when the worker keeps no agent between
+	// turns, or when the record is older than this.
+	Agent       string `json:"agent,omitempty"`
+	AgentReason string `json:"agent_reason,omitempty"`
 }
 
 // CleanupTree is what a cleanup did with a validation work tree of the run:

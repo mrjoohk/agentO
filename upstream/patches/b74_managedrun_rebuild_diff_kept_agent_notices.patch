@@ -1,0 +1,784 @@
+diff --git a/backend/internal/adapters/managedrunsession/aowiring.go b/backend/internal/adapters/managedrunsession/aowiring.go
+index 8c16b9044f..53a6daa947 100644
+--- a/backend/internal/adapters/managedrunsession/aowiring.go
++++ b/backend/internal/adapters/managedrunsession/aowiring.go
+@@ -14,6 +14,7 @@ type SessionManager interface {
+ 	Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, int, int, error)
+ 	SendSemantic(ctx context.Context, id domain.SessionID, message, clientMessageID string) error
+ 	Kill(ctx context.Context, id domain.SessionID) (bool, error)
++	ExitAgent(ctx context.Context, id domain.SessionID) (domain.SessionRecord, error)
+ }
+ 
+ // SessionStore is the part of AO's SQLite store that reads sessions.
+@@ -75,6 +76,12 @@ func (s AOSessions) Kill(ctx context.Context, id domain.SessionID) error {
+ 	return err
+ }
+ 
++// ExitAgent implements Sessions.
++func (s AOSessions) ExitAgent(ctx context.Context, id domain.SessionID) error {
++	_, err := s.Manager.ExitAgent(ctx, id)
++	return err
++}
++
+ // AOConversations is Conversations over AO's store: a session's transcript is
+ // found through its conversation.
+ type AOConversations struct {
+diff --git a/backend/internal/adapters/managedrunsession/aowiring_test.go b/backend/internal/adapters/managedrunsession/aowiring_test.go
+index 29e89d9a07..cf704358b9 100644
+--- a/backend/internal/adapters/managedrunsession/aowiring_test.go
++++ b/backend/internal/adapters/managedrunsession/aowiring_test.go
+@@ -104,7 +104,12 @@ func (m *mgr) SendSemantic(ctx context.Context, _ domain.SessionID, _, _ string)
+ 
+ func (m *mgr) Kill(context.Context, domain.SessionID) (bool, error) { return false, errors.New("busy") }
+ 
+-// The engine's sends carry the engine mark; Kill's error comes through.
++func (m *mgr) ExitAgent(context.Context, domain.SessionID) (domain.SessionRecord, error) {
++	return domain.SessionRecord{}, errors.New("exiting")
++}
++
++// The engine's sends carry the engine mark; Kill's and ExitAgent's errors
++// come through.
+ func TestAOSessionsMarksEngineSends(t *testing.T) {
+ 	m := &mgr{}
+ 	s := AOSessions{Manager: m}
+@@ -123,4 +128,7 @@ func TestAOSessionsMarksEngineSends(t *testing.T) {
+ 	if err := s.Kill(context.Background(), "mer-1"); err == nil {
+ 		t.Fatal("kill error lost")
+ 	}
++	if err := s.ExitAgent(context.Background(), "mer-1"); err == nil || err.Error() != "exiting" {
++		t.Fatalf("exit agent error lost: %v", err)
++	}
+ }
+diff --git a/backend/internal/adapters/managedrunsession/remove_test.go b/backend/internal/adapters/managedrunsession/remove_test.go
+index ba43302bd5..600b87fb33 100644
+--- a/backend/internal/adapters/managedrunsession/remove_test.go
++++ b/backend/internal/adapters/managedrunsession/remove_test.go
+@@ -2,8 +2,10 @@ package managedrunsession
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -97,6 +99,76 @@ func TestRemoveEndsTheSessionAndItsWorkTree(t *testing.T) {
+ 	}
+ }
+ 
++// A cleanup that keeps a work tree stops only its session's agent (B12 F27):
++// the session stays (not terminated), the work tree and its changes stay, and
++// the engine reads the session as gone. Nothing to stop is not an error.
++func TestStopAgentKeepsTheSessionAndItsWorkTree(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	if stopped, err := a.StopAgent(ctx, "T01-a1"); err != nil || stopped || len(f.exits) != 0 {
++		t.Fatalf("no session: %v %v, exits %v", stopped, err, f.exits)
++	}
++	spec := engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", BaseSHA: base, Branch: "ao/mr/T01-a1", Binding: "worker-cli"}
++	info, err := a.Create(ctx, spec)
++	if err != nil {
++		t.Fatal(err)
++	}
++	half := filepath.Join(info.Path, "src", "t01.txt")
++	if err := os.MkdirAll(filepath.Dir(half), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(half, []byte("half\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	stopped, err := a.StopAgent(ctx, "T01-a1")
++	id, _, _ := a.SessionID(ctx, "T01-a1")
++	rec := f.sessions[id]
++	if err != nil || !stopped || len(f.exits) != 1 || f.exits[0] != id || len(f.kills) != 0 || rec.IsTerminated || rec.Activity.State != domain.ActivityExited {
++		t.Fatalf("stop: %v %v, exits %v kills %v, record %+v", stopped, err, f.exits, f.kills, rec)
++	}
++	if b, err := os.ReadFile(half); err != nil || string(b) != "half\n" {
++		t.Fatalf("the kept work tree changed: %q %v", b, err)
++	}
++	if st, err := a.State(ctx, "T01-a1"); err != nil || st != engine.SessionGone {
++		t.Fatalf("state after the stop: %s %v", st, err)
++	}
++	// Again: the agent is not running, so nothing is asked of AO.
++	if stopped, err := a.StopAgent(ctx, "T01-a1"); err != nil || stopped || len(f.exits) != 1 {
++		t.Fatalf("repeated stop: %v %v, exits %v", stopped, err, f.exits)
++	}
++	// A later removal still ends the session and removes the work tree.
++	info.AttemptID = "T01-a1"
++	if err := a.Remove(ctx, info); err != nil || exists(info.Path) || len(f.kills) != 1 || !f.sessions[id].IsTerminated {
++		t.Fatalf("removal after the stop: %v, exists %v, kills %v", err, exists(info.Path), f.kills)
++	}
++
++	// An agent that exits on its own while the stop is asked for: nothing
++	// left to stop. A stop AO refuses comes back as an error.
++	spec2 := spec
++	spec2.AttemptID, spec2.Branch = "T01-a2", "ao/mr/T01-a2"
++	if _, err := a.Create(ctx, spec2); err != nil {
++		t.Fatal(err)
++	}
++	f.exitRace = true
++	if stopped, err := a.StopAgent(ctx, "T01-a2"); err != nil || stopped {
++		t.Fatalf("exited meanwhile: %v %v", stopped, err)
++	}
++	f.exitRace = false
++	spec3 := spec
++	spec3.AttemptID, spec3.Branch = "T01-a3", "ao/mr/T01-a3"
++	if _, err := a.Create(ctx, spec3); err != nil {
++		t.Fatal(err)
++	}
++	f.exitErr = errors.New("controller wedged")
++	if stopped, err := a.StopAgent(ctx, "T01-a3"); err == nil || stopped || !strings.Contains(err.Error(), "controller wedged") {
++		t.Fatalf("refused stop: %v %v", stopped, err)
++	}
++}
++
+ // lockCheckAO records whether the repository's work trees were locked
+ // (gitx.LockWorktrees) while AO spawned or ended a session: AO adds and
+ // removes the session's work tree with its own git.
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index b42a56b22c..eb74698b43 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -45,6 +45,9 @@ type Sessions interface {
+ 	Send(ctx context.Context, id domain.SessionID, message, clientMessageID string) error
+ 	// Kill ends the session and removes a clean work tree.
+ 	Kill(ctx context.Context, id domain.SessionID) error
++	// ExitAgent stops only the session's agent process; the session, its
++	// conversation and its work tree stay (Manager.ExitAgent).
++	ExitAgent(ctx context.Context, id domain.SessionID) error
+ }
+ 
+ // Conversations reads a session's Chat transcript.
+@@ -92,6 +95,7 @@ var (
+ 	_ engine.Worker        = (*Adapter)(nil)
+ 	_ engine.RequestWorker = (*Adapter)(nil)
+ 	_ engine.TurnPoller    = (*Adapter)(nil)
++	_ engine.AgentStopper  = (*Adapter)(nil)
+ )
+ 
+ // New returns an Adapter.
+@@ -298,6 +302,30 @@ func (a *Adapter) Remove(ctx context.Context, info engine.WorkspaceInfo) error {
+ 	return nil
+ }
+ 
++// StopAgent implements engine.AgentStopper: the agent process of the
++// attempt's current session ends (AO ExitAgent: a Chat session's app-server
++// child, a terminal session's runtime), while the session, its conversation
++// and its work tree stay. A cleanup that keeps a work tree calls it (B12
++// F27). A session that is gone, ended, or whose agent already exited has
++// nothing to stop, also when that happened while the stop was asked for.
++func (a *Adapter) StopAgent(ctx context.Context, attemptID string) (bool, error) {
++	rec, ok, err := a.session(ctx, attemptID)
++	if err != nil {
++		return false, err
++	}
++	if !ok || rec.IsTerminated || rec.Activity.State == domain.ActivityExited {
++		return false, nil
++	}
++	if err := a.cfg.Sessions.ExitAgent(ctx, rec.ID); err != nil {
++		if now, found, rerr := a.cfg.Sessions.Session(ctx, rec.ID); rerr == nil &&
++			(!found || now.IsTerminated || now.Activity.State == domain.ActivityExited) {
++			return false, nil
++		}
++		return false, fmt.Errorf("managedrunsession: stop the agent of session %s of attempt %s: %w", rec.ID, attemptID, err)
++	}
++	return true, nil
++}
++
+ func exists(path string) bool {
+ 	_, err := os.Stat(path)
+ 	return err == nil
+diff --git a/backend/internal/adapters/managedrunsession/session_test.go b/backend/internal/adapters/managedrunsession/session_test.go
+index 290c909d09..5c88465b43 100644
+--- a/backend/internal/adapters/managedrunsession/session_test.go
++++ b/backend/internal/adapters/managedrunsession/session_test.go
+@@ -101,6 +101,11 @@ type fakeAO struct {
+ 	kills     []domain.SessionID
+ 	readErr   error
+ 	pending   bool
++	// exits are the sessions ExitAgent was asked for; exitErr, when set, is
++	// its error, and exitRace makes the agent exit on its own just then.
++	exits    []domain.SessionID
++	exitErr  error
++	exitRace bool
+ }
+ 
+ func newFakeAO(t *testing.T, g gitx.Runner, repo string) *fakeAO {
+@@ -201,6 +206,34 @@ func (f *fakeAO) Send(_ context.Context, id domain.SessionID, message, cmid stri
+ 	return nil
+ }
+ 
++// ExitAgent stops the session's agent like AO's ExitAgent: the session stays,
++// not terminated, with its agent exited, and its work tree is not touched.
++func (f *fakeAO) ExitAgent(_ context.Context, id domain.SessionID) error {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.exits = append(f.exits, id)
++	rec, ok := f.sessions[id]
++	if f.exitRace && ok {
++		rec.Activity.State = domain.ActivityExited
++		f.sessions[id] = rec
++		return errors.New("session: agent exited")
++	}
++	if f.exitErr != nil {
++		return f.exitErr
++	}
++	switch {
++	case !ok:
++		return errors.New("session: not found")
++	case rec.IsTerminated:
++		return errors.New("session: terminated")
++	case rec.Activity.State == domain.ActivityExited:
++		return errors.New("session: agent exited")
++	}
++	rec.Activity.State = domain.ActivityExited
++	f.sessions[id] = rec
++	return nil
++}
++
+ // Kill ends the session like AO's Kill: a clean work tree is removed (which
+ // releases its branch); a dirty one is kept and the branch stays checked out.
+ func (f *fakeAO) Kill(ctx context.Context, id domain.SessionID) error {
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index b4a5104fd9..73ec11eb52 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -12,10 +12,16 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
+ 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+ )
+ 
++// AO's session manager is what the managed run wiring needs, checked when
++// the daemon is built rather than when it starts: a missing method would
++// otherwise only turn managed runs off at run time.
++var _ managedrunsession.SessionManager = (*sessionmanager.Manager)(nil)
++
+ // newManagedRunService wires managed runs (B16): the engine's stores are the
+ // SQLite ledger (B01), its git and its check and reviewer processes go
+ // through AO's process package (SEAM-09: no console windows on Windows), its
+diff --git a/backend/internal/service/managedrun/apply_hint_test.go b/backend/internal/service/managedrun/apply_hint_test.go
+index 7268830217..7f761ca7b8 100644
+--- a/backend/internal/service/managedrun/apply_hint_test.go
++++ b/backend/internal/service/managedrun/apply_hint_test.go
+@@ -34,6 +34,7 @@ func TestApplyRefusedForAMovedTargetRebuildsTheRun(t *testing.T) {
+ 	}
+ 	pr = f.waitPhase(t, created.RunID, fact.PhaseAwaitingApplyApproval)
+ 	old := pr.Run.FinalPackage
++	before := f.diffPaths(t, created.RunID, f.base, old.Tip)
+ 
+ 	// The owner commits to the target while the run waits for the apply approval.
+ 	if err := os.WriteFile(filepath.Join(f.repo, "NOTES.md"), []byte("mine\n"), 0o644); err != nil {
+@@ -76,6 +77,11 @@ func TestApplyRefusedForAMovedTargetRebuildsTheRun(t *testing.T) {
+ 		t.Fatal("the package built before the move was approved")
+ 	}
+ 	pkg := pr.Run.FinalPackage
++	// What the new package changes is read from the moved target it was
++	// built on: the run's own files, not the owner's commit (B12 F26).
++	if after := f.diffPaths(t, created.RunID, moved, pkg.Tip); strings.Join(after, ",") != strings.Join(before, ",") {
++		t.Fatalf("the rebuilt package changes %v, before the move %v", after, before)
++	}
+ 	if err := approve("c-apply-new", pkg); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -83,6 +89,34 @@ func TestApplyRefusedForAMovedTargetRebuildsTheRun(t *testing.T) {
+ 	if pr.Run.ApplyHint != nil || git(t, f.g, f.repo, "rev-parse", "HEAD") != pkg.Tip || git(t, f.g, f.repo, "rev-parse", "HEAD^") != moved {
+ 		t.Fatalf("after the rebuilt package was applied: hint %+v", pr.Run.ApplyHint)
+ 	}
++	if after := f.diffPaths(t, created.RunID, moved, pkg.Tip); strings.Join(after, ",") != strings.Join(before, ",") {
++		t.Fatalf("after the apply the run changes %v, before the move %v", after, before)
++	}
++}
++
++// diffPaths reads the run's change through Diff, checks that it is the
++// final package's change from base to tip, and returns its paths. The
++// owner's NOTES.md is never one of them.
++func (f fixture) diffPaths(t *testing.T, run, base, tip string) []string {
++	t.Helper()
++	df, err := f.svc.Diff(context.Background(), run)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !df.Final || df.Base != base || df.Tip != tip || len(df.Files) == 0 {
++		t.Fatalf("diff: final %v base %s (want %s) tip %s (want %s), %d files", df.Final, df.Base, base, df.Tip, tip, len(df.Files))
++	}
++	paths := make([]string, 0, len(df.Files))
++	for _, file := range df.Files {
++		if file.Path == "NOTES.md" {
++			t.Fatalf("the owner's commit is part of the run's change: %+v", df.Files)
++		}
++		paths = append(paths, file.Path)
++	}
++	if strings.Contains(df.Patch, "NOTES.md") {
++		t.Fatal("the owner's commit is in the run's patch")
++	}
++	return paths
+ }
+ 
+ // waitFact waits for a fact of type typ and returns those recorded.
+diff --git a/backend/internal/service/managedrun/diff.go b/backend/internal/service/managedrun/diff.go
+index 539f32ad48..2d4467b664 100644
+--- a/backend/internal/service/managedrun/diff.go
++++ b/backend/internal/service/managedrun/diff.go
+@@ -9,7 +9,8 @@ import (
+ )
+ 
+ // The change a run would apply (draft 16: what the owner approves). It is
+-// read from the run's own commits: from the base the plan named to the
++// read from the run's own commits: from the base the run's items are on (the
++// plan's base, or the moved target once the run was rebuilt there) to the
+ // final package's tip, or, before a final package exists, to the tip of the
+ // integration so far. Nothing is read from a work tree.
+ 
+@@ -28,7 +29,9 @@ type DiffFile struct {
+ // RunDiff is what a run changes relative to its base.
+ type RunDiff struct {
+ 	RunID string `json:"runId"`
+-	Base  string `json:"base"`
++	// Base is the commit Tip was built on: the plan's base, or the moved
++	// target once the run was rebuilt there.
++	Base string `json:"base"`
+ 	// Tip is the commit compared with the base; empty while nothing is
+ 	// integrated.
+ 	Tip string `json:"tip"`
+@@ -53,12 +56,22 @@ func (s *Service) Diff(ctx context.Context, runID string) (RunDiff, error) {
+ 	if !acc.sees(pr.Run.ProjectID) {
+ 		return RunDiff{}, errRunNotFound(runID)
+ 	}
++	// The base is the commit the compared tip was built on. After the target
++	// moved and the run was rebuilt there (draft 8.5), that is the moved
++	// target, not the plan's base: compared with the plan's base, the owner's
++	// own commits would show as part of what the run applies (B12 F26).
+ 	out := RunDiff{RunID: runID, Base: pr.Run.BaseSHA, Files: []DiffFile{}}
+ 	switch {
+ 	case pr.Run.FinalPackage != nil:
+ 		out.Tip, out.Final = pr.Run.FinalPackage.Tip, true
++		if b := pr.Run.FinalPackage.ExpectedTargetSHA; b != "" {
++			out.Base = b // the package applies on the commit it was built on
++		}
+ 	default:
+ 		out.Tip = pr.Run.Manifest.Tip
++		if b := pr.Run.Manifest.Base; b != "" {
++			out.Base = b
++		}
+ 	}
+ 	if out.Base == "" || out.Tip == "" || out.Tip == out.Base {
+ 		out.Tip = ""
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 335ad01ac9..a5a9b06237 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -517,6 +517,26 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 		if err != nil || !found {
+ 			continue
+ 		}
++		// A decision that replaced an earlier one (the package was built again
++		// after the target moved, the task was held again): the earlier
++		// notification is not the owner's to act on any more. It is closed
++		// before the new one comes, unless another decision of its session is
++		// still open (B12 F28: two "needs your input" for one session).
++		if had {
++			s.mu.Lock()
++			other := false
++			for k2, n := range s.notified {
++				if _, still := want[k2]; still && k2 != k && n.session == prev.session {
++					other = true
++				}
++			}
++			s.mu.Unlock()
++			if !other {
++				if err := s.d.Notify.Resolve(ctx, ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: prev.session, ResolvedAt: s.d.Now()}); err != nil {
++					s.d.Logger.Warn("managedrun: resolve notification", "session", prev.session, "error", err)
++				}
++			}
++		}
+ 		if err := s.d.Notify.Notify(ctx, ports.NotificationIntent{Type: domain.NotificationNeedsInput, SessionID: id,
+ 			ProjectID: domain.ProjectID(pr.Run.ProjectID), CreatedAt: s.d.Now(), SourceKey: w.source}); err != nil {
+ 			s.d.Logger.Warn("managedrun: notify", "run", pr.Run.ID, "decision", k, "error", err)
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index c31beabea8..7b69be59db 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -104,12 +104,15 @@ type notifier struct {
+ 	mu       sync.Mutex
+ 	intents  []ports.NotificationIntent
+ 	resolved []ports.NotificationResolution
++	// calls is both in order: "notify <source>" and "resolve <session>".
++	calls []string
+ }
+ 
+ func (n *notifier) Notify(_ context.Context, in ports.NotificationIntent) error {
+ 	n.mu.Lock()
+ 	defer n.mu.Unlock()
+ 	n.intents = append(n.intents, in)
++	n.calls = append(n.calls, "notify "+in.SourceKey)
+ 	return nil
+ }
+ 
+@@ -117,6 +120,7 @@ func (n *notifier) Resolve(_ context.Context, r ports.NotificationResolution) er
+ 	n.mu.Lock()
+ 	defer n.mu.Unlock()
+ 	n.resolved = append(n.resolved, r)
++	n.calls = append(n.calls, "resolve "+string(r.SessionID))
+ 	return nil
+ }
+ 
+@@ -480,15 +484,19 @@ func TestServiceNotifiesTaskDecisions(t *testing.T) {
+ 		f.note.intents[0].SourceKey != "managedrun:run-1:T01:7" || f.note.intents[0].ProjectID != "mer" {
+ 		t.Fatalf("intents %+v", f.note.intents)
+ 	}
+-	// A new decision on the same task (a later hold) is notified again.
++	// A new decision on the same task (a later hold) is notified again, the
++	// earlier notification closed first (B12 F28).
+ 	held.Tasks[0].LastSeq = 9
+ 	f.svc.syncNotices(ctx, held)
+ 	if len(f.note.intents) != 2 || f.note.intents[1].SourceKey != "managedrun:run-1:T01:9" {
+ 		t.Fatalf("intents %+v", f.note.intents)
+ 	}
++	if strings.Join(f.note.calls, ", ") != "notify managedrun:run-1:T01:7, resolve mer-att-1, notify managedrun:run-1:T01:9" {
++		t.Fatalf("calls %v", f.note.calls)
++	}
+ 	held.Tasks[0].State = fact.StateImplementing
+ 	f.svc.syncNotices(ctx, held)
+-	if len(f.note.resolved) != 1 || f.note.resolved[0].SessionID != "mer-att-1" {
++	if len(f.note.resolved) != 2 || f.note.resolved[1].SessionID != "mer-att-1" {
+ 		t.Fatalf("resolved %+v", f.note.resolved)
+ 	}
+ }
+@@ -640,10 +648,19 @@ func TestServiceNotifiesRunDecisions(t *testing.T) {
+ 		f.note.intents[0].Type != domain.NotificationNeedsInput {
+ 		t.Fatalf("apply approval: %+v", f.note.intents)
+ 	}
++	// The package was built again after the target moved: the owner approves
++	// the new one, so the notification of the earlier one is closed before the
++	// new one comes (B12 F28: two "needs your input" for one session).
++	apply.Run.FinalPackageSeq, apply.Run.LastSeq = 26, 26
++	f.svc.syncNotices(ctx, apply)
++	if len(f.note.intents) != 2 || f.note.intents[1].SourceKey != "managedrun:run-1:run:apply:26" ||
++		strings.Join(f.note.calls, ", ") != "notify managedrun:run-1:run:apply:20, resolve mer-att-1, notify managedrun:run-1:run:apply:26" {
++		t.Fatalf("rebuilt package: %v", f.note.calls)
++	}
+ 	applied := apply
+ 	applied.Run.Phase = fact.PhaseApplied
+ 	f.svc.syncNotices(ctx, applied)
+-	if len(f.note.resolved) != 1 || f.note.resolved[0].SessionID != "mer-att-1" {
++	if len(f.note.resolved) != 2 || f.note.resolved[1].SessionID != "mer-att-1" {
+ 		t.Fatalf("after the approval: %+v", f.note.resolved)
+ 	}
+ 
+@@ -651,11 +668,11 @@ func TestServiceNotifiesRunDecisions(t *testing.T) {
+ 	held := fact.Projection{Run: fact.RunView{ID: "run-2", ProjectID: "mer", Phase: fact.PhaseHeld, LastSeq: 30, HoldReason: "integration blocked"},
+ 		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateHeld, Attempt: "att-5", LastSeq: 29}}}
+ 	f.svc.syncNotices(ctx, held)
+-	if len(f.note.intents) != 3 {
++	if len(f.note.intents) != 4 {
+ 		t.Fatalf("held run and task: %+v", f.note.intents)
+ 	}
+ 	sources := map[string]bool{}
+-	for _, in := range f.note.intents[1:] {
++	for _, in := range f.note.intents[2:] {
+ 		if in.SessionID != "mer-att-5" {
+ 			t.Fatalf("session %s", in.SessionID)
+ 		}
+@@ -664,15 +681,22 @@ func TestServiceNotifiesRunDecisions(t *testing.T) {
+ 	if !sources["managedrun:run-2:run:held:30"] || !sources["managedrun:run-2:T01:29"] {
+ 		t.Fatalf("sources %v", sources)
+ 	}
++	// The task is held again while the run is held: the session's notification
++	// stays open for the run's decision, so the new one comes without a close.
++	held.Tasks[0].LastSeq = 30
++	f.svc.syncNotices(ctx, held)
++	if len(f.note.intents) != 5 || f.note.intents[4].SourceKey != "managedrun:run-2:T01:30" || len(f.note.resolved) != 2 {
++		t.Fatalf("held again: intents %+v resolved %+v", f.note.intents, f.note.resolved)
++	}
+ 	// The run hold is resolved, the task is still held: the session stays notified.
+ 	held.Run.Phase, held.Run.LastSeq = fact.PhaseWaiting, 31
+ 	f.svc.syncNotices(ctx, held)
+-	if len(f.note.resolved) != 1 {
++	if len(f.note.resolved) != 2 {
+ 		t.Fatalf("closed while the task is still held: %+v", f.note.resolved)
+ 	}
+ 	held.Tasks[0].State = fact.StateImplementing
+ 	f.svc.syncNotices(ctx, held)
+-	if len(f.note.resolved) != 2 || f.note.resolved[1].SessionID != "mer-att-5" {
++	if len(f.note.resolved) != 3 || f.note.resolved[2].SessionID != "mer-att-5" {
+ 		t.Fatalf("after both decisions: %+v", f.note.resolved)
+ 	}
+ }
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index b09bfca9b3..7e9a36f07f 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -435,6 +435,24 @@ describe("ManagedRunsView", () => {
+ 		expect(within(result).getByRole("list", { name: "Work trees that were kept" })).toHaveTextContent("/w/3");
+ 	});
+ 
++	it("says what a cleanup did with the agent of a kept work tree", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "applied")];
++		mocks.details["run-a"] = detail("run-a", "applied", ["cleanup_run"], {}, { cleanup: { seq: 72, at: "2026-12-20T02:00:00Z", items: [
++			{ task_id: "T01", attempt_id: "a1", path: "/w/1", action: "removed" },
++			{ task_id: "T03", attempt_id: "a3", path: "/w/3", action: "kept", reason: "changes that no snapshot of the run holds", agent: "stopped" },
++			{ task_id: "T04", attempt_id: "a4", path: "/w/4", action: "kept", reason: "the worker session is still working", agent: "kept", agent_reason: "the worker session is still working" },
++		] } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const result = await screen.findByRole("status", { name: "Clean up work trees" });
++		const kept = within(result).getAllByRole("listitem");
++		expect(kept).toHaveLength(2);
++		expect(kept[0]).toHaveTextContent("Its agent was stopped; the session and the work tree stay.");
++		expect(kept[1]).toHaveTextContent("Its agent is still running: the worker session is still working");
++		expect(kept[1]).not.toHaveTextContent("Its agent was stopped");
++	});
++
+ 	it("says when the validation work tree was kept", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "applied")];
+@@ -845,6 +863,35 @@ describe("ManagedRunsView", () => {
+ 		await waitFor(() => expect(screen.queryByRole("button", { name: "Ask for a new plan version" })).not.toBeInTheDocument());
+ 	});
+ 
++	// The note that a version was requested is about that request: it goes
++	// once the proposal comes, and stays gone through a withdrawal (B12 F28).
++	it("drops the note that a plan version was requested once the run moves on", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true });
++		const request = { packageId: "rp-1", title: "Multiply", requirements: [{ id: "REQ-01", text: "mul works" }] };
++		mocks.plans = [{ id: "p1", projectId: "demo", state: "created", runId: "run-a", request, questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" }];
++		mocks.post.mockResolvedValue({ data: { id: "p1", state: "planning" }, error: undefined });
++		const { client } = renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await user.type(await screen.findByRole("textbox", { name: "What should change in the plan of this running run" }), "also divide");
++		await user.click(screen.getByRole("button", { name: "Ask for a new plan version" }));
++		expect(await screen.findByText(/A new plan version was requested/)).toBeInTheDocument();
++		const reread = () => client.refetchQueries({ queryKey: ["managed-runs", "run", "run-a"], exact: true });
++
++		// The proposal came: the note is no longer news.
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true,
++			migration: { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview" } });
++		await reread();
++		await waitFor(() => expect(screen.queryByText(/A new plan version was requested/)).toBeNull());
++
++		// Withdrawn: the run is back where it was, and the note does not come back.
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true });
++		await reread();
++		await screen.findByRole("button", { name: "Ask for a new plan version" });
++		expect(screen.queryByText(/A new plan version was requested/)).toBeNull();
++	});
++
+ 	it("shows whether remote callers reach managed runs", async () => {
+ 		renderView();
+ 		expect(await screen.findByTestId("managed-run-remote")).toHaveTextContent("Remote access off");
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 84e83fa34e..c353b88400 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -1,4 +1,4 @@
+-import { Fragment, useState } from "react";
++import { Fragment, useEffect, useState } from "react";
+ import { ScrollArea } from "radix-ui";
+ import { useTranslation } from "react-i18next";
+ import { ChevronRight, ListChecks, Plus } from "lucide-react";
+@@ -397,7 +397,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</section>
+ 			) : null}
+ 
+-			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} working={canAskForPlanVersion(run)} />
++			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} working={canAskForPlanVersion(run)} migration={run.migration} />
+ 
+ 			{run.guidance ? (
+ 				<GuidanceSection guidance={run.guidance} busy={command.isPending}
+@@ -615,6 +615,9 @@ function CleanupResult({ report }: { report: ManagedRunCleanup }) {
+ 						<li key={`${entry.task_id}-${entry.attempt_id}`}>
+ 							<span className="font-mono text-foreground">{entry.task_id}</span>{" "}<span className="font-mono">{entry.attempt_id}</span>
+ 							{entry.reason ? <span className="text-foreground">{` — ${entry.reason}`}</span> : null}
++							{/* The kept work tree's session stays; its agent is stopped, unless it still works (B12 F27). */}
++							{entry.agent === "stopped" ? <span className="block">{t("managedRuns.cleanup.agentStopped")}</span> : null}
++							{entry.agent === "kept" ? <span className="block text-foreground">{t("managedRuns.cleanup.agentRunning", { reason: entry.agent_reason ?? "" })}</span> : null}
+ 							<span className="block break-all font-mono text-[11px]">{entry.path}</span>
+ 						</li>
+ 					))}
+@@ -770,7 +773,7 @@ function TaskRow({ task, activity, busy, onDecide }:{ task: ManagedRunTask; acti
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+-function PlanSection({ runId, planDigest, awaitingApproval, working }: { runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean }) {
++function PlanSection({ runId, planDigest, awaitingApproval, working, migration }: { runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean; migration?: { state?: string; plan_digest?: string } }) {
+ 	const { t } = useTranslation();
+ 	const plan = useManagedRunPlan(runId, planDigest);
+ 	const tasks = plan.data?.plan.tasks ?? [];
+@@ -780,11 +783,24 @@ function PlanSection({ runId, planDigest, awaitingApproval, working }: { runId:
+ 	// with its preview (a plan migration). The list is newest first: the run
+ 	// is at the request revision of its latest request that made a plan
+ 	// (answers to the agent's questions take both to the next one, CL-137).
+-	const job = (useManagedRunPlans().data ?? []).find((item) => item.runId === runId && item.state === "created");
++	const jobs = (useManagedRunPlans().data ?? []).filter((item) => item.runId === runId);
++	const job = jobs.find((item) => item.state === "created");
+ 	const texts = awaitingApproval ? "revise" : "version";
+ 	const revise = useStartManagedRunPlan();
+ 	const [feedback, setFeedback] = useState("");
+-	const [sent, setSent] = useState(false);
++	// The note that a request was sent is about that request: it goes once
++	// the run or its plan moves on (a proposal comes, is withdrawn or approved,
++	// the plan changes, the request fails, the run takes no more requests),
++	// not only when the owner types again (B12 F28).
++	const failed = jobs.find((item) => item.state === "failed");
++	const moment = [runId, planDigest ?? "", awaitingApproval, working, migration?.state ?? "", migration?.plan_digest ?? "", failed ? `${failed.id}@${failed.updatedAt}` : ""].join("|");
++	const [sentAt, setSentAt] = useState<string | null>(null);
++	// Once moved on it stays gone: a withdrawal brings the run back to where
++	// it was when the request was sent.
++	useEffect(() => {
++		if (sentAt !== null && sentAt !== moment) setSentAt(null);
++	}, [moment, sentAt]);
++	const sent = sentAt === moment;
+ 	return (
+ 		<section aria-label={t("managedRuns.plan.title")}>
+ 			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.plan.title")}</h3>
+@@ -797,8 +813,8 @@ function PlanSection({ runId, planDigest, awaitingApproval, working }: { runId:
+ 			) : null}
+ 			{(awaitingApproval || working) && job ? (
+ 				<>
+-					<form className="mt-3 flex max-w-2xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); const body = planRevisionFromJob(job, runId, feedback); if (body) revise.mutate(body, { onSuccess: () => { setFeedback(""); setSent(true); } }); }}>
+-						<Input aria-label={t(`managedRuns.plan.${texts}.label`)} placeholder={t(`managedRuns.plan.${texts}.label`)} value={feedback} onChange={(event) => { setFeedback(event.target.value); setSent(false); }} />
++					<form className="mt-3 flex max-w-2xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); const body = planRevisionFromJob(job, runId, feedback); if (body) revise.mutate(body, { onSuccess: () => { setFeedback(""); setSentAt(moment); } }); }}>
++						<Input aria-label={t(`managedRuns.plan.${texts}.label`)} placeholder={t(`managedRuns.plan.${texts}.label`)} value={feedback} onChange={(event) => { setFeedback(event.target.value); setSentAt(null); }} />
+ 						<Button type="submit" size="sm" variant="outline" disabled={revise.isPending || feedback.trim() === ""}>{t(`managedRuns.plan.${texts}.send`)}</Button>
+ 					</form>
+ 					{texts === "version" ? <p className="mt-1 text-[11px] text-muted-foreground">{t("managedRuns.plan.version.hint")}</p> : null}
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index d4e40f3f4c..143efa40c3 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -127,7 +127,8 @@ export type ManagedRunProjection = {
+  * What a cleanup did with one attempt: its work tree (action) and, once the
+  * work tree is gone, its branch (branch_action: removed, kept with
+  * branch_reason, gone). branch_ref names the ref that keeps a removed
+- * branch's own commits.
++ * branch's own commits. agent is what was done with the agent process of a
++ * kept work tree's session (stopped, kept with agent_reason, would_stop).
+  */
+ export type ManagedRunCleanupItem = {
+ 	task_id: string;
+@@ -139,6 +140,8 @@ export type ManagedRunCleanupItem = {
+ 	branch_action?: string;
+ 	branch_reason?: string;
+ 	branch_ref?: string;
++	agent?: string;
++	agent_reason?: string;
+ };
+ /** What a cleanup did with a validation work tree of the run. */
+ export type ManagedRunCleanupTree = { path: string; action: string; reason?: string };
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 530ce7dfe4..1f7fc2d403 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3623,6 +3623,8 @@
+ 	"managedRuns.action.cleanup": "Arbeitsverzeichnisse aufräumen",
+ 	"managedRuns.cleanup.result": "{{removed}} entfernt, {{kept}} behalten.",
+ 	"managedRuns.cleanup.keptTitle": "Behaltene Arbeitsverzeichnisse",
++	"managedRuns.cleanup.agentStopped": "Sein Agent wurde beendet; Sitzung und Arbeitsverzeichnis bleiben.",
++	"managedRuns.cleanup.agentRunning": "Sein Agent läuft noch: {{reason}}",
+ 	"managedRuns.cleanup.branches": "Branches der Versuche: {{removed}} entfernt, {{kept}} behalten.",
+ 	"managedRuns.cleanup.keptBranchesTitle": "Behaltene Branches",
+ 	"managedRuns.cleanup.validationRemoved": "Das Arbeitsverzeichnis der Validierung wurde entfernt.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 0af9b63354..0e7746b83d 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3604,6 +3604,8 @@
+ 	"managedRuns.action.cleanup": "Clean up work trees",
+ 	"managedRuns.cleanup.result": "Removed {{removed}}, kept {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Work trees that were kept",
++	"managedRuns.cleanup.agentStopped": "Its agent was stopped; the session and the work tree stay.",
++	"managedRuns.cleanup.agentRunning": "Its agent is still running: {{reason}}",
+ 	"managedRuns.cleanup.branches": "Attempt branches: removed {{removed}}, kept {{kept}}.",
+ 	"managedRuns.cleanup.keptBranchesTitle": "Branches that were kept",
+ 	"managedRuns.cleanup.validationRemoved": "The validation work tree was removed.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 527fd6251c..930f7a105c 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3692,6 +3692,8 @@
+ 	"managedRuns.action.cleanup": "Limpiar árboles de trabajo",
+ 	"managedRuns.cleanup.result": "Eliminados: {{removed}}; conservados: {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Árboles de trabajo conservados",
++	"managedRuns.cleanup.agentStopped": "Se detuvo su agente; la sesión y el árbol de trabajo se conservan.",
++	"managedRuns.cleanup.agentRunning": "Su agente sigue en marcha: {{reason}}",
+ 	"managedRuns.cleanup.branches": "Ramas de los intentos: eliminadas {{removed}}; conservadas {{kept}}.",
+ 	"managedRuns.cleanup.keptBranchesTitle": "Ramas conservadas",
+ 	"managedRuns.cleanup.validationRemoved": "Se eliminó el árbol de trabajo de validación.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 610fb0aa6d..a0c03cea8c 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3692,6 +3692,8 @@
+ 	"managedRuns.action.cleanup": "Nettoyer les arbres de travail",
+ 	"managedRuns.cleanup.result": "Supprimés : {{removed}} ; conservés : {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Arbres de travail conservés",
++	"managedRuns.cleanup.agentStopped": "Son agent a été arrêté ; la session et l’arbre de travail sont conservés.",
++	"managedRuns.cleanup.agentRunning": "Son agent tourne encore : {{reason}}",
+ 	"managedRuns.cleanup.branches": "Branches des tentatives : supprimées {{removed}} ; conservées {{kept}}.",
+ 	"managedRuns.cleanup.keptBranchesTitle": "Branches conservées",
+ 	"managedRuns.cleanup.validationRemoved": "L'arbre de travail de validation a été supprimé.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index fe8cae7f30..c167b85ee3 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3623,6 +3623,8 @@
+ 	"managedRuns.action.cleanup": "作業ツリーを整理",
+ 	"managedRuns.cleanup.result": "削除 {{removed}}、保持 {{kept}}。",
+ 	"managedRuns.cleanup.keptTitle": "保持した作業ツリー",
++	"managedRuns.cleanup.agentStopped": "エージェントを停止しました。セッションと作業ツリーは残ります。",
++	"managedRuns.cleanup.agentRunning": "エージェントはまだ動いています: {{reason}}",
+ 	"managedRuns.cleanup.branches": "試行ブランチ: 削除 {{removed}}、保持 {{kept}}。",
+ 	"managedRuns.cleanup.keptBranchesTitle": "保持したブランチ",
+ 	"managedRuns.cleanup.validationRemoved": "検証用の作業ツリーを削除しました。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index b45f38ff58..000a94def2 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3623,6 +3623,8 @@
+ 	"managedRuns.action.cleanup": "작업 트리 정리",
+ 	"managedRuns.cleanup.result": "삭제 {{removed}}, 유지 {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "남긴 작업 트리",
++	"managedRuns.cleanup.agentStopped": "에이전트를 멈췄습니다. 세션과 작업 트리는 남습니다.",
++	"managedRuns.cleanup.agentRunning": "에이전트가 아직 돌고 있습니다: {{reason}}",
+ 	"managedRuns.cleanup.branches": "시도 브랜치: 삭제 {{removed}}, 유지 {{kept}}.",
+ 	"managedRuns.cleanup.keptBranchesTitle": "남긴 브랜치",
+ 	"managedRuns.cleanup.validationRemoved": "검증용 작업 트리를 지웠습니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index a3e6bfe766..ebf1e54a06 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3692,6 +3692,8 @@
+ 	"managedRuns.action.cleanup": "Limpar árvores de trabalho",
+ 	"managedRuns.cleanup.result": "Removidas: {{removed}}; mantidas: {{kept}}.",
+ 	"managedRuns.cleanup.keptTitle": "Árvores de trabalho mantidas",
++	"managedRuns.cleanup.agentStopped": "O agente foi parado; a sessão e a árvore de trabalho permanecem.",
++	"managedRuns.cleanup.agentRunning": "O agente ainda está em execução: {{reason}}",
+ 	"managedRuns.cleanup.branches": "Branches das tentativas: removidas {{removed}}; mantidas {{kept}}.",
+ 	"managedRuns.cleanup.keptBranchesTitle": "Branches mantidas",
+ 	"managedRuns.cleanup.validationRemoved": "A árvore de trabalho de validação foi removida.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 45a7b56922..870dc9a59f 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3605,6 +3605,8 @@
+ 	"managedRuns.action.cleanup": "清理工作树",
+ 	"managedRuns.cleanup.result": "已删除 {{removed}},保留 {{kept}}。",
+ 	"managedRuns.cleanup.keptTitle": "保留的工作树",
++	"managedRuns.cleanup.agentStopped": "已停止其代理；会话和工作树保留。",
++	"managedRuns.cleanup.agentRunning": "其代理仍在运行：{{reason}}",
+ 	"managedRuns.cleanup.branches": "尝试分支：已删除 {{removed}}，保留 {{kept}}。",
+ 	"managedRuns.cleanup.keptBranchesTitle": "保留的分支",
+ 	"managedRuns.cleanup.validationRemoved": "验证工作树已删除。",

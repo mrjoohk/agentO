@@ -168,6 +168,17 @@ type SessionRotator interface {
 	Rotate(ctx context.Context, req WorkerRequest) (WorkspaceInfo, error)
 }
 
+// AgentStopper is implemented by workers whose sessions keep an agent
+// process between turns (AO: a Codex app-server or a Claude process per
+// session). Removing a work tree ends its session; a cleanup that keeps an
+// attempt's work tree stops only the session's agent, so no agent of a
+// finished run is left running while the session, its conversation and the
+// work tree stay for the owner (B12 F27). stopped is false when no agent was
+// running.
+type AgentStopper interface {
+	StopAgent(ctx context.Context, attemptID string) (stopped bool, err error)
+}
+
 // ReviewRequest asks an independent reviewer to review a snapshot.
 type ReviewRequest struct {
 	RunID     string

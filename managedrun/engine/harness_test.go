@@ -171,6 +171,26 @@ type fakeWorker struct {
 	turns   map[string]int
 	state   map[string]engine.SessionState
 	sent    []engine.WorkerRequest
+	// stops are the attempts whose agent StopAgent stopped; stopErr, when
+	// set, is StopAgent's error.
+	stops   []string
+	stopErr error
+}
+
+// StopAgent implements engine.AgentStopper like an AO session: the agent of
+// a live session ends and the session reads as gone.
+func (w *fakeWorker) StopAgent(_ context.Context, attempt string) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopErr != nil {
+		return false, w.stopErr
+	}
+	if s, ok := w.state[attempt]; (ok && s == engine.SessionGone) || (!ok && !w.started[attempt]) {
+		return false, nil
+	}
+	w.stops = append(w.stops, attempt)
+	w.state[attempt] = engine.SessionGone
+	return true, nil
 }
 
 func newFakeWorker() *fakeWorker {

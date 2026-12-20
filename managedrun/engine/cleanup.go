@@ -59,6 +59,8 @@ type CleanupReport struct {
 // with other commits is kept, or with Dirty "preserve" kept as
 // refs/ao/runs/<run>/branches/<attempt> and then removed. The run's pooled
 // validation work tree (a checkout and what the checks built) is removed.
+// The session of a removed work tree ends with it; a kept work tree's
+// session stays, with its agent process stopped (B12 F27).
 //
 // Nothing else is touched: the target, the run's refs and the validation
 // logs stay. A dry run records nothing.
@@ -209,6 +211,9 @@ func (c *Controller) cleanupItems(ctx context.Context, st *runState, cmd Cleanup
 		} else if err := c.cleanupOne(ctx, st, cmd, at, &it); err != nil {
 			return items, err
 		}
+		if it.Action == fact.CleanupKept {
+			c.stopKeptAgent(ctx, cmd, at, &it)
+		}
 		if it.Action != fact.CleanupKept {
 			// The branch of a kept work tree is checked out there: it stays.
 			if err := c.cleanupBranch(ctx, st, cmd, at, &it); err != nil {
@@ -221,6 +226,41 @@ func (c *Controller) cleanupItems(ctx context.Context, st *runState, cmd Cleanup
 		items = append(items, it)
 	}
 	return items, nil
+}
+
+// stopKeptAgent stops the agent of a kept work tree's session (B12 F27): the
+// run is finished, so nothing of it should keep running, while the work tree
+// and the session stay for the owner. Removing a work tree ends its session;
+// keeping one used to leave its agent process alive until the daemon
+// stopped. A session that is still working is left alone (a cancelled run
+// can leave a turn running, and cutting it off would lose what it writes),
+// as is a worker that keeps no agent between turns.
+func (c *Controller) stopKeptAgent(ctx context.Context, cmd CleanupCmd, at attemptTree, it *fact.CleanupItem) {
+	stopper, ok := c.d.Worker.(AgentStopper)
+	if !ok {
+		return
+	}
+	switch state, err := c.d.Worker.State(ctx, at.attempt); {
+	case err != nil:
+		it.Agent, it.AgentReason = fact.CleanupKept, "the worker session cannot be read: "+err.Error()
+		return
+	case state == SessionGone:
+		return // no agent is running
+	case state == SessionBusy:
+		it.Agent, it.AgentReason = fact.CleanupKept, "the worker session is still working"
+		return
+	}
+	if cmd.DryRun {
+		it.Agent = fact.CleanupWouldStop
+		return
+	}
+	stopped, err := stopper.StopAgent(ctx, at.attempt)
+	switch {
+	case err != nil:
+		it.Agent, it.AgentReason = fact.CleanupKept, "stopping it failed: "+err.Error()
+	case stopped:
+		it.Agent = fact.CleanupStopped
+	}
 }
 
 // cleanupBranch decides and, unless it is a dry run, acts on the branch of

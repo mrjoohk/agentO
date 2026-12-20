@@ -1054,6 +1054,39 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험·빌드 확인 끝. 제거 항목의 게시자는 다음에 설치할 때 본다. 그 값은 설치 파일의 회사 이름과 같은 값(`appInfo.companyName`)에서 나온다.
 
+### CL-153 재구성 뒤 변경의 기준, 남긴 작업 트리의 에이전트, 새 버전 요청 문구와 겹친 알림 (B12 F26·F27·F28, 2026-12-20)
+
+사용자 결정: 14차 실측(6.99)이 찾은 F26·F27·F28 가운데 "세 가지 모두"를 골랐다. 알림 두 번(F28)은 원인을 찾아 고칠 수 있으면 고치고, 아니면 찾은 것만 남기기로 했다.
+
+아래는 구현자가 정한 것이다.
+
+1. **F26: 변경의 기준은 그 tip을 만든 commit.** Run의 변경(`GET /managed-runs/{runId}/diff`, 화면의 "Changes")은 계획의 기준(`base_sha`)과 비교했다. 대상이 움직여 Run이 그 위에 다시 만들어지면(draft 8.5) 주인의 commit까지 Run의 변경으로 보였다.
+   - 이제 최종 패키지가 있으면 패키지가 놓일 commit(`expected_target_sha`, 패키지의 기준과 같음)과 비교한다. 없으면 manifest의 기준(`manifest.base`)과 비교한다. 둘 다 없는 옛 기록은 전처럼 `base_sha`다.
+   - 재구성 직후 새 패키지가 나오기 전에는 옛 패키지가 남아 있다. 이때도 옛 패키지의 기준과 옛 tip을 짝으로 쓰므로 기준과 tip이 어긋나지 않는다.
+   - 응답의 `base` 필드가 그 기준이다. API 모양과 화면은 그대로다.
+2. **F27: 남긴 작업 트리는 세션을 두고 에이전트만 멈춘다.** 정리(`cleanup_run`)는 지운 작업 트리의 세션만 끝냈다. 남긴 작업 트리(스냅숏에 없는 변경 등)의 세션은 그대로여서, 그 에이전트 프로세스(Codex app-server)가 daemon을 끌 때까지 살았다.
+   - 엔진에 선택 인터페이스 `AgentStopper`를 두었다. 정리가 작업 트리를 남기면 그 세션의 에이전트를 멈춘다.
+   - AO 세션 어댑터는 AO의 `ExitAgent`를 쓴다. 에이전트 프로세스만 끝나고 세션, 대화, 작업 트리는 남는다. AO의 `Kill`은 쓰지 않는다: 깨끗한 작업 트리를 지우기 때문이다.
+   - 아직 일하는 세션은 그대로 둔다. 취소된 Run이 turn을 남길 수 있고, 끊으면 쓰던 것을 잃는다.
+   - 정리 기록의 항목에 `agent`(`stopped`, `kept`와 `agent_reason`, dry run에서 `would_stop`)를 더했다. 화면의 "남긴 작업 트리" 목록이 "에이전트를 멈췄다" 또는 "아직 돈다: 이유"를 보인다(8개 언어).
+   - AO의 복원(`RestoreAll`)은 끝난(terminated) 세션만 다시 띄운다. 그래서 에이전트만 멈춘 세션이 daemon 재시작 때 다시 뜨지 않는다.
+   - daemon 연결은 AO 세션 관리자가 `ExitAgent`를 가졌는지 빌드 때 확인한다. 실행 중에 형 단언이 실패해 관리 실행이 꺼지는 일을 막는다.
+   - 다른 attempt의 세션은 그대로 정리 때까지 남는다(지금의 설계). 이행으로 끝난 attempt도 같다. 바뀐 것은 정리 뒤에 남는 에이전트가 없다는 것이다.
+3. **F28: 새 버전 요청 문구는 그 요청이 끝나면 사라진다.** 화면의 "A new plan version was requested…"는 입력칸에 다시 쓸 때만 지워졌다.
+   - 이제 다음 가운데 하나가 생기면 지워진다: 제안이 오거나 거두어지거나 승인됨(이행 상태), 계획이 바뀜, 그 Run의 계획 요청이 실패함, Run이 더는 요청을 받지 않음.
+   - 한번 지워지면 다시 나오지 않는다. 거두기는 Run을 보낸 때의 상태로 되돌리기 때문이다.
+4. **F28: 알림 두 번의 원인과 고침.** 원인: Run의 결정(적용 승인)은 첫 태스크의 세션(T01의 `b12-sample-1`) 알림으로 보인다(CL-60).
+   - 14차에서는 최종 패키지가 둘이었다: seq 51과, 재구성 뒤 seq 59.
+   - 알림의 source key(`…:run:apply:51`, `…:apply:59`)가 달라 AO가 둘 다 새 알림으로 남겼다. 앞의 것은 닫히지 않았다.
+   - 이제 결정이 새 결정으로 바뀌면 앞의 알림을 먼저 닫고 새 알림을 보낸다. 다시 보류된 태스크도 같다. 단, 같은 세션에 다른 결정이 아직 열려 있으면 닫지 않는다: 닫으면 그 결정의 알림까지 닫힌다.
+   - 알림이 Run 결정을 첫 태스크 세션의 이름으로 다는 것은 그대로다. AO의 알림은 세션에 속한다(CL-60).
+
+- 엔진 모듈: `engine/ports.go`(`AgentStopper`), `engine/cleanup.go`(`stopKeptAgent`), `fact/payload.go`(`CleanupItem.Agent`·`AgentReason`, `CleanupStopped`·`CleanupWouldStop`), 시험 `engine/cleanup_test.go`·`engine/harness_test.go`.
+- AO: `b74_managedrun_rebuild_diff_kept_agent_notices.patch`(21개 파일). 서비스의 `diff.go`·`service.go`와 시험, 세션 어댑터의 `aowiring.go`·`session.go`와 시험, `daemon/managedrun_wiring.go`, 화면 `ManagedRunsView.tsx`·시험, `useManagedRuns.ts`, 번역 8개.
+- 확인: `evaluation_plan.md` 6.100.
+
+상태: 구현·시험 끝. 실제 daemon에서는 다음 실측 때 본다(재구성 뒤 "Changes", 정리 뒤 남은 프로세스, 문구, 알림 수).
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

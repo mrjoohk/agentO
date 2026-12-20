@@ -162,6 +162,12 @@ func TestCleanupKeepsOrPreservesUnsavedWork(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws2, "build", "out.bin"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// A dry run says the kept work tree's agent would be stopped, and stops
+	// nothing (B12 F27).
+	_, dry, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{RunID: run, DryRun: true})
+	if err != nil || dry.Items[0].Action != fact.CleanupKept || dry.Items[0].Agent != fact.CleanupWouldStop || dry.Items[1].Agent != "" || len(w.worker.stops) != 0 {
+		t.Fatalf("dry keep: %v %+v, stops %v", err, dry, w.worker.stops)
+	}
 	_, rep, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "k1", RunID: run})
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +178,16 @@ func TestCleanupKeepsOrPreservesUnsavedWork(t *testing.T) {
 	if !exists(ws1) || exists(ws2) {
 		t.Fatal("the unsaved work tree was removed, or the saved one kept")
 	}
-	_, dry, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{RunID: run, DryRun: true, Dirty: engine.DirtyPreserve})
+	// The kept work tree's session stays, its agent stopped; the removed one's
+	// session ended with its work tree, so its agent is not stopped apart.
+	if rep.Items[0].Agent != fact.CleanupStopped || rep.Items[1].Agent != "" || len(w.worker.stops) != 1 || w.worker.stops[0] != rep.Items[0].AttemptID {
+		t.Fatalf("agents: %+v, stops %v", rep.Items, w.worker.stops)
+	}
+	// Once stopped, a later cleanup has no agent to stop.
+	if _, again, err := w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "k1b", RunID: run}); err != nil || again.Items[0].Action != fact.CleanupKept || again.Items[0].Agent != "" || len(w.worker.stops) != 1 {
+		t.Fatalf("again: %v %+v, stops %v", err, again, w.worker.stops)
+	}
+	_, dry, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{RunID: run, DryRun: true, Dirty: engine.DirtyPreserve})
 	if err != nil || dry.Items[0].Action != fact.CleanupWouldRemove || dry.Items[0].PreservedRef == "" || !exists(ws1) {
 		t.Fatalf("dry preserve: %v %+v", err, dry)
 	}
@@ -229,10 +244,24 @@ func TestCleanupCancelledRun(t *testing.T) {
 	if err != nil || len(rep.Items) != 1 || rep.Items[0].Action != fact.CleanupKept || !strings.Contains(rep.Items[0].Reason, "still working") || !exists(ws) {
 		t.Fatalf("busy session: %v %+v", err, rep)
 	}
+	// Nor is its agent stopped: that would cut the turn off (B12 F27).
+	if it := rep.Items[0]; it.Agent != fact.CleanupKept || !strings.Contains(it.AgentReason, "still working") || len(w.worker.stops) != 0 {
+		t.Fatalf("busy agent: %+v, stops %v", it, w.worker.stops)
+	}
 	delete(w.worker.state, attempt)
+	// A stop that fails leaves the agent, and says why.
+	w.worker.stopErr = errors.New("no controller")
+	_, rep, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "x2a", RunID: run})
+	if err != nil || rep.Items[0].Action != fact.CleanupKept || rep.Items[0].Agent != fact.CleanupKept || rep.Items[0].AgentReason != "stopping it failed: no controller" {
+		t.Fatalf("failed stop: %v %+v", err, rep)
+	}
+	w.worker.stopErr = nil
 	_, rep, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "x2", RunID: run})
 	if err != nil || len(rep.Items) != 1 || rep.Items[0].Action != fact.CleanupKept || !exists(ws) {
 		t.Fatalf("cancelled run: %v %+v", err, rep)
+	}
+	if rep.Items[0].Agent != fact.CleanupStopped || len(w.worker.stops) != 1 || w.worker.stops[0] != attempt {
+		t.Fatalf("kept agent: %+v, stops %v", rep.Items[0], w.worker.stops)
 	}
 	_, rep, err = w.c.Cleanup(ctx, "owner", engine.CleanupCmd{ID: "x3", RunID: run, Dirty: engine.DirtyPreserve})
 	if err != nil || rep.Items[0].Action != fact.CleanupRemoved || exists(ws) || w.file(rep.Items[0].PreservedRef, "src/t01.txt") != "half done" {
