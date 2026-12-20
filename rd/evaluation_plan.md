@@ -2017,3 +2017,23 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 - B01은 97 그대로다. 실제 지연 확인은 남은 것에서 빠지고, F33이 더해진다.
 
 Σ 3079 → 3081, 96.22% → 96.28%. 수용 시험 87% 그대로.
+
+### 6.105 재구성으로 바뀐 적용 승인의 알림, 세션 활동 상태가 바뀔 때만 깨움: F32·F33 (2026-12-21, 새 PC, CL-156)
+
+사용자가 16차 실측(6.104)이 찾은 F32·F33을 고치기로 했다. 결정은 CL-156이다.
+- 엔진: 바꾸지 않음.
+- AO patch: `b77_managedrun_rebuild_notice_session_wake_filter.patch`(4개 파일).
+- 구독 사용 없음. AO 시험과 package_check는 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| F32 바꾼 것 | 서비스의 알림 맞추기(`syncNotices`): Run이 거부된 적용 뒤 다시 짜이는 동안(`ApplyFailed`가 남고 안내가 `rebased`, 끝나지 않은 Run) 적용 승인의 알림을 그대로 둔다. 새 패키지나 보류가 오면 CL-154의 교체 경로가 앞 알림을 읽음으로 닫는다 |
+| F32 시험 | `TestServiceKeepsTheApplyNoticeWhileTheRunIsRebuilt`: 패키지(seq 20) → 적용 거부(`target_moved`) → 재구성 중(`integrating`, `rebased`, 두 번 관측) → 새 패키지(seq 28) → 적용. 호출은 "알림 apply:20, 교체 닫기, 알림 apply:28, 닫기"다. 재구성 중 취소는 "알림, 닫기", 재구성 뒤 보류는 "알림, 교체 닫기, 알림 held", 소유자가 태스크를 다시 열면 "알림, 닫기". 조건을 끈 코드로는 16차와 같은 "알림, 닫기, 알림, 닫기"가 되어 실패했다(변이 확인). 16차의 원장 31건을 엔진 `fact.Derive`로 다시 읽어, seq 24~27이 `integrating`·적용 실패 남음·`rebased`이고 seq 28에서 적용 대기·실패 없음이 되는 것을 확인했다(임시 시험, 남기지 않음) |
+| F33 바꾼 것 | daemon의 구독(`managedRunSessionChanges`)이 세션마다 마지막 활동 상태와 끝을 기억하고, 바뀐 신호만 서비스에 넘긴다. 처음 보는 세션은 넘기고, 활동 상태가 없는 신호는 넘기지 않는다 |
+| F33 시험 | `TestSessionStatesPassOnlyChangesOfTheActivityState`: 16차의 세 가지 payload(세션 행, 대화 기록, ID만)로 처음 본 것, 같은 상태의 대화 신호, 일함·쉼·묻기·나감·끝남, 같은 끝의 반복, 깨진 JSON을 본다. `TestManagedRunSessionChangesPassesUpdatedSessionsFromTheFeed`(실제 SQLite와 CDC 파이프): 쉼으로 바뀌면 넘기고, 고정(pin)만 바뀐 갱신은 넘기지 않고, 일함으로 바뀌면 넘긴다. 거르기를 끈 코드로는 "pinning changed no state"로 실패했다(변이 확인). 16차의 신호 125개에 이 거르기를 적용하면 5개다 |
+| 시험 묶음 | AO `internal/service/managedrun`(92.7초), `internal/daemon`(8.0초, Windows의 알려진 실패 `TestStabilizeWorkingDirectoryChdirsToDataDir`는 뺌), `internal/notify`(0.5초) 통과. `go build ./...`, `go vet`(서비스·daemon), gofmt 통과 |
+| AO patch | patch 작업 트리 HEAD `a524f8bc9a`(b77), tree `6ca1c9bb8829599a4bdee9f0587cd857f9ea582c`. `package_check.sh e16e6f002 a524f8bc9a`: patch 67개 적용, tree가 작업 트리 HEAD와 같다. `ao.exe` 빌드, 서비스(98.3초)·HTTP(9.4초) 시험 통과, PACKAGE CHECK OK |
+| 실측 빌드 | `b12/bin/ao.exe`를 b77까지로 다시 빌드했다(12-21 01:10). 띄워 보지 않았다 |
+| 하지 않은 것 | 실제 daemon에서의 확인: 재구성 뒤 종 단추의 수, turn 동안 Run의 Step 수. 다음 실측에서 본다 |
+
+진척: 값 그대로. F32·F33은 16차 실측이 찾은 작은 결함이고, 이번에 B16·B01의 남은 것에서 빠진다. 실제 daemon 확인은 다음 실측의 몫이다. Σ 3081, 96.28%. 수용 시험 87% 그대로.

@@ -1,0 +1,306 @@
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 13f5630699..2330affd5a 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -2,8 +2,10 @@ package daemon
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"log/slog"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+@@ -94,21 +96,56 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ }
+ 
+ // managedRunSessionChanges passes the sessions AO's change feed reports as
+-// updated (B01: activity, an ended session) to the managed runs, which step
+-// the run whose worker turn is open there. Nil without a feed.
++// updated (B01) to the managed runs, which step the run whose worker turn is
++// open there. Only a change of the session's activity state or of its end
++// is passed on (B12 F33): AO's conversation triggers report the session as
++// updated many times a second while a turn runs, and the run needs to look
++// when the turn ends (the session goes idle), asks (waiting for input) or the
++// session ends. The first change seen of a session is passed on. Nil
++// without a feed.
+ func managedRunSessionChanges(events *cdc.Broadcaster) func(func(domain.SessionID)) func() {
+ 	if events == nil {
+ 		return nil
+ 	}
+ 	return func(fn func(domain.SessionID)) func() {
++		states := &sessionStates{last: map[string]sessionState{}}
+ 		return events.Subscribe(func(e cdc.Event) {
+-			if e.Type == cdc.EventSessionUpdated && e.SessionID != "" {
++			if e.Type == cdc.EventSessionUpdated && e.SessionID != "" && states.changed(e.SessionID, e.Payload) {
+ 				fn(domain.SessionID(e.SessionID))
+ 			}
+ 		})
+ 	}
+ }
+ 
++// sessionState is what a session_updated payload says of the session's
++// activity and end.
++type sessionState struct {
++	Activity   string `json:"activity"`
++	Terminated bool   `json:"isTerminated"`
++}
++
++// sessionStates keeps the last activity state and end seen of each session
++// (B12 F33), one small entry per session the daemon saw change.
++type sessionStates struct {
++	mu   sync.Mutex
++	last map[string]sessionState
++}
++
++// changed reports whether the payload carries an activity state or end that
++// differs from the last one seen of the session. A payload without an
++// activity state says nothing of it.
++func (s *sessionStates) changed(id string, payload json.RawMessage) bool {
++	var st sessionState
++	if err := json.Unmarshal(payload, &st); err != nil || st.Activity == "" {
++		return false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	prev, seen := s.last[id]
++	s.last[id] = st
++	return !seen || prev != st
++}
++
+ // managedRunSessionApprovals reads the answered approval requests of a
+ // managed session from its conversation (B12 F15). It loads the whole
+ // conversation, so the service asks only for sessions AO does not confine.
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index e19fa3412a..aa78fe5e47 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -2,6 +2,7 @@ package daemon
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"log/slog"
+ 	"testing"
+ 	"time"
+@@ -215,10 +216,38 @@ func TestManagedRunSessionChangesPassesUpdatedSessionsFromTheFeed(t *testing.T)
+ 	default:
+ 	}
+ 
++	// An update that keeps the activity state (the session is pinned) is
++	// not passed on (B12 F33); the next change of the state is.
++	pinnedAt := now.Add(2 * time.Second)
++	worker.IsPinned, worker.PinnedAt = true, &pinnedAt
++	worker.UpdatedAt = now.Add(2 * time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	worker.Activity = domain.Activity{State: domain.ActivityActive, LastActivityAt: now.Add(3 * time.Second)}
++	worker.UpdatedAt = now.Add(3 * time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case id := <-got:
++		if id != worker.ID {
++			t.Fatalf("passed on %s, want %s", id, worker.ID)
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("the change of the activity state was never passed on")
++	}
++	time.Sleep(500 * time.Millisecond)
++	select {
++	case id := <-got:
++		t.Fatalf("passed on %s as well: pinning changed no state", id)
++	default:
++	}
++
+ 	// Unsubscribed: a later change is not passed on.
+ 	unsubscribe()
+-	worker.Activity = domain.Activity{State: domain.ActivityActive, LastActivityAt: now.Add(2 * time.Second)}
+-	worker.UpdatedAt = now.Add(2 * time.Second)
++	worker.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(4 * time.Second)}
++	worker.UpdatedAt = now.Add(4 * time.Second)
+ 	if err := store.UpdateSession(ctx, worker); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -229,3 +258,34 @@ func TestManagedRunSessionChangesPassesUpdatedSessionsFromTheFeed(t *testing.T)
+ 	default:
+ 	}
+ }
++
++// B12 F33: of the session updates AO's change feed reports, only a change of
++// the activity state or of the end counts. The payloads are those of the 16th
++// measurement: the session row's, the conversation's (many while a turn
++// runs) and one with the ID only.
++func TestSessionStatesPassOnlyChangesOfTheActivityState(t *testing.T) {
++	s := &sessionStates{last: map[string]sessionState{}}
++	steps := []struct {
++		id, payload string
++		want        bool
++	}{
++		{"w1", `{"id":"w1","activity":"idle","isTerminated":false,"previewUrl":""}`, true}, // first seen
++		{"w1", `{"id":"w1"}`, false}, // no state
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"idle","isTerminated":false}`, false},
++		{"w1", `{"id":"w1","activity":"active","isTerminated":false}`, true},
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"active","isTerminated":false}`, false},
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"active","isTerminated":false}`, false},
++		{"w2", `{"id":"w2","activity":"active","isTerminated":false}`, true},                                     // another session
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"idle","isTerminated":false}`, true}, // the turn ended
++		{"w1", `{"id":"w1","activity":"waiting_input","isTerminated":false}`, true},
++		{"w1", `{"id":"w1","activity":"exited","isTerminated":false}`, true},
++		{"w1", `{"id":"w1","activity":"exited","isTerminated":true}`, true},
++		{"w1", `{"id":"w1","activity":"exited","isTerminated":true}`, false},
++		{"w1", `not json`, false},
++	}
++	for i, st := range steps {
++		if got := s.changed(st.id, json.RawMessage(st.payload)); got != st.want {
++			t.Fatalf("step %d (%s %s): passed on %v, want %v", i, st.id, st.payload, got, st.want)
++		}
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index ca8da3fd28..70323c617d 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -100,11 +100,12 @@ type Deps struct {
+ 	// is open. Nil: the run shows none.
+ 	SessionRequests func(ctx context.Context, session domain.SessionID) ([]SessionRequest, error)
+ 	// SessionChanges subscribes to the AO sessions that changed (B01: AO's
+-	// change data capture, `session_updated`): fn gets the session's ID,
+-	// must not block, and is called until the returned function is called.
+-	// A run whose worker turn is open in that session is stepped at once,
+-	// not at its next interval: AO writes the ended turn before the session
+-	// goes idle. Nil: turns are seen at the interval.
++	// change data capture, `session_updated`; the daemon passes on a change
++	// of the session's activity state or end only, B12 F33): fn gets the
++	// session's ID, must not block, and is called until the returned
++	// function is called. A run whose worker turn is open in that session is
++	// stepped at once, not at its next interval: AO writes the ended turn
++	// before the session goes idle. Nil: turns are seen at the interval.
+ 	SessionChanges func(fn func(domain.SessionID)) (unsubscribe func())
+ }
+ 
+@@ -514,6 +515,13 @@ func (s *Service) runs(ctx context.Context) ([]fact.RunView, error) {
+ 	return out, nil
+ }
+ 
++// rebuildingAfterRefusedApply reports whether the run is being rebuilt on
++// the commit its target moved to, after the apply was refused: the hint says
++// rebased and the failure stays until the new package is built.
++func rebuildingAfterRefusedApply(rv fact.RunView) bool {
++	return !finished(rv.Phase) && rv.ApplyFailed != "" && rv.ApplyHint != nil && rv.ApplyHint.Kind == fact.ApplyHintRebased
++}
++
+ // syncNotices sends a needs-input notification for each task decision whose
+ // attempt has an AO session, once per decision, and resolves it when the
+ // decision is gone (CL-60).
+@@ -547,6 +555,20 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 		runSource = fmt.Sprintf("managedrun:%s:run:apply:%d", pr.Run.ID, pr.Run.FinalPackageSeq)
+ 	case fact.PhaseHeld, fact.PhaseRecovering:
+ 		runSource = fmt.Sprintf("managedrun:%s:run:%s:%d", pr.Run.ID, pr.Run.Phase, pr.Run.LastSeq)
++	default:
++		// The run is rebuilt on the commit the target moved to after its
++		// apply was refused (B12 F32): the apply approval is being replaced,
++		// not ended. Its notification stays as it is until the new package
++		// (or a hold) replaces it and closes it as read; a run cancelled
++		// meanwhile closes it as before.
++		if rebuildingAfterRefusedApply(pr.Run) {
++			s.mu.Lock()
++			prev, had := s.notified[pr.Run.ID+"|"+runNoticeKey]
++			s.mu.Unlock()
++			if had {
++				runSource = prev.key
++			}
++		}
+ 	}
+ 	if runSource != "" {
+ 		for _, tv := range pr.Tasks {
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 2cfe31c610..f103858d7d 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -502,6 +502,81 @@ func TestServiceClosesReplacedNoticesAsRead(t *testing.T) {
+ 	}
+ }
+ 
++// B12 F32: the apply of a run is refused because the target moved, and the
++// run is rebuilt there. While it is rebuilt the run leaves the apply
++// approval (integrating), but the decision is being replaced, not ended: the
++// notification stays until the new package replaces it, closed as read. A
++// run cancelled while it is rebuilt closes it as an ended decision.
++func TestServiceKeepsTheApplyNoticeWhileTheRunIsRebuilt(t *testing.T) {
++	ctx := context.Background()
++	task := []fact.TaskView{{ID: "T01", State: fact.StateIntegrated, Attempt: "att-1", LastSeq: 15}}
++	apply := fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseAwaitingApplyApproval, FinalPackageSeq: 20, LastSeq: 20}, Tasks: task}
++	refused := apply // the apply failed before any change: the hint says the target moved
++	refused.Run.LastSeq, refused.Run.ApplyFailed = 23, "target is not at the approved base"
++	refused.Run.ApplyHint = &fact.ApplyHint{Kind: fact.ApplyHintTargetMoved}
++	rebuilt := refused // the manifest was rebuilt on the moved target, validated again
++	rebuilt.Run.Phase, rebuilt.Run.LastSeq = fact.PhaseIntegrating, 24
++	rebuilt.Run.ApplyHint = &fact.ApplyHint{Kind: fact.ApplyHintRebased}
++	again := rebuilt // the new package: the failure is of the package before
++	again.Run.Phase, again.Run.FinalPackageSeq, again.Run.LastSeq, again.Run.ApplyFailed = fact.PhaseAwaitingApplyApproval, 28, 28, ""
++	applied := again
++	applied.Run.Phase, applied.Run.ApplyHint, applied.Run.LastSeq = fact.PhaseApplied, nil, 30
++
++	f := newFixture(t)
++	rn := replacingNotifier{&notifier{}}
++	f.svc.d.Notify = rn
++	for _, pr := range []fact.Projection{apply, refused, rebuilt, rebuilt, again, applied} {
++		f.svc.syncNotices(ctx, pr)
++	}
++	want := "notify managedrun:run-1:run:apply:20, replace mer-att-1, notify managedrun:run-1:run:apply:28, resolve mer-att-1"
++	if got := strings.Join(rn.calls, ", "); got != want {
++		t.Fatalf("calls %s, want %s", got, want)
++	}
++
++	// Cancelled while it is rebuilt: an ended decision.
++	f = newFixture(t)
++	rn = replacingNotifier{&notifier{}}
++	f.svc.d.Notify = rn
++	cancelled := rebuilt
++	cancelled.Run.Phase, cancelled.Run.LastSeq = fact.PhaseCancelled, 25
++	for _, pr := range []fact.Projection{apply, refused, rebuilt, cancelled} {
++		f.svc.syncNotices(ctx, pr)
++	}
++	want = "notify managedrun:run-1:run:apply:20, resolve mer-att-1"
++	if got := strings.Join(rn.calls, ", "); got != want {
++		t.Fatalf("cancelled while rebuilt: calls %s, want %s", got, want)
++	}
++
++	// The rebuild ends in a hold: the hold replaces the apply approval.
++	f = newFixture(t)
++	rn = replacingNotifier{&notifier{}}
++	f.svc.d.Notify = rn
++	held := rebuilt
++	held.Run.Phase, held.Run.LastSeq, held.Run.HoldReason = fact.PhaseHeld, 26, "integration failed"
++	for _, pr := range []fact.Projection{apply, refused, rebuilt, held} {
++		f.svc.syncNotices(ctx, pr)
++	}
++	want = "notify managedrun:run-1:run:apply:20, replace mer-att-1, notify managedrun:run-1:run:held:26"
++	if got := strings.Join(rn.calls, ", "); got != want {
++		t.Fatalf("held after the rebuild: calls %s, want %s", got, want)
++	}
++
++	// A run that leaves the apply approval for another reason (the owner
++	// reopened a task) closes the notification as an ended decision.
++	f = newFixture(t)
++	rn = replacingNotifier{&notifier{}}
++	f.svc.d.Notify = rn
++	reopened := apply
++	reopened.Run.Phase, reopened.Run.LastSeq = fact.PhaseRunning, 21
++	for _, pr := range []fact.Projection{apply, reopened} {
++		f.svc.syncNotices(ctx, pr)
++	}
++	want = "notify managedrun:run-1:run:apply:20, resolve mer-att-1"
++	if got := strings.Join(rn.calls, ", "); got != want {
++		t.Fatalf("reopened: calls %s, want %s", got, want)
++	}
++}
++
+ // Task holds of attempts that have an AO session become one needs-input
+ // notification per decision, resolved when the hold is gone.
+ func TestServiceNotifiesTaskDecisions(t *testing.T) {
