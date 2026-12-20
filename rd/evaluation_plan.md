@@ -90,7 +90,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT32 | 동시 최종 승인 | L2 | `TestApproveApplyIgnoresUnrelatedFacts`(두 번째 승인 거부) | 부분 | 한 프로세스 안의 직렬화만. 여러 프로세스는 SQLite 트랜잭션(L3) |
 | AT33 | 미저장 editor buffer | L1, L2, L4 | `TestApplyDirtyOverlap`, `TestApplyLocked`, `TestDefaultLockProbeSharingViolation`(Windows 전용), `TestE2EApplyDirtyOverlapThenA3` | 부분 | 디스크에 없는 편집기 버퍼는 알 수 없다. 공유 모드 0 핸들 잠금 탐침은 Windows 실기 통과(2026-10-30) |
 | AT34 | 새 hook/plugin/CLI 업데이트 | — | — | AO | — |
-| AT35 | 원본 앱과 fork 동시 실행 | L1, L4 | `app-variant.test.ts`, `forge.config.test.ts`(variant), 경로 함수 시험(`daemon-launch`, `telemetry-policy-file`, `cloud-auth`), 6.92절의 동시 실행 실측, 6.97절의 설치한 상태 실측 | 통과 | 빌드 variant(CL-148)로 fork가 이름·app ID·실행 파일·상태 폴더(`~/.ao/agento`)·DB·포트(3021)·파이프·`ao-app://`·업데이트 채널(없음)을 원본과 나눈다. 원본을 띄운 채로 fork를 띄워 둘 다 따로 돌았다. 설치 파일로 둘 다 설치한 상태도 사용자의 Windows에서 확인했다(6.97: 설치 폴더·제거 항목·바로가기·AppUserModelID·알림 설정이 따로, 함께 실행·끝내기·제거). F25(fork의 게시자 이름)는 남음 |
+| AT35 | 원본 앱과 fork 동시 실행 | L1, L4 | `app-variant.test.ts`, `forge.config.test.ts`(variant), 경로 함수 시험(`daemon-launch`, `telemetry-policy-file`, `cloud-auth`), 6.92절의 동시 실행 실측, 6.97절의 설치한 상태 실측, 6.98절의 회사 이름 | 통과 | 빌드 variant(CL-148)로 fork가 이름·app ID·실행 파일·상태 폴더(`~/.ao/agento`)·DB·포트(3021)·파이프·`ao-app://`·업데이트 채널(없음)을 원본과 나눈다. 원본을 띄운 채로 fork를 띄워 둘 다 따로 돌았다. 설치 파일로 둘 다 설치한 상태도 사용자의 Windows에서 확인했다(6.97: 설치 폴더·제거 항목·바로가기·AppUserModelID·알림 설정이 따로, 함께 실행·끝내기·제거). F25(fork의 게시자 이름)는 b73에서 고침(6.98) |
 | AT36 | 기존 단일 작업·PR 회귀 | L3 | `b54_verify_windows.cmd`의 AO 전체 suite 단계(lifecycle, session manager, Chat, domain, HTTP, daemon, 저장소) | 부분 | 관리 실행이 건드린 AO 패키지의 기존 시험 전체가 최종 트리에서 통과: 12-11에는 엔진·화면까지 한 번의 실행으로 실패 0(6.70, 그 앞은 6.35). 알려진 Windows 실패 18건은 기준 commit에서도 실패함을 같은 실행에서 확인. AO의 나머지 패키지 전체와 실제 단일 작업·PR 흐름의 실기 확인은 하지 않음 |
 | AT37 | 기준선에서 이미 실패하는 시험 | L2, L3 | `TestE2EPreexistingFailureIsNotTaskFailure`, `TestE2EBaselineRunsBeforeThePlanApproval`, `TestE2EBaselineFollowsTheBaseOfTheProposedPlan`, `TestBaselineIsInTheEvidenceBeforeThePlanApproval`(AO 서비스), `ManagedRunsView.test.tsx` | 통과 | 기준선이 계획 승인 전에 돌아 승인 화면의 근거 구역에 기존 실패가 이름과 함께 보인다(CL-87). 태스크 실패로 세지 않고 최종 패키지의 위험 요약에도 남는다 |
 | AT38 | flaky 시험 | L1 | `TestRunFlakyRequiredBlocked`, `TestRunFlakyQuarantined`, `TestRunFlakyNextToPreexisting`, `TestFlaky`, `TestDecideTable` | 통과 | E2E 없음 |
@@ -1824,3 +1824,18 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 앱 자신이 띄우는 알림(세션이나 Run의 실제 사건이 있어야 뜸), 설치한 앱의 단일 실행 잠금(6.92에서 설치 없는 빌드로 봄), 서명, fork의 클라우드 로그인 |
 
 진척: B12 87 → 88(B12의 남은 것 "설치 파일로 설치한 상태의 확인"이 실측으로 끝남, F25는 남음). M4는 93 그대로. Σ 3059, 95.59%. 수용 시험 87% 그대로(AT35는 이미 통과).
+
+### 6.98 fork의 게시자·회사 이름: F25 (2026-12-20, 새 PC, CL-152)
+
+사용자가 F25를 "다음 단계에서 'AgentO'로 고침"으로 고른 뒤 다음 단계로 진행했다. 결정은 CL-152. AO patch `b73_managedrun_fork_company_name.patch`(6개 파일). 구독 사용 없음. 재구성과 설치 파일 빌드는 작업공간 자원 예약(각 CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 바꾼 것 | `AppVariant.companyName`: 원본 "Agent Orchestrator", fork "AgentO". `forge.config.ts`: `win32metadata.CompanyName`, NSIS maker `companyName`, deb `maintainer`. `maker-nsis.ts`: `companyName` → electron-builder `extraMetadata.author = { name }` |
+| 원인 확인 | electron-builder 26.15.3: `appInfo.companyName`은 정규화된 `metadata.author.name`이다. 제거 항목 Publisher(`installer.nsh`의 `COMPANY_NAME`)와 설치 파일의 CompanyName이 이 값이다. `extraMetadata`는 정규화 뒤에 합쳐진다. electron-packager 18.4.4: `win32metadata.CompanyName`이 없을 때만 author를 읽는다 |
+| 시험 | `app-variant.test.ts`: 원본 값 목록에 companyName, variant끼리 값이 다름. `maker-nsis.test.ts` 둘: companyName이 있으면 `extraMetadata: { author: { name: "AgentO" } }`, 없으면 extraMetadata 없음. `forge.config.test.ts` 둘: fork는 `win32metadata` `{ CompanyName: "AgentO" }`·NSIS `companyName`·deb maintainer가 AgentO, 원본은 셋 다 `package.json` author와 같음. app-variant·maker-nsis는 모두 통과. forge.config는 30개 중 27개 통과. 실패한 3개(macOS 서명 시험: Intel Mac JIT, universal binary, 읽을 수 없는 파일)는 b72 파일로 돌려도 같은 3개가 실패한다. Windows에서 원래 실패하는 시험이고, 회귀 스크립트는 variant 시험만 돌린다. 회귀 스크립트와 같은 명령으로: app variant 단계 3개 파일 36개 통과(`makers/maker-nsis.test.ts`를 이 단계에 넣음), forge variant 6개 통과. 타입 검사 통과 |
+| AO patch | patch 작업 트리 HEAD `3f926beddb`(b73), tree `58a937595ae05c85edef3a2337861d68886095cf`. `package_check.sh e16e6f002 3f926beddb`: patch 63개 적용, tree가 작업 트리 HEAD와 같음, `ao.exe` 빌드, 서비스(112.9초)·HTTP(9.5초) 시험 통과, PACKAGE CHECK OK. b73은 포장 설정만 바꾸므로 `b12/bin/ao.exe`는 다시 빌드하지 않음 |
+| 설치 파일 | b73으로 다시 빌드(`AO_APP_VARIANT=agento npm run make`, 12-20 10:07~10:12). `AgentO Setup 0.13.0.exe`: 192,518,103 bytes, 서명 없음, 회사 이름 AgentO, 저작권 "Copyright © 2026 AgentO"(전에는 Agent Orchestrator로 만들어지던 값). `agento.exe`: 회사 이름·제품·설명 모두 AgentO. 빌드 뒤 `better-sqlite3/build`를 지움 |
+| 하지 않은 것 | 설치해서 제거 항목의 Publisher 보기: 설치는 사용자에게 묻는다. 이 값은 설치 파일의 CompanyName과 같은 `appInfo.companyName`에서 나온다. 원본 설치 파일 다시 빌드: 원본 값은 author와 같아 바뀌지 않고, 시험이 근거다. Linux deb 빌드 |
+
+진척: 값 그대로. F25는 설치 확인(6.97)이 찾은 작은 결함이고, 이번에 B12의 남은 것에서 빠진다. Σ 3059, 95.59%. 수용 시험 87% 그대로.

@@ -1,0 +1,217 @@
+diff --git a/frontend/forge.config.test.ts b/frontend/forge.config.test.ts
+index 241071c4b4..6aa9048f54 100644
+--- a/frontend/forge.config.test.ts
++++ b/frontend/forge.config.test.ts
+@@ -1,5 +1,5 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
++import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { MachOParseError } from "./makers/macho-archs";
+@@ -358,7 +358,13 @@ describe("the app variant a build carries", () => {
+ 		type NsisMaker = {
+ 			name: string;
+ 			prepareConfig(arch: string): Promise<void>;
+-			config: { appId?: string; productName?: string; executableName?: string; nsis?: { artifactName?: string } };
++			config: {
++				appId?: string;
++				productName?: string;
++				executableName?: string;
++				companyName?: string;
++				nsis?: { artifactName?: string };
++			};
+ 		};
+ 		const maker = build.default.makers?.find(
+ 			(candidate): candidate is NsisMaker & typeof candidate =>
+@@ -369,6 +375,15 @@ describe("the app variant a build carries", () => {
+ 		return maker.config;
+ 	}
+ 
++	function debOptions(build: Awaited<ReturnType<typeof loadBuild>>) {
++		const maker = build.default.makers?.find(
++			(candidate) =>
++				typeof candidate === "object" && candidate !== null && (candidate as { name?: string }).name === "@electron-forge/maker-deb",
++		) as { config: { options: { maintainer?: string } } } | undefined;
++		if (!maker) throw new Error("no deb maker");
++		return maker.config.options;
++	}
++
+ 	it("packages the AgentO fork under its own name, app id and executable, claiming no deep-link scheme", async () => {
+ 		const fork = await loadBuild("agento");
+ 		expect(fork.default.packagerConfig).toMatchObject({
+@@ -385,6 +400,25 @@ describe("the app variant a build carries", () => {
+ 		});
+ 	});
+ 
++	// F25 (CL-152): the fork's uninstall entry, installer and executables named
++	// the upstream app as their maker, because every build tool fell back to
++	// package.json "author".
++	it("names AgentO as the maker of the fork's installer, executables and Linux package", async () => {
++		const fork = await loadBuild("agento");
++		expect(fork.default.packagerConfig?.win32metadata).toEqual({ CompanyName: "AgentO" });
++		await expect(nsisConfig(fork)).resolves.toMatchObject({ companyName: "AgentO" });
++		expect(debOptions(fork).maintainer).toBe("AgentO");
++	});
++
++	it("keeps package.json's author as the upstream build's maker", async () => {
++		const author = JSON.parse(readFileSync(join(import.meta.dirname, "package.json"), "utf8")).author;
++		expect(author).toBe("Agent Orchestrator");
++		const upstream = await loadBuild("");
++		expect(upstream.default.packagerConfig?.win32metadata).toEqual({ CompanyName: author });
++		await expect(nsisConfig(upstream)).resolves.toMatchObject({ companyName: author });
++		expect(debOptions(upstream).maintainer).toBe(author);
++	});
++
+ 	it("leaves the upstream build as it was", async () => {
+ 		const upstream = await loadBuild("");
+ 		expect(upstream.default.packagerConfig).toMatchObject({
+diff --git a/frontend/forge.config.ts b/frontend/forge.config.ts
+index 400b75d30a..0ed7d80eaf 100644
+--- a/frontend/forge.config.ts
++++ b/frontend/forge.config.ts
+@@ -138,6 +138,9 @@ const config: ForgeConfig = {
+ 		appBundleId: BUILD_VARIANT.appId,
+ 		name: BUILD_VARIANT.bundleName,
+ 		executableName: EXECUTABLE_NAME,
++		// The Windows executables' CompanyName. Without it electron-packager
++		// takes package.json "author", which names the upstream app.
++		win32metadata: { CompanyName: BUILD_VARIANT.companyName },
+ 		...(BUILD_VARIANT.ownsAuthProtocol ? { protocols: [AUTH_PROTOCOL] } : {}),
+ 		appCategoryType: "public.app-category.developer-tools",
+ 		// App icon. electron-packager appends the per-platform extension
+@@ -315,6 +318,8 @@ const config: ForgeConfig = {
+ 				// Match the packaged binary name so the Start menu shortcut targets
+ 				// the real "agent-orchestrator.exe" (not "Agent Orchestrator.exe").
+ 				executableName: EXECUTABLE_NAME,
++				// The uninstall entry's Publisher and the installer's CompanyName.
++				companyName: BUILD_VARIANT.companyName,
+ 				icon: "assets/icon.ico",
+ 				// Keep the installer filename unchanged. electron-builder names it
+ 				// after productName by default.
+@@ -359,7 +364,7 @@ const config: ForgeConfig = {
+ 					// the Electron app binary". (Both are "agent-orchestrator".)
+ 					bin: EXECUTABLE_NAME,
+ 					icon: "assets/icon.png",
+-					maintainer: "Agent Orchestrator",
++					maintainer: BUILD_VARIANT.companyName,
+ 					homepage: "https://github.com/aoagents/agent-orchestrator",
+ 					mimeType: BUILD_VARIANT.ownsAuthProtocol ? [AUTH_PROTOCOL_MIME_TYPE] : [],
+ 				},
+diff --git a/frontend/makers/maker-nsis.test.ts b/frontend/makers/maker-nsis.test.ts
+index 9aef6a3dc3..8c130aadbe 100644
+--- a/frontend/makers/maker-nsis.test.ts
++++ b/frontend/makers/maker-nsis.test.ts
+@@ -63,6 +63,27 @@ describe("MakerNSIS", () => {
+ 		expect(options.config.win.executableName).toBe("agent-orchestrator");
+ 		expect(options.config.win.icon).toBe("assets/icon.ico");
+ 	});
++
++	// F25 (AgentO CL-152): electron-builder takes the uninstall entry's Publisher
++	// and the installer's CompanyName from package.json "author" (appInfo
++	// .companyName), which it normalizes to { name } before merging extraMetadata.
++	it("replaces the author's name with companyName, in the normalized form", async () => {
++		const maker = new MakerNSIS({ appId: "dev.agento.desktop", companyName: "AgentO" }, ["win32"]);
++		await maker.prepareConfig(makeOptions.targetArch);
++		await maker.make(makeOptions);
++
++		const [, options] = buildForge.mock.calls.at(-1)!;
++		expect(options.config.extraMetadata).toEqual({ author: { name: "AgentO" } });
++	});
++
++	it("leaves package.json's author alone when no companyName is set", async () => {
++		const maker = new MakerNSIS({ appId: "dev.agent-orchestrator.desktop" }, ["win32"]);
++		await maker.prepareConfig(makeOptions.targetArch);
++		await maker.make(makeOptions);
++
++		const [, options] = buildForge.mock.calls.at(-1)!;
++		expect(options.config).not.toHaveProperty("extraMetadata");
++	});
+ });
+ 
+ // envSigningOptions (#4502) is env-driven, so exercise it through make() with
+diff --git a/frontend/makers/maker-nsis.ts b/frontend/makers/maker-nsis.ts
+index 6ea35e67fc..d58d1254d9 100644
+--- a/frontend/makers/maker-nsis.ts
++++ b/frontend/makers/maker-nsis.ts
+@@ -22,6 +22,11 @@ export type MakerNSISConfig = {
+ 	// shortcut at "Agent Orchestrator.exe", which does not exist, so the app
+ 	// silently fails to launch and the shortcut shows a generic icon (#2414).
+ 	executableName?: string;
++	// The Publisher of the uninstall entry and the installer's CompanyName.
++	// electron-builder reads both from package.json "author" (appInfo
++	// .companyName) and has no option of its own for them, so a name given here
++	// replaces the author's name through extraMetadata. Unset keeps the author.
++	companyName?: string;
+ 	// Path to the Windows .ico used for the app and installer.
+ 	icon?: string;
+ 	// Any extra electron-builder `nsis` options, merged over our defaults.
+@@ -149,6 +154,11 @@ export default class MakerNSIS extends MakerBase<MakerNSISConfig> {
+ 				config: {
+ 					appId: cfg.appId,
+ 					productName: cfg.productName ?? appName,
++					// electron-builder normalizes package.json before it merges
++					// extraMetadata, so the author must be the normalized
++					// { name } form: a bare string would leave no companyName at
++					// all, and the uninstall entry would lose its Publisher.
++					...(cfg.companyName ? { extraMetadata: { author: { name: cfg.companyName } } } : {}),
+ 					directories: { output },
+ 					// Forge owns publishing (the workflow uploads via `gh release`).
+ 					// `null` stops electron-builder from inferring a GitHub publish
+diff --git a/frontend/src/shared/app-variant.test.ts b/frontend/src/shared/app-variant.test.ts
+index 8e2677c9ed..0c7b8cd67b 100644
+--- a/frontend/src/shared/app-variant.test.ts
++++ b/frontend/src/shared/app-variant.test.ts
+@@ -49,6 +49,7 @@ describe("the upstream variant", () => {
+ 			bundleName: "Agent Orchestrator",
+ 			executableName: "agent-orchestrator",
+ 			installerArtifactName: "Agent Orchestrator Setup ${version}.${ext}",
++			companyName: "Agent Orchestrator",
+ 			stateDir: [".ao"],
+ 			devStateDir: [".ao", "dev"],
+ 			daemonPort: undefined,
+@@ -64,8 +65,8 @@ describe("the AgentO variant", () => {
+ 	const variants: AppVariant[] = [UPSTREAM_APP_VARIANT, AGENTO_APP_VARIANT];
+ 	const distinct = (values: unknown[]) => new Set(values).size === values.length;
+ 
+-	it("names the app, its installer and its binary differently from upstream", () => {
+-		for (const key of ["id", "displayName", "appId", "productName", "bundleName", "executableName", "installerArtifactName", "tmuxSocketName"] as const) {
++	it("names the app, its installer, its binary and its maker differently from upstream", () => {
++		for (const key of ["id", "displayName", "appId", "productName", "bundleName", "executableName", "installerArtifactName", "companyName", "tmuxSocketName"] as const) {
+ 			expect(distinct(variants.map((variant) => variant[key])), key).toBe(true);
+ 		}
+ 	});
+diff --git a/frontend/src/shared/app-variant.ts b/frontend/src/shared/app-variant.ts
+index b9313d3a8f..81472ca441 100644
+--- a/frontend/src/shared/app-variant.ts
++++ b/frontend/src/shared/app-variant.ts
+@@ -32,6 +32,12 @@ export interface AppVariant {
+ 	readonly executableName: string;
+ 	/** Installer file name pattern (electron-builder macros). */
+ 	readonly installerArtifactName: string;
++	/**
++	 * Who the build says made it: the Publisher of the Windows uninstall entry
++	 * and the installer, the CompanyName of the Windows executables, and the
++	 * Linux package maintainer.
++	 */
++	readonly companyName: string;
+ 	/** The packaged app's state folder, as segments below the home directory. */
+ 	readonly stateDir: readonly string[];
+ 	/**
+@@ -58,6 +64,8 @@ export const UPSTREAM_APP_VARIANT: AppVariant = Object.freeze({
+ 	bundleName: "Agent Orchestrator",
+ 	executableName: "agent-orchestrator",
+ 	installerArtifactName: "Agent Orchestrator Setup ${version}.${ext}",
++	// package.json "author", which the build tools read when no name is given.
++	companyName: "Agent Orchestrator",
+ 	stateDir: Object.freeze([".ao"]),
+ 	devStateDir: Object.freeze([".ao", "dev"]),
+ 	daemonPort: undefined,
+@@ -77,6 +85,7 @@ export const AGENTO_APP_VARIANT: AppVariant = Object.freeze({
+ 	bundleName: "AgentO",
+ 	executableName: "agento",
+ 	installerArtifactName: "AgentO Setup ${version}.${ext}",
++	companyName: "AgentO",
+ 	stateDir: Object.freeze([".ao", "agento"]),
+ 	devStateDir: Object.freeze([".ao", "agento-dev"]),
+ 	daemonPort: 3021,

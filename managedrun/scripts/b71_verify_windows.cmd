@@ -179,15 +179,15 @@ call npm run typecheck >> "%LOG%" 2>&1
 call :mark %ERRORLEVEL% "frontend type check"
 call npx vitest run --config vite.renderer.config.ts src/renderer/components/ManagedRunsView.test.tsx src/renderer/components/ManagedRunNoticeRuntime.test.tsx src/renderer/components/Sidebar.test.tsx src/renderer/lib/managed-run-notices.test.ts src/renderer/test/shell-new-session-shortcut.test.tsx src/renderer/hooks/useManagedRunEvents.test.tsx src/renderer/hooks/useManagedRuns.plan-version.test.ts src/renderer/i18n/instance.test.ts src/renderer/i18n/renderer-coverage.test.ts >> "%LOG%" 2>&1
 call :mark %ERRORLEVEL% "managed run screen, run notices, sidebar count, shell shortcut, change stream and plan version hooks, i18n"
-call npx vitest run --config vite.renderer.config.ts src/shared/app-variant.test.ts src/shared/daemon-launch.test.ts >> "%LOG%" 2>&1
-call :mark %ERRORLEVEL% "app variant: the fork's identity apart from upstream, daemon start folder"
+call npx vitest run --config vite.renderer.config.ts src/shared/app-variant.test.ts src/shared/daemon-launch.test.ts makers/maker-nsis.test.ts >> "%LOG%" 2>&1
+call :mark %ERRORLEVEL% "app variant: the fork's identity apart from upstream, daemon start folder, installer company name"
 rem These files have tests that fail on Windows before any change (POSIX
 rem paths, symlinks, macOS paths; evaluation_plan 6.92): only the variant
 rem tests run here.
 call npx vitest run --config vite.renderer.config.ts src/main/cloud-auth.test.ts src/main/telemetry-policy-file.test.ts -t "AgentO fork" >> "%LOG%" 2>&1
 call :mark %ERRORLEVEL% "the fork's sign-in and daemon data folders, no ao-app claim"
 call npx vitest run --config vite.renderer.config.ts forge.config.test.ts -t "the app variant a build carries" >> "%LOG%" 2>&1
-call :mark %ERRORLEVEL% "packaging config of both variants: names, app id, no update feed or publisher for the fork"
+call :mark %ERRORLEVEL% "packaging config of both variants: names, app id, company name, no update feed or release publisher for the fork"
 popd
 
 echo --- the known Windows failures at the base commit %AO_SHA% >> "%LOG%"

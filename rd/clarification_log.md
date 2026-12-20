@@ -1026,6 +1026,34 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 확인·정리 끝. F25는 다음 단계.
 
+### CL-152 fork의 게시자·회사 이름 (B12 F25, 2026-12-20)
+
+사용자 결정: 설치 확인(CL-151, 6.97)에서 찾은 F25를 "다음 단계에서 'AgentO'로 고침"으로 골랐고, 그 문서의 커밋·push 뒤 "다음 단계 진행"이라 했다.
+
+아래는 구현자가 정한 것이다.
+
+1. **무엇이 문제였나.** 빌드 도구는 이름이 따로 주어지지 않으면 `package.json`의 `"author": "Agent Orchestrator"`를 쓴다.
+   - electron-builder: 제거 항목의 Publisher, 설치 파일의 CompanyName과 저작권 표시. 모두 `appInfo.companyName`에서 나온다.
+   - electron-packager: 실행 파일의 CompanyName. `win32metadata.CompanyName`이 없을 때만 author를 읽는다.
+   - Linux deb의 maintainer는 설정에 "Agent Orchestrator"로 적혀 있었다.
+   - 그래서 AgentO 빌드가 원본 이름을 만든 이로 달았다(F25).
+2. **variant에 회사 이름.** `AppVariant.companyName`을 더했다. 원본은 "Agent Orchestrator", fork는 "AgentO"다.
+   - `package.json`은 그대로 둔다. 빌드가 같은 파일을 쓰므로 variant가 그 값을 바꿀 수 없다.
+   - `forge.config.ts`: packagerConfig `win32metadata: { CompanyName }`, NSIS maker의 `companyName`, deb `maintainer`.
+   - `makers/maker-nsis.ts`: `companyName`이 있으면 electron-builder 설정의 `extraMetadata: { author: { name } }`로 넘기고, 없으면 넘기지 않는다.
+   - electron-builder에는 회사 이름 칸이 따로 없다. 또 `package.json`을 정규화(author 문자열 → `{ name }`)한 뒤 extraMetadata를 합친다. 그래서 `{ name }` 모양이어야 한다. 문자열을 넘기면 companyName이 비어 Publisher가 아예 빠진다.
+3. **원본 빌드는 그대로.** 원본의 값은 `package.json` author와 같다. 그래서 원본 설치 파일과 실행 파일에 적히는 값은 바뀌지 않는다. 둘이 같은지는 시험이 본다.
+4. **그대로 둔 것.** 사용자가 고른 범위(게시자·회사 이름) 밖이다.
+   - 실행 파일의 저작권 "Copyright (C) 2015 GitHub, Inc.": Electron 기본값이고 원본도 같다.
+   - 설치 파일의 설명: `package.json` description.
+   - deb·rpm의 homepage.
+
+- AO: `b73_managedrun_fork_company_name.patch`(6개 파일: `app-variant.ts`·시험, `forge.config.ts`·시험, `makers/maker-nsis.ts`·시험).
+- 회귀 스크립트 `managedrun/scripts/b71_verify_windows.cmd`의 app variant 단계에 `makers/maker-nsis.test.ts`를 넣었다.
+- 확인: `evaluation_plan.md` 6.98.
+
+상태: 구현·시험·빌드 확인 끝. 제거 항목의 게시자는 다음에 설치할 때 본다. 그 값은 설치 파일의 회사 이름과 같은 값(`appInfo.companyName`)에서 나온다.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

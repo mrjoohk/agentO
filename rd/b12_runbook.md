@@ -367,7 +367,7 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F21 | 재구성 뒤 새 패키지가 준비돼도 대기 사유가 "apply_failed: …" | **고침(12-16, CL-135)**: 새 최종 패키지가 앞의 적용 실패를 지운다(안내 `apply_hint`는 그대로). 실제 daemon 확인(12-19 13차 실측, 6.95: 새 패키지에서 대기 사유가 비고 `apply_hint`만 남음) |
 | F22 | 이행으로 제거된 태스크의 작업 트리를 정리가 "not in the plan"으로 남김 | 고침(11-28): 정리는 attempt가 예약된 계획 버전의 태스크 정의를 쓴다(`definitionAt`). 고친 빌드로 7개 모두 제거 |
 | F24 | 재구성 뒤 새 패키지가 준비돼도 화면의 안내가 "when the new package is ready, approve it here"로 남아, 글만으로는 준비됐는지 모른다(버튼은 다시 보인다) | 고침(12-19, b72, CL-150, 6.96: 엔진의 안내 문장과 화면이 Run의 단계를 따라, 적용 승인 대기면 "the new package is ready"). 시험 근거만: 실제 daemon에서 화면으로 보는 일은 다음에 대상을 움직이는 실측과 함께 |
-| F25 | AgentO 설치 파일의 제거 항목 게시자와 `agento.exe`의 회사 이름이 원본의 "Agent Orchestrator"(`package.json`의 author를 그대로 씀) | 찾음(12-19, 6.97, 23절의 설치 확인). 사용자 결정(12-20): 다음 단계에서 fork는 "AgentO"(AO patch b73). 원본 빌드의 값은 그대로 |
+| F25 | AgentO 설치 파일의 제거 항목 게시자와 `agento.exe`의 회사 이름이 원본의 "Agent Orchestrator"(`package.json`의 author를 그대로 씀) | 고침(12-20, b73, CL-152, 6.98: fork의 제거 항목 게시자, 설치 파일과 `agento.exe`의 회사 이름, deb 관리자가 "AgentO". 원본 빌드의 값은 그대로). 찾음은 12-19(6.97, 23절의 설치 확인) |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -478,12 +478,12 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 - 원인(12-01 밤, `evaluation_plan.md` 6.57): 갱신 지연은 문서가 `hidden`이 되면 화면의 주기 조회가 멈추는 것이다(Browser 창은 마지막으로 건드린 30초쯤 뒤 `hidden`). b48부터는 다시 건드리는 순간 읽는다. 첫 클릭은 보이지 않는 창이 프레임을 그리지 않아 닫힌 대화상자의 덮개가 남은 것이다. 보이지 않는 창으로 화면 실측을 할 때: 대화상자를 닫은 뒤 다음 버튼을 누르기 전에 화면 캡처를 한 번 하고, 화면의 시각을 재려면 30초 안에 한 번씩 페이지를 건드린다. 정리 대화상자에는 b48부터 진행 표시가 있다.
 - b48 화면의 확인(12-02, `evaluation_plan.md` 6.58, 구독 사용 없음): 사용자 승인으로 origin을 다시 허용해(pid 31352) 이 Run의 상세를 열었다. 다시 읽은 뒤에도 정리 기록이 보였고, 정리를 한 번 더 눌러 진행 표시(3.1초)와 새 결과("Removed 0, kept 2.", seq 67)를 봤다. 가려진 문서는 26.8초 뒤 조회가 멈췄고 다시 보인 1~2 ms 뒤 읽었다. origin은 기본으로 되돌렸다(pid 17588). 거두기 버튼은 다음 화면 실측에서 본다: 제안(`propose-migration`) 뒤 화면의 "Withdraw plan version" → 다시 제안 → "Approve plan version".
 
-## 23. AgentO 앱 포장 (CL-148, 설치 확인 CL-151) — 2026-12-18, 12-19
+## 23. AgentO 앱 포장 (CL-148, 설치 확인 CL-151, 회사 이름 CL-152) — 2026-12-18, 12-19, 12-20
 
 AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO와 이름, app ID, 실행 파일(`agento.exe`), 상태 폴더(`~/.ao/agento`: 데이터·DB·Electron 프로필), daemon 포트(3021), 파이프가 다르고, 업데이트 채널이 없다. 그래서 원본과 함께 설치하거나 돌려도 겹치지 않는다(함께 실행 6.92, 함께 설치 6.97).
 
 1. 준비물:
-   - AO 작업본: patch 61개 적용, `frontend/node_modules` 설치됨.
+   - AO 작업본: patch 63개(b73까지) 적용, `frontend/node_modules` 설치됨.
    - Go와 Node.
    - Visual Studio의 C++ 빌드 도구(MSVC): `better-sqlite3`를 Electron 44용으로 컴파일한다. 미리 빌드된 파일이 없다. 이 PC에는 Visual Studio 2026이 있다.
 2. 처음 빌드는 인터넷에서 받는다(6.92). **받기 전에 사용자에게 묻는다.**
@@ -495,7 +495,7 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
    AO_APP_VARIANT=agento GOTOOLCHAIN=auto npm run make
    ```
    - `out/AgentO-win32-x64/agento.exe`: 설치 없이 실행.
-   - `out/make/AgentO Setup <버전>.exe`: 사용자 범위 설치 파일, 서명 없음.
+   - `out/make/AgentO Setup <버전>.exe`: 사용자 범위 설치 파일, 서명 없음. 게시자와 회사 이름은 variant의 `companyName`(fork는 AgentO, b73).
    - `AO_APP_VARIANT`를 빼면 원본 정체성으로 빌드된다. 모르는 값이면 빌드가 실패한다.
 4. 끝나면 `frontend/node_modules/better-sqlite3/build`를 지운다. Electron용으로 컴파일된 것이라 Node로 도는 시험에는 맞지 않는다. 다음 포장 때 다시 만들어진다.
 5. 새 버전은 다시 빌드해 설치한다. fork에는 업데이트 채널이 없다.
