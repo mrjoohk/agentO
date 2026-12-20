@@ -1005,6 +1005,27 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝. 실제 daemon에서 화면으로 보는 일은 다음에 대상을 움직이는 실측과 함께 한다.
 
+### CL-151 설치 파일로 설치한 상태의 확인: 원본과 AgentO를 함께 설치 (B12, 2026-12-19~20)
+
+사용자 결정: CL-150의 커밋·push 뒤 다음 단계에서 "설치 상태 확인"을 골랐다(CL-148의 남은 것). 이어서 셋을 정했다.
+- 설치 허락: 설치 파일 두 개의 이름·크기·출처(이 PC에서 빌드, 서명 없음)와 설치되는 것(사용자 범위의 설치 폴더, 시작 메뉴·바탕화면 바로가기, 제거 항목, 실행 때의 `~/.ao`·`ao-app://`·시험 알림)을 보이고 물었다. "AgentO를 b72로 다시 빌드해 설치"를 골랐다.
+- 끝난 뒤: "둘 다 제거하고 정리".
+- 찾은 것 F25: "다음 단계에서 'AgentO'로 고침".
+
+아래는 구현자가 정한 것이다.
+
+1. **원본 설치 파일.** 6.92는 원본을 `npm run package`(설치 없이 실행)로만 만들었다. 이번에는 기준 commit `e16e6f0022`의 새 worktree에서 `npm run make`로 설치 파일을 만들었다. `node_modules`는 6.92처럼 AO checkout의 것을 항목별 junction으로 잇고 포장에 들어가는 세 패키지(`better-sqlite3`, `bindings`, `file-uri-to-path`)만 복사했다. Forge 설정에 `derefSymlinks: true` 한 줄(빌드용, 앱 코드는 기준 그대로). Git Bash에서 `cmd /c mklink /J`는 `MSYS_NO_PATHCONV=1`이 있어야 한다(없으면 `/J`가 경로로 바뀌어 실패).
+2. **설치와 확인은 터미널 탭에서.** Claude 데스크톱 앱 안의 도구가 `%LOCALAPPDATA%`·HKCU에 쓴 것은 그 앱만 본다. 시작 메뉴·제거 항목·알림 등록은 사용자의 실제 Windows에 생겨야 의미가 있으므로, 설치·실행·확인·제거를 앱의 터미널 탭(사용자의 PowerShell)에서 했다. 결과 파일만 작업 폴더로 읽었다.
+3. **조용한 사용자 범위 설치.** `"<설치 파일>" /S /currentuser`. 이 설치 파일(assisted, `oneClick: false`)은 `--force-run`이 없으면 설치 뒤 앱을 켜지 않는다. 제거는 `"…\Programs\<폴더>\Uninstall <실행 파일>.exe" /currentuser /S`.
+4. **실행 때 바깥으로 나가는 것.** 실행 전에 끈 것: `b12.ps1`과 같은 daemon 변수 여섯(업데이트 확인, 버전 새로 고침 둘, tracker, telemetry 둘), 두 앱의 데이터 폴더(`~/.ao/data`, `~/.ao/agento/data`)에 빈 파일 `telemetry_opt_out`(화면 분석 PostHog를 만들지 않음), 원본은 첫 실행 전에 `~/.ao/update-settings.json`(자동 받기 끔). 끌 수 없어 남은 것: daemon의 가격표 GET(GitHub), 원본의 업데이트 확인(GitHub), daemon의 Claude 로그인 확인(`api.anthropic.com`의 `GET /v1/models`, 사용자의 Claude 자격 증명으로 모델 목록만, 모델 호출 아님), 두 앱의 Chromium 네트워크 서비스가 여는 Google 연결(무엇인지 찾지 않음, 원본과 fork가 같음).
+5. **알림 확인.** 포장된 빌드에는 개발용 알림 hook(`__testNotif`)이 없고, 앱 자신의 알림은 세션이나 Run의 실제 사건이 있어야 뜬다. 그래서 Windows가 app ID로 앱을 찾는지를 봤다: `Get-StartApps`, app ID마다 시험 알림 하나(WinRT `CreateToastNotifier(<app ID>)`), 알림 센터와 알림 설정의 app ID별 항목. 앱은 `app.setAppUserModelId(APP_VARIANT.appId)`로 같은 ID를 쓴다(6.92의 시험).
+6. **F25.** fork 설치 파일의 제거 항목 게시자와 `agento.exe`의 회사 이름이 `package.json`의 author `Agent Orchestrator`다(electron-builder의 companyName, Electron Packager의 CompanyName). 사용자 결정으로 다음 단계(AO patch b73)에서 variant에 게시자 이름을 더해 fork는 `AgentO`로 한다. 원본 빌드의 값은 그대로 둔다.
+
+- 확인: `evaluation_plan.md` 6.97.
+- 남긴 것: 앱 자신이 띄우는 알림의 실측(실제 사건 필요), 서명, fork의 클라우드 로그인, F25.
+
+상태: 확인·정리 끝. F25는 다음 단계.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

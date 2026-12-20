@@ -90,7 +90,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT32 | 동시 최종 승인 | L2 | `TestApproveApplyIgnoresUnrelatedFacts`(두 번째 승인 거부) | 부분 | 한 프로세스 안의 직렬화만. 여러 프로세스는 SQLite 트랜잭션(L3) |
 | AT33 | 미저장 editor buffer | L1, L2, L4 | `TestApplyDirtyOverlap`, `TestApplyLocked`, `TestDefaultLockProbeSharingViolation`(Windows 전용), `TestE2EApplyDirtyOverlapThenA3` | 부분 | 디스크에 없는 편집기 버퍼는 알 수 없다. 공유 모드 0 핸들 잠금 탐침은 Windows 실기 통과(2026-10-30) |
 | AT34 | 새 hook/plugin/CLI 업데이트 | — | — | AO | — |
-| AT35 | 원본 앱과 fork 동시 실행 | L1, L4 | `app-variant.test.ts`, `forge.config.test.ts`(variant), 경로 함수 시험(`daemon-launch`, `telemetry-policy-file`, `cloud-auth`), 6.92절의 동시 실행 실측 | 통과 | 빌드 variant(CL-148)로 fork가 이름·app ID·실행 파일·상태 폴더(`~/.ao/agento`)·DB·포트(3021)·파이프·`ao-app://`·업데이트 채널(없음)을 원본과 나눈다. 원본을 띄운 채로 fork를 띄워 둘 다 따로 돌았다. 설치 파일로 둘 다 설치한 상태(시작 메뉴, 제거 항목, 알림의 AppUserModelID)는 확인 안 함 |
+| AT35 | 원본 앱과 fork 동시 실행 | L1, L4 | `app-variant.test.ts`, `forge.config.test.ts`(variant), 경로 함수 시험(`daemon-launch`, `telemetry-policy-file`, `cloud-auth`), 6.92절의 동시 실행 실측, 6.97절의 설치한 상태 실측 | 통과 | 빌드 variant(CL-148)로 fork가 이름·app ID·실행 파일·상태 폴더(`~/.ao/agento`)·DB·포트(3021)·파이프·`ao-app://`·업데이트 채널(없음)을 원본과 나눈다. 원본을 띄운 채로 fork를 띄워 둘 다 따로 돌았다. 설치 파일로 둘 다 설치한 상태도 사용자의 Windows에서 확인했다(6.97: 설치 폴더·제거 항목·바로가기·AppUserModelID·알림 설정이 따로, 함께 실행·끝내기·제거). F25(fork의 게시자 이름)는 남음 |
 | AT36 | 기존 단일 작업·PR 회귀 | L3 | `b54_verify_windows.cmd`의 AO 전체 suite 단계(lifecycle, session manager, Chat, domain, HTTP, daemon, 저장소) | 부분 | 관리 실행이 건드린 AO 패키지의 기존 시험 전체가 최종 트리에서 통과: 12-11에는 엔진·화면까지 한 번의 실행으로 실패 0(6.70, 그 앞은 6.35). 알려진 Windows 실패 18건은 기준 commit에서도 실패함을 같은 실행에서 확인. AO의 나머지 패키지 전체와 실제 단일 작업·PR 흐름의 실기 확인은 하지 않음 |
 | AT37 | 기준선에서 이미 실패하는 시험 | L2, L3 | `TestE2EPreexistingFailureIsNotTaskFailure`, `TestE2EBaselineRunsBeforeThePlanApproval`, `TestE2EBaselineFollowsTheBaseOfTheProposedPlan`, `TestBaselineIsInTheEvidenceBeforeThePlanApproval`(AO 서비스), `ManagedRunsView.test.tsx` | 통과 | 기준선이 계획 승인 전에 돌아 승인 화면의 근거 구역에 기존 실패가 이름과 함께 보인다(CL-87). 태스크 실패로 세지 않고 최종 패키지의 위험 요약에도 남는다 |
 | AT38 | flaky 시험 | L1 | `TestRunFlakyRequiredBlocked`, `TestRunFlakyQuarantined`, `TestRunFlakyNextToPreexisting`, `TestFlaky`, `TestDecideTable` | 통과 | E2E 없음 |
@@ -1729,7 +1729,7 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 끝내기 | 두 앱을 끄자 daemon도 15초 안에 멈춤(포트·파이프 남지 않음) |
 | 정리 | 사용자 결정: 시험 데이터 `~/.ao`는 휴지통으로, 원본이 등록한 `ao-app://`는 `.reg`로 내보낸 뒤 지움, 원본 빌드용 worktree는 junction을 먼저 떼어 낸 뒤 지움(대상 `node_modules`는 그대로임을 확인). AO checkout의 `better-sqlite3` 빌드 결과는 지워 빌드 전 상태로 되돌림. fork 빌드 결과(`frontend/out`, git이 무시함)는 남김 |
 | AO | patch 작업 트리 HEAD `0afea995df`(b71), tree `c0457ac7…`. `package_check.sh e16e6f002 0afea995df`: patch 61개 적용, tree가 작업 트리 HEAD와 같음, 빌드, 서비스(99.6초)·HTTP(14.7초) 시험 통과, PACKAGE CHECK OK. 화면 쪽만 바뀌어 `ao.exe`는 다시 빌드하지 않음. 바꾼 시험 파일 다섯을 마지막에 다시 돌려 101건 중 90건 통과, 실패는 위의 기존 11건뿐 |
-| 하지 않은 것 | 설치 파일로 둘 다 설치한 상태(시작 메뉴, 제거 항목, 알림의 AppUserModelID), fork의 클라우드 로그인, macOS·Linux 포장, 서명 |
+| 하지 않은 것 | 설치 파일로 둘 다 설치한 상태(시작 메뉴, 제거 항목, 알림의 AppUserModelID: 12-19~20 6.97에서 확인), fork의 클라우드 로그인, macOS·Linux 포장, 서명 |
 
 진척: B12 78 → 84(Electron 포장과 AT35). Σ 3048, 95.25%. 수용 시험 87%(AT35 통과).
 
@@ -1804,3 +1804,23 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에 붙인 화면에서 보기: 이 상태는 대상을 움직인 실제 Run이 있어야 생기고(worker를 돌리는 구독 사용), 화면을 붙이려면 개발 서버 origin 허용을 다시 물어야 한다. 다음에 대상을 움직이는 실측과 함께 한다 |
 
 진척: 값 그대로(F24는 13차 실측이 찾은 작은 결함이고 B12의 남은 것에 들어 있지 않았다). Σ 3057, 95.53%. 수용 시험 87%.
+
+### 6.97 설치 파일로 설치한 상태: 원본과 AgentO를 함께 설치 (2026-12-19~20, 새 PC, CL-151)
+
+사용자가 F24(6.96)의 커밋·push 뒤 다음 단계로 "설치 상태 확인"을 골랐다(CL-148의 남은 것). 설치 파일의 이름·크기·출처를 보이고 허락을 받았다. 구독 사용 없음. 빌드는 작업공간 자원 예약(CPU 4)으로, 설치·실행·확인·제거는 앱의 터미널 탭(사용자의 PowerShell)에서 했다(CL-151 2).
+
+| 항목 | 결과 |
+|---|---|
+| 설치 파일 | 원본: 기준 commit `e16e6f0022`의 새 worktree에서 `npm run make`(약 4분 30초) → `Agent Orchestrator Setup 0.13.0.exe` 182.4 MB. AgentO: 사용자 결정으로 b72의 AO 작업본에서 다시 `AO_APP_VARIANT=agento npm run make`(약 3분) → `AgentO Setup 0.13.0.exe` 183.6 MB, 번들에 F24의 새 문장이 있음. 둘 다 서명 없음(NotSigned). 원본 번들에만 `app-update.yml`(GitHub `Untrivial-ai/agent-orchestrator`). 첫 원본 빌드는 Git Bash가 `mklink`의 `/J`를 경로로 바꿔 시작하자마자 멈춤(`MSYS_NO_PATHCONV=1`로 고침) |
+| 설치 전 | 터미널에서 읽음: AO·AgentO의 제거 항목, `%LOCALAPPDATA%\Programs`의 폴더, 시작 메뉴·바탕화면 바로가기, 알림 설정 항목, `ao-app://`, `~/.ao` 모두 없음 |
+| 설치 | `/S /currentuser`, 원본 먼저: 둘 다 exit 0(65초, 63초), 앱은 켜지지 않음. 설치 폴더는 제품 이름이 아니라 `%LOCALAPPDATA%\Programs\agent-orchestrator`, `…\Programs\agento`. 제거 항목(HKCU) 둘이 따로: `d06535a3-…` "Orchestrator.inc 0.13.0", `b32e00cf-…` "AgentO 0.13.0", 제거 명령은 각자 폴더의 `Uninstall <실행 파일>.exe`. 시작 메뉴와 바탕화면의 `Orchestrator.inc.lnk`, `AgentO.lnk`가 각자의 exe를 가리키고 AppUserModelID가 `dev.agent-orchestrator.desktop`, `dev.agento.desktop` |
+| 알림 | `Get-StartApps`: `AgentO` = `dev.agento.desktop`, `Orchestrator.inc` = `dev.agent-orchestrator.desktop`. app ID마다 시험 알림 하나: 둘 다 떠서 알림 센터에 하나씩 남고, Windows 알림 설정에 app ID별 항목이 따로 생김 |
+| 함께 실행 | 터미널에서 원본을 먼저 띄우고, 도는 중에 AgentO(실행 전에 바깥 연결을 끔: CL-151 4). 창 제목 `Orchestrator.inc` / `AgentO`. daemon은 각자 설치 폴더의 `resources\daemon\ao.exe`로 3001, 3021(`/healthz`의 exe도 같음). `running.json`, 상태 폴더 `~/.ao`·`~/.ao/agento`, DB `~/.ao/data/ao.db`·`~/.ao/agento/data/ao.db`, 파이프(원본 `ao-supervise`·`ao-browser`·`ao-browser-stream--ao`, fork는 `-agento`)가 따로. 관리 실행 API는 3021만 200(3001은 404). `ao-app://`는 설치된 원본 exe. 업데이트 피드는 원본 폴더에만 |
+| 바깥 연결 | 실행 중 두 앱의 프로세스가 연 바깥 연결: daemon 둘은 GitHub(가격표, 404)와 Anthropic(`api.anthropic.com`: Claude 로그인 확인 `GET /v1/models`, 모델 호출 아님). 두 앱의 Chromium 네트워크 서비스는 Google(1e100.net), 원본만 GitHub CDN(업데이트 확인). PostHog 주소 없음 |
+| 실행 파일 정보 | `agento.exe`: 제품·설명 `AgentO`, 회사 `Agent Orchestrator`. `agent-orchestrator.exe`: 제품·설명 `Agent Orchestrator`, 회사 같음. 저작권 줄은 둘 다 Electron 기본("2015 GitHub, Inc.") |
+| 끝내기 | 두 창을 창 닫기로 닫자 둘 다 20초 안에 끝나고 daemon도 멈춤: 두 설치 폴더의 프로세스 0, 3001·3021에 듣는 곳 없음, `running.json` 둘 다 지워짐 |
+| 찾은 것 F25 | AgentO의 제거 항목 게시자와 `agento.exe`의 회사 이름이 원본의 `Agent Orchestrator`(`package.json`의 author). 원본과 겹치는 것은 아니지만 fork가 원본 이름을 게시자로 단다. 사용자 결정: 다음 단계에서 `AgentO`로 고침(b73) |
+| 정리 | 사용자 결정 "둘 다 제거하고 정리": 제거 프로그램 `/currentuser /S`로 둘 다 exit 0, 설치 폴더 없어짐. 제거 프로그램이 남긴 `ao-app://`와 알림 설정 항목 둘은 `.reg`로 내보낸 뒤 지움. `~/.ao`는 휴지통으로. 다시 읽은 목록이 설치 전과 같음. 원본 빌드용 worktree는 지움: 그 `node_modules`의 junction 779개는 지우기 전에 이미 없었다(폴더가 빌드가 끝나고 8분 뒤 20:51에 바뀜, 원인 모름). AO checkout의 `node_modules`는 그 시각 앞뒤로 바뀐 것이 없고 파일 65,460개가 그대로다. AgentO 빌드 뒤 `better-sqlite3/build`는 지움(runbook 23절 4) |
+| 하지 않은 것 | 앱 자신이 띄우는 알림(세션이나 Run의 실제 사건이 있어야 뜸), 설치한 앱의 단일 실행 잠금(6.92에서 설치 없는 빌드로 봄), 서명, fork의 클라우드 로그인 |
+
+진척: B12 87 → 88(B12의 남은 것 "설치 파일로 설치한 상태의 확인"이 실측으로 끝남, F25는 남음). M4는 93 그대로. Σ 3059, 95.59%. 수용 시험 87% 그대로(AT35는 이미 통과).
