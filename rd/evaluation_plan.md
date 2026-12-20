@@ -1895,3 +1895,45 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에서의 확인: 재구성 뒤 "Changes", 정리 뒤 남은 Codex 프로세스, 문구, 알림 수. 다음 화면 실측에서 본다. API 설명(`openapi.yaml`)의 정리 항목 문장은 바꾸지 않았다: 주요 필드만 적는 문장이고, 바꾸면 생성 스펙을 다시 만들어야 한다 |
 
 진척: 값 그대로. F26·F27·F28은 14차 실측이 찾은 작은 결함이고, 이번에 B09·B10의 남은 것에서 빠진다. 실제 daemon 확인은 다음 실측의 몫이다. Σ 3073, 96.03%. 수용 시험 87% 그대로.
+
+### 6.101 15차 실측: b74의 실제 daemon 확인, 정리가 남긴 작업 트리의 에이전트, 계획 라운드가 다한 새 버전 요청 (2026-12-20, 새 PC)
+
+사용자가 "b74 화면 실측"을 고르고 시나리오를 "미리 허락"했다: origin 허용, 계획 에이전트 호출 최대 3번, 계획·새 버전·적용 승인, 대상 이동, 정리. 절차는 runbook 26절이고, Run은 `run-plan-7e15efb96b4f`이다.
+
+계획에서 벗어난 곳은 두 번 따로 물었다.
+- 두 번째 새 버전 요청에 계획 에이전트가 질문했을 때: 사용자 결정은 "답하고 한 번 더"(호출 4·5번째).
+- 정리 미리 보기에 남는 작업 트리가 없었을 때: 사용자 결정은 "파일 넣고 확인".
+
+구독 사용:
+- 계획 에이전트(`claude -p`) 5번:
+  - 처음 계획 1번
+  - 새 버전 1 한 번(거둠)
+  - 새 버전 2 두 번(질문, 답 뒤의 제안)
+  - 새 버전 3 한 번(라운드가 다해 거부됨, F31)
+- Codex worker attempt 3개: T01 둘, T02 하나.
+- Claude 리뷰 3번.
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | 14차 데이터를 `.ao-e2e.pre15`로 보관했다. `setup -MaxWorkers 2`, 검증 상한 2, 격리 확인 5/5. `start -AllowOrigin http://localhost:5199`, `register`. 13차·14차 worker의 Codex 세션 9개는 사용자 결정으로 `codex archive`로 보관했다(실패 0) |
+| 계획 | 요청(요구 3개, .5 처리까지 정함)은 드라이버로 보냈다: 웹 모드 양식의 프로젝트 목록이 견본이다. 18초 뒤 계획이 나왔고 태스크는 1개였다(T01이 세 모듈을 모두 맡음). 화면 "Approve plan"(16:14:32) |
+| 새 버전 1과 거두기 (F28 문구) | 화면 "Ask for a new plan version"(T01을 나누고, 반올림은 T02, power는 T03으로) → 21초 뒤 제안(seq 8): 다시 T01, 추가 T02·T03, 끝낼 attempt T01/att-12edd46d7b19, 멈춤 T01. 제안이 오자 "A new plan version was requested…" 문구가 사라졌다. 화면 "Withdraw plan version"(seq 9) 뒤에도 문구는 다시 나오지 않았다 |
+| 새 버전 2와 질문 | 같은 의견으로 다시 요청(16:15:24) → 13초 뒤 계획 에이전트가 제안 대신 질문했다(`needs_input`). 질문은 2개다: power가 요구에 없으니 REQ-04를 더할지 뺄지, 더한다면 경계값을 어떻게 할지. 화면 "Plan requests"에 "Needs your answer"와 질문, 답 칸이 나왔다. 그동안 Run의 계획 구역에는 "…it is proposed for your approval…" 문구가 남았다(F30). 화면에서 "T03은 빼고 T01·T02만"으로 답했다(16:20:17) → 19초 뒤 제안(seq 19): 다시 T01, 추가 T02, T01의 결과를 통합에서 뺌. 제안이 오자 문구가 사라졌다 |
+| 최종 패키지 뒤의 이행 | 질문을 기다리는 사이 T01이 끝나 첫 최종 패키지(seq 18)가 나왔다. 계획 승인부터 2분 20초다. 화면 "Approve plan version"(seq 20) → 같은 순간 `ManifestRebuilt`·`PlanMigrated`(seq 21·22). 단계가 적용 대기에서 실행으로 돌아가고 T01 att-2와 T02 att-1이 시작했다. 앞의 적용 승인 알림은 결정이 없어지자 닫혔다(열린 알림 0) |
+| 새 버전 3 (F31) | T02가 일하는 동안 작은 새 버전을 요청했다(16:21:11, T02의 시험에 ±0.5를 더함). 계획 에이전트는 돌아서 제안을 냈다(출력 3,497바이트). 그러나 엔진이 `engine: budget exhausted: planning rounds`로 거부했다(요청부터 15초). 화면 "Plan requests"에 "Failed"와 그 문장이 나오고, 문구는 사라졌다. 라운드 3은 처음 계획, 새 버전 1(거둔 것도 듦), 새 버전 2(질문과 답은 한 라운드)다 |
+| 최종 패키지 2 | 16:24:20(seq 43). 검증이 메모리 때문에 약 2분 기다렸다(16:22:20~16:24:16). commit 여유 8.4~10.8 GB에서 작업 2 GB를 빼면 바닥 8,192 MB 아래였다. T01 att-2의 세션 `b12-sample-2`에 새 알림이 왔다 |
+| 대상 이동과 재구성 (F26) | 시험 저장소 `main`에 README 한 줄을 commit했다(`7ae3cb9`, 16:24:41). 3초 뒤 `UnmanagedObserved`, 화면에 "Activity outside this run". 화면 "Approve apply"(기본, seq 45) → `ApplyFailed`(적용 전 거부) → `ManifestRebuilt` → 새 패키지(seq 51, 거부부터 9초). 화면 문장은 F24의 "…the new package is ready: approve it here, or cancel the run." 화면 "Changes"는 재구성 전과 같은 6개다(`calc` 3, `tests` 3). README는 없다. diff API의 `base`는 `7ae3cb9`(패키지의 `expected_target_sha`)이고 `final`은 true |
+| 알림 (F28, F29) | 재구성 뒤 새 알림(16:25:15)을 보내기 전에 앞의 알림(16:24:20)이 닫혔다. 열린 알림은 1이다. 그러나 AO는 닫힌 알림도 읽지 않은 알림으로 센다. 종 단추는 "3 unread notifications"였고, 알림 창에는 "b12-sample-2 needs your input" 두 줄과 b12-sample-1 한 줄이 있었다(F29) |
+| 적용 | 화면 "Approve apply"(기본, seq 52) → `ApplyCompleted{A1, verified}`(2초). `main`이 `7ae3cb9` → `197e6b7`로 옮겨졌다. 꺼낸 `main`에서 pytest 8개 통과. README commit은 조상으로 남는다. 열린 알림 0 |
+| 정리 (F27) | 드라이버 `cleanup -DryRun`에서는 작업 트리 3개가 모두 제거 대상이었다. 이행으로 끝난 T01 att-1도 변경이 스냅숏에 있었기 때문이다. 그 세션 `b12-sample-1`은 `idle`이고, Codex 프로세스(16:14:35부터)가 살아 있었다. 사용자 결정으로 그 작업 트리에 저장하지 않은 파일 하나(`scratch_note.txt`)를 넣었다. dry run은 `kept`("changes that no snapshot of the run holds")와 `agent` `would_stop`이었다. 화면 "Clean up work trees"(seq 54) → "Removed 2, kept 1.", 남긴 줄 아래 "Its agent was stopped; the session and the work tree stay." 원장 항목은 `agent: stopped`다. 그 Codex 프로세스가 끝났다. 세션 `b12-sample-1`은 `exited`(종료되지 않음)이고, 작업 트리와 넣은 파일은 남았다. 지운 두 작업 트리의 세션은 `terminated`이고, 시험 데이터의 Codex 프로세스는 0이다 |
+| host | commit 여유 8.4~13.6 GB. 검증 두 개가 같이 돈 표본은 없다: 후보 검증 병렬은 이번에도 보지 못했다 |
+| 되돌리기 | 개발 서버 종료 → `stop` → `start`(기본): `http://localhost:5199`·`http://127.0.0.1:5199`는 403, `app://renderer`는 200 → `stop`. 포트 3911·5199 비어 있음 |
+| 기록 | `b12\logs\facts-run15-ui.txt`(54건), `samples-run15-ui.jsonl`(340), `sse-run15-ui.log`(393줄) |
+| 찾은 것 | 자세한 것은 runbook 19절 표다. F29: AO가 닫은 알림도 읽지 않은 알림으로 남겨, 재구성으로 바뀐 결정의 알림이 종 단추 수와 알림 창에 두 번 보인다(데이터의 열린 알림은 1). F30: 새 버전 요청에 계획 에이전트가 질문하는 동안 Run의 계획 구역에 "it is proposed for your approval" 문구가 남는다("Plan requests"에는 "Needs your answer"). F31: 계획 라운드가 다해도 "Ask for a new plan version"이 열려 있다. 엔진은 계획 에이전트가 돈 뒤에야 거부해 구독 호출 하나가 버려지고, 남은 라운드도 화면에 없다 |
+| 하지 않은 것 | 기본 daemon을 다시 띄운 동안 `exited` 세션이 다시 뜨지 않는지 보지 않았다(AO `RestoreAll`이 종료된 세션만 되살린다는 코드 근거만 있음). 화면 양식으로 보내는 처음 요청과 OS 알림(웹 모드). 이번 worker의 Codex 세션 3개 보관(사용자에게 물음) |
+
+진척:
+- B12 89 → 90: b74를 실제 daemon에서 확인했다(재구성 뒤 변경, 남긴 작업 트리의 에이전트, 문구, 알림). 적용 대기 중의 이행과 계획 라운드 소진도 실제 경로로 봤다.
+- B09, B10, B16, 계획 에이전트는 그대로다. F26·F27·F28의 실제 확인은 이미 뺀 남은 것의 근거다. 새로 찾은 F29(B16), F30(B10), F31(계획 에이전트)이 남은 것에 더해진다.
+
+Σ 3075, 96.09%. 수용 시험 87% 그대로.
