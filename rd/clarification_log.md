@@ -1087,6 +1087,36 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝. 실제 daemon에서는 다음 실측 때 본다(재구성 뒤 "Changes", 정리 뒤 남은 프로세스, 문구, 알림 수).
 
+### CL-154 바뀐 결정의 앞 알림은 읽음으로, 질문 중의 요청 문구, 계획 라운드가 다한 Run (B12 F29·F30·F31, 2026-12-20)
+
+사용자 결정: 15차 실측(6.101)이 찾은 F29·F30·F31을 고치기로 했다("F29·F30·F31 고침"). F29의 방식은 셋 가운데 "교체한 알림만 읽음 처리"를 골랐다: managedrun이 새 알림을 보내며 앞 알림을 닫을 때 그 알림을 읽음으로도 표시하고, AO의 다른 알림은 그대로 둔다. 고르지 않은 것은 둘이다: AO의 닫기(`Resolve`)가 언제나 읽음도 함께 하는 것(AO의 모든 알림이 바뀜), 닫힌 알림을 창에서 숨기는 것.
+
+아래는 구현자가 정한 것이다.
+
+1. **F29: 교체한 알림은 닫으면서 읽음으로.** b74(CL-153)부터 Run의 결정이 새 결정으로 바뀌면 앞의 알림을 닫는다. 그런데 AO는 닫힌 알림도 읽지 않은 알림으로 센다(종 단추의 수). 창의 목록(이력)에도 그대로 둔다.
+   - AO 알림 관리자(`notify.Manager`)에 `ResolveReplaced`를 두었다. 그 세션의 열린 알림을 `Resolve`처럼 닫고, 읽음으로 표시한 뒤, 읽음이 된 행을 "resolved" 사건으로 보낸다.
+   - 저장소가 읽음 표시를 못 하면(`MarkNotificationsRead` 없음) `Resolve`와 같다. 읽음 표시가 실패하면 닫힌 채 읽지 않은 행을 보내고 오류를 알린다.
+   - 관리 실행 서비스는 바뀐 결정의 앞 알림을 닫을 때만 이것을 쓴다(선택 인터페이스 `ReplacedResolver`). 결정이 끝나서 닫는 알림(승인, 보류 해제)은 전처럼 `Resolve`다: 주인이 아직 보지 않았으면 읽지 않음으로 남는다.
+   - 화면의 알림 캐시: "resolved" 사건의 행이 읽음으로 바뀌었으면 읽지 않은 목록에서 빼고 읽지 않은 수를 줄인다. 그래서 종 단추의 수가 바로 줄어든다. 전에는 열린 알림의 수만 맞췄다.
+   - 창의 목록(이력)에는 앞 알림이 읽음으로 남는다. AO의 이력은 지난 알림을 모두 보이는 곳이라 그대로 둔다(숨기기는 고르지 않은 방식).
+   - daemon 연결은 AO 알림 관리자가 `ResolveReplaced`를, SQLite 저장소가 `MarkNotificationsRead`를 가졌는지 빌드 때 확인한다.
+2. **F30: 계획 에이전트가 물으면 요청 문구가 사라진다.** 화면의 "A new plan version was requested: it is proposed for your approval…"는 b74부터 Run이 움직이면 사라진다(CL-153의 3). 새 버전 요청에 계획 에이전트가 질문하는 것(`needs_input`)은 거기에 없었다.
+   - 이제 그 Run의 계획 요청 가운데 답을 기다리는 것이 생기거나 바뀌면 문구가 사라진다. 질문은 "Plan requests" 구역의 "Needs your answer"가 알린다.
+   - 답한 뒤 계획 에이전트가 다시 돌아도 문구는 다시 나오지 않는다.
+3. **F31: 계획 라운드가 다하면 계획 에이전트를 부르지 않는다.** Run의 계획 라운드는 `limits.max_planning_rounds`(기본 3)에 더 준 것을 더한 수다. 제안마다 하나를 쓴다(첫 계획 포함, 거두기는 아님, CL-103). 엔진은 라운드가 다한 제안을 거부했지만, 그 판단은 계획 에이전트가 돈 뒤였다.
+   - 엔진에 `Controller.PlanningRoundsLeft`를 두었다: 원장에서 남은 라운드를 읽는다.
+   - AO 서비스의 `StartPlan`은 Run의 계획을 다시 청할 때(승인 전 재계획, 실행 중 새 버전) 남은 라운드가 0이면 거부한다: `409 MANAGED_RUN_PRECONDITION`, "no planning rounds left …". 계획 에이전트는 부르지 않고 계획 요청도 남지 않는다. 같은 요청 ID를 다시 보내면 전처럼 그 요청을 돌려준다.
+   - Run 상세(`GET /managed-runs/{runId}`)에 `planningRoundsLeft`를 더했다. Run이 아직 계획을 받을 수 있을 때(승인 전이거나 새 버전을 청할 수 있을 때)만 있다.
+   - 화면은 그 값이 0이면 요청 양식 대신 "This run's planning rounds are used up: …"를 보인다. 승인 전과 실행 중의 두 문장이고 8개 언어다. 값이 없는 옛 daemon에서는 양식이 전처럼 열린다.
+   - 이미 질문을 기다리는 요청에 답하는 것은 막지 않았다. 질문 중에 다른 요청이 마지막 라운드를 쓰는 드문 경우에만, 계획 에이전트가 돈 뒤 거부된다.
+   - 라운드를 더 주는 것(`grant_budget`의 `planning`)은 그대로 API로 한다. 화면 단추는 없다.
+
+- 엔진 모듈: `engine/controller.go`(`PlanningRoundsLeft`), 시험 `engine/commands_test.go`·`engine/migrate_test.go`.
+- AO: `b75_managedrun_replaced_notices_planning_rounds.patch`(24개 파일). 알림 `notify/manager.go`와 시험, 서비스 `service.go`·`api.go`·`planning.go`와 시험, HTTP `dto.go`·`managed_runs.go`, 생성 스펙 `openapi.yaml`과 화면 타입 `schema.ts`, `daemon/managedrun_wiring.go`, 화면 `ManagedRunsView.tsx`·`lib/notifications.ts`와 시험, 번역 8개.
+- 확인: `evaluation_plan.md` 6.102.
+
+상태: 구현·시험 끝. 실제 daemon에서는 다음 실측 때 본다(재구성 뒤 종 단추의 수, 질문 중의 문구, 라운드가 다한 Run의 화면).
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

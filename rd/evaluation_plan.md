@@ -1937,3 +1937,25 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 - B09, B10, B16, 계획 에이전트는 그대로다. F26·F27·F28의 실제 확인은 이미 뺀 남은 것의 근거다. 새로 찾은 F29(B16), F30(B10), F31(계획 에이전트)이 남은 것에 더해진다.
 
 Σ 3075, 96.09%. 수용 시험 87% 그대로.
+
+### 6.102 바뀐 결정의 앞 알림, 질문 중의 요청 문구, 계획 라운드가 다한 Run: F29·F30·F31 (2026-12-20, 새 PC, CL-154)
+
+사용자가 15차 실측(6.101)이 찾은 F29·F30·F31을 고치기로 했다. F29는 "교체한 알림만 읽음 처리"를 골랐다. 결정은 CL-154다.
+- 엔진 모듈: 남은 계획 라운드를 읽는 `Controller.PlanningRoundsLeft`.
+- AO patch: `b75_managedrun_replaced_notices_planning_rounds.patch`(24개 파일).
+- 구독 사용 없음. 엔진 전체 시험, AO 시험, package_check는 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| F29 바꾼 것 | AO `notify.Manager.ResolveReplaced`: 세션의 열린 알림을 닫고 읽음으로 표시한 뒤 읽음인 행을 "resolved"로 보낸다. 저장소가 읽음 표시를 못 하면 `Resolve`와 같고, 실패하면 닫힌 채 읽지 않은 행을 보내고 오류. 서비스는 바뀐 결정의 앞 알림에만 쓴다(`ReplacedResolver`), 끝난 결정은 전처럼 `Resolve`. 화면의 알림 캐시는 읽음이 된 행을 읽지 않은 목록에서 빼고 수를 줄인다. daemon은 둘의 메서드를 빌드 때 확인 |
+| F29 시험 | AO `TestManagerResolveReplacedMarksTheClosedRowsRead`: 바뀐 세션의 행만 닫히고 읽음, 사건의 행도 읽음, 다시 부르면 읽음 표시를 다시 하지 않음, `Resolve`는 읽지 않음으로 둠. `TestManagerResolveReplacedFailures`: 읽음 표시 실패는 닫힌 채 읽지 않은 행을 보내고 오류, PR·빈 세션·모르는 종류는 거부, 읽음 표시가 없는 저장소는 `Resolve`처럼. 서비스 `TestServiceClosesReplacedNoticesAsRead`: 순서가 "알림 apply:20, 교체 닫기, 알림 apply:26, 닫기"(끝난 결정은 보통 닫기). 화면 `notifications.test.ts` 하나: 읽음으로 닫힌 행이 읽지 않은 목록과 수에서 빠지고 이력에는 읽음으로 남음, 다른 알림의 수는 그대로 |
+| F30 바꾼 것 | 화면의 "새 계획 버전 요청" 문구가 묶인 Run 상태에, 그 Run의 계획 요청 가운데 답을 기다리는 것(id와 갱신 시각)을 더했다 |
+| F30 시험 | 화면 시험 하나: 요청 → 문구 → 계획 요청이 `needs_input` → 사라짐 → 답한 뒤 `planning` → 다시 나오지 않음. 고치기 전 코드에서는 문구가 남는다(묶인 상태가 바뀌지 않음) |
+| F31 바꾼 것 | 엔진 `PlanningRoundsLeft`. 서비스 `StartPlan`이 Run의 계획을 다시 청할 때 남은 라운드가 0이면 `409 MANAGED_RUN_PRECONDITION`으로 거부(계획 에이전트를 부르지 않고 계획 요청도 남지 않음). Run 상세의 `planningRoundsLeft`(계획을 받을 수 있는 Run에만). 생성 스펙과 화면 타입에 한 필드. 화면은 0이면 양식 대신 안내(승인 전·실행 중 두 문장, 8개 언어) |
+| F31 시험 | 엔진 `TestProposePlanLimits`: 남은 라운드 2 → 두 번 제안 뒤 0 → 거부된 넷째 뒤에도 0 → 1을 더 주면 1, 모르는 Run은 `ErrUnknownRun`. `TestPlanMigrationCommands`: 새 버전 제안 뒤 1, 그다음 0. 서비스 `TestServicePlanRepairsAsksAndRevises`: 첫 계획 뒤 상세가 2, 세 번 제안 뒤 0, 넷째 요청은 "no planning rounds left"로 거부되고 계획 에이전트 호출 수가 그대로, 계획 요청이 없음, 승인한 뒤에도 0. `TestServicePlansANewVersionOfAWorkingRun`: 취소된 Run에는 값이 없음. 화면 시험 하나: 실행 중 0이면 새 버전 양식 대신 안내, 승인 전 0이면 재계획 양식 대신 안내, 1이면 양식 |
+| 시험 묶음 | 엔진 전체(`go test -timeout 90m ./...`) 25개 패키지 통과(engine 886.6초). AO: 서비스(126.5초), 알림, HTTP와 생성 스펙(`apispec`·`specgen`), SQLite 저장소 통과. `httpd/controllers`는 Windows의 알려진 실패 4개(회귀 스크립트의 `HTTP_KNOWN`: 경로·symlink 권한·이름 바꾸기·git URL)만 실패하고, 그 넷을 빼면 통과. `go build ./...`, `go vet`(알림·서비스·daemon), daemon 시험 빌드 통과. 화면: `ManagedRunsView.test.tsx` 62개(60 → 62), `notifications.test.ts` 44개(43 → 44), i18n·알림 창·hook 시험 88개 파일 823개 통과. 타입 검사 통과 |
+| AO patch | patch 작업 트리 HEAD `7bb3d30af4`(b75), tree `3827a774d4178f355c25812ffa14c514b0e571f2`. `package_check.sh e16e6f002 7bb3d30af4`: patch 65개 적용, tree가 작업 트리 HEAD와 같다. `ao.exe` 빌드, 서비스(100.5초)·HTTP(9.5초) 시험 통과, PACKAGE CHECK OK |
+| 실측 빌드 | `b12/bin/ao.exe`를 b75와 CL-154의 엔진까지로 다시 빌드했다(12-20 20:56). 띄워 보지 않았다 |
+| 하지 않은 것 | 실제 daemon에서의 확인: 재구성 뒤 종 단추의 수, 질문 중의 문구, 라운드가 다한 Run의 화면. 다음 화면 실측에서 본다. 이미 질문을 기다리는 요청에 답하는 것은 라운드를 보지 않는다(질문 중에 다른 요청이 마지막 라운드를 쓰는 드문 경우) |
+
+진척: 값 그대로. F29·F30·F31은 15차 실측이 찾은 작은 결함이고, 이번에 B16·B10·B18의 남은 것에서 빠진다. 실제 daemon 확인은 다음 실측의 몫이다. Σ 3075, 96.09%. 수용 시험 87% 그대로.

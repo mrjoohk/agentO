@@ -403,6 +403,19 @@ func (c *Controller) Projection(ctx context.Context, runID string) (fact.Project
 	return st.proj, nil
 }
 
+// PlanningRoundsLeft returns how many more plans the run may be proposed:
+// its planning rounds (limits.max_planning_rounds and what was granted)
+// less every proposal so far, a withdrawal not counted (CL-103). A plan or
+// plan version proposed when none is left is refused, so a caller asks
+// this before it runs the planning agent for one (B12 F31).
+func (c *Controller) PlanningRoundsLeft(ctx context.Context, runID string) (int64, error) {
+	st, err := c.load(ctx, runID)
+	if err != nil {
+		return 0, err
+	}
+	return st.led.RunRemaining(budget.Planning), nil
+}
+
 // errStore marks a failure of the fact or effect store. Step returns such
 // errors as they are; any other failure of a transition becomes a hold, so
 // that a permanent problem shows up instead of being retried silently.

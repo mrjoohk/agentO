@@ -1,0 +1,853 @@
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 73ec11eb52..293fabff4a 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
+ 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+@@ -22,6 +23,16 @@ import (
+ // otherwise only turn managed runs off at run time.
+ var _ managedrunsession.SessionManager = (*sessionmanager.Manager)(nil)
+ 
++// AO's notification writer closes a replaced managed run notification as
++// read (B12 F29), and its store is the one that marks rows read: without
++// either the bell would count the replaced notification again.
++var (
++	_ managedrunsvc.ReplacedResolver = (*notify.Manager)(nil)
++	_ interface {
++		MarkNotificationsRead(ctx context.Context, ids []string) (int64, error)
++	} = (*sqlite.Store)(nil)
++)
++
+ // newManagedRunService wires managed runs (B16): the engine's stores are the
+ // SQLite ledger (B01), its git and its check and reviewer processes go
+ // through AO's process package (SEAM-09: no console windows on Windows), its
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 1bf65b8722..fda2c6394d 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -19136,6 +19136,14 @@ components:
+           items:
+             $ref: '#/components/schemas/ManagedRunDecision'
+           type: array
++        planningRoundsLeft:
++          description: How many more plans the run may be proposed (limits.max_planning_rounds
++            and grants, less every proposal so far; a withdrawal is not one), told
++            while its plan waits for approval or a new plan version can be asked for.
++            With none left the planning agent is not asked for another plan.
++          type:
++          - "null"
++          - integer
+         projection:
+           description: Derived run and task state.
+         workerWaits:
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index cf35c5399a..9d148d4e11 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3946,14 +3946,15 @@ type ManagedRunDecision struct {
+ // allowed_actions and blocked_reasons of the run and each task) and its
+ // open decisions.
+ type ManagedRunResponse struct {
+-	Projection       any                    `json:"projection" description:"Derived run and task state."`
+-	PendingDecisions []ManagedRunDecision   `json:"pendingDecisions"`
+-	HostWaits        []ManagedRunHostWait   `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
+-	Activities       []ManagedRunActivity   `json:"activities" description:"Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded."`
+-	WorkerWaits      []ManagedRunWorkerWait `json:"workerWaits" description:"Requests of the run's workers that wait for the owner's answer, in the order of the plan's tasks: observations beside the derived state, not recorded facts. The owner answers in the worker's AO session."`
+-	LastSeq          int64                  `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
+-	HostRef          string                 `json:"hostRef"`
+-	Cleanup          any                    `json:"cleanup,omitempty" description:"The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now."`
++	Projection         any                    `json:"projection" description:"Derived run and task state."`
++	PendingDecisions   []ManagedRunDecision   `json:"pendingDecisions"`
++	HostWaits          []ManagedRunHostWait   `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
++	Activities         []ManagedRunActivity   `json:"activities" description:"Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded."`
++	WorkerWaits        []ManagedRunWorkerWait `json:"workerWaits" description:"Requests of the run's workers that wait for the owner's answer, in the order of the plan's tasks: observations beside the derived state, not recorded facts. The owner answers in the worker's AO session."`
++	LastSeq            int64                  `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
++	HostRef            string                 `json:"hostRef"`
++	Cleanup            any                    `json:"cleanup,omitempty" description:"The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now."`
++	PlanningRoundsLeft *int64                 `json:"planningRoundsLeft,omitempty" description:"How many more plans the run may be proposed (limits.max_planning_rounds and grants, less every proposal so far; a withdrawal is not one), told while its plan waits for approval or a new plan version can be asked for. With none left the planning agent is not asked for another plan."`
+ }
+ 
+ // ManagedRunChangesQuery is the reconnecting client's cursor.
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index cb060a03c2..15cd125f5d 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -154,7 +154,7 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 		workers = append(workers, w)
+ 	}
+ 	out := ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, Activities: acts, WorkerWaits: workers,
+-		LastSeq: d.LastSeq, HostRef: d.HostRef}
++		LastSeq: d.LastSeq, HostRef: d.HostRef, PlanningRoundsLeft: d.PlanningRoundsLeft}
+ 	if d.Cleanup != nil {
+ 		out.Cleanup = d.Cleanup
+ 	}
+diff --git a/backend/internal/notify/manager.go b/backend/internal/notify/manager.go
+index 2964f5988f..96b984e9a7 100644
+--- a/backend/internal/notify/manager.go
++++ b/backend/internal/notify/manager.go
+@@ -142,6 +142,58 @@ func (m *Manager) Resolve(ctx context.Context, res Resolution) error {
+ 	return m.publishResolved(ctx, resolved)
+ }
+ 
++// readMarker is implemented by stores that mark notifications read (the
++// SQLite store).
++type readMarker interface {
++	MarkNotificationsRead(ctx context.Context, ids []string) (int64, error)
++}
++
++// ResolveReplaced is Resolve for notifications a newer one replaces: the
++// managed run decision they told of was replaced by another (its package
++// was built again, its task held again) and the newer notification follows.
++// They are closed and marked read, so the bell counts only the newer one
++// (B12 F29). Other resolutions keep what the owner has seen as it was.
++func (m *Manager) ResolveReplaced(ctx context.Context, res Resolution) error {
++	if m == nil || m.store == nil {
++		return errors.New("notify: store is required")
++	}
++	if !res.Type.Valid() {
++		return fmt.Errorf("notify resolve: %w", domain.ErrInvalidNotificationType)
++	}
++	if res.SessionID == "" || res.PRURL != "" {
++		return errors.New("notify resolve replaced: a session id and no pr url are required")
++	}
++	at := res.ResolvedAt
++	if at.IsZero() {
++		at = m.clock().UTC()
++	}
++	m.barrier.Lock()
++	defer m.barrier.Unlock()
++	resolved, err := m.store.ResolveSessionNotifications(ctx, res.SessionID, res.Type, at)
++	if err != nil {
++		return fmt.Errorf("notify resolve: %w", err)
++	}
++	if rm, ok := m.store.(readMarker); ok && len(resolved) > 0 {
++		ids := make([]string, 0, len(resolved))
++		for _, rec := range resolved {
++			if rec.Status == domain.NotificationUnread {
++				ids = append(ids, rec.ID)
++			}
++		}
++		if len(ids) > 0 {
++			if _, err := rm.MarkNotificationsRead(ctx, ids); err != nil {
++				// Closed but still unread is what Resolve leaves: publish that.
++				_ = m.publishResolved(ctx, resolved)
++				return fmt.Errorf("notify mark replaced read: %w", err)
++			}
++			for i := range resolved {
++				resolved[i].Status = domain.NotificationRead
++			}
++		}
++	}
++	return m.publishResolved(ctx, resolved)
++}
++
+ // Reconcile closes notifications whose resolving transition happened while the
+ // daemon was down. Lifecycle only observes live transitions, so without this a
+ // restart could strand a needs-input row as unresolved forever.
+diff --git a/backend/internal/notify/manager_test.go b/backend/internal/notify/manager_test.go
+index 7f3803148e..f6c234452c 100644
+--- a/backend/internal/notify/manager_test.go
++++ b/backend/internal/notify/manager_test.go
+@@ -213,6 +213,122 @@ func TestManagerResolvePrefersPRScope(t *testing.T) {
+ 	}
+ }
+ 
++// readingStore is a fakeStore that also marks rows read, like the SQLite store.
++type readingStore struct {
++	*fakeStore
++	readErr error
++	read    [][]string
++}
++
++func (r *readingStore) MarkNotificationsRead(_ context.Context, ids []string) (int64, error) {
++	if r.readErr != nil {
++		return 0, r.readErr
++	}
++	r.read = append(r.read, ids)
++	var n int64
++	for i, rec := range r.rows {
++		for _, id := range ids {
++			if rec.ID == id && rec.Status == domain.NotificationUnread {
++				r.rows[i].Status = domain.NotificationRead
++				n++
++			}
++		}
++	}
++	return n, nil
++}
++
++// A notification a newer one replaces is closed and marked read, so the bell
++// counts only the newer one; an ordinary resolution keeps what the owner has
++// seen as it was (B12 F29).
++func TestManagerResolveReplacedMarksTheClosedRowsRead(t *testing.T) {
++	now := time.Date(2026, 12, 20, 16, 24, 0, 0, time.UTC)
++	st := &readingStore{fakeStore: &fakeStore{rows: []domain.NotificationRecord{
++		{ID: "ntf_1", SessionID: "b12-sample-2", ProjectID: "b12", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++		{ID: "ntf_2", SessionID: "b12-sample-1", ProjectID: "b12", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++	}}}
++	hub := NewHub()
++	ch, unsub := hub.Subscribe("")
++	defer unsub()
++	mgr := New(Deps{Store: st, Publisher: hub, Clock: func() time.Time { return now }})
++
++	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2"}); err != nil {
++		t.Fatalf("ResolveReplaced: %v", err)
++	}
++	if got := st.rows[0]; !got.Resolved() || got.Status != domain.NotificationRead {
++		t.Fatalf("replaced row = %+v, want resolved and read", got)
++	}
++	if got := st.rows[1]; got.Resolved() || got.Status != domain.NotificationUnread {
++		t.Fatalf("other session's row = %+v, want untouched", got)
++	}
++	select {
++	case got := <-ch:
++		if got.Kind != domain.NotificationResolved || got.Record.ID != "ntf_1" || got.Record.Status != domain.NotificationRead {
++			t.Fatalf("published = %+v", got)
++		}
++	default:
++		t.Fatal("expected published resolution")
++	}
++	// Nothing open on the session: nothing to mark.
++	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2"}); err != nil {
++		t.Fatalf("ResolveReplaced again: %v", err)
++	}
++	if len(st.read) != 1 {
++		t.Fatalf("mark-read calls %v, want one", st.read)
++	}
++	// Resolve itself leaves the row unread.
++	if err := mgr.Resolve(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-1"}); err != nil {
++		t.Fatalf("Resolve: %v", err)
++	}
++	if got := st.rows[1]; !got.Resolved() || got.Status != domain.NotificationUnread {
++		t.Fatalf("resolved row = %+v, want resolved and still unread", got)
++	}
++}
++
++// A store that cannot mark rows read still closes them, and the failure is
++// told; a PR or an empty session is refused.
++func TestManagerResolveReplacedFailures(t *testing.T) {
++	st := &readingStore{fakeStore: &fakeStore{rows: []domain.NotificationRecord{
++		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++	}}, readErr: errors.New("disk full")}
++	hub := NewHub()
++	ch, unsub := hub.Subscribe("")
++	defer unsub()
++	mgr := New(Deps{Store: st, Publisher: hub, Clock: func() time.Time { return time.Now() }})
++	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "mer-1"}); err == nil {
++		t.Fatal("a failed mark-read was not told")
++	}
++	if got := st.rows[0]; !got.Resolved() || got.Status != domain.NotificationUnread {
++		t.Fatalf("row = %+v, want resolved and unread", got)
++	}
++	select {
++	case got := <-ch:
++		if got.Kind != domain.NotificationResolved || got.Record.Status != domain.NotificationUnread {
++			t.Fatalf("published = %+v", got)
++		}
++	default:
++		t.Fatal("expected published resolution")
++	}
++	for _, res := range []Resolution{
++		{Type: domain.NotificationNeedsInput},
++		{Type: domain.NotificationReadyToMerge, SessionID: "mer-1", PRURL: "https://x/pull/1"},
++		{Type: "surprise", SessionID: "mer-1"},
++	} {
++		if err := mgr.ResolveReplaced(context.Background(), res); err == nil {
++			t.Fatalf("ResolveReplaced(%+v) was accepted", res)
++		}
++	}
++	// A store without mark-read closes the row as Resolve does.
++	plain := &fakeStore{rows: []domain.NotificationRecord{
++		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++	}}
++	if err := New(Deps{Store: plain}).ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "mer-1"}); err != nil {
++		t.Fatalf("ResolveReplaced on a plain store: %v", err)
++	}
++	if got := plain.rows[0]; !got.Resolved() || got.Status != domain.NotificationUnread {
++		t.Fatalf("plain store row = %+v", got)
++	}
++}
++
+ func TestManagerResolveRejectsUnknownType(t *testing.T) {
+ 	mgr := New(Deps{Store: &fakeStore{}, Clock: func() time.Time { return time.Now() }})
+ 	err := mgr.Resolve(context.Background(), Resolution{Type: "surprise", SessionID: "mer-1"})
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index dd1d1aacec..eb72e9faeb 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -80,6 +80,27 @@ type RunDetail struct {
+ 	// Cleanup is the last cleanup the run recorded (B19), nil when it has
+ 	// none: the screen shows it after a reload too.
+ 	Cleanup *LastCleanup `json:"cleanup,omitempty"`
++	// PlanningRoundsLeft is how many more plans the run may be proposed
++	// (limits.max_planning_rounds and grants, less every proposal so far),
++	// told while the run can still get one: its plan waits for approval or
++	// a new plan version can be asked for. Nil otherwise. With none left
++	// the planning agent is not asked (B12 F31).
++	PlanningRoundsLeft *int64 `json:"planningRoundsLeft,omitempty"`
++}
++
++// takesNewPlan reports whether a run can still get a plan from the planning
++// agent: a revision of a plan that waits for approval, or a new plan version
++// of an approved run that works (the cases StartPlan accepts).
++func takesNewPlan(r fact.RunView) bool {
++	if !r.PlanApproved {
++		return r.Phase == fact.PhaseAwaitingPlanApproval || r.Phase == fact.PhaseDraft
++	}
++	switch {
++	case r.ApplyApproved != nil, r.Phase == fact.PhaseApplying, r.Phase == fact.PhaseApplied,
++		r.Phase == fact.PhaseCancelled, r.Phase == fact.PhaseRecovering:
++		return false
++	}
++	return r.Migration == nil || r.Migration.State != fact.MigrationStateApproved
+ }
+ 
+ // LastCleanup is the last cleanup a finished run recorded: what it did with
+@@ -244,8 +265,17 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 			return RunDetail{}, err
+ 		}
+ 	}
++	var rounds *int64
++	if takesNewPlan(pr.Run) {
++		n, err := pc.c.PlanningRoundsLeft(ctx, runID)
++		if err != nil {
++			return RunDetail{}, engineError(err)
++		}
++		rounds = &n
++	}
+ 	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, Activities: acts,
+-		WorkerWaits: s.workerWaitsOf(runID), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal, Cleanup: cleanup}, nil
++		WorkerWaits: s.workerWaitsOf(runID), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal, Cleanup: cleanup,
++		PlanningRoundsLeft: rounds}, nil
+ }
+ 
+ // lastCleanup reads the run's last WorkspacesCleaned fact, nil when the run
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 5cfe68b532..9636d744e0 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -178,6 +178,19 @@ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error)
+ 			return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
+ 				fmt.Sprintf("run %s is at request revision %d, the request says %d", in.RunID, r.RequestRevision, req.Revision), nil)
+ 		}
++		// The run would refuse the plan once its planning rounds are used up:
++		// the agent is not asked for it (B12 F31). A repeated request ID is
++		// the same job, whatever became of it.
++		if !repeated {
++			left, err := pc.c.PlanningRoundsLeft(ctx, in.RunID)
++			if err != nil {
++				return PlanJob{}, engineError(err)
++			}
++			if left <= 0 {
++				return PlanJob{}, apierr.Conflict("MANAGED_RUN_PRECONDITION",
++					fmt.Sprintf("run %s has no planning rounds left (limits.max_planning_rounds): the planning agent is not asked for another plan", in.RunID), nil)
++			}
++		}
+ 		job.RunID, job.revise, job.migrate = in.RunID, true, r.PlanApproved
+ 	}
+ 	s.mu.Lock()
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index e0ce9c8d88..44b7f3e6f5 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -186,6 +186,19 @@ func TestServicePlanRepairsAsksAndRevises(t *testing.T) {
+ 	}
+ 	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
+ 	first := pr.Run.PlanDigest
++	// The run tells how many plans it may still be proposed: the first plan
++	// was one of its three rounds, the questions before it none (B12 F31).
++	roundsLeft := func(want int64) {
++		t.Helper()
++		d, err := f.svc.Get(ctx, job.RunID)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if d.PlanningRoundsLeft == nil || *d.PlanningRoundsLeft != want {
++			t.Fatalf("planning rounds left %v, want %d", d.PlanningRoundsLeft, want)
++		}
++	}
++	roundsLeft(2)
+ 
+ 	// Feedback: a second proposal on the same run.
+ 	scoped := strings.Replace(planT01, "src/t01.txt", "src/two.txt", 1)
+@@ -251,10 +264,31 @@ func TestServicePlanRepairsAsksAndRevises(t *testing.T) {
+ 	if !strings.Contains(reason, "ask-2d") {
+ 		t.Fatalf("revision reason %q", reason)
+ 	}
++	// Three plans were proposed: the run takes no fourth, so the agent is
++	// not asked for one (B12 F31: it ran and the engine refused its plan).
++	roundsLeft(0)
++	f.planner.mu.Lock()
++	calls := len(f.planner.briefs)
++	f.planner.mu.Unlock()
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-2e", Request: asked.Request, RunID: job.RunID, Feedback: "smaller"}); apiCode(err) != "MANAGED_RUN_PRECONDITION" ||
++		!strings.Contains(err.Error(), "no planning rounds left") {
++		t.Fatalf("a fourth plan: %v", err)
++	}
++	f.planner.mu.Lock()
++	after := len(f.planner.briefs)
++	f.planner.mu.Unlock()
++	if after != calls {
++		t.Fatalf("the planning agent ran %d more times for a refused request", after-calls)
++	}
++	if _, err := f.svc.GetPlan(ctx, "ask-2e"); apiCode(err) != "MANAGED_RUN_PLAN_NOT_FOUND" {
++		t.Fatalf("a refused request left a job: %v", err)
++	}
+ 	if _, err := f.svc.Command(ctx, job.RunID, Command{CommandID: "ap-2d", Type: CmdApprovePlan, Payload: mustJSON(t, engine.ApprovePlanCmd{
+ 		PlanDigest: pr.Run.PlanDigest, RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion})}); err != nil {
+ 		t.Fatalf("approve the answered revision: %v", err)
+ 	}
++	// Approved and working, the run still tells it: no new version either.
++	roundsLeft(0)
+ 	cancel()
+ 	<-done
+ }
+@@ -525,6 +559,10 @@ func TestServicePlansANewVersionOfAWorkingRun(t *testing.T) {
+ 	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "ask-v3", Request: job.Request, RunID: job.RunID, Feedback: "x"}); apiCode(err) != "MANAGED_RUN_PRECONDITION" {
+ 		t.Fatalf("version of a cancelled run: %v", err)
+ 	}
++	// A run that takes no plan any more tells no planning rounds.
++	if d, err := f.svc.Get(ctx, job.RunID); err != nil || d.PlanningRoundsLeft != nil {
++		t.Fatalf("planning rounds of a cancelled run %v (%v)", d.PlanningRoundsLeft, err)
++	}
+ 	cancel()
+ 	<-done
+ }
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index a5a9b06237..664879b124 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -38,6 +38,13 @@ type Notifier interface {
+ 	Resolve(ctx context.Context, res ports.NotificationResolution) error
+ }
+ 
++// ReplacedResolver is implemented by notifiers that close a replaced
++// notification as read (notify.Manager): the newer notification of the
++// same session follows, and the bell counts only it (B12 F29).
++type ReplacedResolver interface {
++	ResolveReplaced(ctx context.Context, res ports.NotificationResolution) error
++}
++
+ // Agents builds the work tree, worker and reviewer ports of a project. The
+ // default (AOAgents) uses AO sessions and the headless CLI reviewer; tests
+ // replace it.
+@@ -521,7 +528,9 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 		// after the target moved, the task was held again): the earlier
+ 		// notification is not the owner's to act on any more. It is closed
+ 		// before the new one comes, unless another decision of its session is
+-		// still open (B12 F28: two "needs your input" for one session).
++		// still open (B12 F28: two "needs your input" for one session), and
++		// marked read where the notifier can: the bell counts the new one
++		// only (B12 F29).
+ 		if had {
+ 			s.mu.Lock()
+ 			other := false
+@@ -532,7 +541,14 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 			}
+ 			s.mu.Unlock()
+ 			if !other {
+-				if err := s.d.Notify.Resolve(ctx, ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: prev.session, ResolvedAt: s.d.Now()}); err != nil {
++				res := ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: prev.session, ResolvedAt: s.d.Now()}
++				var err error
++				if rr, ok := s.d.Notify.(ReplacedResolver); ok {
++					err = rr.ResolveReplaced(ctx, res)
++				} else {
++					err = s.d.Notify.Resolve(ctx, res)
++				}
++				if err != nil {
+ 					s.d.Logger.Warn("managedrun: resolve notification", "session", prev.session, "error", err)
+ 				}
+ 			}
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 7b69be59db..2cfe31c610 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -470,6 +470,38 @@ func TestServiceStartResumesUnfinishedRuns(t *testing.T) {
+ 	}
+ }
+ 
++// replacingNotifier closes replaced notifications as read, like notify.Manager.
++type replacingNotifier struct{ *notifier }
++
++func (n replacingNotifier) ResolveReplaced(_ context.Context, r ports.NotificationResolution) error {
++	n.mu.Lock()
++	defer n.mu.Unlock()
++	n.calls = append(n.calls, "replace "+string(r.SessionID))
++	return nil
++}
++
++// A notification whose decision a newer one replaced is closed as read where
++// the notifier can, so the bell counts the newer one only; a decision that is
++// made closes its notification as before (B12 F29).
++func TestServiceClosesReplacedNoticesAsRead(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	rn := replacingNotifier{&notifier{}}
++	f.svc.d.Notify = rn
++	apply := fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseAwaitingApplyApproval, FinalPackageSeq: 20, LastSeq: 20},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateIntegrated, Attempt: "att-1", LastSeq: 15}}}
++	f.svc.syncNotices(ctx, apply)
++	apply.Run.FinalPackageSeq, apply.Run.LastSeq = 26, 26
++	f.svc.syncNotices(ctx, apply)
++	held := apply
++	held.Run.Phase, held.Run.LastSeq = fact.PhaseApplied, 27
++	f.svc.syncNotices(ctx, held)
++	want := "notify managedrun:run-1:run:apply:20, replace mer-att-1, notify managedrun:run-1:run:apply:26, resolve mer-att-1"
++	if got := strings.Join(rn.calls, ", "); got != want {
++		t.Fatalf("calls %s, want %s", got, want)
++	}
++}
++
+ // Task holds of attempts that have an AO session become one needs-input
+ // notification per decision, resolved when the hold is gone.
+ func TestServiceNotifiesTaskDecisions(t *testing.T) {
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 175437823c..4fddd51222 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6647,6 +6647,8 @@ export interface components {
+              */
+             lastSeq: number;
+             pendingDecisions: components["schemas"]["ManagedRunDecision"][];
++            /** @description How many more plans the run may be proposed (limits.max_planning_rounds and grants, less every proposal so far; a withdrawal is not one), told while its plan waits for approval or a new plan version can be asked for. With none left the planning agent is not asked for another plan. */
++            planningRoundsLeft?: null | number;
+             /** @description Derived run and task state. */
+             projection: unknown;
+             /** @description Requests of the run's workers that wait for the owner's answer, in the order of the plan's tasks: observations beside the derived state, not recorded facts. The owner answers in the worker's AO session. */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 7e9a36f07f..c57f3a105b 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -3,6 +3,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { ManagedRunsView } from "./ManagedRunsView";
++import { managedRunPlansQueryKey } from "../hooks/useManagedRuns";
+ 
+ const mocks = vi.hoisted(() => ({
+ 	get: vi.fn(),
+@@ -892,6 +893,62 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.queryByText(/A new plan version was requested/)).toBeNull();
+ 	});
+ 
++	// The planning agent asks before it proposes: the questions wait for the
++	// owner, no proposal does, so the note that one is coming goes (B12 F30).
++	it("drops the note that a plan version was requested when the planning agent asks", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true });
++		const request = { packageId: "rp-1", title: "Multiply", requirements: [{ id: "REQ-01", text: "mul works" }] };
++		const created = { id: "p1", projectId: "demo", state: "created", runId: "run-a", request, questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" };
++		mocks.plans = [created];
++		mocks.post.mockResolvedValue({ data: { id: "p2", state: "planning" }, error: undefined });
++		const { client } = renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await user.type(await screen.findByRole("textbox", { name: "What should change in the plan of this running run" }), "power too");
++		await user.click(screen.getByRole("button", { name: "Ask for a new plan version" }));
++		expect(await screen.findByText(/A new plan version was requested/)).toBeInTheDocument();
++
++		mocks.plans = [
++			{ ...created, id: "p2", state: "needs_input", questions: ["Is power in the requirements?"], startedAt: "2026-11-19T00:01:00Z", updatedAt: "2026-11-19T00:01:10Z" },
++			created,
++		];
++		await client.refetchQueries({ queryKey: managedRunPlansQueryKey });
++		await waitFor(() => expect(screen.queryByText(/A new plan version was requested/)).toBeNull());
++		// Answered, the agent works again: the note does not come back.
++		mocks.plans = [{ ...created, id: "p2", state: "planning", startedAt: "2026-11-19T00:01:00Z", updatedAt: "2026-11-19T00:02:00Z" }, created];
++		await client.refetchQueries({ queryKey: managedRunPlansQueryKey });
++		await screen.findByRole("button", { name: "Ask for a new plan version" });
++		expect(screen.queryByText(/A new plan version was requested/)).toBeNull();
++	});
++
++	// A run whose planning rounds are used up takes no other plan: the form is
++	// not offered, and the run says why (B12 F31). A daemon that does not tell
++	// the rounds keeps the form.
++	it("does not offer another plan once the run's planning rounds are used up", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running"), summary("run-b", "awaiting_plan_approval", { pendingDecisions: 1 }), summary("run-c", "running")];
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true }, { planningRoundsLeft: 0 });
++		mocks.details["run-b"] = detail("run-b", "awaiting_plan_approval", ["approve_plan", "cancel_run"], {}, { planningRoundsLeft: 0 });
++		mocks.details["run-c"] = detail("run-c", "running", ["cancel_run"], { plan_approved: true }, { planningRoundsLeft: 1 });
++		const request = { packageId: "rp-1", title: "Multiply", requirements: [{ id: "REQ-01", text: "mul works" }] };
++		const job = { projectId: "demo", state: "created", request, questions: [], approvable: true, attempts: 1, startedAt: "2026-11-19T00:00:00Z", updatedAt: "2026-11-19T00:00:00Z" };
++		mocks.plans = [{ ...job, id: "p1", runId: "run-a" }, { ...job, id: "p2", runId: "run-b" }, { ...job, id: "p3", runId: "run-c" }];
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByText(/no new plan version can be asked for/)).toBeInTheDocument();
++		expect(screen.queryByRole("button", { name: "Ask for a new plan version" })).not.toBeInTheDocument();
++		expect(screen.queryByRole("textbox", { name: "What should change in the plan of this running run" })).not.toBeInTheDocument();
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		expect(await screen.findByText(/no other plan can be asked for/)).toBeInTheDocument();
++		expect(screen.queryByRole("button", { name: "Ask for a new plan" })).not.toBeInTheDocument();
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-c" }));
++		expect(await screen.findByRole("button", { name: "Ask for a new plan version" })).toBeInTheDocument();
++		expect(screen.queryByText(/planning rounds are used up/)).toBeNull();
++	});
++
+ 	it("shows whether remote callers reach managed runs", async () => {
+ 		renderView();
+ 		expect(await screen.findByTestId("managed-run-remote")).toHaveTextContent("Remote access off");
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index c353b88400..3c94f19b10 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -397,7 +397,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				</section>
+ 			) : null}
+ 
+-			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} working={canAskForPlanVersion(run)} migration={run.migration} />
++			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} working={canAskForPlanVersion(run)} migration={run.migration}
++				roundsLeft={detail.data?.planningRoundsLeft} />
+ 
+ 			{run.guidance ? (
+ 				<GuidanceSection guidance={run.guidance} busy={command.isPending}
+@@ -773,7 +774,7 @@ function TaskRow({ task, activity, busy, onDecide }:{ task: ManagedRunTask; acti
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+-function PlanSection({ runId, planDigest, awaitingApproval, working, migration }: { runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean; migration?: { state?: string; plan_digest?: string } }) {
++function PlanSection({ runId, planDigest, awaitingApproval, working, migration, roundsLeft }: { runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean; migration?: { state?: string; plan_digest?: string }; roundsLeft?: number | null }) {
+ 	const { t } = useTranslation();
+ 	const plan = useManagedRunPlan(runId, planDigest);
+ 	const tasks = plan.data?.plan.tasks ?? [];
+@@ -791,9 +792,17 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration }
+ 	// The note that a request was sent is about that request: it goes once
+ 	// the run or its plan moves on (a proposal comes, is withdrawn or approved,
+ 	// the plan changes, the request fails, the run takes no more requests),
+-	// not only when the owner types again (B12 F28).
++	// not only when the owner types again (B12 F28), and when the planning
++	// agent asks before it proposes: the questions wait for the owner, no
++	// proposal does yet (B12 F30).
+ 	const failed = jobs.find((item) => item.state === "failed");
+-	const moment = [runId, planDigest ?? "", awaitingApproval, working, migration?.state ?? "", migration?.plan_digest ?? "", failed ? `${failed.id}@${failed.updatedAt}` : ""].join("|");
++	const asking = jobs.find((item) => item.state === "needs_input");
++	const moment = [runId, planDigest ?? "", awaitingApproval, working, migration?.state ?? "", migration?.plan_digest ?? "",
++		failed ? `${failed.id}@${failed.updatedAt}` : "", asking ? `${asking.id}@${asking.updatedAt}` : ""].join("|");
++	// A run whose planning rounds are used up takes no other plan: the form
++	// is not offered, so the planning agent is not asked for one the run
++	// would refuse (B12 F31). A daemon older than the field tells nothing.
++	const noRounds = typeof roundsLeft === "number" && roundsLeft <= 0;
+ 	const [sentAt, setSentAt] = useState<string | null>(null);
+ 	// Once moved on it stays gone: a withdrawal brings the run back to where
+ 	// it was when the request was sent.
+@@ -811,7 +820,10 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration }
+ 					{tasks.map((task) => <PlanTaskItem key={task.id} task={task} />)}
+ 				</div>
+ 			) : null}
+-			{(awaitingApproval || working) && job ? (
++			{(awaitingApproval || working) && job && noRounds ? (
++				<p role="status" className="mt-3 text-muted-foreground">{t(`managedRuns.plan.${texts}.noRounds`)}</p>
++			) : null}
++			{(awaitingApproval || working) && job && !noRounds ? (
+ 				<>
+ 					<form className="mt-3 flex max-w-2xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); const body = planRevisionFromJob(job, runId, feedback); if (body) revise.mutate(body, { onSuccess: () => { setFeedback(""); setSentAt(moment); } }); }}>
+ 						<Input aria-label={t(`managedRuns.plan.${texts}.label`)} placeholder={t(`managedRuns.plan.${texts}.label`)} value={feedback} onChange={(event) => { setFeedback(event.target.value); setSentAt(null); }} />
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 1f7fc2d403..c66d2a0caa 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3730,10 +3730,12 @@
+ 	"managedRuns.plan.revise.label": "Was soll sich an diesem Plan ändern",
+ 	"managedRuns.plan.revise.send": "Neuen Plan anfordern",
+ 	"managedRuns.plan.revise.sent": "Ein neuer Plan wurde angefordert.",
++	"managedRuns.plan.revise.noRounds": "Die Planungsrunden dieses Runs sind aufgebraucht: Es kann kein weiterer Plan angefordert werden. Genehmigen Sie diesen Plan oder brechen Sie den Run ab.",
+ 	"managedRuns.plan.version.label": "Was soll sich am Plan dieses laufenden Runs ändern",
+ 	"managedRuns.plan.version.send": "Neue Planversion anfordern",
+ 	"managedRuns.plan.version.sent": "Eine neue Planversion wurde angefordert: Sie wird mit ihren Änderungen zur Genehmigung vorgeschlagen.",
+ 	"managedRuns.plan.version.hint": "Der Planungsagent sieht, wie weit jede Aufgabe ist. Unveränderte Aufgaben behalten ihre Arbeit; mit der Genehmigung der Version beginnen geänderte Aufgaben neu.",
++	"managedRuns.plan.version.noRounds": "Die Planungsrunden dieses Runs sind aufgebraucht: Es kann keine neue Planversion angefordert werden. Der Run läuft mit dem geltenden Plan weiter.",
+ 	"managedRuns.remote.off": "Fernzugriff aus",
+ 	"managedRuns.remote.on": "Fernzugriff an: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI-Bereitschaft",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 0e7746b83d..094231281e 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3711,10 +3711,12 @@
+ 	"managedRuns.plan.revise.label": "What should change in this plan",
+ 	"managedRuns.plan.revise.send": "Ask for a new plan",
+ 	"managedRuns.plan.revise.sent": "A new plan was requested.",
++	"managedRuns.plan.revise.noRounds": "This run's planning rounds are used up: no other plan can be asked for. Approve this plan or cancel the run.",
+ 	"managedRuns.plan.version.label": "What should change in the plan of this running run",
+ 	"managedRuns.plan.version.send": "Ask for a new plan version",
+ 	"managedRuns.plan.version.sent": "A new plan version was requested: it is proposed for your approval with what it changes.",
+ 	"managedRuns.plan.version.hint": "The planning agent sees where each task stands. Tasks you keep unchanged keep their work; approving the version starts the changed ones again.",
++	"managedRuns.plan.version.noRounds": "This run's planning rounds are used up: no new plan version can be asked for. The run goes on under the plan in force.",
+ 	"managedRuns.remote.off": "Remote access off",
+ 	"managedRuns.remote.on": "Remote access on: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI readiness",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 930f7a105c..b735ed8e34 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3799,10 +3799,12 @@
+ 	"managedRuns.plan.revise.label": "Qué debe cambiar en este plan",
+ 	"managedRuns.plan.revise.send": "Pedir un plan nuevo",
+ 	"managedRuns.plan.revise.sent": "Se solicitó un plan nuevo.",
++	"managedRuns.plan.revise.noRounds": "Las rondas de planificación de esta ejecución se agotaron: no se puede pedir otro plan. Aprueba este plan o cancela la ejecución.",
+ 	"managedRuns.plan.version.label": "Qué debe cambiar en el plan de esta ejecución en curso",
+ 	"managedRuns.plan.version.send": "Pedir una nueva versión del plan",
+ 	"managedRuns.plan.version.sent": "Se pidió una nueva versión del plan: se propone para tu aprobación con lo que cambia.",
+ 	"managedRuns.plan.version.hint": "El agente de planificación ve en qué punto está cada tarea. Las tareas que no cambies conservan su trabajo; al aprobar la versión, las modificadas empiezan de nuevo.",
++	"managedRuns.plan.version.noRounds": "Las rondas de planificación de esta ejecución se agotaron: no se puede pedir una nueva versión del plan. La ejecución sigue con el plan vigente.",
+ 	"managedRuns.remote.off": "Acceso remoto desactivado",
+ 	"managedRuns.remote.on": "Acceso remoto activado: {{capabilities}}",
+ 	"managedRuns.readiness.title": "Disponibilidad de las CLI",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index a0c03cea8c..53538c8379 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3799,10 +3799,12 @@
+ 	"managedRuns.plan.revise.label": "Ce qui doit changer dans ce plan",
+ 	"managedRuns.plan.revise.send": "Demander un nouveau plan",
+ 	"managedRuns.plan.revise.sent": "Un nouveau plan a été demandé.",
++	"managedRuns.plan.revise.noRounds": "Les tours de planification de cette exécution sont épuisés : aucun autre plan ne peut être demandé. Approuvez ce plan ou annulez l’exécution.",
+ 	"managedRuns.plan.version.label": "Ce qui doit changer dans le plan de cette exécution en cours",
+ 	"managedRuns.plan.version.send": "Demander une nouvelle version du plan",
+ 	"managedRuns.plan.version.sent": "Une nouvelle version du plan a été demandée : elle est proposée à votre approbation avec ce qu’elle change.",
+ 	"managedRuns.plan.version.hint": "L’agent de planification voit où en est chaque tâche. Les tâches inchangées gardent leur travail ; approuver la version relance les tâches modifiées.",
++	"managedRuns.plan.version.noRounds": "Les tours de planification de cette exécution sont épuisés : aucune nouvelle version du plan ne peut être demandée. L’exécution continue avec le plan en vigueur.",
+ 	"managedRuns.remote.off": "Accès distant désactivé",
+ 	"managedRuns.remote.on": "Accès distant activé : {{capabilities}}",
+ 	"managedRuns.readiness.title": "Disponibilité des CLI",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index c167b85ee3..473a9bdd5e 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3730,10 +3730,12 @@
+ 	"managedRuns.plan.revise.label": "この計画で変えたい点",
+ 	"managedRuns.plan.revise.send": "新しい計画を依頼",
+ 	"managedRuns.plan.revise.sent": "新しい計画を依頼しました。",
++	"managedRuns.plan.revise.noRounds": "このRunの計画ラウンドを使い切りました: 別の計画は依頼できません。この計画を承認するか、Runを取り消してください。",
+ 	"managedRuns.plan.version.label": "実行中のこのRunの計画で変えたい点",
+ 	"managedRuns.plan.version.send": "新しい計画バージョンを依頼",
+ 	"managedRuns.plan.version.sent": "新しい計画バージョンを依頼しました: 変更点とともに承認のために提案されます。",
+ 	"managedRuns.plan.version.hint": "計画エージェントは各タスクの進み具合を見ます。変えないタスクは作業を保ち、バージョンを承認すると変更したタスクがやり直されます。",
++	"managedRuns.plan.version.noRounds": "このRunの計画ラウンドを使い切りました: 新しい計画バージョンは依頼できません。Runは現在の計画のまま続きます。",
+ 	"managedRuns.remote.off": "リモートアクセス オフ",
+ 	"managedRuns.remote.on": "リモートアクセス オン: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI の準備状況",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 000a94def2..30b5cfcd85 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3730,10 +3730,12 @@
+ 	"managedRuns.plan.revise.label": "이 계획에서 바꿀 점",
+ 	"managedRuns.plan.revise.send": "새 계획 요청",
+ 	"managedRuns.plan.revise.sent": "새 계획을 요청했습니다.",
++	"managedRuns.plan.revise.noRounds": "이 Run의 계획 라운드를 다 썼습니다: 다른 계획은 요청할 수 없습니다. 이 계획을 승인하거나 Run을 취소하세요.",
+ 	"managedRuns.plan.version.label": "실행 중인 이 Run의 계획에서 바꿀 점",
+ 	"managedRuns.plan.version.send": "새 계획 버전 요청",
+ 	"managedRuns.plan.version.sent": "새 계획 버전을 요청했습니다: 바뀌는 점과 함께 승인을 받으러 제안됩니다.",
+ 	"managedRuns.plan.version.hint": "계획 에이전트는 태스크마다 어디까지 했는지 봅니다. 그대로 둔 태스크는 한 일을 유지하고, 새 버전을 승인하면 바뀐 태스크가 다시 시작됩니다.",
++	"managedRuns.plan.version.noRounds": "이 Run의 계획 라운드를 다 썼습니다: 새 계획 버전은 요청할 수 없습니다. Run은 지금 계획대로 계속됩니다.",
+ 	"managedRuns.remote.off": "원격 접근 꺼짐",
+ 	"managedRuns.remote.on": "원격 접근 켜짐: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI 준비 상태",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index ebf1e54a06..0e4525ad3c 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3799,10 +3799,12 @@
+ 	"managedRuns.plan.revise.label": "O que deve mudar neste plano",
+ 	"managedRuns.plan.revise.send": "Pedir um novo plano",
+ 	"managedRuns.plan.revise.sent": "Um novo plano foi solicitado.",
++	"managedRuns.plan.revise.noRounds": "As rodadas de planejamento desta execução acabaram: não é possível pedir outro plano. Aprove este plano ou cancele a execução.",
+ 	"managedRuns.plan.version.label": "O que deve mudar no plano desta execução em andamento",
+ 	"managedRuns.plan.version.send": "Pedir uma nova versão do plano",
+ 	"managedRuns.plan.version.sent": "Uma nova versão do plano foi pedida: ela é proposta para sua aprovação com o que muda.",
+ 	"managedRuns.plan.version.hint": "O agente de planejamento vê em que ponto está cada tarefa. Tarefas mantidas sem mudança preservam o trabalho; aprovar a versão reinicia as alteradas.",
++	"managedRuns.plan.version.noRounds": "As rodadas de planejamento desta execução acabaram: não é possível pedir uma nova versão do plano. A execução continua com o plano em vigor.",
+ 	"managedRuns.remote.off": "Acesso remoto desativado",
+ 	"managedRuns.remote.on": "Acesso remoto ativado: {{capabilities}}",
+ 	"managedRuns.readiness.title": "Disponibilidade das CLIs",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 870dc9a59f..32f4a61a70 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3712,10 +3712,12 @@
+ 	"managedRuns.plan.revise.label": "此计划需要修改的内容",
+ 	"managedRuns.plan.revise.send": "请求新计划",
+ 	"managedRuns.plan.revise.sent": "已请求新计划。",
++	"managedRuns.plan.revise.noRounds": "此 Run 的规划轮次已用完：无法再请求其他计划。请批准此计划或取消该 Run。",
+ 	"managedRuns.plan.version.label": "这个运行中的 Run 的计划需要改什么",
+ 	"managedRuns.plan.version.send": "请求新的计划版本",
+ 	"managedRuns.plan.version.sent": "已请求新的计划版本：它将连同变更内容一起提交给你审批。",
+ 	"managedRuns.plan.version.hint": "规划代理能看到每个任务的进度。保持不变的任务保留已完成的工作；批准该版本后，已更改的任务会重新开始。",
++	"managedRuns.plan.version.noRounds": "此 Run 的规划轮次已用完：无法再请求新的计划版本。Run 将按当前计划继续。",
+ 	"managedRuns.remote.off": "远程访问已关闭",
+ 	"managedRuns.remote.on": "远程访问已开启: {{capabilities}}",
+ 	"managedRuns.readiness.title": "CLI 就绪状态",
+diff --git a/frontend/src/renderer/lib/notifications.test.ts b/frontend/src/renderer/lib/notifications.test.ts
+index dd39c5a528..7797f3ae06 100644
+--- a/frontend/src/renderer/lib/notifications.test.ts
++++ b/frontend/src/renderer/lib/notifications.test.ts
+@@ -419,6 +419,35 @@ describe("notification cache helpers", () => {
+ 		expect(qc.getQueryData<NotificationsCache>(recentNotificationsQueryKey)?.pages[0]?.unresolvedCount).toBe(1);
+ 	});
+ 
++	// A managed run notification that a newer one replaced is resolved as read
++	// (B12 F29): it leaves the unread list and the bell's count at once, and
++	// stays in the history as read. Its replacement still counts.
++	it("drops a notification resolved as read from the unread list and count", () => {
++		const qc = queryClient();
++		mergeUnreadNotification(qc, notification());
++		mergeUnreadNotification(qc, notification({ id: "ntf_2", sessionId: "mer-2", createdAt: "2026-06-16T10:05:00Z" }));
++		qc.setQueryData<NotificationsCache>(recentNotificationsQueryKey, {
++			pageParams: [""],
++			pages: [{ notifications: [notification({ id: "ntf_2", sessionId: "mer-2" }), notification()], unreadCount: 2, unresolvedCount: 2 }],
++		});
++		const replaced = notification({ status: "read", resolvedAt: "2026-06-16T11:00:00Z" });
++
++		expect(applyResolvedNotification(qc, replaced)).toBe(true);
++		applyResolvedNotification(qc, replaced);
++
++		const unread = qc.getQueryData<NotificationsCache>(unreadNotificationsQueryKey);
++		expect(getCachedNotifications(unread).map((item) => item.id)).toEqual(["ntf_2"]);
++		expect(getCachedUnreadCount(unread)).toBe(1);
++		expect(unread?.pages[0]?.unresolvedCount).toBe(1);
++		const recent = qc.getQueryData<NotificationsCache>(recentNotificationsQueryKey);
++		expect(getCachedNotifications(recent)).toEqual([
++			expect.objectContaining({ id: "ntf_2", status: "unread" }),
++			expect.objectContaining({ id: "ntf_1", status: "read", resolvedAt: "2026-06-16T11:00:00Z" }),
++		]);
++		expect(recent?.pages[0]?.unreadCount).toBe(1);
++		expect(recent?.pages[0]?.unresolvedCount).toBe(1);
++	});
++
+ 	it("deletes one notification once and updates global counts even when the row is not loaded", () => {
+ 		const qc = queryClient();
+ 		const other = notification({ id: "ntf_2", status: "read", type: "pr_merged" });
+diff --git a/frontend/src/renderer/lib/notifications.ts b/frontend/src/renderer/lib/notifications.ts
+index 5833986073..bef8998f6b 100644
+--- a/frontend/src/renderer/lib/notifications.ts
++++ b/frontend/src/renderer/lib/notifications.ts
+@@ -152,12 +152,19 @@ export function applyResolvedNotification(queryClient: QueryClient, notification
+ 			if (!existing) return current;
+ 			found = true;
+ 			const unresolvedDelta = Number(isUnresolved(notification)) - Number(isUnresolved(existing));
++			// A replaced notification is closed as read as well (managed runs,
++			// B12 F29): it leaves the unread list and the bell's count.
++			const unreadDelta = Number(notification.status === "unread") - Number(existing.status === "unread");
++			const leavesList = queryKey === unreadNotificationsQueryKey && notification.status !== "unread";
+ 			return {
+ 				...current,
+ 				pages: current.pages.map((page) => ({
+ 					...page,
+-					notifications: page.notifications.map((item) => (item.id === notification.id ? notification : item)),
++					notifications: leavesList
++						? page.notifications.filter((item) => item.id !== notification.id)
++						: page.notifications.map((item) => (item.id === notification.id ? notification : item)),
+ 					unresolvedCount: Math.max(0, page.unresolvedCount + unresolvedDelta),
++					unreadCount: Math.max(0, page.unreadCount + unreadDelta),
+ 				})),
+ 			};
+ 		});

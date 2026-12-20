@@ -434,17 +434,31 @@ func TestProposePlanLimits(t *testing.T) {
 	cmd := func(id string, data []byte) engine.ProposePlanCmd {
 		return engine.ProposePlanCmd{ID: id, RunID: run, Plan: data, Requirements: reqIDs(p)}
 	}
+	// What is left is told before a round is spent (B12 F31).
+	left := func(want int64) {
+		t.Helper()
+		if n, err := w.c.PlanningRoundsLeft(ctx, run); err != nil || n != want {
+			t.Fatalf("planning rounds left %d (%v), want %d", n, err, want)
+		}
+	}
+	left(2)
 	for _, id := range []string{"r2", "r3"} {
 		if _, _, err := w.c.ProposePlan(ctx, "owner", cmd(id, raw)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	left(0)
 	if _, _, err := w.c.ProposePlan(ctx, "owner", cmd("r4", raw)); !errors.Is(err, engine.ErrBudget) {
 		t.Fatalf("fourth round: %v", err)
 	}
+	left(0)
 	pr, _ := w.c.Projection(ctx, run)
 	if _, err := w.c.GrantBudget(ctx, "owner", engine.GrantBudgetCmd{ID: "g", RunID: run, Bucket: budget.Planning, Delta: 1, PlanDigest: pr.Run.PlanDigest}); err != nil {
 		t.Fatal(err)
+	}
+	left(1)
+	if _, err := w.c.PlanningRoundsLeft(ctx, "run-none"); !errors.Is(err, engine.ErrUnknownRun) {
+		t.Fatalf("unknown run: %v", err)
 	}
 	other := *p
 	other.Base.TargetRef = "refs/heads/other"

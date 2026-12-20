@@ -337,9 +337,15 @@ func TestPlanMigrationCommands(t *testing.T) {
 	}
 	// The planning rounds are the run's: the first plan, bad-1 and bad-2
 	// were refused before recording, mig is the second; one is left.
+	if n, err := w.c.PlanningRoundsLeft(ctx, run); err != nil || n != 1 {
+		t.Fatalf("planning rounds left %d (%v) after the second proposal", n, err)
+	}
 	p3 := w.plan(task("T01", "add 2+2", "src/t01.txt"), task("T02", "add 3+3 again", "src/t02.txt"))
 	if _, _, err := w.propose(run, "mig-2", p3); err != nil {
 		t.Fatal(err)
+	}
+	if n, err := w.c.PlanningRoundsLeft(ctx, run); err != nil || n != 0 {
+		t.Fatalf("planning rounds left %d (%v) after the third proposal", n, err)
 	}
 	if _, _, err := w.propose(run, "mig-3", p2); !errors.Is(err, engine.ErrBudget) {
 		t.Fatalf("fourth planning round: %v", err)
