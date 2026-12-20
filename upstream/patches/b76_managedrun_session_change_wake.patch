@@ -1,0 +1,466 @@
+diff --git a/backend/internal/daemon/daemon.go b/backend/internal/daemon/daemon.go
+index 6cc75fe565..885c2d6d4c 100644
+--- a/backend/internal/daemon/daemon.go
++++ b/backend/internal/daemon/daemon.go
+@@ -657,7 +657,7 @@ func Run(buildVersion string) error {
+ 		stop()
+ 		<-reportDeliveryDone
+ 	}()
+-	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, agentSvc, log)
++	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, agentSvc, cdcPipe.Broadcaster, log)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 293fabff4a..13f5630699 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -7,6 +7,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
+@@ -38,7 +39,7 @@ var (
+ // through AO's process package (SEAM-09: no console windows on Windows), its
+ // workers are AO sessions (B15). Unreadable settings disable managed runs
+ // (logged) instead of stopping the daemon.
+-func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, agents *agentsvc.Service, log *slog.Logger) (*managedrunsvc.Service, error) {
++func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, agents *agentsvc.Service, events *cdc.Broadcaster, log *slog.Logger) (*managedrunsvc.Service, error) {
+ 	mgr, ok := sessions.(managedrunsession.SessionManager)
+ 	if !ok {
+ 		return nil, errors.New("managed runs: session manager lacks spawn, semantic send or kill")
+@@ -82,6 +83,7 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 			return out, nil
+ 		},
+ 		SessionRequests: managedRunSessionRequests(store),
++		SessionChanges:  managedRunSessionChanges(events),
+ 		// Read on every remote request: the owner takes the grant back by
+ 		// editing the settings file, without restarting the daemon.
+ 		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) {
+@@ -91,6 +93,22 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 	})
+ }
+ 
++// managedRunSessionChanges passes the sessions AO's change feed reports as
++// updated (B01: activity, an ended session) to the managed runs, which step
++// the run whose worker turn is open there. Nil without a feed.
++func managedRunSessionChanges(events *cdc.Broadcaster) func(func(domain.SessionID)) func() {
++	if events == nil {
++		return nil
++	}
++	return func(fn func(domain.SessionID)) func() {
++		return events.Subscribe(func(e cdc.Event) {
++			if e.Type == cdc.EventSessionUpdated && e.SessionID != "" {
++				fn(domain.SessionID(e.SessionID))
++			}
++		})
++	}
++}
++
+ // managedRunSessionApprovals reads the answered approval requests of a
+ // managed session from its conversation (B12 F15). It loads the whole
+ // conversation, so the service asks only for sessions AO does not confine.
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index 3b39526c18..e19fa3412a 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -2,6 +2,7 @@ package daemon
+ 
+ import (
+ 	"context"
++	"log/slog"
+ 	"testing"
+ 	"time"
+ 
+@@ -156,3 +157,75 @@ func TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore(t *testing.T)
+ 		t.Fatalf("after the question ended: %+v %v", got, err)
+ 	}
+ }
++
++// B01: the managed runs hear of a session whose activity changed through
++// AO's change feed: the store's trigger writes the change, the feed's poller
++// reads it, and only an updated session (not a new one) is passed on, by its
++// ID. Without a feed there is nothing to subscribe to.
++func TestManagedRunSessionChangesPassesUpdatedSessionsFromTheFeed(t *testing.T) {
++	if managedRunSessionChanges(nil) != nil {
++		t.Fatal("a subscription without a change feed")
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	store := sqlitetest.MustOpen(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	newSession := func(attempt string) domain.SessionRecord {
++		t.Helper()
++		rec, err := store.CreateSession(ctx, domain.SessionRecord{
++			ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
++			Activity:        domain.Activity{State: domain.ActivityActive, LastActivityAt: now},
++			Metadata:        domain.SessionMetadata{Branch: "managedrun/" + attempt, WorkspacePath: "/ws/" + attempt},
++			ClientRequestID: managedrunsession.ClientRequestKey(attempt),
++			CreatedAt:       now, UpdatedAt: now,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return rec
++	}
++	worker := newSession("att-1")
++	pipe, err := startCDC(ctx, store, slog.Default())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { cancel(); _ = pipe.Stop() })
++	got := make(chan domain.SessionID, 8)
++	unsubscribe := managedRunSessionChanges(pipe.Broadcaster)(func(id domain.SessionID) { got <- id })
++
++	other := newSession("att-2") // a new session: not passed on
++	worker.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(time.Second)}
++	worker.UpdatedAt = now.Add(time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case id := <-got:
++		if id != worker.ID {
++			t.Fatalf("passed on %s, want the updated session %s (new session %s)", id, worker.ID, other.ID)
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("the updated session was never passed on")
++	}
++	select {
++	case id := <-got:
++		t.Fatalf("passed on %s as well", id)
++	default:
++	}
++
++	// Unsubscribed: a later change is not passed on.
++	unsubscribe()
++	worker.Activity = domain.Activity{State: domain.ActivityActive, LastActivityAt: now.Add(2 * time.Second)}
++	worker.UpdatedAt = now.Add(2 * time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(500 * time.Millisecond)
++	select {
++	case id := <-got:
++		t.Fatalf("passed on %s after unsubscribing", id)
++	default:
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 664879b124..ca8da3fd28 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -99,8 +99,20 @@ type Deps struct {
+ 	// for an answer (B15): a run shows them for its tasks whose worker turn
+ 	// is open. Nil: the run shows none.
+ 	SessionRequests func(ctx context.Context, session domain.SessionID) ([]SessionRequest, error)
++	// SessionChanges subscribes to the AO sessions that changed (B01: AO's
++	// change data capture, `session_updated`): fn gets the session's ID,
++	// must not block, and is called until the returned function is called.
++	// A run whose worker turn is open in that session is stepped at once,
++	// not at its next interval: AO writes the ended turn before the session
++	// goes idle. Nil: turns are seen at the interval.
++	SessionChanges func(fn func(domain.SessionID)) (unsubscribe func())
+ }
+ 
++// sessionWakeBuffer is how many session changes wait to wake their runs; a
++// change that does not fit is dropped, and its run is stepped at its
++// interval.
++const sessionWakeBuffer = 64
++
+ // Service runs managed runs in the daemon.
+ type Service struct {
+ 	d Deps
+@@ -113,7 +125,11 @@ type Service struct {
+ 	// workerWaits are the requests the run's workers wait for the owner to
+ 	// answer, as last observed (B15): observations, not facts.
+ 	workerWaits map[string][]WorkerWait
+-	gate        *hostGate
++	// turnSessions are the AO sessions where a run's worker turns are open,
++	// as last observed (session -> run): a change of one wakes the run.
++	turnSessions map[domain.SessionID]string
++	sessionWakes chan domain.SessionID
++	gate         *hostGate
+ 	// changes tells the watchers of the stream route that a run moved (B16).
+ 	changes changeHub
+ 	ctx     context.Context
+@@ -159,7 +175,8 @@ func New(d Deps) (*Service, error) {
+ 		d.Planners = CLIPlanner
+ 	}
+ 	s := &Service{d: d, controllers: map[string]*projectController{}, loops: map[string]chan struct{}{},
+-		notified: map[string]notice{}, plans: map[string]*planJob{}, workerWaits: map[string][]WorkerWait{}}
++		notified: map[string]notice{}, plans: map[string]*planJob{}, workerWaits: map[string][]WorkerWait{},
++		turnSessions: map[domain.SessionID]string{}, sessionWakes: make(chan domain.SessionID, sessionWakeBuffer)}
+ 	s.gate = newHostGate(d.Config, d.Probe, d.Now, d.Interval, d.Logger, s.wake)
+ 	return s, nil
+ }
+@@ -311,8 +328,15 @@ func (s *Service) Start(ctx context.Context) <-chan struct{} {
+ 			s.wake(r.ID)
+ 		}
+ 	}
++	unsubscribe := func() {}
++	if s.d.SessionChanges != nil {
++		unsubscribe = s.d.SessionChanges(s.sessionChanged)
++		s.wg.Add(1)
++		go s.wakeOnSessionChanges(ctx)
++	}
+ 	go func() {
+ 		<-ctx.Done()
++		unsubscribe()
+ 		s.wg.Wait()
+ 		s.drainChecks()
+ 		close(done)
+@@ -366,6 +390,50 @@ func (s *Service) wake(runID string) {
+ 	go s.loop(s.ctx, runID, ch)
+ }
+ 
++// sessionChanged is the subscriber of AO's session changes (B01). It is
++// called from AO's change feed and does not block: the change is passed on,
++// or dropped when too many wait.
++func (s *Service) sessionChanged(id domain.SessionID) {
++	select {
++	case s.sessionWakes <- id:
++	default:
++	}
++}
++
++// wakeOnSessionChanges steps the run whose worker turn is open in a session
++// that changed, until ctx ends.
++func (s *Service) wakeOnSessionChanges(ctx context.Context) {
++	defer s.wg.Done()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case id := <-s.sessionWakes:
++			s.mu.Lock()
++			run, ok := s.turnSessions[id]
++			s.mu.Unlock()
++			if ok {
++				s.wake(run)
++			}
++		}
++	}
++}
++
++// noteTurnSessions records the AO sessions where the run's worker turns are
++// open now; none for a finished run.
++func (s *Service) noteTurnSessions(runID string, sessions []domain.SessionID) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for id, run := range s.turnSessions {
++		if run == runID {
++			delete(s.turnSessions, id)
++		}
++	}
++	for _, id := range sessions {
++		s.turnSessions[id] = runID
++	}
++}
++
+ // loop steps one run until it is finished or ctx ends.
+ func (s *Service) loop(ctx context.Context, runID string, wake chan struct{}) {
+ 	defer s.wg.Done()
+diff --git a/backend/internal/service/managedrun/workerwaits.go b/backend/internal/service/managedrun/workerwaits.go
+index c8eec07361..dfa5604bf7 100644
+--- a/backend/internal/service/managedrun/workerwaits.go
++++ b/backend/internal/service/managedrun/workerwaits.go
+@@ -72,13 +72,15 @@ func PendingRequests(activities []domain.ConversationActivity) []SessionRequest
+ // observeWorkerWaits looks for the requests that wait for the owner in the
+ // AO sessions of the run's tasks whose worker turn is open, or whose repair
+ // waits for the session (REQ-030), and tells the watchers of the run's
+-// changes when what waits changed. A finished run has none. When a session
+-// cannot be read the run keeps what was seen last.
++// changes when what waits changed. It notes those sessions too, so that a
++// change of one steps the run at once (B01). A finished run has none. When a
++// session cannot be read the run keeps what was seen last.
+ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+-	if s.d.SessionRequests == nil {
++	if s.d.SessionRequests == nil && s.d.SessionChanges == nil {
+ 		return
+ 	}
+ 	var waits []WorkerWait
++	var sessions []domain.SessionID
+ 	if !finished(pr.Run.Phase) {
+ 		pc, err := s.controller(ctx, pr.Run.ProjectID)
+ 		if err != nil {
+@@ -97,7 +99,7 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 				continue
+ 			}
+ 			var reqs []SessionRequest
+-			if err == nil {
++			if err == nil && s.d.SessionRequests != nil {
+ 				reqs, err = s.d.SessionRequests(ctx, id)
+ 			}
+ 			if err != nil {
+@@ -106,12 +108,17 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 				}
+ 				return
+ 			}
++			sessions = append(sessions, id)
+ 			for _, r := range reqs {
+ 				waits = append(waits, WorkerWait{TaskID: tv.ID, AttemptID: tv.Attempt, SessionID: string(id), Kind: r.Kind,
+ 					RequestID: r.RequestID, Summary: r.Summary, Since: r.Since})
+ 			}
+ 		}
+ 	}
++	s.noteTurnSessions(pr.Run.ID, sessions)
++	if s.d.SessionRequests == nil {
++		return
++	}
+ 	s.mu.Lock()
+ 	changed := !sameWaits(s.workerWaits[pr.Run.ID], waits)
+ 	if len(waits) == 0 {
+diff --git a/backend/internal/service/managedrun/workerwaits_test.go b/backend/internal/service/managedrun/workerwaits_test.go
+index 71851e9589..9d722ee900 100644
+--- a/backend/internal/service/managedrun/workerwaits_test.go
++++ b/backend/internal/service/managedrun/workerwaits_test.go
+@@ -263,3 +263,143 @@ func TestRunShowsWorkerRequestsThatWaitForTheOwner(t *testing.T) {
+ 		t.Fatalf("waits without an open turn %+v", d.WorkerWaits)
+ 	}
+ }
++
++// sessionFeed is SessionChanges over changes the test sends.
++type sessionFeed struct {
++	mu           sync.Mutex
++	fn           func(domain.SessionID)
++	unsubscribed bool
++}
++
++func (f *sessionFeed) subscribe(fn func(domain.SessionID)) func() {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.fn = fn
++	return func() {
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		f.fn, f.unsubscribed = nil, true
++	}
++}
++
++func (f *sessionFeed) send(id domain.SessionID) {
++	f.mu.Lock()
++	fn := f.fn
++	f.mu.Unlock()
++	if fn != nil {
++		fn(id)
++	}
++}
++
++func (f *sessionFeed) done() bool {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	return f.unsubscribed
++}
++
++// B01: a change of the AO session where a run's worker turn is open steps
++// the run at once. The run is stepped at its interval otherwise (an hour
++// here): a turn that ended is not seen until the session of the turn
++// changes, and a change of another session does not step the run. A run
++// with no open turn notes no session, and the service stops listening when
++// it stops.
++func TestSessionChangeStepsTheRunOfItsOpenTurn(t *testing.T) {
++	f := newFixture(t)
++	feed := &sessionFeed{}
++	f.svc.d.SessionChanges = feed.subscribe
++	f.svc.d.Interval = time.Hour
++	release := make(chan struct{})
++	agents := f.svc.d.Agents
++	f.svc.d.Agents = func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++		ws, w, r, err := agents(projectID, repo, cfg)
++		if err == nil {
++			w = newPollingWorker(w.(*worker), release)
++		}
++		return ws, w, r, err
++	}
++	runCtx, stop := context.WithCancel(context.Background())
++	stopped := f.svc.Start(runCtx)
++	t.Cleanup(func() { stop(); <-stopped })
++	ctx := context.Background()
++	run := f.createRun(t, "mer")
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("ap-1", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	task := func() fact.TaskView {
++		t.Helper()
++		d, err := f.svc.Get(ctx, run)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var pr fact.Projection
++		if err := json.Unmarshal(d.Projection, &pr); err != nil {
++			t.Fatal(err)
++		}
++		if len(pr.Tasks) != 1 {
++			t.Fatalf("tasks %+v", pr.Tasks)
++		}
++		return pr.Tasks[0]
++	}
++	deadline := time.Now().Add(2 * time.Minute)
++	for !task().TurnOpen {
++		if time.Now().After(deadline) {
++			t.Fatalf("the turn never opened: %+v", task())
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	attempt := task().Attempt
++	session := domain.SessionID("mer-" + attempt)
++	noted := func() map[domain.SessionID]string {
++		f.svc.mu.Lock()
++		defer f.svc.mu.Unlock()
++		out := map[domain.SessionID]string{}
++		for k, v := range f.svc.turnSessions {
++			out[k] = v
++		}
++		return out
++	}
++	// The session is noted when the step that opened the turn ends.
++	deadline = time.Now().Add(time.Minute)
++	for got := noted(); len(got) != 1 || got[session] != run; got = noted() {
++		if time.Now().After(deadline) {
++			t.Fatalf("sessions of open turns %v, want %s -> %s", got, session, run)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	// The turn ends; nothing steps the run.
++	close(release)
++	time.Sleep(300 * time.Millisecond)
++	if !task().TurnOpen {
++		t.Fatal("the run saw the ended turn without a step")
++	}
++	// Another session changes: the run is not stepped.
++	feed.send("mer-someone-else")
++	time.Sleep(300 * time.Millisecond)
++	if !task().TurnOpen {
++		t.Fatal("a change of another session stepped the run")
++	}
++	// The session of the turn changes: the run is stepped and sees the end.
++	feed.send(session)
++	deadline = time.Now().Add(time.Minute)
++	for task().TurnOpen {
++		if time.Now().After(deadline) {
++			t.Fatal("a change of the turn's session did not step the run")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	deadline = time.Now().Add(time.Minute)
++	for len(noted()) != 0 {
++		if time.Now().After(deadline) {
++			t.Fatalf("sessions noted after the turn ended: %v", noted())
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	stop()
++	<-stopped
++	if !feed.done() {
++		t.Fatal("the service still listens to session changes after it stopped")
++	}
++}

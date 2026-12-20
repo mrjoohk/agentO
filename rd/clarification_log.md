@@ -1117,6 +1117,24 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 
 상태: 구현·시험 끝. 실제 daemon에서는 다음 실측 때 본다(재구성 뒤 종 단추의 수, 질문 중의 문구, 라운드가 다한 Run의 화면).
 
+### CL-155 worker 세션의 변화로 Run을 바로 깨움 (B01 CDC, 2026-12-21)
+
+사용자 결정: b75의 커밋·push 뒤 "이어서 진행해줘"(다음 단계를 고르는 질문은 받지 않았다). HANDOFF 4절의 남은 것 가운데 승인 없이 할 수 있는 것은 끝났다고 적혀 있었고, 나머지는 사용자 결정·설계(리뷰 병렬, 태스크별 지침 의존, 재작업 교체 충돌, gcc/WSL)나 구독·origin 허락이 필요한 실측이다. 진척표를 다시 보니 B01의 "CDC trigger(`session_updated`)"는 결정 없이 할 수 있는 공백이라 그것을 골랐다. 앞의 결정은 바꾸지 않는다. 아래는 구현자가 정한 것이다.
+
+1. **두 갈래였다.** M0의 계획(`m0_upstream_findings.md`)은 관리 실행 사실의 변경을 AO `change_log`에 `session_updated` + kind로 싣는 것이었다. 이것은 CL-132가 서비스 안의 허브로 대신했다(그 표의 `event_type` CHECK 제약과 project 외래 키 때문). 남은 하나는 worker turn을 기다리는 쪽이다. Run은 Step 주기(3초)마다 turn을 조회한다(`b16_daemon_api_design.md` 6절: "`WaitRequest`의 CDC 깨우기는 후속").
+2. **AO의 세션 CDC로 깨운다.** AO는 turn이 끝난 기록을 투영 트랜잭션에 저장한 뒤 세션의 활동을 idle로 바꾼다(`chat.Controller.afterProject`). 그 변경은 DB trigger가 `change_log`의 `session_updated`로 남기고, CDC poller(100 ms)가 broadcaster로 나눈다. 서비스의 새 의존 `Deps.SessionChanges`가 그 신호를 받아, 그 세션에서 turn이 열린 Run을 바로 Step한다. 승인 요청(`waiting_input`)과 세션의 끝도 같은 신호라, 답을 기다리는 worker 요청의 표시(B15)도 바로 바뀐다.
+3. **어느 세션이 어느 Run인가.** 각 Step 뒤의 관측(`observeWorkerWaits`: 열린 turn과 세션을 기다리는 수리의 세션)이 이미 세션 ID를 찾는다. 그 결과를 세션 → Run 표로 남긴다(관측값이고 사실이 아니다). 끝난 Run은 비운다. git 읽기는 늘지 않는다.
+4. **CDC를 막지 않는다.** broadcaster는 구독자를 poller에서 바로 부른다. 그래서 구독자는 세션 ID를 버퍼(64)에 넣기만 하고, 넘치면 버린다. 서비스의 goroutine 하나가 그것을 읽어 Run을 깨운다. 버린 신호와 표에 아직 없는 세션(관측 전에 끝난 아주 짧은 turn)은 전처럼 주기로 본다.
+5. **주기는 그대로.** 3초 Step 주기는 놓친 신호, host 대기, 할당량 재개, 보류를 덮는다. 바뀌는 것은 turn의 끝을 아는 지연뿐이다(최대 3초 → CDC poll 간격 남짓).
+6. **daemon 연결.** `newManagedRunService`가 CDC 파이프의 broadcaster를 받아, `session_updated`이고 세션 ID가 있는 사건만 넘긴다(`managedRunSessionChanges`). 서비스가 멈추면 구독을 푼다.
+
+- 엔진: 바꾸지 않음.
+- AO patch: `b76_managedrun_session_change_wake.patch`(6개 파일): 서비스 `service.go`·`workerwaits.go`와 시험, daemon `managedrun_wiring.go`·`daemon.go`와 시험.
+- 확인: `evaluation_plan.md` 6.103.
+- 남긴 것: 실제 daemon에서 turn의 끝을 아는 지연을 보는 것(다음 실측 때), 한 명령의 사실과 receipt를 한 트랜잭션으로(명령 ID 멱등으로 대신하고 그대로 둔다, b16 설계 6절).
+
+상태: 구현·시험 끝.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

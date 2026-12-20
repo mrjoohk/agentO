@@ -1959,3 +1959,22 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에서의 확인: 재구성 뒤 종 단추의 수, 질문 중의 문구, 라운드가 다한 Run의 화면. 다음 화면 실측에서 본다. 이미 질문을 기다리는 요청에 답하는 것은 라운드를 보지 않는다(질문 중에 다른 요청이 마지막 라운드를 쓰는 드문 경우) |
 
 진척: 값 그대로. F29·F30·F31은 15차 실측이 찾은 작은 결함이고, 이번에 B16·B10·B18의 남은 것에서 빠진다. 실제 daemon 확인은 다음 실측의 몫이다. Σ 3075, 96.09%. 수용 시험 87% 그대로.
+
+### 6.103 worker 세션의 변화로 Run을 바로 깨움: B01 CDC (2026-12-21, 새 PC, CL-155)
+
+사용자의 "이어서 진행해줘"에 따라, 결정 없이 할 수 있는 B01의 남은 공백을 메웠다. 결정은 CL-155다.
+- 엔진: 바꾸지 않음.
+- AO patch: `b76_managedrun_session_change_wake.patch`(6개 파일).
+- 구독 사용 없음. AO 시험과 package_check는 작업공간 자원 예약(CPU 4)으로 돌렸다.
+
+| 항목 | 결과 |
+|---|---|
+| 바꾼 것 | 서비스의 새 의존 `Deps.SessionChanges`: AO의 세션 변경(CDC `session_updated`)을 받아, 그 세션에서 worker turn이 열린 Run을 바로 Step한다. 세션 → Run 표는 각 Step 뒤의 관측(`observeWorkerWaits`)이 채우고, 끝난 Run은 비운다. 구독자는 세션 ID를 버퍼(64)에 넣기만 하고 넘치면 버린다(주기가 덮음). 3초 Step 주기는 그대로. daemon은 CDC 파이프의 broadcaster를 넘기고 `session_updated`만 거른다(`managedRunSessionChanges`), 서비스가 멈추면 구독을 푼다 |
+| 서비스 시험 | `TestSessionChangeStepsTheRunOfItsOpenTurn`: Step 주기를 1시간으로 둔 Run에서 계획 승인 → turn이 열림 → 그 세션이 표에 남음 → turn을 끝내도 Run은 보지 못함(300 ms) → 다른 세션의 신호로도 보지 못함(300 ms) → 그 세션의 신호로 바로 turn이 닫힘 → 표가 빔 → 서비스를 멈추면 구독이 풀림. 깨우기를 끈 코드로는 실패했다(변이 확인: "a change of the turn's session did not step the run"). 5회 반복 통과 |
+| daemon 시험 | `TestManagedRunSessionChangesPassesUpdatedSessionsFromTheFeed`: 실제 SQLite 저장소와 CDC 파이프(`startCDC`)에서 세션의 활동을 idle로 바꾸면 그 세션 ID가 넘어온다. 새 세션(`session_created`)은 넘어오지 않고, 구독을 푼 뒤의 변경도 넘어오지 않는다. 피드가 없으면 구독도 없다 |
+| 시험 묶음 | AO `internal/service/managedrun` 통과(161.8초, 기존 worker 요청 표시 시험 포함). `internal/daemon`은 Windows의 알려진 실패 하나(`TestStabilizeWorkingDirectoryChdirsToDataDir`, 회귀 스크립트의 `DAEMON_KNOWN`: 프로세스의 작업 폴더가 된 임시 폴더를 지우지 못함)만 실패하고, 그것을 빼면 통과(12.1초). `go build ./...`, `go vet`(서비스·daemon), gofmt 통과 |
+| AO patch | patch 작업 트리 HEAD `c922929add`(b76), tree `35bb40caabe2680d65815148bd3ff41d04af7263`. `package_check.sh e16e6f002 c922929add`: patch 66개 적용, tree가 작업 트리 HEAD와 같다. `ao.exe` 빌드, 서비스(90.6초)·HTTP(14.5초) 시험 통과, PACKAGE CHECK OK |
+| 실측 빌드 | `b12/bin/ao.exe`를 b76까지로 다시 빌드했다(12-21 00:17). 띄워 보지 않았다 |
+| 하지 않은 것 | 실제 daemon에서 turn의 끝을 아는 지연 보기(다음 실측 때). 관측 전에 끝난 아주 짧은 turn과 버퍼를 넘친 신호는 전처럼 주기(3초)로 본다 |
+
+진척: B01 95 → 97(시험 근거: 서비스 시험과 실제 SQLite·CDC 파이프의 daemon 시험. 실제 daemon 확인이 남아 다른 시험 근거의 공백과 같이 2만 올렸다). Σ 3075 → 3079, 96.09% → 96.22%. 수용 시험 87% 그대로.

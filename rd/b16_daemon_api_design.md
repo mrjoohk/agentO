@@ -88,7 +88,7 @@ Run 투영에서 "사람의 결정을 기다리는 태스크"(보류, 입력 대
 
 - 원격 승인, 화면, 계획 에이전트 실행, CLI 명령(`ao run …`)은 B10·B13 이후.
 - 사실과 receipt를 한 트랜잭션으로(README 6절의 B01 남은 일): 명령 ID 멱등으로 대신하고 그대로 둔다.
-- `WaitRequest`의 CDC 깨우기: 비동기 대기로 바뀌어 polling 주기(3초)가 Step 주기와 같아졌다. CDC는 후속.
+- `WaitRequest`의 CDC 깨우기: 비동기 대기로 바뀌어 polling 주기(3초)가 Step 주기와 같아졌다. CDC는 후속. → 12-21 끝남(b76, CL-155): 서비스가 AO의 CDC `session_updated`를 받아 그 세션에서 worker turn이 열린 Run을 바로 Step한다(`Deps.SessionChanges`). 주기는 그대로.
 
 ## 7. 구현 (2026-11-13)
 
