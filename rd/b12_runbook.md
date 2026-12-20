@@ -371,9 +371,11 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F26 | 재구성 뒤 화면의 "Changes"(diff API)가 처음 계획의 기준(`base_sha` `adc82b5`)과 비교해, 대상을 옮긴 주인의 commit(README +2)까지 "이 적용이 바꾸는 것"으로 보인다. 실제 적용은 새 기준(`ee1dd36`) 위의 파일 8개만 바꿨다 | **고침(12-20, b74, CL-153, 6.100)**: 변경은 그 tip을 만든 commit과 비교한다(최종 패키지의 `expected_target_sha`, 없으면 manifest의 기준). 시험이 대상 이동 뒤 주인의 파일이 빠지는 것을 본다. 실제 daemon 확인(12-20 15차 실측, 6.101): 재구성 뒤 화면 "Changes"가 파일 6개 그대로, README 없음, diff 기준 `7ae3cb9`(패키지의 기준) |
 | F27 | 이행으로 끝난 attempt(T03 att-1)의 worker 세션이 적용·정리 뒤에도 `idle`로 남고, 그 Codex app-server 프로세스가 daemon을 끌 때까지 살아 있다. 정리는 지운 작업 트리의 세션만 끝낸다(남긴 작업 트리의 세션은 그대로) | **고침(12-20, b74, CL-153, 6.100)**: 정리가 작업 트리를 남기면 그 세션의 에이전트만 멈춘다(AO `ExitAgent`: 세션·대화·작업 트리는 남음, 일하는 세션은 그대로). 정리 기록 항목의 `agent`, 화면의 남긴 작업 트리 목록에 한 줄. 실제 daemon 확인(12-20 15차 실측, 6.101): 이행으로 끝난 T01 att-1의 작업 트리를 남기자(저장 안 된 파일을 손으로 넣음) 화면에 "Its agent was stopped…", 그 Codex 프로세스가 끝나고 세션은 `exited`, 작업 트리는 남음 |
 | F28 | 화면의 작은 것 둘: 새 버전 요청 뒤의 상태 문구 "A new plan version was requested…"가 거두기·승인·적용 뒤에도 남는다. AO 알림 창에 관리 세션 `b12-sample-1`(T01)의 "needs your input" 알림이 두 번 왔다(원인 미확인) | **고침(12-20, b74, CL-153, 6.100)**: 문구는 제안이 오거나 거두어지거나 승인되거나, 계획이 바뀌거나, 요청이 실패하면 사라진다. 알림 두 번의 원인: Run의 적용 승인 결정이 첫 태스크 세션에 알림으로 보이는데(CL-60), 재구성으로 최종 패키지가 둘(seq 51, 59)이 되자 source key가 달라 앞의 알림이 닫히지 않았다. 이제 결정이 바뀌면 앞의 알림을 닫고 새로 보낸다(같은 세션에 다른 결정이 열려 있으면 닫지 않음). 실제 daemon 확인(12-20 15차 실측, 6.101): 문구는 제안이 오면, 거둔 뒤, 요청이 실패하면 사라진다. 알림은 앞의 것이 닫힌 뒤 새 것이 온다(열린 알림 1). 남은 것은 F29·F30 |
-| F29 | 재구성으로 바뀐 적용 승인 결정의 알림이 AO 알림 창에 두 번 보인다("b12-sample-2 needs your input" 두 줄, 종 단추 "3 unread notifications"). b74가 앞의 알림을 닫지만(열린 알림 1), AO는 닫힌 알림도 읽지 않은 알림으로 세고 창에 그대로 둔다 | **고침(12-20, b75, CL-154, 6.102)**: 사용자 결정 "교체한 알림만 읽음 처리". 바뀐 결정의 앞 알림은 AO `ResolveReplaced`로 닫으면서 읽음으로 표시한다. 종 단추의 수는 바로 줄고, 창의 이력에는 읽음으로 남는다. 끝난 결정의 알림은 전처럼 닫기만 한다. 실제 daemon에서는 다음 실측 때 |
-| F30 | 새 버전 요청에 계획 에이전트가 질문하는 동안(`needs_input`), Run의 계획 구역에 "A new plan version was requested: it is proposed for your approval…" 문구가 남는다. "Plan requests" 구역에는 "Needs your answer"가 바로 나온다 | **고침(12-20, b75, CL-154, 6.102)**: 그 Run의 계획 요청이 답을 기다리면 문구가 사라지고, 답한 뒤에도 다시 나오지 않는다. 실제 daemon에서는 다음 실측 때 |
-| F31 | 계획 라운드(Run마다 3)가 다해도 "Ask for a new plan version"이 열려 있다. 계획 에이전트가 돌고 제안까지 낸 뒤에야 엔진이 `budget exhausted: planning rounds`로 거부한다(구독 호출 하나가 버려짐). 남은 라운드는 화면에 없다 | **고침(12-20, b75, CL-154, 6.102)**: 엔진 `PlanningRoundsLeft`. AO는 남은 라운드가 0이면 계획 에이전트를 부르기 전에 409로 거부하고, Run 상세의 `planningRoundsLeft`로 알린다. 화면은 0이면 요청 양식 대신 안내를 보인다. 실제 daemon에서는 다음 실측 때 |
+| F29 | 재구성으로 바뀐 적용 승인 결정의 알림이 AO 알림 창에 두 번 보인다("b12-sample-2 needs your input" 두 줄, 종 단추 "3 unread notifications"). b74가 앞의 알림을 닫지만(열린 알림 1), AO는 닫힌 알림도 읽지 않은 알림으로 세고 창에 그대로 둔다 | **고침(12-20, b75, CL-154, 6.102)**: 사용자 결정 "교체한 알림만 읽음 처리". 바뀐 결정의 앞 알림은 AO `ResolveReplaced`로 닫으면서 읽음으로 표시한다. 종 단추의 수는 바로 줄고, 창의 이력에는 읽음으로 남는다. 끝난 결정의 알림은 전처럼 닫기만 한다. 실제 daemon 확인(12-21 16차 실측, 6.104): 실제 재구성(적용 거부 → 재구성 → 새 패키지)에서는 효과가 없었다(종 단추 2) → F32 |
+| F30 | 새 버전 요청에 계획 에이전트가 질문하는 동안(`needs_input`), Run의 계획 구역에 "A new plan version was requested: it is proposed for your approval…" 문구가 남는다. "Plan requests" 구역에는 "Needs your answer"가 바로 나온다 | **고침(12-20, b75, CL-154, 6.102)**: 그 Run의 계획 요청이 답을 기다리면 문구가 사라지고, 답한 뒤에도 다시 나오지 않는다. 실제 daemon 확인(12-21 16차 실측, 6.104): 질문을 기다리는 동안 문구가 사라지고, 답한 뒤 다시 계획하는 동안에도 제안이 온 뒤에도 다시 나오지 않았다 |
+| F31 | 계획 라운드(Run마다 3)가 다해도 "Ask for a new plan version"이 열려 있다. 계획 에이전트가 돌고 제안까지 낸 뒤에야 엔진이 `budget exhausted: planning rounds`로 거부한다(구독 호출 하나가 버려짐). 남은 라운드는 화면에 없다 | **고침(12-20, b75, CL-154, 6.102)**: 엔진 `PlanningRoundsLeft`. AO는 남은 라운드가 0이면 계획 에이전트를 부르기 전에 409로 거부하고, Run 상세의 `planningRoundsLeft`로 알린다. 화면은 0이면 요청 양식 대신 안내를 보인다. 실제 daemon 확인(12-21 16차 실측, 6.104): 라운드 0에서 화면은 양식 대신 안내를 보이고, API 요청은 409(209 ms)로 계획 에이전트를 부르지 않았다 |
+| F32 | 실제 재구성(적용 거부 → 재구성 → 새 패키지)에서 앞의 적용 승인 알림이 읽지 않음으로 남아 종 단추가 "2 unread notifications"다(열린 알림 1). 재구성 동안 Run이 적용 대기를 떠나므로 서비스가 그 알림을 결정이 끝난 것으로 닫고(`Resolve`), 새 패키지의 알림은 새 결정으로 온다. b75의 교체 경로(`ResolveReplaced`)는 두 결정을 한 Step에서 볼 때만 탄다 | 다음 단계에서 정함 |
+| F33 | b76의 깨우기가 지나치게 잦다. AO는 대화 기록(turn·활동)의 trigger도 `session_updated`를 내서, worker turn 하나(1분 48초) 동안 그 세션의 신호가 약 120번 왔다. 서비스는 그때마다 Run을 깨워 Step한다(git 읽기 포함). turn의 끝을 아는 지연은 0.216초로 줄었다 | 다음 단계에서 정함 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -622,3 +624,37 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
 - 새 버전 요청은 첫 최종 패키지가 나온 뒤에도 된다. 승인하면 Run이 실행 단계로 돌아가고, 적용 승인 결정과 그 알림이 없어진다.
 - 계획 에이전트가 계획을 태스크 하나로 만들 수 있다. 실행 중 새 버전을 보려면 그 태스크가 turn을 끝내기 전에 요청한다.
 - 실측 뒤 worker의 Codex 세션이 `~/.codex`에 쌓인다. 보관할지는 사용자에게 묻는다.
+
+## 27. 16차 실측(b75·b76의 실제 확인: 질문 중의 문구, 라운드가 다한 Run, 재구성 뒤의 알림, turn 끝의 지연) — 2026-12-21
+
+결과 표는 `evaluation_plan.md` 6.104절이다. 사용자가 "실측 진행"을 고르고 시나리오를 "미리 허락"했다. 계획에서 벗어난 곳은 없었다.
+
+준비:
+- 15차 데이터를 `C:\Users\user\.ao-e2e.pre16`로 옮겨 보관했다.
+- `$env:B12_CODEX_DIR`(Codex 앱의 `bin\a159911ff70742e9`)를 두고 `setup -MaxWorkers 2` → `host.max_validations` 2 → `isolation-check`(5/5) → `start -AllowOrigin http://localhost:5199` → `register`. `B12_CODEX_DIR` 없이 `setup`하면 "newer Codex not found"가 나온다.
+- 요청 파일: 15차와 같은 요구 3개(`packageId` b12-calc-round16).
+- 기록 두 개(2초 표본, 변경 스트림)를 백그라운드로 띄웠다.
+- 드라이버의 `logs\run-id.txt`는 계획 에이전트가 만든 Run을 따라가지 않는다. 드라이버로 Run에 요청하기 전에 지금 Run ID로 바꾼다(처음에 15차 Run으로 가 404가 났다).
+
+절차와 결과:
+1. 처음 요청은 드라이버로 보냈다(`plan-request -File`). 20초 뒤 태스크 1개의 계획이 나왔다. 남은 라운드 2. 화면 "Approve plan".
+2. 새 버전 A(T01이 일하는 동안):
+   - 화면에서 power를 더하자는 의견으로 요청 → 22초 뒤 질문 → 문구가 사라졌다(F30 확인).
+   - 화면에서 답 → 제안, 남은 라운드 1 → 화면 "Withdraw plan version".
+3. 새 버전 B:
+   - 요구 안의 작은 요청 → 16초 뒤 제안, 남은 라운드 0 → 화면 "Withdraw plan version".
+   - 양식 대신 안내가 나왔다. 드라이버 요청은 409였고 계획 에이전트는 불리지 않았다(F31 확인).
+4. T01의 turn이 끝나고 0.216초 뒤 Run이 보고를 남겼다(b76 확인). 그 turn 동안 worker 세션의 `session_updated`가 약 120번 왔다(F33).
+5. 적용:
+   - 최종 패키지 뒤 종 단추 1. 시험 저장소 `main`에 README 한 줄을 commit했다.
+   - 화면 "Approve apply" → 거부 → 5초 만에 재구성 → 종 단추 2(F32).
+   - 다시 화면 "Approve apply" → A1 적용, pytest 24개 통과.
+6. 정리: 화면 "Clean up work trees" → 작업 트리·브랜치·검증용 작업 트리가 지워졌다.
+7. 기록을 `b12\logs\facts-run16-ui.txt`, `samples-run16-ui.jsonl`, `sse-run16-ui.log`로 옮겼다. 개발 서버 종료 → `stop` → `start`(기본)로 403 확인 → `stop`.
+
+알아 둘 것:
+- 질문을 끌어내려면 요구에 없는 기능(power)을 의견에 넣는다. 15차와 16차 모두 그 의견에 질문했다(15차는 두 번째 요청에서).
+- 라운드를 다 쓰는 데는 처음 계획과 새 버전 두 번이면 된다. 질문과 그 답은 한 라운드 안이고, 거둔 것도 든다.
+- 재구성 뒤 알림은 적용 거부 전후로 `GET /api/v1/notifications?status=all`의 `unreadCount`와 종 단추의 `aria-label`을 본다.
+- turn 끝의 지연은 AO DB의 `conversation_turns.completed_at`과 원장의 `CompletionReported` 시각으로 잰다(읽기 전용).
+- 세션이 데스크톱 앱 창에 열려 있지 않으면 Browser 창을 보일 수 없다. 화면은 글로 읽고, 시간은 원장으로 잰다.

@@ -1978,3 +1978,42 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에서 turn의 끝을 아는 지연 보기(다음 실측 때). 관측 전에 끝난 아주 짧은 turn과 버퍼를 넘친 신호는 전처럼 주기(3초)로 본다 |
 
 진척: B01 95 → 97(시험 근거: 서비스 시험과 실제 SQLite·CDC 파이프의 daemon 시험. 실제 daemon 확인이 남아 다른 시험 근거의 공백과 같이 2만 올렸다). Σ 3075 → 3079, 96.09% → 96.22%. 수용 시험 87% 그대로.
+
+### 6.104 16차 실측: b75·b76의 실제 daemon 확인, 라운드가 다한 Run, 재구성 뒤의 알림 (2026-12-21, 새 PC)
+
+사용자가 "실측 진행"을 고르고 시나리오를 "미리 허락"했다: origin 허용, 계획 에이전트 호출 최대 4번, 계획 승인, 새 버전 거두기, 시험 저장소의 owner commit과 적용 승인, 정리. 절차는 runbook 27절이고, Run은 `run-plan-0a0501984a37`이다. 계획에서 벗어난 곳은 없었다.
+
+구독 사용:
+- 계획 에이전트(`claude -p`) 4번:
+  - 처음 계획 1번
+  - 새 버전 A 두 번(질문, 답 뒤의 제안)
+  - 새 버전 B 한 번
+  - 라운드가 다한 뒤의 요청(API)은 계획 에이전트를 부르지 않았다.
+- Codex worker attempt 1개(T01).
+- Claude 리뷰 1번.
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | 15차 데이터를 `.ao-e2e.pre16`으로 보관했다. `B12_CODEX_DIR`(Codex 앱의 codex 0.166.0-alpha.6)를 두고 `setup -MaxWorkers 2`, 검증 상한 2, 격리 확인 5/5. `start -AllowOrigin http://localhost:5199`(그 origin 200, `http://127.0.0.1:5199` 403), `register`. `ao.exe`는 b76까지(12-21 00:17). 이 세션은 데스크톱 앱 창에 열려 있지 않아 Browser 창이 가려진 채였다. 화면은 페이지의 글과 접근성 트리로 읽었고, 지연은 원장과 AO DB의 시각으로 쟀다 |
+| 계획 | 요청(15차와 같은 요구 3개)은 드라이버로 보냈다. 20초 뒤 계획이 나왔고 태스크는 1개였다. Run 상세의 `planningRoundsLeft`는 2. 화면 "Approve plan"(00:46:15) |
+| 새 버전 A와 질문 (F30) | T01이 일하는 동안 화면 "Ask for a new plan version"(T01을 나누고 power를 T03으로) → "A new plan version was requested: it is proposed for your approval…" 문구가 나왔다. 22초 뒤 계획 에이전트가 제안 대신 질문했다(power가 요구에 없음, 음수 지수·0의 0제곱·실수 처리). 질문을 기다리는 동안 Run의 계획 구역에서 문구가 사라졌다. "Plan requests"에는 "Needs your answer"와 질문이 나왔다. 화면에서 "power는 더하지 않음, 곱셈·나눗셈은 T01, 반올림은 T02"로 답했다. 다시 계획하는 동안에도, 제안(seq 8)이 온 뒤에도 문구는 다시 나오지 않았다. 남은 라운드 1. 화면 "Withdraw plan version"(seq 9) |
+| 새 버전 B와 라운드 소진 (F31) | 요구 안의 작은 요청(T01만 나누기) → 16초 뒤 제안(seq 13), 남은 라운드 0 → 화면 "Withdraw plan version"(seq 14). 요청 양식이 사라지고 "This run's planning rounds are used up: no new plan version can be asked for. The run goes on under the plan in force."가 나왔다. 드라이버로 한 번 더 요청하자 `409 MANAGED_RUN_PRECONDITION`("…has no planning rounds left…")이 209 ms에 왔다. 계획 요청 수는 3 그대로였다(계획 에이전트를 부르지 않음) |
+| turn 끝을 아는 지연 (b76) | T01의 turn은 15:48:11.594(AO의 turn 끝)에 끝났고, Run의 `CompletionReported`는 15:48:11.810에 남았다: 0.216초. 13~15차(3초 주기, turn 12개)는 0.05~3.94초, 평균 약 1.5초였다. AO의 `conversation_turns.completed_at`과 원장의 시각을 읽기 전용 SQLite로 비교했다 |
+| CDC 신호의 수 (F33) | 그 worker 세션의 `session_updated`가 turn 동안 약 120번 왔다(15:46:23~15:48:11, 바쁠 때 1초에 여러 번). 세션 표의 trigger뿐 아니라 대화 기록의 trigger도 같은 종류를 낸다(payload에 `conversationId`). b76은 그때마다 Run을 깨운다. 그래서 turn 동안 Run의 Step이 3초 주기보다 훨씬 잦고, Step마다 git 읽기가 더해진다 |
+| 최종 패키지 | T01의 turn 1분 46초(15:46:25~15:48:11), 후보 검증 24개 통과, Claude 리뷰 approve(지적 없음, 약 23초). 통합 검증은 후보 결과를 다시 썼고, 최종 패키지는 seq 20(15:48:41)이다. 계획 승인부터 2분 26초 |
+| 대상 이동과 재구성, 알림 (F32) | 패키지 뒤 종 단추는 "1 unread notifications"였다(읽지 않음 1, 열림 1). 시험 저장소 `main`에 README 한 줄을 commit했다(`308c151`) → `UnmanagedObserved`(seq 21), 화면에 "Activity outside this run". 화면 "Approve apply" → `ApplyFailed`(seq 23, "not at the approved base") → `ManifestRebuilt`(seq 24) → 새 패키지(seq 28, 거부부터 5초). 그러나 종 단추는 "2 unread notifications"였다. 앞의 알림은 15:50:02.23에 닫혔지만 읽지 않음 그대로다. 재구성 동안 Run의 단계가 적용 대기를 떠나(`integrating`) 서비스가 그 알림을 결정이 끝난 것으로 닫았다(`Resolve`). 새 패키지의 알림(15:50:06.74)은 바꿀 앞 알림이 없는 새 결정으로 왔다. b75의 교체 경로(`ResolveReplaced`)는 두 결정을 한 Step에서 볼 때만 탄다 |
+| 적용 | 화면 "Approve apply"(seq 29) → `ApplyCompleted{A1, verified}`(1초). `main`이 `308c151` → `091b3bf`로 옮겨졌다. 꺼낸 `main`에서 pytest 24개 통과. 열린 알림 0, 읽지 않음 2 |
+| 정리 | 화면 "Clean up work trees"(seq 31): T01 att-1의 작업 트리와 브랜치, 검증용 작업 트리가 지워졌다. 세션은 종료, 시험 데이터의 Codex 프로세스는 0 |
+| host | commit 여유 8.1~16.6 GB, RAM 여유 8.4~14.4 GB. 태스크가 하나라 검증 병렬은 볼 수 없었다 |
+| 되돌리기 | 개발 서버 종료 → `stop` → `start`(기본): `http://localhost:5199`·`http://127.0.0.1:5199`는 403, `app://renderer`는 200 → `stop`. 포트 3911·5199 비어 있음 |
+| 기록 | `b12\logs\facts-run16-ui.txt`(31건), `samples-run16-ui.jsonl`(142), `sse-run16-ui.log`(199줄, `managed_run` 47) |
+| 찾은 것 | 자세한 것은 runbook 19절 표다. F32: 실제 재구성에서는 앞의 알림이 결정이 끝난 것으로 닫혀 읽지 않음으로 남는다(종 단추 2). F29의 고침(b75)은 같은 Step에서 바뀐 경우만 덮는다. F33: b76이 turn 동안 오는 대화 기록의 `session_updated`마다 Run을 깨워 Step이 지나치게 잦다 |
+| 하지 않은 것 | 화면 양식으로 보내는 처음 요청과 OS 알림(웹 모드). 이번 worker의 Codex 세션 1개 보관(사용자에게 물음) |
+
+진척:
+- B12 90 → 91: b75(F30, F31)와 b76을 실제 daemon과 화면에서 확인했다. 라운드가 다한 Run의 API 거부도 실제 경로로 봤다.
+- B10과 계획 에이전트는 그대로다. F30·F31의 실제 확인은 이미 뺀 남은 것의 근거다.
+- B16은 그대로이고, 남은 것에 F32가 더해진다.
+- B01은 97 그대로다. 실제 지연 확인은 남은 것에서 빠지고, F33이 더해진다.
+
+Σ 3079 → 3081, 96.22% → 96.28%. 수용 시험 87% 그대로.
