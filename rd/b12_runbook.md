@@ -368,6 +368,9 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F22 | 이행으로 제거된 태스크의 작업 트리를 정리가 "not in the plan"으로 남김 | 고침(11-28): 정리는 attempt가 예약된 계획 버전의 태스크 정의를 쓴다(`definitionAt`). 고친 빌드로 7개 모두 제거 |
 | F24 | 재구성 뒤 새 패키지가 준비돼도 화면의 안내가 "when the new package is ready, approve it here"로 남아, 글만으로는 준비됐는지 모른다(버튼은 다시 보인다) | 고침(12-19, b72, CL-150, 6.96: 엔진의 안내 문장과 화면이 Run의 단계를 따라, 적용 승인 대기면 "the new package is ready"). 시험 근거만: 실제 daemon에서 화면으로 보는 일은 다음에 대상을 움직이는 실측과 함께 |
 | F25 | AgentO 설치 파일의 제거 항목 게시자와 `agento.exe`의 회사 이름이 원본의 "Agent Orchestrator"(`package.json`의 author를 그대로 씀) | 고침(12-20, b73, CL-152, 6.98: fork의 제거 항목 게시자, 설치 파일과 `agento.exe`의 회사 이름, deb 관리자가 "AgentO". 원본 빌드의 값은 그대로). 찾음은 12-19(6.97, 23절의 설치 확인) |
+| F26 | 재구성 뒤 화면의 "Changes"(diff API)가 처음 계획의 기준(`base_sha` `adc82b5`)과 비교해, 대상을 옮긴 주인의 commit(README +2)까지 "이 적용이 바꾸는 것"으로 보인다. 실제 적용은 새 기준(`ee1dd36`) 위의 파일 8개만 바꿨다 | 찾음(12-20, 14차 실측 6.99, 25절). 고칠지는 사용자 결정 |
+| F27 | 이행으로 끝난 attempt(T03 att-1)의 worker 세션이 적용·정리 뒤에도 `idle`로 남고, 그 Codex app-server 프로세스가 daemon을 끌 때까지 살아 있다. 정리는 지운 작업 트리의 세션만 끝낸다(남긴 작업 트리의 세션은 그대로) | 찾음(12-20, 6.99). 고칠지는 사용자 결정 |
+| F28 | 화면의 작은 것 둘: 새 버전 요청 뒤의 상태 문구 "A new plan version was requested…"가 거두기·승인·적용 뒤에도 남는다. AO 알림 창에 관리 세션 `b12-sample-1`(T01)의 "needs your input" 알림이 두 번 왔다(원인 미확인) | 찾음(12-20, 6.99) |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -533,3 +536,45 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
 - 리뷰(Claude)는 한 번에 7~10초라 2초 표본에 잡힌다. 검증(pytest 1초 남짓)은 표본에 잘 잡히지 않는다: 원장의 시각을 쓴다.
 - 보이지 않는 Browser 창에서는 닫은 대화상자의 덮개가 남아 다음 클릭이 막힌다. 화면을 한 번 캡처한 뒤 누른다(6.57).
 - 원장 시각은 UTC다(KST = UTC+9).
+
+## 25. 14차 실측(실제 계획 에이전트: 질문, 실행 중 새 버전, 거두기, 재구성 뒤 F24 화면) — 2026-12-20
+
+결과 표는 `evaluation_plan.md` 6.99절이다. 사용자가 "계획 에이전트 실측"을 고르고 시나리오를 "미리 허락"했다: origin 허용, 계획 에이전트 호출, 계획·새 버전·적용 승인, 대상 이동, 정리를 Claude가 화면에서 낸다. 계획에서 벗어나면 멈추고 묻는다.
+
+준비:
+- 13차 데이터를 `C:\Users\user\.ao-e2e.pre14`로 옮겨 보관했다. 시험 저장소도 그 안에 있어 `setup`이 새로 만든다.
+- `setup -MaxWorkers 2` 뒤 `data\managedrun\config.json`의 `host.max_validations`를 2로 고쳤다.
+- `isolation-check`(5/5) → `start -AllowOrigin http://localhost:5199` → `register`.
+- 요청 파일: 요구 3개(곱셈, 나눗셈, 반올림). REQ-03의 .5 처리 방식은 일부러 정하지 않고, notes에 "추측하지 말고 계획하기 전에 물어 달라"를 적었다.
+- 13차와 같이 기록 두 개(2초 표본, 변경 스트림)를 백그라운드로 띄웠다.
+
+절차와 결과:
+1. 처음 요청: 개발 서버는 웹 모드(`VITE_NO_ELECTRON=1`)라 "Request a plan" 양식의 프로젝트 목록이 견본(`ao-demo`, `docs-site`)이다. `b12-sample`을 고를 수 없어서 같은 API를 드라이버로 불렀다: `plan-request -File <요청>`.
+2. 질문: 에이전트가 10초 만에 `needs_input`이 됐다(질문 1개: .5를 짝수 쪽으로 보낼지, 0에서 먼 쪽으로 보낼지).
+   - 화면의 "Plan requests"에 "Needs your answer", 질문, 답하는 칸이 나오고, 사이드바의 수가 1이 됐다.
+   - 웹 모드에서는 OS 알림 함수가 비어 있어 알림은 볼 수 없다.
+   - 화면에서 (B)로 답하자 15초 뒤 계획이 나왔다: 요청 개정 2, Run `run-plan-5d705b7eec74`, 태스크 3개.
+3. 화면의 "Approve plan" → T01·T02가 시작하고, T03은 worker 자리를 기다렸다.
+4. 첫 새 버전 요청과 거두기:
+   - 화면의 "Ask for a new plan version"으로 요청했다(T03에 digits 인자, 새 태스크 power).
+   - 계획 에이전트가 약 36초 만에 제안했다: 유지 T01·T02, 다시 T03, 추가 T04, 멈춤 T03.
+   - 화면의 "Withdraw plan version" → T03이 다시 자리를 기다렸다.
+5. 두 번째 요청과 이행:
+   - T03이 시작한 뒤 같은 의견으로 다시 요청 → 약 22초 만에 제안. 끝낼 attempt에 T03 att-1이 들어갔다.
+   - 화면의 "Approve plan version" → "Waiting for the turn to finish: T03" → 24초 뒤 이행됐다.
+6. 적용:
+   - 최종 패키지가 나온 뒤(계획 승인부터 5분 8초) 시험 저장소 `main`에 README 한 줄을 commit했다.
+   - 화면에 Run 밖 활동 경고가 나왔다.
+   - 화면의 "Approve apply"(기본) → 거부 → 5초 만에 재구성 → 화면에서 F24 문장 확인.
+   - 다시 화면의 "Approve apply" → 적용됐다(A1, `ee1dd36` → `85fb466`, pytest 27 통과).
+7. 화면의 "Clean up work trees" → 4개 제거, 1개 남김(이행으로 끝난 T03 attempt 1). 드라이버의 `cleanup -DryRun`과 같다.
+8. 기록을 `b12\logs\facts-run14-ui.txt`(62건), `samples-run14-ui.jsonl`(193), `sse-run14-ui.log`(387줄)로 옮겼다. 개발 서버 종료 → `stop` → `start`(기본) → `http://localhost:5199`가 403인지 확인 → `stop`.
+
+알아 둘 것:
+- 웹 개발 서버의 계획 요청 양식에서는 프로젝트를 고를 수 없다(견본 목록). 양식으로 보내는 실측은 Electron 앱에서 한다.
+- 계획 라운드는 3이다: 처음 계획 1번과 새 버전 요청 2번.
+  - 질문과 답은 Run이 생기기 전이라 라운드에 들지 않는다.
+  - 거두기도 라운드에 들지 않는다.
+- 새 버전 요청은 그 Run을 만든 계획 요청을 daemon이 들고 있을 때만 된다. 실측 도중에 daemon을 다시 띄우지 않는다.
+- 대상 이동 commit의 파일이 태스크의 범위와 겹치면 재구성이 충돌한다. 그래서 새 태스크는 README 말고 `calc/power.py`로 골랐다.
+- 실측 뒤 Codex의 worker 세션이 `~/.codex`에 쌓인다. 보관할지는 사용자에게 묻는다(12-02와 같은 방법).

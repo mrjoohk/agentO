@@ -100,7 +100,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT42 | 소비자가 계약 결함 보고 | L2 | `TestE2EContractDefectReopensProducer` | 통과 | — |
 | AT43 | 계약 digest 불변/변경 재채택 | L1, L2 | `TestContractDigest`, `TestE2EReopenWithoutContractChange`, `TestE2EReopenContract` | 통과 | — |
 | AT44 | 통합 검증 실패 귀속 | L2 | `TestE2EIntegrationAttribution`, `TestE2EReplaceFailureRollsBack`, `TestE2ECrashBeforeAttribution` | 통과 | 바뀐 태스크 귀속, B0 비교, v−1 되돌림 |
-| AT45 | 실행 중 새 계획 버전 승인 | L1, L2, L3 | `TestE2EPlanMigrationCarriesChangesRemovesAdds`, `TestE2EPlanMigrationStaleDependents`, `TestE2EPlanMigrationWaitsForOpenTurn`, `TestPlanMigrationCommands`, `TestE2EPlanMigrationCrashRecovers`, `TestE2EPlanMigrationProposalHoldsAffectedWork`, `TestPlanMigrationWithdraw`, `TestE2EPlanMigrationProposalLetsAnOpenTurnReport`, `TestDiffPlans`, `TestDiffPlansArtifactChangesItsTasks`, `TestDiffPlansRefusesRunSettings`, `TestAffectsFollowsCodeAndContractOnly`, `TestServicePlanMigration`(AO 서비스) | 통과 | 승인된 Run의 `propose_plan` → 미리보기 → `approve_plan`+`migration_digest` → 안전 지점 → 매니페스트 재구성 → `PlanMigrated`(CL-97~102, `at45_plan_migration_design.md`, 6.43). 승계 태스크는 attempt·결과 유지, 변경·stale 태스크는 열린 turn이 끝난 뒤 attempt가 끊겨 채택되지 않고 다시 시작, 제거 태스크는 매니페스트·패키지·적용 결과에서 빠진다. 실제 daemon(B12 9차, 6.44): 승계·변경·stale·제거·신규가 기대대로 되고 v2 패키지를 적용했다. 실제로 보지 못한 것: 열린 turn을 기다리는 안전 지점, 화면에서의 이행 승인. 계획 에이전트가 이행안을 만드는 경로 없음 |
+| AT45 | 실행 중 새 계획 버전 승인 | L1, L2, L3 | `TestE2EPlanMigrationCarriesChangesRemovesAdds`, `TestE2EPlanMigrationStaleDependents`, `TestE2EPlanMigrationWaitsForOpenTurn`, `TestPlanMigrationCommands`, `TestE2EPlanMigrationCrashRecovers`, `TestE2EPlanMigrationProposalHoldsAffectedWork`, `TestPlanMigrationWithdraw`, `TestE2EPlanMigrationProposalLetsAnOpenTurnReport`, `TestDiffPlans`, `TestDiffPlansArtifactChangesItsTasks`, `TestDiffPlansRefusesRunSettings`, `TestAffectsFollowsCodeAndContractOnly`, `TestServicePlanMigration`(AO 서비스) | 통과 | 승인된 Run의 `propose_plan` → 미리보기 → `approve_plan`+`migration_digest` → 안전 지점 → 매니페스트 재구성 → `PlanMigrated`(CL-97~102, `at45_plan_migration_design.md`, 6.43). 승계 태스크는 attempt·결과 유지, 변경·stale 태스크는 열린 turn이 끝난 뒤 attempt가 끊겨 채택되지 않고 다시 시작, 제거 태스크는 매니페스트·패키지·적용 결과에서 빠진다. 실제 daemon(B12 9차, 6.44): 승계·변경·stale·제거·신규가 기대대로 되고 v2 패키지를 적용했다. 열린 turn을 기다리는 안전 지점과 화면의 이행 승인은 11차(6.52)에서 봤다. 14차(6.99): 실제 계획 에이전트가 만든 새 버전을 화면에서 거두고, 다시 요청해 승인했다. T03의 열린 turn이 끝난 뒤 이행됐다 |
 | AT46 | 재구성으로 같은 tree | L1, L2 | `TestRunReuse`, `TestE2ESingleTaskToApply`(통합 검증 재사용) | 통과 | — |
 | AT47 | AO nudge·autoReview 억제 | L3 | `TestSeedRecordTurnsOffAutomaticInputForManagedRuns`, `TestSendOnceSuppressesManagedRunSessions`, `TestManagedRunSessionsTakeInputOnlyFromTheEngine`, `TestManagedRunSessionsStayInChat`, `TestManagedRunConversationRefusesOtherInput`, `TestWriteError_ManagedRunInputIsConflict` | 부분 | spawn 때 자동 리뷰·주입 끄기, lifecycle 억제, 엔진 표시 없는 입력 거부(session manager·Chat 13개 입구·전환·HTTP 409)는 AO 시험으로 확인(Windows, 6.5절). 실제 daemon과 실제 CLI로는 미실행(B12) |
 | AT48 | worker push, 보호 ref 직접 변경 | L1, L2 | `TestPushBlockedEndToEnd`, `TestPushBlockBeatsUserPushInsteadOf`, `TestCheckPushBlockedFindsChanges`, `TestCheckPushBlockedOddRemotes`, `TestCredentialHelpersReset`, `TestSafeArgsReachChildGit`, `TestE2EPushGuardBypassHolds`, `TestE2EStartHoldsWhenRuleBeatsPushBlock`, `TestE2EPushGuardKeepsCredentialsOut`, `TestE2EGuardHoldsOnAddedProgramsAndRules`, `TestE2ERefTamperHolds` | 통과 | turn 안에서 설정을 바꾸고 바로 push하면 turn 뒤 감지(보류)만 한다(HTTPS는 helper 초기화로 자격 정보가 없다). `-c`·`send-pack`·SSH 키·`gh` keyring 경로는 막지 못함(OQ-08) |
@@ -151,7 +151,7 @@ Windows에서만 도는 시험(잠금 탐침)과 Windows에서 처음 도는 경
 | AT93 | 승인 전 재계획 | L2, L3 | `TestDraftPlanAsksAndReplans`, `TestServicePlanRepairsAsksAndRevises`(같은 Run의 새 제안, 다른 revision 거부) | 통과 | — |
 | AT94 | 지시문 결정성 | L1 | `TestBriefDeterministic` | 통과 | — |
 | AT95 | 계획 CLI 실패·결과 없음 | L1, L2, L3 | `TestPlannerRunsHeadless`, `TestDraftPlanFailures`, `TestServicePlanFailures` | 통과 | — |
-| AT96 | 실제 CLI로 계획(B12 sample) | L4 | B12 7차(6.15절) | 통과 | `claude -p` 1회 23초로 독립 태스크 2개 계획 → 계획 승인 → 2분 39초 뒤 최종 패키지 → 적용(pytest 6 통과). 8차(6.40)에서 두 번째 계획(26초, 독립 태스크 2개). 실제 CLI로 보지 않은 것: 질문·재계획 경로, Codex를 계획 에이전트로 쓰는 경로 |
+| AT96 | 실제 CLI로 계획(B12 sample) | L4 | B12 7차(6.15절) | 통과 | `claude -p` 1회 23초로 독립 태스크 2개 계획 → 계획 승인 → 2분 39초 뒤 최종 패키지 → 적용(pytest 6 통과). 8차(6.40)에서 두 번째 계획(26초, 독립 태스크 2개). 14차(6.99): 실제 CLI가 질문하고(10초), 화면의 답으로 계획했다(15초). 실행 중 Run의 새 버전도 두 번 만들었다(약 36초, 22초). 실제 CLI로 보지 않은 것: Codex를 계획 에이전트로 쓰는 경로 |
 
 ## 5. 집계
 
@@ -1839,3 +1839,37 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 설치해서 제거 항목의 Publisher 보기: 설치는 사용자에게 묻는다. 이 값은 설치 파일의 CompanyName과 같은 `appInfo.companyName`에서 나온다. 원본 설치 파일 다시 빌드: 원본 값은 author와 같아 바뀌지 않고, 시험이 근거다. Linux deb 빌드 |
 
 진척: 값 그대로. F25는 설치 확인(6.97)이 찾은 작은 결함이고, 이번에 B12의 남은 것에서 빠진다. Σ 3059, 95.59%. 수용 시험 87% 그대로.
+
+### 6.99 14차 실측: 실제 계획 에이전트의 질문, 실행 중 새 버전, 거두기, 재구성 뒤 F24 화면 (2026-12-20, 새 PC)
+
+사용자가 "계획 에이전트 실측"을 고르고 시나리오를 미리 허락했다. 절차는 runbook 25절. Run은 `run-plan-5d705b7eec74`이다.
+
+구독 사용:
+- 계획 에이전트(`claude -p`) 4번: 질문 1, 계획 1, 새 버전 2.
+- Codex worker attempt 5개: T01, T02, T03 둘, T04.
+- Claude 리뷰 4번.
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | 13차 데이터를 `.ao-e2e.pre14`로 보관. `setup -MaxWorkers 2`, 검증 상한 2, 격리 확인 5/5. `start -AllowOrigin http://localhost:5199`: 그 origin과 `app://renderer`는 200, 다른 origin은 403. `register` |
+| 질문 경로 | 요청(요구 3개, REQ-03의 .5 처리는 정하지 않음)은 드라이버로 보냄: 웹 모드 양식의 프로젝트 목록이 견본이다. 10초 뒤 `needs_input`, 질문 1개. 화면의 "Plan requests"에 "Needs your answer"와 질문, 사이드바 수 1, 스트림에 `managed_run_plan`. 화면에서 답(B: 0에서 먼 쪽) → 15초 뒤 `created`(요청 개정 2, 답이 요청의 일부). 계획 T03의 목표에 답이 들어감 |
+| 계획 승인 | 화면 "Approve plan"(명령 UUID) → T01·T02 예약, T03은 worker 자리 대기. 기준선 pass |
+| 새 버전 1·거두기 | 화면 "Ask for a new plan version" → 계획 에이전트 약 36초 → `PlanProposed`(seq 10, 명령 `plan:plan-a3312246474a.r2.v1`). 화면 구역: 유지 T01·T02, 다시 T03, 추가 T04, 멈춤 T03, 새 정의. T03은 `plan_migration_proposed`로 멈추고, T01·T02는 검증·리뷰를 이어 감. 화면 "Withdraw plan version"(seq 17, UUID) → 구역이 사라지고 T03이 다시 자리를 기다림 |
+| 새 버전 2·이행 | T03 시작 뒤 같은 의견으로 다시 요청 → 약 22초 → `PlanProposed`(seq 28). 끝낼 attempt T03/att-3b1ee1f7e9ef가 더해짐. 화면 "Approve plan version"(seq 29, UUID) → "Waiting for the turn to finish: T03" → T03이 turn을 보고한 순간 `PlanMigrated`(seq 31, 승인 24초 뒤: reset T03, new T04, T01·T02 결과 유지). "Plan" 구역은 다시 읽지 않고 새 버전으로 바뀜 |
+| 최종 패키지 | 10:55:47(seq 51, 계획 승인부터 5분 8초). 항목 T01·T02·T04·T03, 시험 1 → 27, 리뷰 4건 approve(다른 provider, nit 1개 accepted), 보류 0. T03은 내장 `round()` 대신 `Decimal`의 ROUND_HALF_UP을 씀 |
+| 대상 이동·F24 | 시험 저장소 `main`에 README 한 줄 commit(`ee1dd36`) → 11초 뒤 `UnmanagedObserved`, 화면에 "Activity outside this run". 화면 "Approve apply"(기본, seq 53) → `ApplyFailed`(적용 전 거부) → `ManifestRebuilt`(base `ee1dd36`) → 기준선·통합·최종 검증 → 새 패키지(seq 59, 거부부터 5초). 엔진 문장: "…the new package is ready: approve it, or cancel the run". 화면 문장: "The run was rebuilt on ee1dd368df4d and validated again there; the new package is ready: approve it here, or cancel the run."(b72 F24 확인). 재구성이 빨라 "when the new package is ready" 쪽 문장은 화면에서 보지 못함 |
+| 적용 | 화면 "Approve apply"(기본, seq 60) → `ApplyCompleted{A1, verified}`: `main` `ee1dd36` → `85fb466`, 바뀐 파일 8개. 적용 뒤 `main`을 꺼내 돌린 pytest 27개 통과. README commit은 조상으로 남음 |
+| 정리 | 드라이버 `cleanup -DryRun`과 같게 화면 "Clean up work trees"(seq 62, UUID): 작업 트리 4개 제거, 1개 남김(T03 att-1: 스냅숏에 없는 변경). attempt 브랜치 4개 제거, 검증용 작업 트리 제거 |
+| host | commit 여유 10.6~14.3 GB. 통합 검증 하나가 메모리 때문에 24초 기다림: 여유 11.3~12.9 GB에서 방금 받은 작업 2~3 GB를 빼면 바닥 8,192 MB 아래였다. 검증 두 개가 같이 돈 표본은 없음: 후보 검증 병렬은 이번에도 보지 못함 |
+| 찾은 것 | F26: 재구성 뒤 "Changes"가 처음 기준과 비교해 주인의 README까지 보임. F27: 이행으로 끝난 attempt의 세션이 `idle`로 남아 Codex 프로세스가 daemon 종료까지 살아 있음. F28: 남는 상태 문구, 관리 세션의 "needs your input" 알림 두 번(원인 미확인). 자세한 것은 runbook 19절 |
+| 되돌리기 | 개발 서버 종료 → `stop` → `start`(기본): `http://localhost:5199`·`http://127.0.0.1:5199`는 403, `app://renderer`는 200 → `stop`. 포트 3911·5199 비어 있음 |
+| 하지 않은 것 | 화면 양식으로 보내는 처음 요청(웹 모드의 견본 프로젝트). OS 알림(웹 모드에서는 빈 함수, Electron 앱에서 볼 것). 후보 검증 병렬(메모리 바닥). Codex 세션 보관(사용자에게 물음) |
+
+진척:
+- 계획 에이전트(B18) 93 → 96: 실제 CLI의 질문·답, 실행 중 Run의 재계획.
+- B09 98 → 99: 실제 계획 에이전트가 만든 새 버전의 이행.
+- B10 98 → 99: 화면의 거두기, 화면에서 요청한 새 버전의 승인.
+- B12 88 → 89: 계획 질문 경로 실측.
+- B16은 98 그대로: OS 알림을 보지 못했다.
+
+Σ 3073, 96.03%. 수용 시험 87% 그대로: AT45·AT96은 이미 통과였고 근거만 더했다.
