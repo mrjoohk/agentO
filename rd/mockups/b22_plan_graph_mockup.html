@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentO plan graph — mockup</title>
+<!--
+  Mockup for rd/b22_plan_graph_design.md 0.2.0 (proposal, stage G0: read-only). Sample data only, no daemon.
+  layoutPlanGraph() follows section 6.1 of that document so the layout rules can be judged on screen.
+  The data shapes are the ones the screen already reads: the plan document (plan schema v2), the run
+  projection's tasks, activities, the plan check report and the migration preview.
+  Colors are the AO tokens (tokens.css): :root holds the dark values, :root[data-theme="light"] the light ones.
+  Like AO, the theme preference is "system" until the person picks one, and <html data-theme> carries the result.
+  Every color below is one of those tokens or a mix of them, so the graph follows the theme without its own rules.
+-->
+<script>document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";</script>
+<style>
+:root{
+  --bg:oklch(0.210 0.002 250);--fg:oklch(0.970 0.002 250);--card:oklch(0.250 0.002 250);--popover:oklch(0.300 0.002 250);
+  --muted:oklch(0.295 0.002 250);--mfg:oklch(0.720 0.002 250);--border:oklch(1 0 0 / 7%);
+  --ring:oklch(0.620 0.002 250);--sidebar:oklch(0.180 0.002 250);--line:oklch(0.6 0 0);
+  color-scheme:dark;
+  --working:#60a5fa;--needs:#f06445;--validating:#facc15;--review:#f59e0b;
+  --edge:color-mix(in oklch,var(--fg) 14%,transparent);
+  font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif;
+}
+:root[data-theme="light"]{
+  --bg:oklch(0.97 0 0);--fg:oklch(0.18 0 0);--card:oklch(1 0 0);--popover:oklch(1 0 0);
+  --muted:oklch(0.935 0 0);--mfg:oklch(0.5 0 0);--border:oklch(0 0 0 / 7%);
+  --ring:oklch(0.64 0 0);--sidebar:oklch(0.95 0 0);--line:oklch(0.52 0 0);
+  color-scheme:light;
+  --working:#2563eb;--needs:#c2412d;--validating:#ca8a04;--review:#d97706;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-size:13px}
+.mock{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:6px 12px;background:var(--muted);color:var(--mfg);font-size:12px;border-bottom:1px solid var(--border)}
+.mock label{display:inline-flex;gap:4px;align-items:center}
+.mock select{font:inherit;font-size:12px;background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:4px}
+.app{display:grid;grid-template-columns:168px minmax(0,1fr);height:calc(100vh - 34px)}
+.sidebar{background:var(--sidebar);padding:10px 6px;border-right:1px solid var(--border)}
+.navrow{display:flex;justify-content:space-between;padding:6px 10px;border-radius:6px;color:var(--mfg)}
+.navrow.on{background:var(--muted);color:var(--fg)}
+.count{color:var(--needs);font-variant-numeric:tabular-nums}
+.center{display:flex;flex-direction:column;min-width:0;overflow:auto}
+.topbar{display:flex;align-items:center;gap:12px;padding:8px 16px;border-bottom:1px solid var(--border);white-space:nowrap}
+.topbar .title{font-weight:600}
+.page{padding:14px 16px 28px;display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
+.runline{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
+.mono{font-family:ui-monospace,"SF Mono",Consolas,monospace;font-size:12px}
+.mfg{color:var(--mfg)}
+h3{font-size:12px;font-weight:500;margin:0}
+.sechead{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin-bottom:8px}
+.spacer{flex:1}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.seg button{background:none;border:0;color:var(--mfg);padding:3px 10px;font:inherit;font-size:12px;cursor:pointer}
+.seg button.on{background:var(--muted);color:var(--fg)}
+.seg button:disabled{opacity:.4;cursor:default}
+.seg button:focus-visible,.btn:focus-visible{outline:2px solid var(--ring);outline-offset:-2px}
+.zoom button{padding:3px 8px} .zoom #zPct{min-width:48px;font-variant-numeric:tabular-nums;border-left:1px solid var(--border);border-right:1px solid var(--border)}
+.zoom #zFit{border-left:1px solid var(--border)}
+.btn{background:var(--muted);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer}
+.btn.primary{background:var(--fg);color:var(--bg)}
+.btn:disabled{opacity:.45;cursor:default}
+.notice{border-radius:6px;background:color-mix(in oklch,var(--fg) 4%,transparent);padding:8px 12px;font-size:12px}
+.notice p{margin:0 0 2px}
+.checks{font-size:12px;margin:0 0 8px;display:grid;gap:2px}
+.err{color:var(--needs)} .warn{color:var(--review)}
+.canvaswrap{position:relative}
+.canvas{position:relative;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--sidebar)}
+/* zoom: the graph is laid out once at 100% and scaled as one piece; the sizer gives the scroll box the scaled size */
+.sizer{position:relative}
+.graph{position:absolute;left:0;top:0;transform-origin:0 0}
+svg.edges{position:absolute;left:0;top:0;pointer-events:none}
+svg.edges path{transition:opacity 120ms ease-out}
+.pnode{position:absolute;display:block;padding:0;text-align:left;background:var(--card);border:1px solid var(--edge);border-radius:6px;
+  color:var(--fg);font:inherit;font-size:12px;cursor:pointer;transition:opacity 120ms ease-out}
+.pnode:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+.pnode.sel{border-color:var(--ring);box-shadow:inset 0 0 0 1px var(--ring)}
+.pnode.dim{opacity:.35}
+.pnode.added{border-style:dashed;border-color:var(--line)}
+.pnode.off .id,.pnode.off .goal{text-decoration:line-through;color:var(--mfg)}
+.pnode .hd{display:flex;align-items:center;gap:6px;height:28px;padding:0 10px}
+.pnode .id{font-weight:600}
+.pnode .mark{margin-left:auto;flex:none;font-size:11px;white-space:nowrap}
+.pnode .goal{display:block;height:18px;line-height:18px;padding:0 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pnode .meta{display:block;height:16px;line-height:16px;padding:0 10px;color:var(--mfg);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pnode .pins{display:block;margin-top:4px}
+.pnode .pinrow{display:flex;justify-content:space-between;gap:10px;height:18px;line-height:18px;padding:0 10px;font-size:11px;color:var(--mfg)}
+.pnode .pinrow span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pnode .pinrow .unk{color:var(--needs)}
+.pin{position:absolute;z-index:1;width:8px;height:8px;background:var(--card);border:1.5px solid var(--line)}
+/* a task that runs now: its own status color on the border, a ring that breathes, dots that move along the lines into it */
+.pnode.live{border-color:var(--st)}
+.pnode.live::after{content:"";position:absolute;inset:-1px;border-radius:6px;pointer-events:none;box-shadow:0 0 0 3px color-mix(in oklch,var(--st) 45%,transparent);animation:live 1.8s ease-in-out infinite}
+@keyframes live{0%,100%{opacity:.2}50%{opacity:1}}
+svg.edges path.flow{animation:flow 1.4s linear infinite}
+@keyframes flow{from{stroke-dashoffset:40}to{stroke-dashoffset:0}}
+/* zoomed out: the task ID and its one mark stay readable, the other lines are in the tooltip and the detail */
+.graph.far .pnode .goal,.graph.far .pnode .meta{display:none}
+.graph.far .pnode .pinrow span{visibility:hidden}
+.graph.far .pnode .hd{height:62px}
+.graph.far .pnode .id{font-size:22px}
+.graph.far .pnode .glyph{width:22px;font-size:20px}
+.graph.far .pnode .mark{font-size:15px}
+.pin.round{border-radius:50%}
+.pin.l{left:-5px} .pin.r{right:-5px}
+.glyph{flex:none;width:12px;text-align:center;font-size:11px;line-height:1}
+.g-working{color:var(--working)} .g-validating{color:var(--validating)} .g-review{color:var(--review)} .g-needs{color:var(--needs)} .g-done{color:var(--fg)} .g-idle{color:var(--mfg)}
+.detail{margin-top:10px;min-height:150px;display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px 24px;font-size:12px}
+.detail h4{margin:0 0 4px;font-size:12px;font-weight:500;color:var(--mfg)}
+.detail ul{list-style:none;margin:0;padding:0;display:grid;gap:2px}
+.detail .head{grid-column:1/-1}
+.detail .head b{font-size:13px}
+.link{background:none;border:0;padding:0;color:var(--fg);font:inherit;font-size:12px;text-decoration:underline dotted;cursor:pointer}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:2px 10px} .kv span:nth-child(odd){color:var(--mfg)} .kv span{min-width:0;overflow-wrap:anywhere}
+.list{display:grid} .list .item{padding:8px 0;border-top:1px solid var(--border)} .list .item:first-child{border-top:0} .list p{margin:0 0 3px}
+.legend{display:none;position:absolute;right:8px;top:8px;z-index:5;background:var(--popover);border:1px solid var(--edge);border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.9}
+.removed{font-size:12px;margin:8px 0 0}
+@media (prefers-reduced-motion:reduce){.pnode,svg.edges path{transition:none}.pnode.live::after{animation:none;opacity:1}svg.edges path.flow{display:none}}
+:root.reduce .pnode,:root.reduce svg.edges path{transition:none} :root.reduce .pnode.live::after{animation:none;opacity:1} :root.reduce svg.edges path.flow{display:none}
+</style>
+</head>
+<body>
+<div class="mock">
+  <span>목업 · <span class="mono">rd/b22_plan_graph_design.md</span> 0.2.0 (G0, 읽기 전용) · 샘플 데이터(daemon 없음)</span>
+  <span class="seg" role="group" aria-label="Sample state"><button id="mPlan" class="on">계획 승인 대기</button><button id="mRun">실행 중</button><button id="mVer">새 버전 제안</button></span>
+  <label><input type="checkbox" id="bad"> 검사 오류가 있는 계획</label>
+  <label><input type="checkbox" id="two"> 두 태스크가 도는 순간</label>
+  <label>테마 <select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+  <label><input type="checkbox" id="reduce"> 움직임 줄이기</label>
+  <span>노드: 클릭·Enter 선택, ←↑↓→ 이동 · 줌: 단추, Ctrl+휠, +/−/0 · 글리프 자리는 lucide로 바꿀 곳</span>
+</div>
+<div class="app">
+  <nav class="sidebar" aria-label="Sidebar">
+    <div class="navrow"><span>Home</span></div>
+    <div class="navrow on"><span>Managed runs</span><span class="count">1</span></div>
+    <div class="navrow"><span>Automations</span></div>
+    <div class="navrow"><span>Artifacts</span></div>
+  </nav>
+  <main class="center">
+    <div class="topbar"><span class="title">Managed runs</span><span class="mfg">sample</span><span class="mono">run-7c41d09a52be</span></div>
+    <div class="page">
+      <div class="runline" id="runline"></div>
+      <div id="notice"></div>
+      <section aria-label="Plan">
+        <div class="sechead">
+          <h3>Plan</h3><span class="mono mfg" id="digest"></span><span class="mfg" id="shape"></span><span class="spacer"></span>
+          <span class="seg zoom" id="zoom" role="group" aria-label="Zoom"><button id="zOut" aria-label="Zoom out" title="Zoom out (−)">−</button><button id="zPct" aria-label="Zoom level. Reset to 100%" title="Reset to 100% (0)">100%</button><button id="zIn" aria-label="Zoom in" title="Zoom in (+)">+</button><button id="zFit" title="Show the whole graph">Fit</button></span>
+          <span class="seg" role="group" aria-label="View"><button id="vGraph" class="on">Graph</button><button id="vList">List</button></span>
+          <button class="btn" id="legendBtn" aria-expanded="false">Legend</button>
+        </div>
+        <div class="checks" id="checks"></div>
+        <div id="graphview">
+          <div class="canvaswrap" id="wrap">
+            <div class="legend" id="legend"></div>
+            <div class="canvas" id="canvas" aria-label="Plan graph">
+              <div class="sizer" id="sizer"><div class="graph" id="graph"><svg class="edges" id="edges" aria-hidden="true"></svg><div id="nodes" role="list"></div></div></div>
+            </div>
+          </div>
+          <div class="removed" id="removed"></div>
+          <div class="detail" id="detail" aria-live="polite"></div>
+        </div>
+        <div class="list" id="list" style="display:none"></div>
+      </section>
+    </div>
+  </main>
+</div>
+<script>
+"use strict";
+// ---------- sample data: the shapes the daemon already returns ----------
+const task = (id, goal, o = {}) => ({ id, goal, requirement_ids: [], completion_criteria: [], depends_on: [], produces: [], write_scope: [],
+  role: { worker: "implementer", allowed_bindings: ["codex"] }, validation_profile_id: "py-unit",
+  review: { policy: "independent_session", provider_must_differ: true }, risk: "low", ...o });
+const dep = (t, kind, artifact) => (artifact ? { task: t, kind, artifact } : { task: t, kind });
+const crit = (id, text) => ({ id, text, verify: { kind: "auto", check: "pytest" } });
+
+// GET /managed-runs/{runId}/plan -> plan (plan schema v2), the plan in force
+const PLAN = {
+  artifacts: [
+    { id: "calc-api", kind: "interface", producer: "T01", paths: ["docs/api.md"], freeze: "on_adoption" },
+    { id: "cli-spec", kind: "interface", producer: "T04", paths: ["docs/cli.md"], freeze: "on_adoption" },
+  ],
+  tasks: [
+    task("T01", "Write the calc API contract: divide and sqrt signatures and their errors", { requirement_ids: ["REQ-001"], produces: ["calc-api"], write_scope: ["docs/api.md"],
+      completion_criteria: [crit("T01-C1", "docs/api.md names every public function with its errors")], review: { policy: "none" } }),
+    task("T02", "Implement divide with zero handling", { requirement_ids: ["REQ-001"], depends_on: [dep("T01", "contract", "calc-api")], write_scope: ["calc/core.py", "calc/__init__.py"],
+      completion_criteria: [crit("T02-C1", "divide(1, 0) raises ZeroDivisionError")], risk: "medium" }),
+    task("T03", "Implement sqrt for non-negative input", { requirement_ids: ["REQ-002"], depends_on: [dep("T01", "contract", "calc-api")], write_scope: ["calc/roots.py", "calc/__init__.py"],
+      completion_criteria: [crit("T03-C1", "sqrt(-1) raises ValueError"), crit("T03-C2", "sqrt(2) is within 1e-9 of math.sqrt")] }),
+    task("T04", "Add the command line entry for both functions", { requirement_ids: ["REQ-003"], depends_on: [dep("T02", "code"), dep("T03", "code")], produces: ["cli-spec"], write_scope: ["calc/cli.py", "docs/cli.md"],
+      completion_criteria: [crit("T04-C1", "python -m calc divide 6 3 prints 2.0")], risk: "medium" }),
+    task("T05", "Tests for divide", { requirement_ids: ["REQ-001"], depends_on: [dep("T02", "code")], write_scope: ["tests/test_divide.py"], test_first: true,
+      completion_criteria: [crit("T05-C1", "tests/test_divide.py passes")] }),
+    task("T06", "Tests for sqrt", { requirement_ids: ["REQ-002"], depends_on: [dep("T03", "code"), dep("T05", "order")], write_scope: ["tests/test_roots.py"],
+      completion_criteria: [crit("T06-C1", "tests/test_roots.py passes")] }),
+    task("T07", "Usage guide for the command line", { requirement_ids: ["REQ-003"], depends_on: [dep("T04", "contract", "cli-spec")], write_scope: ["docs/usage.md"], review: { policy: "none" },
+      completion_criteria: [{ id: "T07-C1", text: "docs/usage.md shows one example per command", verify: { kind: "manual" } }] }),
+    task("T08", "Release notes for 0.2.0", { requirement_ids: ["REQ-003"], depends_on: [dep("T05", "order"), dep("T06", "order"), dep("T07", "order")], write_scope: ["CHANGELOG.md"], review: { policy: "none" },
+      completion_criteria: [crit("T08-C1", "CHANGELOG.md has a 0.2.0 section")] }),
+  ],
+};
+// The plan check report of that plan (ManagedRunPlanResponse.lint): plan.Report
+const LINT = { errors: [], warnings: [
+  { code: "W-SCOPE-OVERLAP", severity: "warning", where: "task T02, task T03", msg: 'parallel tasks can both change paths matching "calc/__init__.py" and "calc/__init__.py"' },
+  { code: "W-MANUAL", severity: "warning", where: "task T07 criterion T07-C1", msg: "manual check; it goes to the final approval checklist" } ] };
+
+// A plan the check refuses: a cycle, a contract edge without an artifact, an unknown task
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const PLAN_BAD = clone(PLAN);
+PLAN_BAD.tasks[6].depends_on.push(dep("T08", "order"));               // T07 <-> T08
+PLAN_BAD.tasks[2].depends_on = [dep("T01", "contract")];              // no artifact
+PLAN_BAD.tasks[4].depends_on.push(dep("T12", "code"));                // unknown task
+const LINT_BAD = { errors: [
+  { code: "E-DEP-CYCLE", severity: "error", where: "task T07", msg: "dependency cycle T07 -> T08 -> T07" },
+  { code: "E-DEP-KIND", severity: "error", where: "task T03 depends_on T01", msg: "a contract edge needs an artifact" },
+  { code: "E-DEP-MISSING", severity: "error", where: "task T05 depends_on T12", msg: 'unknown task "T12"' },
+  { code: "E-REQ-UNCOVERED", severity: "error", where: "REQ-004", msg: "no task covers this requirement" } ], warnings: LINT.warnings };
+
+// GET /managed-runs/{runId} -> projection.tasks and activities, as the engine derived them
+const RUN_TASKS = [
+  { id: "T01", state: "integrated", attempt_n: 1 },
+  { id: "T02", state: "integrated", attempt_n: 2 },
+  { id: "T03", state: "reviewing", attempt_n: 1 },
+  { id: "T04", state: "blocked", wait_reason: "waits for T03" },
+  { id: "T05", state: "waiting_input", attempt_n: 1, wait_reason: "the worker asked: should the tests cover float inputs?", allowed_actions: ["answer_clarification"] },
+  { id: "T06", state: "blocked", wait_reason: "waits for T03, T05" },
+  { id: "T07", state: "blocked", wait_reason: "waits for T04" },
+  { id: "T08", state: "blocked", wait_reason: "waits for T05, T06, T07" },
+];
+const ACTIVITIES = [{ taskId: "T03", kind: "review", started: "2026-12-21T10:12:00+09:00" }];
+// an earlier moment of the same run: two tasks run side by side (the default limit of parallel workers is 2)
+const RUN_TASKS_TWO = [
+  { id: "T01", state: "integrated", attempt_n: 1 },
+  { id: "T02", state: "implementing", attempt_n: 1, turn_open: true },
+  { id: "T03", state: "validating", attempt_n: 1 },
+  { id: "T04", state: "blocked", wait_reason: "waits for T02, T03" },
+  { id: "T05", state: "blocked", wait_reason: "waits for T02" },
+  { id: "T06", state: "blocked", wait_reason: "waits for T03, T05" },
+  { id: "T07", state: "blocked", wait_reason: "waits for T04" },
+  { id: "T08", state: "blocked", wait_reason: "waits for T05, T06, T07" },
+];
+const ACTIVITIES_TWO = [{ taskId: "T03", kind: "validation", started: "2026-12-21T09:48:00+09:00" }];
+
+// run.migration: a new plan version that waits for the owner, and its document by digest
+const PLAN_V2 = clone(PLAN);
+PLAN_V2.tasks = PLAN_V2.tasks.filter((t) => t.id !== "T07");
+PLAN_V2.artifacts = PLAN_V2.artifacts.filter((a) => a.id !== "cli-spec");
+const v2 = (id) => PLAN_V2.tasks.find((t) => t.id === id);
+v2("T04").produces = []; v2("T04").write_scope = ["calc/cli.py", "calc/__main__.py"]; v2("T04").goal = "Add the command line entry (python -m calc) for both functions";
+v2("T06").depends_on = [dep("T03", "code")];
+PLAN_V2.tasks.splice(6, 0, task("T09", "Benchmark divide and sqrt against the standard library", { requirement_ids: ["REQ-005"], depends_on: [dep("T02", "code"), dep("T03", "code")], write_scope: ["bench/bench_calc.py"],
+  completion_criteria: [crit("T09-C1", "bench/bench_calc.py runs under 5 s")] }));
+v2("T08").depends_on = [dep("T04", "order"), dep("T05", "order"), dep("T06", "order"), dep("T09", "order")];
+const MIGRATION = { state: "proposed", plan_digest: "sha256:9e02b7c41a5d", approvable: true,
+  preview: { carried: ["T01", "T02", "T03", "T05"], changed: ["T04", "T06", "T08"], removed: ["T07"], new: ["T09"], stale: [], stop: [], manifest_remove: [], paused: ["T04", "T06", "T08"] } };
+
+// ---------- 6.1 layout (renderer side, pure: plan document and width in, coordinates out) ----------
+const HEAD = 62, PIN = 18, PINS_TOP = 4, FOOT = 6, VGAP = 14, PAD = 16, GAP = 52, COL_MIN = 172, COL_MAX = 240, LOOP = 26;
+function layoutPlanGraph(doc, width) {
+  const ids = [], byId = {};
+  for (const t of doc.tasks || []) if (!(t.id in byId)) { byId[t.id] = t; ids.push(t.id); }
+  // every dependency is one edge; an upstream that is not a task of the plan stays a pin row on the task
+  const edges = [];
+  const ins = {}, outs = {};
+  ids.forEach((id) => { ins[id] = []; outs[id] = [...new Set(byId[id].produces || [])]; });
+  for (const id of ids) for (const d of byId[id].depends_on || []) {
+    const known = d.task in byId && d.task !== id;
+    if (known) edges.push({ from: d.task, to: id, kind: d.kind, artifact: d.artifact || "" });
+    if (d.kind === "contract" && d.artifact && known) ins[id].push({ label: d.artifact, from: d.task });
+    if (!known) ins[id].push({ label: d.task, unknown: true });
+  }
+  // back edges: found by a depth-first walk in plan order, left out of the ranking only
+  const down = {}; ids.forEach((id) => (down[id] = []));
+  edges.forEach((e, k) => down[e.from].push(k));
+  const color = {}, back = new Set();
+  const visit = (v) => { color[v] = 1; for (const k of down[v]) { const w = edges[k].to; if (color[w] === 1) back.add(k); else if (!color[w]) visit(w); } color[v] = 2; };
+  ids.forEach((id) => { if (!color[id]) visit(id); });
+  // rank: the longest chain of upstream tasks
+  const up = {}; ids.forEach((id) => (up[id] = []));
+  edges.forEach((e, k) => { if (!back.has(k)) up[e.to].push(e.from); });
+  const rank = {};
+  const rk = (v) => (v in rank ? rank[v] : (rank[v] = up[v].length ? 1 + Math.max(...up[v].map(rk)) : 0));
+  ids.forEach(rk);
+  const R = ids.length ? 1 + Math.max(...ids.map((id) => rank[id])) : 0;
+  const cols = Array.from({ length: R }, () => []);
+  ids.forEach((id) => cols[rank[id]].push(id));
+  // order inside a rank: where the upstream tasks sit (0..1 inside their own rank), then plan order
+  const frac = {};
+  cols.forEach((col, r) => {
+    if (r > 0) {
+      const key = (id) => up[id].reduce((s, u) => s + frac[u], 0) / up[id].length;
+      const k = Object.fromEntries(col.map((id) => [id, key(id)]));
+      col.sort((a, b) => k[a] - k[b] || ids.indexOf(a) - ids.indexOf(b));
+    }
+    col.forEach((id, i) => (frac[id] = (i + 0.5) / col.length));
+  });
+  // sizes and coordinates: nothing is measured from the DOM
+  const colW = Math.max(COL_MIN, Math.min(COL_MAX, (width - 2 * PAD - (R - 1) * GAP) / Math.max(R, 1)));
+  const rows = (id) => Math.max(ins[id].length, outs[id].length);
+  const hOf = (id) => 2 + HEAD + (rows(id) ? PINS_TOP + rows(id) * PIN : 0) + FOOT;
+  const colH = cols.map((col) => col.reduce((s, id) => s + hOf(id), 0) + (col.length - 1) * VGAP);
+  const H = Math.max(0, ...colH);
+  const pos = {};
+  cols.forEach((col, r) => {
+    let y = PAD + (H - colH[r]) / 2;
+    for (const id of col) { pos[id] = { x: PAD + r * (colW + GAP), y: Math.round(y), w: colW, h: hOf(id), rank: r }; y += hOf(id) + VGAP; }
+  });
+  const pinY = (id, j) => pos[id].y + 1 + HEAD + PINS_TOP + j * PIN + PIN / 2;
+  const doneY = (id) => pos[id].y + 15;
+  let loops = 0;
+  const route = (e) => {
+    const a = pos[e.from], b = pos[e.to];
+    const j = e.artifact ? outs[e.from].indexOf(e.artifact) : -1;
+    const i = e.artifact ? ins[e.to].findIndex((p) => p.label === e.artifact && p.from === e.from) : -1;
+    const y1 = j >= 0 ? pinY(e.from, j) : doneY(e.from), y2 = i >= 0 ? pinY(e.to, i) : doneY(e.to);
+    const x1 = a.x + a.w + 5, x2 = b.x - 5;
+    if (x2 > x1) { const c = Math.max(22, (x2 - x1) / 2); return `M${x1},${y1} C${x1 + c},${y1} ${x2 - c},${y2} ${x2},${y2}`; }
+    // two tasks of one rank (only an edge the new version dropped): a bow at the right of the column
+    if (a.rank === b.rank) return `M${x1},${y1} C${x1 + 30},${y1} ${x1 + 30},${y2} ${x1},${y2}`;
+    // an edge that points back (a cycle): under both tasks, so it is seen as what it is
+    const yb = PAD + H + 10 + (loops++ % 2) * 8;
+    return `M${x1},${y1} C${x1 + 34},${y1} ${x1 + 34},${yb} ${x1},${yb} L${x2},${yb} C${x2 - 34},${yb} ${x2 - 34},${y2} ${x2},${y2}`;
+  };
+  const out = edges.map((e, k) => ({ ...e, back: back.has(k), d: route(e) }));
+  return { ids, byId, pos, ins, outs, edges: out, route, cols, colW,
+    width: R ? 2 * PAD + R * colW + (R - 1) * GAP + (back.size ? LOOP : 0) : 0, height: H + 2 * PAD + (back.size ? LOOP : 0) };
+}
+
+// ---------- what the screen takes from the daemon as it is ----------
+const GROUP = { reserved: "working", implementing: "working", routing: "working", validating: "validating", reviewing: "review",
+  held: "needs", waiting_input: "needs", adopted: "done", integrated: "done", stale: "idle", cancelled: "idle", pending: "idle", blocked: "idle", ready: "idle" };
+const GLYPH = { working: "●", validating: "◐", review: "◑", needs: "!", done: "✓", idle: "○" };
+// the groups that mean "this task runs now"; each has its own arrow head in the status color
+const LIVE = { working: "arrW", validating: "arrV", review: "arrR" };
+const edgeKey = (e) => `${e.to}|${e.from}|${e.kind}|${e.artifact || ""}`;
+// A plan check names its place in words ("task T02, task T03", "task T03 depends_on T01"). Only a place that
+// names known tasks is put on the graph; every other finding stays in the list above it.
+function placeChecks(lint, byId) {
+  const onTask = {}, onEdge = {}, rest = [];
+  for (const is of [...(lint?.errors || []), ...(lint?.warnings || [])]) {
+    const m = /^task (\S+) depends_on (\S+)$/.exec(is.where);
+    if (m && m[1] in byId) { (onEdge[`${m[1]}|${m[2]}`] ||= []).push(is); (onTask[m[1]] ||= []).push(is); continue; }
+    const named = is.where.split(", ").map((p) => /^task (\S+)/.exec(p)?.[1]).filter((id) => id && id in byId);
+    if (named.length) named.forEach((id) => (onTask[id] ||= []).push(is)); else rest.push(is);
+  }
+  return { onTask, onEdge, rest };
+}
+
+// ---------- rendering ----------
+const S = { mode: "plan", view: "graph", bad: false, two: false, sel: null, zoom: 1, W: 0, H: 0, off: { ox: 0, oy: 0 } };
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const STYLE = { contract: [1.6, ""], code: [1, ""], order: [1, "5 4"] };
+
+function current() {
+  if (S.mode === "version") return { doc: PLAN_V2, base: PLAN, lint: null, digest: MIGRATION.plan_digest, run: null, acts: [], mig: MIGRATION };
+  if (S.mode === "run") return { doc: PLAN, lint: null, digest: "sha256:41f0c2d9e7aa", run: S.two ? RUN_TASKS_TWO : RUN_TASKS, acts: S.two ? ACTIVITIES_TWO : ACTIVITIES, mig: null };
+  return { doc: S.bad ? PLAN_BAD : PLAN, lint: S.bad ? LINT_BAD : LINT, digest: S.bad ? "sha256:b7710e5c0d21" : "sha256:41f0c2d9e7aa", run: null, acts: [], mig: null };
+}
+
+// ---------- zoom: view state only. The layout is not computed again; the laid-out graph is scaled as one piece ----------
+const ZOOMS = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5], FAR = 0.7, BOX_MAX = 520, BAR = 18;
+const boxWidth = () => Math.max(320, $("wrap").clientWidth - 2);
+// the zoom that shows the whole graph: both directions, never above 100%
+const fitZoom = () => Math.max(ZOOMS[0], Math.min(1, Math.floor(Math.min(boxWidth() / S.W, BOX_MAX / S.H) * 100) / 100));
+function applyZoom() {
+  const z = S.zoom, w = boxWidth();
+  // the box keeps the height of the graph at 100% (up to BOX_MAX), so zooming never moves what is under it
+  const boxH = Math.min(S.H, BOX_MAX) + BAR, availH = boxH - (S.W * z > w ? BAR : 0);
+  const ox = Math.max(0, Math.floor((w - S.W * z) / 2)), oy = Math.max(0, Math.floor((availH - S.H * z) / 2));
+  $("canvas").style.height = boxH + 2 + "px";
+  const s = $("sizer").style;
+  s.width = Math.ceil(S.W * z) + "px"; s.height = Math.ceil(S.H * z) + "px"; s.marginLeft = ox + "px"; s.marginTop = oy + "px";
+  $("graph").style.transform = `scale(${z})`;
+  $("graph").classList.toggle("far", z < FAR);
+  $("zPct").textContent = Math.round(z * 100) + "%";
+  $("zOut").disabled = z <= ZOOMS[0]; $("zIn").disabled = z >= ZOOMS[ZOOMS.length - 1]; $("zFit").disabled = z === fitZoom();
+  S.off = { ox, oy };
+}
+// (ax, ay): the point of the box that stays where it is; the middle of the box unless the pointer names one
+function setZoom(z, ax, ay) {
+  const c = $("canvas"), old = S.zoom, o = S.off;
+  z = Math.max(ZOOMS[0], Math.min(ZOOMS[ZOOMS.length - 1], z));
+  if (z === old) return;
+  if (ax == null) { ax = c.clientWidth / 2; ay = c.clientHeight / 2; }
+  const gx = (c.scrollLeft + ax - o.ox) / old, gy = (c.scrollTop + ay - o.oy) / old;
+  S.zoom = z; applyZoom();
+  c.scrollLeft = gx * z + S.off.ox - ax; c.scrollTop = gy * z + S.off.oy - ay;
+}
+const zoomStep = (dir, ax, ay) => setZoom(dir > 0 ? ZOOMS.find((v) => v > S.zoom + 1e-9) ?? S.zoom : [...ZOOMS].reverse().find((v) => v < S.zoom - 1e-9) ?? S.zoom, ax, ay);
+
+function render() {
+  const C = current();
+  ["mPlan", "mRun", "mVer"].forEach((b, i) => $(b).classList.toggle("on", S.mode === ["plan", "run", "version"][i]));
+  $("vGraph").classList.toggle("on", S.view === "graph"); $("vList").classList.toggle("on", S.view === "list");
+  $("bad").disabled = S.mode !== "plan"; $("two").disabled = S.mode !== "run";
+  $("zoom").style.display = S.view === "graph" ? "" : "none";
+  const width = boxWidth();
+  const L = layoutPlanGraph(C.doc, width);
+  if (!S.sel || !(S.sel in L.byId)) S.sel = S.mode === "run" ? "T05" : L.ids[0];
+  const checks = placeChecks(C.lint, L.byId);
+  const nErr = C.lint?.errors.length || 0, nWarn = C.lint?.warnings.length || 0;
+  // run line and notices: what the run detail shows today, shortened
+  $("runline").innerHTML = S.mode === "plan"
+    ? `<span class="mono">awaiting_plan_approval</span><button class="btn primary" ${nErr ? "disabled" : ""}>Approve plan…</button>${nErr ? '<span class="mfg">The plan check refuses this plan</span>' : ""}`
+    : `<span class="mono">running</span>${(C.run || []).some((t) => t.allowed_actions?.length) ? '<span class="mfg">1 decision waits for you</span>' : ""}`;
+  $("notice").innerHTML = S.mode === "version"
+    ? `<div class="notice"><p><b>A new plan version waits for your approval</b></p><p class="mfg">Carried T01, T02, T03, T05 · Changed T04, T06, T08 · Removed T07 · Added T09 · Paused while it waits T04, T06, T08</p><p style="margin-top:6px"><button class="btn primary">Approve version…</button> <button class="btn">Withdraw</button></p></div>` : "";
+  $("digest").textContent = C.digest;
+  $("shape").textContent = `${L.ids.length} tasks · ${L.cols.length} steps deep · up to ${Math.max(0, ...L.cols.map((c) => c.length))} side by side`;
+  $("checks").innerHTML = C.lint ? [
+    nErr || nWarn ? `<span>Plan check: ${nErr ? `<span class="err">${nErr} ${nErr === 1 ? "error" : "errors"}</span>` : ""}${nErr && nWarn ? ", " : ""}${nWarn ? `<span class="warn">${nWarn} ${nWarn === 1 ? "warning" : "warnings"}</span>` : ""}</span>` : '<span class="mfg">Plan check: no findings</span>',
+    ...checks.rest.map((is) => `<span><span class="${is.severity === "error" ? "err" : "warn"}">${is.severity === "error" ? "✕" : "⚠"} ${is.code}</span> <span class="mono">${esc(is.where)}</span> ${esc(is.msg)}</span>`),
+  ].join("") : "";
+  $("graphview").style.display = S.view === "graph" ? "block" : "none";
+  $("list").style.display = S.view === "list" ? "grid" : "none";
+  // version: the kind of each task comes from the engine's preview; edges are compared between the two documents
+  const kindOf = {};
+  if (C.mig) for (const [list, word] of [["new", "added"], ["changed", "changed"], ["stale", "starts over"], ["stop", "stops"]]) for (const id of C.mig.preview[list] || []) kindOf[id] ||= word;
+  const baseKeys = new Set(), nowKeys = new Set(L.edges.map(edgeKey));
+  let gone = [];
+  if (C.base) {
+    const B = layoutPlanGraph(C.base, width);
+    B.edges.forEach((e) => baseKeys.add(edgeKey(e)));
+    gone = B.edges.filter((e) => !nowKeys.has(edgeKey(e)) && e.from in L.pos && e.to in L.pos).map((e) => ({ ...e, artifact: "", gone: true, d: L.route({ ...e, artifact: "" }) }));
+  }
+  const svg = $("edges");
+  const height = L.height + (!L.edges.some((e) => e.back) && gone.some((e) => L.pos[e.from].rank > L.pos[e.to].rank) ? LOOP : 0);
+  $("graph").style.width = L.width + "px"; $("graph").style.height = height + "px";
+  S.W = L.width; S.H = height;
+  svg.setAttribute("width", L.width); svg.setAttribute("height", height);
+  const stateOf = Object.fromEntries((C.run || []).map((t) => [t.id, t]));
+  // a line is "live" when the task it ends at runs now. That is the state of the task, read from the projection;
+  // it says nothing about the line itself (whether that dependency is met is the engine's rule, PG-09)
+  const liveOf = (id) => { const g = stateOf[id] && GROUP[stateOf[id].state]; return g in LIVE ? g : ""; };
+  const marker = (id, token) => `<marker id="${id}" viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="var(--${token})"/></marker>`;
+  const flows = [];
+  svg.innerHTML = `<defs>${[["arr", "line"], ["arrE", "needs"], ["arrN", "fg"], ["arrW", "working"], ["arrV", "validating"], ["arrR", "review"]].map(([id, t]) => marker(id, t)).join("")}</defs>` +
+    [...L.edges, ...gone].map((e) => {
+      const [w, dash] = STYLE[e.kind] || STYLE.code;
+      const bad = Boolean(checks.onEdge[`${e.to}|${e.from}`]) || (e.back && nErr > 0);
+      const added = C.base && !e.gone && !baseKeys.has(edgeKey(e));
+      const live = !bad && !e.gone && !e.back ? liveOf(e.to) : "";
+      const stroke = bad ? "var(--needs)" : live ? `var(--${live})` : added ? "var(--fg)" : "var(--line)";
+      // the moving dots are a second path over the line, so the line keeps the width and dash of its kind
+      if (live) flows.push(`<path class="flow" data-from="${e.from}" data-to="${e.to}" d="${e.d}" fill="none" stroke="var(--${live})" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="3 37" opacity="1" data-o="1"/>`);
+      return `<path data-from="${e.from}" data-to="${e.to}" d="${e.d}" fill="none" stroke="${stroke}" stroke-width="${added ? w + 0.6 : live ? w + 0.4 : w}" stroke-dasharray="${e.gone ? "1 5" : dash}" opacity="${e.gone ? 0.55 : 1}" data-o="${e.gone ? 0.55 : 1}" marker-end="url(#${bad ? "arrE" : live ? LIVE[live] : added ? "arrN" : "arr"})"/>`;
+    }).join("") + flows.join("");
+  $("nodes").innerHTML = L.ids.map((id) => {
+    const t = L.byId[id], p = L.pos[id], st = stateOf[id], act = C.acts.find((a) => a.taskId === id), live = liveOf(id);
+    const group = st ? GROUP[st.state] || "idle" : "";
+    const found = checks.onTask[id] || [], e = found.filter((i) => i.severity === "error").length, w = found.length - e;
+    const mark = e ? `<span class="mark err">✕ ${e}</span>` : w ? `<span class="mark warn">⚠ ${w}</span>` : kindOf[id] ? `<span class="mark">${kindOf[id]}</span>` : st?.allowed_actions?.length ? '<span class="mark err">needs you</span>' : "";
+    const stateText = st ? st.state + (act ? `, ${act.kind === "review" ? "reviewing" : "validating"} now` : "") : "";
+    const meta = st ? [st.state, act ? `${act.kind === "review" ? "reviewing" : "validating"} now` : "", st.attempt_n ? `attempt ${st.attempt_n}` : ""].filter(Boolean).join(" · ") : [t.role?.allowed_bindings?.join(" | "), t.review?.policy === "none" ? "no review" : (t.review?.policy || "").replace(/_/g, " "), t.risk && t.risk !== "low" ? `${t.risk} risk` : "", t.test_first ? "test first" : ""].filter(Boolean).join(" · ");
+    const n = Math.max(L.ins[id].length, L.outs[id].length);
+    const pinTop = (j) => HEAD + PINS_TOP + j * PIN + PIN / 2 - 4;
+    const usesIn = L.edges.some((x) => x.to === id && L.ins[id].every((q) => !(q.label === x.artifact && q.from === x.from)));
+    const usesOut = L.edges.some((x) => x.from === id && !L.outs[id].includes(x.artifact));
+    const pins = (usesIn ? '<span class="pin round l" style="top:10px"></span>' : "") + (usesOut ? '<span class="pin round r" style="top:10px"></span>' : "") +
+      L.ins[id].map((_, j) => `<span class="pin l" style="top:${pinTop(j)}px"></span>`).join("") + L.outs[id].map((_, j) => `<span class="pin r" style="top:${pinTop(j)}px"></span>`).join("");
+    const rowsHtml = n ? `<span class="pins">${Array.from({ length: n }, (_, j) => `<span class="pinrow"><span class="${L.ins[id][j]?.unknown ? "unk" : ""}">${L.ins[id][j] ? (L.ins[id][j].unknown ? "? " : "") + esc(L.ins[id][j].label) : ""}</span><span>${esc(L.outs[id][j] || "")}</span></span>`).join("")}</span>` : "";
+    const name = [`Task ${id}`, t.goal, stateText && `state ${stateText}`, e && `${e} check errors`, w && `${w} check warnings`, kindOf[id] && `${kindOf[id]} in this version`,
+      (t.depends_on || []).length && `waits for ${t.depends_on.map((d) => d.task).join(", ")}`].filter(Boolean).join(". ");
+    const cls = ["pnode", id === S.sel ? "sel" : "", kindOf[id] === "added" ? "added" : "", st?.state === "cancelled" ? "off" : "", live ? "live" : ""].join(" ");
+    return `<button role="listitem" class="${cls}" data-id="${id}" aria-label="${esc(name)}" aria-pressed="${id === S.sel}" title="${esc(t.goal)}" style="left:${p.x}px;top:${p.y}px;width:${p.w}px;height:${p.h}px${live ? `;--st:var(--${live})` : ""}">${pins}<span class="hd">${group ? `<span class="glyph g-${group}">${GLYPH[group]}</span>` : ""}<span class="id mono">${id}</span>${mark}</span><span class="goal">${esc(t.goal)}</span><span class="meta">${esc(meta)}</span>${rowsHtml}</button>`;
+  }).join("");
+  $("removed").innerHTML = C.mig?.preview.removed?.length ? `<span class="mfg">Removed in this version:</span> ${C.mig.preview.removed.map((id) => `<span class="mono" style="text-decoration:line-through">${id}</span> ${esc(C.base.tasks.find((t) => t.id === id)?.goal || "")}`).join(", ")}` : "";
+  renderDetail(C, L, checks, stateOf, kindOf);
+  renderList(C, L);
+  applyHover(null);
+  if (S.view === "graph") applyZoom();
+}
+
+function renderDetail(C, L, checks, stateOf, kindOf) {
+  const t = L.byId[S.sel], st = stateOf[S.sel];
+  if (!t) { $("detail").innerHTML = '<p class="mfg">Select a task</p>'; return; }
+  const pick = (id) => `<button class="link mono" data-pick="${id}">${id}</button>`;
+  const needs = (t.depends_on || []).map((d) => `<li>${d.task in L.byId ? pick(d.task) : `<span class="mono err">${esc(d.task)}</span>`} <span class="mfg">${d.kind}${d.artifact ? " · " + esc(d.artifact) : ""}</span></li>`).join("");
+  const neededBy = L.edges.filter((e) => e.from === t.id).map((e) => `<li>${pick(e.to)} <span class="mfg">${e.kind}${e.artifact ? " · " + esc(e.artifact) : ""}</span></li>`).join("");
+  const arts = (C.doc.artifacts || []).filter((a) => (t.produces || []).includes(a.id)).map((a) => `<li><span class="mono">${esc(a.id)}</span> <span class="mfg">${esc(a.kind)} · ${esc(a.paths.join(", "))}</span></li>`).join("");
+  const found = (checks.onTask[t.id] || []).map((is) => `<li><span class="${is.severity === "error" ? "err" : "warn"}">${is.severity === "error" ? "✕" : "⚠"} ${is.code}</span> ${esc(is.msg)}</li>`).join("");
+  const ver = C.mig ? Object.entries({ carried: "carried as it is", changed: "changed", new: "added", stale: "starts over", stop: "stops", paused: "paused while the version waits" }).filter(([k]) => (C.mig.preview[k] || []).includes(t.id)).map(([, v]) => v).join(" · ") : "";
+  $("detail").innerHTML = `<div class="head"><b class="mono">${t.id}</b> ${esc(t.goal)}</div>
+    ${st ? `<div><h4>Now</h4><div class="kv"><span>state</span><span class="mono">${st.state}</span>${C.acts.some((a) => a.taskId === t.id) ? `<span>activity</span><span>${C.acts.find((a) => a.taskId === t.id).kind === "review" ? "Reviewing" : "Validating"} now</span>` : ""}${st.attempt_n ? `<span>attempt</span><span>${st.attempt_n}</span>` : ""}${st.wait_reason ? `<span>waits</span><span>${esc(st.wait_reason)}</span>` : ""}</div>${st.allowed_actions?.length ? '<p style="margin:6px 0 0"><button class="link">Answer in Tasks ↓</button></p>' : ""}</div>` : ""}
+    ${ver ? `<div><h4>In this version</h4>${ver}</div>` : ""}
+    ${found ? `<div><h4>Plan check</h4><ul>${found}</ul></div>` : ""}
+    <div><h4>Done when</h4><ul>${(t.completion_criteria || []).map((c) => `<li>${esc(c.text)} <span class="mfg">${c.verify?.kind === "manual" ? "owner checks" : esc(c.verify?.check || "")}</span></li>`).join("")}</ul></div>
+    <div><h4>May change</h4><span class="mono">${esc((t.write_scope || []).join(", "))}</span></div>
+    ${needs ? `<div><h4>Waits for</h4><ul>${needs}</ul></div>` : ""}
+    ${neededBy ? `<div><h4>Needed by</h4><ul>${neededBy}</ul></div>` : ""}
+    ${arts ? `<div><h4>Produces</h4><ul>${arts}</ul></div>` : ""}
+    <div><h4>How it runs</h4><div class="kv"><span>worker</span><span>${esc((t.role?.allowed_bindings || []).join(" | "))}</span><span>review</span><span>${esc((t.review?.policy || "").replace(/_/g, " "))}${t.review?.provider_must_differ ? ", another provider" : ""}</span><span>checks</span><span class="mono">${esc(t.validation_profile_id || "")}</span><span>risk</span><span>${esc(t.risk || "low")}</span><span>covers</span><span class="mono">${esc((t.requirement_ids || []).join(", "))}</span></div></div>`;
+}
+
+// The list the screen has today (PlanTaskItem); the dependency line also names the kind
+function renderList(C, L) {
+  $("list").innerHTML = L.ids.map((id) => { const t = L.byId[id]; return `<div class="item"><p><span class="mono"><b>${id}</b></span> ${esc(t.goal)}</p>
+    ${t.write_scope?.length ? `<p class="mfg">May change: ${esc(t.write_scope.join(", "))}</p>` : ""}
+    ${t.depends_on?.length ? `<p class="mfg">After: ${t.depends_on.map((d) => `${esc(d.task)} (${d.kind}${d.artifact ? " " + esc(d.artifact) : ""})`).join(", ")}</p>` : ""}
+    ${(t.completion_criteria || []).map((c) => `<p class="mfg">${esc(c.text)}</p>`).join("")}</div>`; }).join("");
+}
+
+// hover or keyboard focus: direct neighbours stay, the rest dims; nothing is rebuilt or moved
+function applyHover(id) {
+  const paths = [...document.querySelectorAll("#edges path[data-from]")];
+  const inc = id ? paths.filter((p) => p.dataset.from === id || p.dataset.to === id) : paths;
+  const ns = new Set(id ? [id, ...inc.flatMap((p) => [p.dataset.from, p.dataset.to])] : []);
+  paths.forEach((p) => p.setAttribute("opacity", !id || inc.includes(p) ? p.dataset.o : 0.15));
+  document.querySelectorAll(".pnode").forEach((b) => b.classList.toggle("dim", Boolean(id) && !ns.has(b.dataset.id)));
+}
+function select(id, focus) { S.sel = id; render(); if (focus) document.querySelector(`.pnode[data-id="${CSS.escape(id)}"]`)?.focus(); }
+document.addEventListener("click", (ev) => {
+  const pick = ev.target.closest("[data-pick]"); if (pick) { select(pick.dataset.pick, true); return; }
+  const node = ev.target.closest(".pnode"); if (node) select(node.dataset.id, true);
+});
+document.addEventListener("mouseover", (ev) => { if (ev.target.closest("#graph")) applyHover(ev.target.closest(".pnode")?.dataset.id || null); });
+$("graph").addEventListener("mouseleave", () => applyHover(null));
+document.addEventListener("focusin", (ev) => { const n = ev.target.closest?.(".pnode"); if (n) applyHover(n.dataset.id); });
+document.addEventListener("keydown", (ev) => {
+  const cur = document.activeElement?.closest?.(".pnode"); if (!cur) return;
+  if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ["+", "=", "-", "0"].includes(ev.key)) { if (ev.key === "0") setZoom(1); else zoomStep(ev.key === "-" ? -1 : 1); ev.preventDefault(); return; }
+  const L = layoutPlanGraph(current().doc, boxWidth()), id = cur.dataset.id, r = L.pos[id].rank, col = L.cols[r];
+  let to;
+  if (ev.key === "ArrowDown") to = col[col.indexOf(id) + 1];
+  if (ev.key === "ArrowUp") to = col[col.indexOf(id) - 1];
+  if (ev.key === "ArrowRight") to = L.edges.find((e) => e.from === id && !e.back)?.to;
+  if (ev.key === "ArrowLeft") to = L.edges.find((e) => e.to === id && !e.back)?.from;
+  if (to) { document.querySelector(`.pnode[data-id="${CSS.escape(to)}"]`)?.focus(); ev.preventDefault(); }
+});
+// Ctrl+wheel zooms around the pointer; a plain wheel scrolls as it always does
+$("canvas").addEventListener("wheel", (ev) => {
+  if (!ev.ctrlKey) return;
+  ev.preventDefault();
+  const r = $("canvas").getBoundingClientRect();
+  zoomStep(ev.deltaY < 0 ? 1 : -1, ev.clientX - r.left, ev.clientY - r.top);
+}, { passive: false });
+$("zOut").onclick = () => zoomStep(-1); $("zIn").onclick = () => zoomStep(1); $("zPct").onclick = () => setZoom(1);
+$("zFit").onclick = () => setZoom(fitZoom());
+$("two").onchange = (ev) => { S.two = ev.target.checked; S.sel = S.two ? "T02" : null; render(); };
+// theme: the same resolution AO does (stored preference, "system" follows the OS), written to <html data-theme>
+const lightMq = matchMedia("(prefers-color-scheme: light)");
+const applyTheme = () => { const p = $("theme").value; document.documentElement.dataset.theme = p === "system" ? (lightMq.matches ? "light" : "dark") : p; };
+$("theme").onchange = applyTheme; lightMq.addEventListener("change", applyTheme);
+$("reduce").onchange = (ev) => document.documentElement.classList.toggle("reduce", ev.target.checked);
+$("mPlan").onclick = () => { S.mode = "plan"; S.sel = null; render(); };
+$("mRun").onclick = () => { S.mode = "run"; S.sel = null; render(); };
+$("mVer").onclick = () => { S.mode = "version"; S.sel = "T09"; render(); };
+$("bad").onchange = (ev) => { S.bad = ev.target.checked; S.sel = S.bad ? "T07" : null; render(); };
+$("vGraph").onclick = () => { S.view = "graph"; render(); };
+$("vList").onclick = () => { S.view = "list"; render(); };
+$("legendBtn").onclick = () => { const l = $("legend"), open = l.style.display !== "block"; l.style.display = open ? "block" : "none"; $("legendBtn").setAttribute("aria-expanded", open); };
+const sample = (w, dash) => `<svg width="44" height="8" style="vertical-align:middle"><path d="M0,4 L44,4" stroke="var(--line)" stroke-width="${w}" stroke-dasharray="${dash}"/></svg>`;
+$("legend").innerHTML = `${sample(1.6, "")} contract — needs the named artifact (square pin)<br>${sample(1, "")} code — needs the task's integrated change<br>${sample(1, "5 4")} order — only runs after<br>` +
+  Object.entries({ working: "working", validating: "validating", review: "in review", needs: "needs you", done: "adopted or integrated", idle: "waiting" }).map(([g, t]) => `<span class="glyph g-${g}" style="display:inline-block">${GLYPH[g]}</span> ${t}`).join(" · ") +
+  `<br><svg width="44" height="8" style="vertical-align:middle"><path d="M0,4 L44,4" stroke="var(--working)" stroke-width="1.4"/><path class="flow" d="M0,4 L44,4" stroke="var(--working)" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="3 37"/></svg> moving dots — the task at the end of the line runs now`;
+window.addEventListener("resize", render);
+render();
+</script>
+</body>
+</html>

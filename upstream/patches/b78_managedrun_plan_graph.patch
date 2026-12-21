@@ -1,0 +1,2603 @@
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+new file mode 100644
+index 0000000000..a2274c6e73
+--- /dev/null
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+@@ -0,0 +1,292 @@
++import { readFileSync } from "node:fs";
++import path from "node:path";
++import { fireEvent, render, screen, within } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import type { ManagedRunPlanDocument, ManagedRunPlanTask, ManagedRunTask } from "../hooks/useManagedRuns";
++import { ManagedRunPlanGraph, type ManagedRunPlanGraphProps } from "./ManagedRunPlanGraph";
++import * as layoutModule from "./managedRunPlanLayout";
++
++const task = (id: string, goal: string, extra: Partial<ManagedRunPlanTask> = {}): ManagedRunPlanTask => ({
++	id, goal, role: { allowed_bindings: ["codex"] }, review: { policy: "independent_session", provider_must_differ: true }, validation_profile_id: "py-unit", ...extra,
++});
++
++// T01 -> T02, T03 (contract calc-api); T02, T03 -> T04 (code); T02 -> T05 (code); T03, T05 -> T06; T04, T05, T06 -> T07 (order).
++const plan: ManagedRunPlanDocument = {
++	artifacts: [{ id: "calc-api", kind: "interface", producer: "T01", paths: ["docs/api.md"] }],
++	tasks: [
++		task("T01", "Write the calc API contract", { produces: ["calc-api"], write_scope: ["docs/api.md"], review: { policy: "none" }, requirement_ids: ["REQ-001"],
++			completion_criteria: [{ id: "T01-C1", text: "docs/api.md names every function", verify: { kind: "manual" } }] }),
++		task("T02", "Implement divide", { depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }], write_scope: ["calc/core.py"], risk: "medium",
++			completion_criteria: [{ id: "T02-C1", text: "divide(1, 0) raises", verify: { kind: "auto", check: "pytest" } }] }),
++		task("T03", "Implement sqrt", { depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }], write_scope: ["calc/roots.py"] }),
++		task("T04", "Add the command line entry", { depends_on: [{ task: "T02", kind: "code" }, { task: "T03", kind: "code" }] }),
++		task("T05", "Tests for divide", { depends_on: [{ task: "T02", kind: "code" }], test_first: true }),
++		task("T06", "Tests for sqrt", { depends_on: [{ task: "T03", kind: "code" }, { task: "T05", kind: "order" }] }),
++		task("T07", "Release notes", { depends_on: [{ task: "T04", kind: "order" }, { task: "T05", kind: "order" }, { task: "T06", kind: "order" }] }),
++	],
++};
++
++const running: ManagedRunTask[] = [
++	{ id: "T01", state: "integrated", attempt_n: 1 },
++	{ id: "T02", state: "implementing", attempt_n: 1, turn_open: true },
++	{ id: "T03", state: "validating", attempt_n: 2 },
++	{ id: "T04", state: "blocked", wait_reason: "waits for T02, T03" },
++	{ id: "T05", state: "waiting_input", wait_reason: "the worker asked about floats", allowed_actions: ["answer_clarification"] },
++	{ id: "T06", state: "held", hold_reason: "the same failure twice", allowed_actions: ["resolve_hold"] },
++	{ id: "T07", state: "a_state_of_tomorrow" },
++];
++
++function renderGraph(props: Partial<ManagedRunPlanGraphProps> = {}) {
++	const view = render(<ManagedRunPlanGraph plan={plan} {...props} />);
++	const graph = screen.getByRole("group", { name: "Plan graph" });
++	const node = (id: string) => view.container.querySelector<HTMLButtonElement>(`button[data-task="${id}"]`)!;
++	const lines = () => [...view.container.querySelectorAll<SVGPathElement>("path[data-edge]")];
++	const flows = () => [...view.container.querySelectorAll<SVGPathElement>("path[data-flow]")].map((line) => line.getAttribute("data-flow"));
++	const boxes = () => Object.fromEntries(plan.tasks!.map((item) => { const style = node(item.id).style; return [item.id, [style.left, style.top, style.width, style.height]]; }));
++	const scale = () => Number(screen.getByTestId("plan-graph").getAttribute("data-zoom"));
++	return { ...view, graph, node, lines, flows, boxes, scale };
++}
++
++afterEach(() => { vi.restoreAllMocks(); });
++
++describe("ManagedRunPlanGraph", () => {
++	it("draws every task as a button and every dependency as one line of its kind (T-PG4)", () => {
++		const { graph, lines } = renderGraph();
++		expect(within(graph).getAllByRole("button")).toHaveLength(7);
++		expect(lines().map((line) => `${line.getAttribute("data-edge")} ${line.getAttribute("data-kind")}`)).toEqual([
++			"T01>T02 contract", "T01>T03 contract", "T02>T04 code", "T03>T04 code", "T02>T05 code", "T03>T06 code", "T05>T06 order", "T04>T07 order", "T05>T07 order", "T06>T07 order",
++		]);
++		// The kind is in the line's width and dash, not in its color.
++		const line = (edge: string) => lines().find((item) => item.getAttribute("data-edge") === edge)!;
++		expect(line("T01>T02").getAttribute("stroke-width")).toBe("1.6");
++		expect(line("T02>T04").getAttribute("stroke-width")).toBe("1");
++		expect(line("T02>T04").getAttribute("stroke-dasharray")).toBeNull();
++		expect(line("T05>T06").getAttribute("stroke-dasharray")).toBe("5 4");
++		expect(new Set(lines().map((item) => item.getAttribute("data-tone")))).toEqual(new Set(["line"]));
++		expect(screen.getByTestId("plan-graph-shape")).toHaveTextContent("Tasks 7 · steps 5 · side by side up to 2");
++	});
++
++	it("names every node with its ID, goal, state, checks and what it waits for (T-PG5)", () => {
++		const report = {
++			errors: [{ code: "E-DEP-KIND", severity: "error", where: "task T03 depends_on T01", msg: "artifact calc-api names producer T09" }],
++			warnings: [{ code: "W-SCOPE-OVERLAP", severity: "warning", where: "task T02, task T03", msg: "parallel tasks can both change a path" }],
++		};
++		const { node, lines } = renderGraph({ report });
++		expect(node("T01")).toHaveAccessibleName("Task T01. Write the calc API contract");
++		expect(node("T02")).toHaveAccessibleName("Task T02. Implement divide. check warnings: 1. waits for T01");
++		expect(node("T03")).toHaveAccessibleName("Task T03. Implement sqrt. check errors: 1. check warnings: 1. waits for T01");
++		// A check mark is a glyph and a number, and the checked line is marked too.
++		expect(node("T03")).toHaveTextContent("T031");
++		expect(lines().find((line) => line.getAttribute("data-edge") === "T01>T03")!.getAttribute("data-tone")).toBe("bad");
++		// A plan that waits for its approval shows how the task would run.
++		expect(node("T01")).toHaveTextContent("codex · no review");
++		expect(node("T02")).toHaveTextContent("codex · independent session · medium risk");
++		expect(node("T05")).toHaveTextContent("test first");
++		expect(screen.getByText("Plan check: errors 1, warnings 1")).toBeInTheDocument();
++	});
++
++	it("shows the state of each task as the engine names it and what waits for the owner (T-PG7)", async () => {
++		const user = userEvent.setup();
++		const { node } = renderGraph({ tasks: running, activities: [{ taskId: "T03", kind: "candidate" }] });
++		expect(node("T02")).toHaveTextContent("implementing · attempt 1");
++		expect(node("T03")).toHaveTextContent("validating · checks running · attempt 2");
++		expect(node("T03")).toHaveAccessibleName("Task T03. Implement sqrt. state validating, checks running. waits for T01");
++		expect(node("T05")).toHaveTextContent("needs you");
++		expect(node("T06")).toHaveAccessibleName("Task T06. Tests for sqrt. state held. needs you. waits for T03, T05");
++		// A state this build does not know is shown under its own name.
++		expect(node("T07")).toHaveTextContent("a_state_of_tomorrow");
++		expect(node("T04")).not.toHaveTextContent("needs you");
++
++		await user.click(node("T05"));
++		const detail = screen.getByTestId("plan-graph-detail");
++		expect(detail).toHaveTextContent("statewaiting_input");
++		expect(detail).toHaveTextContent("the worker asked about floats");
++		await user.click(node("T06"));
++		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("the same failure twice");
++	});
++
++	it("marks the tasks that run now, and the lines into them, from the tasks' states only (T-PG15)", () => {
++		const { node, lines, flows } = renderGraph({ tasks: running });
++		const live = (id: string) => node(id).getAttribute("data-live");
++		expect([live("T02"), live("T03")]).toEqual(["working", "validating"]);
++		// Done, waiting and owner-held tasks are not marked.
++		expect(["T01", "T04", "T05", "T06", "T07"].map(live)).toEqual([null, null, null, null, null]);
++		expect(node("T02").className).toContain("plan-graph-node--live");
++		expect(node("T05").className).not.toContain("plan-graph-node--live");
++		// Only the lines that end at a running task move; the lines out of it do not.
++		expect(flows()).toEqual(["T01>T02", "T01>T03"]);
++		const tone = (edge: string) => lines().find((line) => line.getAttribute("data-edge") === edge)!.getAttribute("data-tone");
++		expect(tone("T01>T02")).toBe("working");
++		expect(tone("T01>T03")).toBe("validating");
++		expect(tone("T02>T04")).toBe("line");
++		// The line keeps the width (a little more) and no dash of its kind under the dots.
++		expect(lines().find((line) => line.getAttribute("data-edge") === "T01>T02")!.getAttribute("stroke-width")).toBe("2");
++	});
++
++	it("keeps the status color and draws no moving dots with reduced motion (T-PG15)", () => {
++		vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
++			matches: query.includes("prefers-reduced-motion"), media: query, onchange: null,
++			addEventListener: () => undefined, removeEventListener: () => undefined, addListener: () => undefined, removeListener: () => undefined, dispatchEvent: () => false,
++		}));
++		const { node, lines, flows } = renderGraph({ tasks: running });
++		expect(flows()).toEqual([]);
++		expect(node("T02").getAttribute("data-live")).toBe("working");
++		expect(lines().find((line) => line.getAttribute("data-edge") === "T01>T02")!.getAttribute("data-tone")).toBe("working");
++		// The hover dimming has no transition either.
++		expect(node("T02").className).toContain("motion-reduce:transition-none");
++	});
++
++	it("does not lay the graph out again for a state update, a selection or a zoom (T-PG2, T-PG13)", async () => {
++		const user = userEvent.setup();
++		const layout = vi.spyOn(layoutModule, "layoutPlanGraph");
++		const view = renderGraph({ tasks: running });
++		const before = view.boxes();
++		const calls = layout.mock.calls.length;
++		view.rerender(<ManagedRunPlanGraph plan={plan} tasks={running.map((item) => ({ ...item, state: "integrated" }))} activities={[{ taskId: "T02", kind: "review" }]} />);
++		await user.click(view.node("T04"));
++		await user.click(screen.getByRole("button", { name: "Zoom out" }));
++		await user.click(screen.getByRole("button", { name: "Zoom in" }));
++		await user.click(screen.getByRole("button", { name: "Zoom in" }));
++		expect(layout.mock.calls.length).toBe(calls);
++		expect(view.boxes()).toEqual(before);
++		// Another plan document is laid out.
++		view.rerender(<ManagedRunPlanGraph plan={{ tasks: plan.tasks!.slice(0, 3) }} />);
++		expect(layout.mock.calls.length).toBeGreaterThan(calls);
++	});
++
++	it("zooms by the buttons, the keyboard and Ctrl+wheel in the same steps, between 30% and 150% (T-PG13)", async () => {
++		const user = userEvent.setup();
++		const { node, scale, boxes } = renderGraph();
++		const before = boxes();
++		const box = screen.getByTestId("plan-graph-box");
++		const boxHeight = box.style.height;
++		expect(scale()).toBe(1);
++		await user.click(screen.getByRole("button", { name: "Zoom out" }));
++		expect(scale()).toBe(0.9);
++		expect(screen.getByRole("button", { name: "Zoom 90%. Back to 100%" })).toHaveTextContent("90%");
++		node("T02").focus();
++		await user.keyboard("-");
++		expect(scale()).toBe(0.8);
++		await user.keyboard("+");
++		expect(scale()).toBe(0.9);
++		// Ctrl+wheel zooms; a plain wheel is left to the scroll box.
++		fireEvent.wheel(box, { deltaY: 100, ctrlKey: true });
++		expect(scale()).toBe(0.8);
++		fireEvent.wheel(box, { deltaY: 100 });
++		expect(scale()).toBe(0.8);
++		await user.keyboard("0");
++		expect(scale()).toBe(1);
++		for (let i = 0; i < 12; i += 1) fireEvent.wheel(box, { deltaY: -100, ctrlKey: true });
++		expect(scale()).toBe(1.5);
++		expect(screen.getByRole("button", { name: "Zoom in" })).toBeDisabled();
++		for (let i = 0; i < 15; i += 1) await user.click(screen.getByRole("button", { name: "Zoom out" }));
++		expect(scale()).toBe(0.3);
++		expect(screen.getByRole("button", { name: "Zoom out" })).toBeDisabled();
++		// Zooming is one scale of the laid-out graph: no box moved, and the box kept its height.
++		expect(screen.getByTestId("plan-graph").style.transform).toBe("scale(0.3)");
++		expect(boxes()).toEqual(before);
++		expect(box.style.height).toBe(boxHeight);
++		// Far out the nodes keep the ID and one mark; their names are whole.
++		expect(screen.getByTestId("plan-graph")).toHaveAttribute("data-far", "true");
++		expect(node("T02")).toHaveAccessibleName("Task T02. Implement divide. waits for T01");
++		// Fit shows the whole graph and never enlarges it: here the test box is narrower than the graph.
++		await user.click(screen.getByRole("button", { name: "Zoom 30%. Back to 100%" }));
++		await user.click(screen.getByRole("button", { name: "Show the whole graph" }));
++		expect(scale()).toBeLessThan(1);
++		expect(scale()).toBeGreaterThanOrEqual(0.3);
++		expect(screen.getByRole("button", { name: "Show the whole graph" })).toBeDisabled();
++	});
++
++	it("moves between the nodes and picks one with the keyboard only (T-PG9)", async () => {
++		const user = userEvent.setup();
++		const { node } = renderGraph();
++		expect(node("T01")).toHaveAttribute("aria-pressed", "true");
++		node("T01").focus();
++		await user.keyboard("{ArrowRight}");
++		expect(node("T02")).toHaveFocus();
++		await user.keyboard("{ArrowDown}");
++		expect(node("T03")).toHaveFocus();
++		await user.keyboard("{ArrowUp}");
++		expect(node("T02")).toHaveFocus();
++		await user.keyboard("{ArrowRight}");
++		expect(node("T04")).toHaveFocus();
++		await user.keyboard("{ArrowLeft}");
++		expect(node("T02")).toHaveFocus();
++		// Moving does not pick; Enter does.
++		expect(node("T01")).toHaveAttribute("aria-pressed", "true");
++		await user.keyboard("{Enter}");
++		expect(node("T02")).toHaveAttribute("aria-pressed", "true");
++		const detail = screen.getByTestId("plan-graph-detail");
++		expect(detail).toHaveTextContent("divide(1, 0) raises pytest");
++		expect(detail).toHaveTextContent("calc/core.py");
++		expect(detail).toHaveTextContent("independent session, another provider");
++		// The tasks at the other ends of its lines can be picked from the detail.
++		expect(within(detail).getByRole("button", { name: "Show T01" })).toBeInTheDocument();
++		await user.click(within(detail).getByRole("button", { name: "Show T05" }));
++		expect(node("T05")).toHaveAttribute("aria-pressed", "true");
++		expect(node("T05")).toHaveFocus();
++		// The focused task and the tasks its lines reach stay; the others dim.
++		expect(node("T02").className).not.toContain("opacity-35");
++		expect(node("T03").className).toContain("opacity-35");
++	});
++
++	it("shows a new version with the engine's kinds, the lines it adds and drops, and the tasks that leave (T-PG8)", async () => {
++		const user = userEvent.setup();
++		const version: ManagedRunPlanDocument = {
++			artifacts: plan.artifacts,
++			tasks: [
++				...plan.tasks!.slice(0, 5),
++				// T06 no longer waits for T05; T07 is gone; T08 is new.
++				task("T06", "Tests for sqrt", { depends_on: [{ task: "T03", kind: "code" }] }),
++				task("T08", "Benchmark both", { depends_on: [{ task: "T02", kind: "code" }] }),
++			],
++		};
++		const preview = { carried: ["T01", "T02", "T03", "T04", "T05"], changed: ["T06"], removed: ["T07"], new: ["T08"], stale: [], stop: [], manifest_remove: [], paused: ["T06"] };
++		const view = render(<ManagedRunPlanGraph plan={version} base={plan} preview={preview} />);
++		const node = (id: string) => view.container.querySelector<HTMLButtonElement>(`button[data-task="${id}"]`)!;
++		expect(node("T08")).toHaveAccessibleName("Task T08. Benchmark both. in this version: added. waits for T02");
++		expect(node("T08").className).toContain("border-dashed");
++		expect(node("T06")).toHaveTextContent("changed");
++		expect(node("T07")).toBeNull();
++		const tones = Object.fromEntries([...view.container.querySelectorAll("path[data-edge]")].map((line) => [line.getAttribute("data-edge"), line.getAttribute("data-tone")]));
++		expect(tones["T02>T08"]).toBe("added");
++		expect(tones["T05>T06"]).toBe("dropped");
++		expect(tones["T03>T06"]).toBe("line");
++		// Lines of the task that leaves are not drawn.
++		expect(Object.keys(tones).some((edge) => edge.endsWith(">T07"))).toBe(false);
++		expect(screen.getByTestId("plan-graph-removed")).toHaveTextContent("Removed in this version: T07 Release notes");
++		await user.click(node("T06"));
++		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("In this versionStart again under the new definitionPaused until you decide");
++	});
++
++	it("keeps unknown and self dependencies on the task and draws a cycle's line back as an error only when the check says so (T-PG3)", () => {
++		const odd: ManagedRunPlanDocument = { tasks: [
++			task("A", "First", { depends_on: [{ task: "C", kind: "order" }] }),
++			task("B", "Second", { depends_on: [{ task: "A", kind: "code" }, { task: "Z", kind: "code" }] }),
++			task("C", "Third", { depends_on: [{ task: "B", kind: "code" }] }),
++		] };
++		const view = render(<ManagedRunPlanGraph plan={odd} />);
++		const tone = () => view.container.querySelector('path[data-edge="C>A"]')!.getAttribute("data-tone");
++		expect(view.container.querySelectorAll("button[data-task]")).toHaveLength(3);
++		expect(view.container.querySelector('button[data-task="B"]')).toHaveTextContent("? Z");
++		expect(tone()).toBe("line");
++		view.rerender(<ManagedRunPlanGraph plan={odd} report={{ errors: [{ code: "E-DEP-CYCLE", severity: "error", where: "task A", msg: "dependency cycle A -> B -> C -> A" }], warnings: [] }} />);
++		expect(tone()).toBe("bad");
++	});
++
++	it("takes every color from the theme's tokens (T-PG14)", () => {
++		const { container } = renderGraph({ tasks: running });
++		// Nothing in the graph carries a color of its own: the lines and nodes are colored by classes that name tokens.
++		for (const element of container.querySelectorAll<HTMLElement | SVGElement>("[style], path[data-edge], path[data-flow], marker path")) {
++			expect(element.getAttribute("stroke")).toBeNull();
++			expect(["none", null]).toContain(element.getAttribute("fill"));
++			expect(element.getAttribute("style") ?? "").not.toMatch(/color|background|stroke|fill/);
++		}
++		for (const line of container.querySelectorAll("path[data-edge]")) expect(line.getAttribute("class")).toMatch(/stroke-(status-|foreground|\[var\(--)/);
++		// And the sources name no color value.
++		const directory = path.resolve(process.cwd(), "src/renderer/components");
++		const source = readFileSync(path.join(directory, "ManagedRunPlanGraph.tsx"), "utf8") + readFileSync(path.join(directory, "managedRunPlanLayout.ts"), "utf8");
++		expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab)\(/);
++	});
++});
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+new file mode 100644
+index 0000000000..1037304db7
+--- /dev/null
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+@@ -0,0 +1,599 @@
++import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
++import { useTranslation } from "react-i18next";
++import { Check, Circle, CircleAlert, Contrast, Minus, Plus, TriangleAlert, X } from "lucide-react";
++import { Button } from "./ui/button";
++import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
++import { cn } from "../lib/utils";
++import type {
++	ManagedRunMigrationPreview,
++	ManagedRunPlanDocument,
++	ManagedRunPlanIssue,
++	ManagedRunPlanReport,
++	ManagedRunPlanTask,
++	ManagedRunTask,
++} from "../hooks/useManagedRuns";
++import {
++	clampPlanGraphZoom,
++	comparePlanEdges,
++	fitPlanGraphZoom,
++	layoutPlanGraph,
++	placePlanChecks,
++	planTaskGroup,
++	planTaskRuns,
++	planVersionKinds,
++	stepPlanGraphZoom,
++	PLAN_GRAPH_BOX_MAX,
++	PLAN_GRAPH_FAR,
++	PLAN_GRAPH_ZOOMS,
++	PLAN_NODE_HEAD,
++	PLAN_NODE_PIN_ROW,
++	PLAN_NODE_PINS_TOP,
++	type PlanGraphEdge,
++	type PlanTaskGroup,
++	type PlanVersionKind,
++} from "./managedRunPlanLayout";
++
++// The plan as a graph (B22 G0): the tasks are nodes, each dependency is a
++// line of its kind, and a contract line runs between the pins of the
++// artifact it names. The graph only shows: it sends no command, and every
++// value on it is the plan document's or the engine's (task states,
++// activities, the plan check, the preview of a new version). What it works
++// out itself is where things are drawn. Colors are theme tokens only, so it
++// follows the app's theme without rules of its own.
++
++const MIN_BOX = 320;
++/** Room for the box's horizontal scroll bar, so the bar never covers the graph. */
++const SCROLL_BAR = 18;
++
++// A task that runs now: its own status color on the node's border and on the
++// lines into it. The class names are written out so the stylesheet has them.
++const LIVE = {
++	working: { node: "border-status-working [--plan-graph-status:var(--color-status-working)]", stroke: "stroke-status-working", fill: "fill-status-working" },
++	validating: { node: "border-status-validating [--plan-graph-status:var(--color-status-validating)]", stroke: "stroke-status-validating", fill: "fill-status-validating" },
++	review: { node: "border-status-in-review [--plan-graph-status:var(--color-status-in-review)]", stroke: "stroke-status-in-review", fill: "fill-status-in-review" },
++} as const;
++
++const TONES = {
++	line: { stroke: "stroke-[var(--chart-2)]", fill: "fill-[var(--chart-2)]" },
++	bad: { stroke: "stroke-status-needs-you", fill: "fill-status-needs-you" },
++	added: { stroke: "stroke-foreground", fill: "fill-foreground" },
++	...LIVE,
++} as const;
++type Tone = keyof typeof TONES;
++const TONE_NAMES = Object.keys(TONES) as Tone[];
++
++const GROUP_TEXT: Record<PlanTaskGroup, string> = {
++	working: "text-status-working",
++	validating: "text-status-validating",
++	review: "text-status-in-review",
++	needs: "text-status-needs-you",
++	done: "text-foreground",
++	idle: "text-muted-foreground",
++};
++
++// Width and dash of a line say its kind; color is kept for state and checks.
++const KIND_STYLE: Record<string, { width: number; dash?: string }> = {
++	contract: { width: 1.6 },
++	code: { width: 1 },
++	order: { width: 1, dash: "5 4" },
++};
++
++const VERSION_LISTS = [
++	["carried", "carried"],
++	["changed", "changed"],
++	["new", "added"],
++	["stale", "stale"],
++	["stop", "stop"],
++	["paused", "paused"],
++] as const;
++
++const CYCLE_CODE = "E-DEP-CYCLE";
++
++function useReducedMotion(): boolean {
++	const [reduced, setReduced] = useState(() => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
++	useEffect(() => {
++		if (typeof window.matchMedia !== "function") return;
++		const query = window.matchMedia("(prefers-reduced-motion: reduce)");
++		const update = () => setReduced(query.matches);
++		query.addEventListener("change", update);
++		return () => query.removeEventListener("change", update);
++	}, []);
++	return reduced;
++}
++
++function StateGlyph({ group, className }: { group: PlanTaskGroup; className?: string }) {
++	const classes = cn("shrink-0", GROUP_TEXT[group], className);
++	switch (group) {
++		case "working": return <Circle className={classes} fill="currentColor" aria-hidden="true" />;
++		case "validating": return <Contrast className={classes} aria-hidden="true" />;
++		case "review": return <Contrast className={cn(classes, "rotate-180")} aria-hidden="true" />;
++		case "needs": return <CircleAlert className={classes} aria-hidden="true" />;
++		case "done": return <Check className={classes} aria-hidden="true" />;
++		default: return <Circle className={classes} aria-hidden="true" />;
++	}
++}
++
++function CheckMark({ issue }: { issue: ManagedRunPlanIssue }) {
++	const { t } = useTranslation();
++	const error = issue.severity === "error";
++	const Icon = error ? X : TriangleAlert;
++	return (
++		<span className={cn("inline-flex items-center gap-1 font-mono", error ? "text-status-needs-you" : "text-status-in-review")}>
++			<Icon className="size-3 shrink-0" aria-label={t(error ? "managedRuns.plan.check.error" : "managedRuns.plan.check.warning")} />
++			{issue.code}
++		</span>
++	);
++}
++
++export type ManagedRunPlanGraphProps = {
++	/** The plan document to draw. */
++	plan: ManagedRunPlanDocument;
++	/** The plan in force, when plan is a new version of it: the lines are compared with it. */
++	base?: ManagedRunPlanDocument;
++	/** What the new version does to each task, as the engine worked it out. */
++	preview?: ManagedRunMigrationPreview;
++	/** The run's tasks as the engine derived them; left out while the plan waits for its approval. */
++	tasks?: ManagedRunTask[];
++	activities?: Array<{ taskId?: string; kind: string }>;
++	/** The engine's plan check of this plan, when the screen has it. */
++	report?: ManagedRunPlanReport | null;
++	/** Shown at the start and the end of the graph's own row of controls. */
++	title?: ReactNode;
++	actions?: ReactNode;
++	/** Leads to the place where the owner decides about the task (its row under "Tasks"). */
++	onShowTask?: (taskId: string) => void;
++};
++
++export function ManagedRunPlanGraph({ plan, base, preview, tasks, activities, report, title, actions, onShowTask }: ManagedRunPlanGraphProps) {
++	const { t } = useTranslation();
++	const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
++	const wrapRef = useRef<HTMLDivElement>(null);
++	const canvasRef = useRef<HTMLDivElement>(null);
++	const nodeRefs = useRef(new Map<string, HTMLButtonElement>());
++	const [boxWidth, setBoxWidth] = useState(MIN_BOX);
++	const [zoom, setZoom] = useState(1);
++	// undefined: nothing picked yet, the first task is shown.
++	const [picked, setPicked] = useState<string | undefined>(undefined);
++	const [hot, setHot] = useState<string | null>(null);
++	const still = useReducedMotion();
++
++	// The width of the box's outer frame: it does not change when a scroll bar
++	// comes or goes, so the layout does not flip between two widths.
++	useLayoutEffect(() => {
++		const element = wrapRef.current;
++		if (!element) return;
++		const measure = () => setBoxWidth(Math.max(MIN_BOX, element.clientWidth - 2));
++		measure();
++		if (typeof ResizeObserver === "undefined") return;
++		const observer = new ResizeObserver(measure);
++		observer.observe(element);
++		return () => observer.disconnect();
++	}, []);
++
++	// Laid out again only for another plan document or another box width
++	// (the document is the same object until its digest changes). A state
++	// update, a selection and a zoom leave every coordinate where it is.
++	const layout = useMemo(() => layoutPlanGraph(plan, boxWidth), [plan, boxWidth]);
++	const compared = useMemo(() => (base ? comparePlanEdges(layout, base) : null), [layout, base]);
++	const checks = useMemo(() => placePlanChecks(report, (id) => layout.tasks.has(id)), [report, layout]);
++	const kinds = useMemo(() => planVersionKinds(preview), [preview]);
++	const stateOf = useMemo(() => new Map((tasks ?? []).map((task) => [task.id, task])), [tasks]);
++
++	const width = compared?.width ?? layout.width;
++	const height = compared?.height ?? layout.height;
++	// The box keeps the height of the graph at 100%, so zooming never moves
++	// what is under it.
++	const boxHeight = Math.min(height, PLAN_GRAPH_BOX_MAX) + SCROLL_BAR;
++	const offsets = (value: number) => ({
++		x: Math.max(0, Math.floor((boxWidth - width * value) / 2)),
++		y: Math.max(0, Math.floor((boxHeight - (width * value > boxWidth ? SCROLL_BAR : 0) - height * value) / 2)),
++	});
++	const offset = offsets(zoom);
++	const far = zoom < PLAN_GRAPH_FAR;
++	const fit = fitPlanGraphZoom(boxWidth, width, height);
++
++	// The point of the box that stays where it is across a zoom: the middle of
++	// the box, or the pointer for Ctrl+wheel.
++	const anchor = useRef<{ gx: number; gy: number; ax: number; ay: number } | null>(null);
++	function zoomTo(next: number, ax?: number, ay?: number) {
++		const value = clampPlanGraphZoom(next);
++		if (value === zoom) return;
++		const canvas = canvasRef.current;
++		if (canvas) {
++			const x = ax ?? canvas.clientWidth / 2;
++			const y = ay ?? canvas.clientHeight / 2;
++			anchor.current = { gx: (canvas.scrollLeft + x - offset.x) / zoom, gy: (canvas.scrollTop + y - offset.y) / zoom, ax: x, ay: y };
++		}
++		setZoom(value);
++	}
++	useLayoutEffect(() => {
++		const canvas = canvasRef.current;
++		const point = anchor.current;
++		anchor.current = null;
++		if (!canvas || !point) return;
++		const now = offsets(zoom);
++		canvas.scrollLeft = point.gx * zoom + now.x - point.ax;
++		canvas.scrollTop = point.gy * zoom + now.y - point.ay;
++		// Only a zoom moves the scroll position; offsets() reads this render's sizes.
++	}, [zoom]);
++
++	// Ctrl+wheel zooms around the pointer; a plain wheel scrolls as it always
++	// does. The listener is not passive: the browser's own page zoom is kept
++	// off the graph.
++	const zoomRef = useRef(zoomTo);
++	zoomRef.current = zoomTo;
++	const zoomValue = useRef(zoom);
++	zoomValue.current = zoom;
++	useEffect(() => {
++		const canvas = canvasRef.current;
++		if (!canvas) return;
++		const onWheel = (event: WheelEvent) => {
++			if (!event.ctrlKey) return;
++			event.preventDefault();
++			const box = canvas.getBoundingClientRect();
++			zoomRef.current(stepPlanGraphZoom(zoomValue.current, event.deltaY < 0 ? 1 : -1), event.clientX - box.left, event.clientY - box.top);
++		};
++		canvas.addEventListener("wheel", onWheel, { passive: false });
++		return () => canvas.removeEventListener("wheel", onWheel);
++	}, []);
++
++	const selected = picked === undefined ? layout.ids[0] ?? null : layout.tasks.has(picked) ? picked : null;
++	const groupOf = (id: string): PlanTaskGroup | undefined => {
++		const state = stateOf.get(id);
++		return state ? planTaskGroup(state.state) : undefined;
++	};
++	const liveOf = (id: string) => {
++		const group = groupOf(id);
++		return planTaskRuns(group) ? group : undefined;
++	};
++	const activityOf = (id: string) => activities?.find((activity) => activity.taskId === id)?.kind;
++	const activityText = (kind: string | undefined) => (kind ? t(kind === "review" ? "managedRuns.tasks.reviewingNow" : "managedRuns.tasks.validatingNow") : "");
++	const versionText = (kind: PlanVersionKind) => t(`managedRuns.plan.version.kind.${kind}`);
++	const cycleFound = (report?.errors ?? []).some((issue) => issue.code === CYCLE_CODE);
++
++	const edges: PlanGraphEdge[] = compared ? [...layout.edges, ...compared.dropped] : layout.edges;
++	const toneOf = (edge: PlanGraphEdge): Tone => {
++		if (edge.dropped) return "line";
++		// A checked line, a line that closes a reported cycle and a dropped line
++		// come before the running mark: they do not move.
++		if (checks.onEdge.has(`${edge.to}|${edge.from}`) || (edge.back && cycleFound)) return "bad";
++		const live = edge.back ? undefined : liveOf(edge.to);
++		if (live) return live;
++		return compared?.added.has(edge.key) ? "added" : "line";
++	};
++	// Pointing at a task (or giving it the focus) keeps the task, its lines and
++	// the tasks at their other ends; the rest dims. Nothing moves.
++	const near = hot ? new Set([hot, ...edges.filter((edge) => edge.from === hot || edge.to === hot).flatMap((edge) => [edge.from, edge.to])]) : null;
++	const headIn = new Set<string>();
++	const headOut = new Set<string>();
++	for (const edge of edges) {
++		const artifact = edge.dropped ? "" : edge.artifact;
++		if (!artifact || !(layout.ins.get(edge.to) ?? []).some((pin) => pin.label === artifact && pin.from === edge.from)) headIn.add(edge.to);
++		if (!artifact || !(layout.outs.get(edge.from) ?? []).includes(artifact)) headOut.add(edge.from);
++	}
++
++	function onNodeKey(event: KeyboardEvent<HTMLButtonElement>, id: string) {
++		if (event.ctrlKey || event.metaKey || event.altKey) return;
++		if (event.key === "+" || event.key === "=" || event.key === "-" || event.key === "0") {
++			event.preventDefault();
++			zoomTo(event.key === "0" ? 1 : stepPlanGraphZoom(zoom, event.key === "-" ? -1 : 1));
++			return;
++		}
++		const box = layout.pos.get(id);
++		if (!box) return;
++		const column = layout.cols[box.rank];
++		let next: string | undefined;
++		if (event.key === "ArrowDown") next = column[column.indexOf(id) + 1];
++		if (event.key === "ArrowUp") next = column[column.indexOf(id) - 1];
++		if (event.key === "ArrowRight") next = layout.edges.find((edge) => edge.from === id && !edge.back)?.to;
++		if (event.key === "ArrowLeft") next = layout.edges.find((edge) => edge.to === id && !edge.back)?.from;
++		if (!next) return;
++		event.preventDefault();
++		nodeRefs.current.get(next)?.focus();
++	}
++
++	const errorCount = report?.errors.length ?? 0;
++	const warningCount = report?.warnings.length ?? 0;
++	const removed = preview?.removed ?? [];
++	const pinTop = (row: number) => PLAN_NODE_HEAD + PLAN_NODE_PINS_TOP + row * PLAN_NODE_PIN_ROW + PLAN_NODE_PIN_ROW / 2 - 4;
++	const pinClass = "absolute z-[1] size-2 border-[1.5px] border-[var(--chart-2)] bg-card";
++
++	return (
++		<div>
++			<div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
++				{title}
++				<span className="text-[11px] text-muted-foreground" data-testid="plan-graph-shape">
++					{t("managedRuns.plan.graph.shape", { tasks: layout.ids.length, steps: layout.cols.length, wide: Math.max(0, ...layout.cols.map((column) => column.length)) })}
++				</span>
++				<span className="flex-1" />
++				<div role="group" aria-label={t("managedRuns.plan.zoom.label")} className="inline-flex items-center gap-1">
++					<Button size="icon-sm" variant="outline" aria-label={t("managedRuns.plan.zoom.out")} disabled={zoom <= PLAN_GRAPH_ZOOMS[0]} onClick={() => zoomTo(stepPlanGraphZoom(zoom, -1))}><Minus aria-hidden="true" /></Button>
++					<Button size="sm" variant="outline" className="min-w-12 tabular-nums" aria-label={t("managedRuns.plan.zoom.reset", { percent: Math.round(zoom * 100) })} onClick={() => zoomTo(1)}>{`${Math.round(zoom * 100)}%`}</Button>
++					<Button size="icon-sm" variant="outline" aria-label={t("managedRuns.plan.zoom.in")} disabled={zoom >= PLAN_GRAPH_ZOOMS[PLAN_GRAPH_ZOOMS.length - 1]} onClick={() => zoomTo(stepPlanGraphZoom(zoom, 1))}><Plus aria-hidden="true" /></Button>
++					<Button size="sm" variant="outline" aria-label={t("managedRuns.plan.zoom.fitHint")} disabled={zoom === fit} onClick={() => zoomTo(fit)}>{t("managedRuns.plan.zoom.fit")}</Button>
++				</div>
++				{actions}
++				<Popover>
++					<PopoverTrigger asChild><Button size="sm" variant="outline">{t("managedRuns.plan.legend.title")}</Button></PopoverTrigger>
++					<PopoverContent align="end" className="w-80 p-3 text-xs"><Legend still={still} /></PopoverContent>
++				</Popover>
++			</div>
++
++			{report ? (
++				<div className="mb-2 grid gap-0.5" role="group" aria-label={t("managedRuns.plan.detail.check")}>
++					<p className={errorCount + warningCount > 0 ? undefined : "text-muted-foreground"}>
++						{errorCount + warningCount > 0 ? t("managedRuns.plan.check.summary", { errors: errorCount, warnings: warningCount }) : t("managedRuns.plan.check.none")}
++					</p>
++					{checks.rest.length > 0 ? (
++						<ul className="m-0 grid list-none gap-0.5 p-0" data-testid="plan-graph-checks">
++							{checks.rest.map((issue, index) => (
++								<li key={`${issue.code}-${issue.where}-${index}`}><CheckMark issue={issue} />{" "}<span className="font-mono text-muted-foreground">{issue.where}</span>{" "}{issue.msg}</li>
++							))}
++						</ul>
++					) : null}
++				</div>
++			) : null}
++
++			{/* The box takes the width it is given: its own content (a graph wider than the panel) must not widen what is around it. */}
++			<div ref={wrapRef} className="relative [contain:inline-size]">
++				<div ref={canvasRef} className="relative overflow-auto rounded-lg border border-border bg-sidebar" style={{ height: boxHeight + 2 }} data-testid="plan-graph-box">
++					<div className="relative" style={{ width: Math.ceil(width * zoom), height: Math.ceil(height * zoom), marginLeft: offset.x, marginTop: offset.y }}>
++						<div className="absolute left-0 top-0 origin-top-left" style={{ width, height, transform: `scale(${zoom})` }} data-testid="plan-graph" data-zoom={zoom} data-far={far ? "true" : undefined}>
++							<svg className="pointer-events-none absolute left-0 top-0" width={width} height={height} aria-hidden="true">
++								<defs>
++									{TONE_NAMES.map((tone) => (
++										<marker key={tone} id={`${uid}-${tone}`} viewBox="0 0 8 8" refX="7" refY="4" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto">
++											<path d="M0,0 L8,4 L0,8 z" className={TONES[tone].fill} />
++										</marker>
++									))}
++								</defs>
++								{edges.map((edge) => {
++									const tone = toneOf(edge);
++									const style = KIND_STYLE[edge.kind] ?? KIND_STYLE.code;
++									const live = tone === "working" || tone === "validating" || tone === "review";
++									const dim = near !== null && edge.from !== hot && edge.to !== hot;
++									return (
++										<path key={edge.index} d={edge.d} fill="none" data-edge={`${edge.from}>${edge.to}`} data-kind={edge.kind} data-tone={edge.dropped ? "dropped" : tone}
++											className={cn(TONES[tone].stroke, "transition-opacity duration-[120ms] ease-out motion-reduce:transition-none")}
++											strokeWidth={style.width + (tone === "added" ? 0.6 : live ? 0.4 : 0)} strokeDasharray={edge.dropped ? "1 5" : style.dash}
++											opacity={dim ? 0.15 : edge.dropped ? 0.55 : 1} markerEnd={`url(#${uid}-${tone})`} />
++									);
++								})}
++								{/* The moving dots are a second path over the line, so the line keeps the width and dash of its kind. */}
++								{still ? null : edges.map((edge) => {
++									const tone = toneOf(edge);
++									if (tone !== "working" && tone !== "validating" && tone !== "review") return null;
++									return <path key={edge.index} d={edge.d} fill="none" data-flow={`${edge.from}>${edge.to}`} className={cn("plan-graph-flow", TONES[tone].stroke)} strokeWidth={3.2} strokeLinecap="round" strokeDasharray="3 37" opacity={near !== null && edge.from !== hot && edge.to !== hot ? 0.15 : 1} />;
++								})}
++							</svg>
++							<div role="group" aria-label={t("managedRuns.plan.graph.label")} onMouseLeave={() => setHot(null)}>
++								{layout.ids.map((id) => {
++									const task = layout.tasks.get(id)!;
++									const box = layout.pos.get(id)!;
++									const state = stateOf.get(id);
++									const group = groupOf(id);
++									const live = liveOf(id);
++									const activity = activityText(activityOf(id));
++									const found = checks.onTask.get(id) ?? [];
++									const errors = found.filter((issue) => issue.severity === "error").length;
++									const warnings = found.length - errors;
++									const kind = kinds.get(id);
++									const needsYou = Boolean(state?.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification"));
++									const ins = layout.ins.get(id) ?? [];
++									const outs = layout.outs.get(id) ?? [];
++									const rows = Math.max(ins.length, outs.length);
++									const meta = state
++										? [state.state, activity, state.attempt_n ? t("managedRuns.tasks.attempt", { n: state.attempt_n }) : ""]
++										: [task.role?.allowed_bindings?.join(" | "), reviewPolicy(task) ?? t("managedRuns.plan.node.noReview"), task.risk && task.risk !== "low" ? t("managedRuns.plan.node.risk", { risk: task.risk }) : "", task.test_first ? t("managedRuns.plan.node.testFirst") : ""];
++									const name = [
++										t("managedRuns.plan.node.name", { id }),
++										task.goal,
++										state ? t("managedRuns.plan.node.state", { state: [state.state, activity].filter(Boolean).join(", ") }) : "",
++										needsYou ? t("managedRuns.plan.graph.needsYou") : "",
++										errors ? t("managedRuns.plan.node.errors", { count: errors }) : "",
++										warnings ? t("managedRuns.plan.node.warnings", { count: warnings }) : "",
++										kind ? t("managedRuns.plan.node.version", { kind: versionText(kind) }) : "",
++										task.depends_on?.length ? t("managedRuns.plan.node.waitsFor", { tasks: task.depends_on.map((dependency) => dependency.task).join(", ") }) : "",
++									].filter(Boolean).join(". ");
++									return (
++										<button key={id} type="button" ref={(element) => { if (element) nodeRefs.current.set(id, element); else nodeRefs.current.delete(id); }}
++											data-task={id} data-live={live} aria-label={name} aria-pressed={id === selected} title={task.goal}
++											className={cn(
++												"absolute block cursor-pointer rounded-md border bg-card p-0 text-left text-xs text-foreground outline-none transition-opacity duration-[120ms] ease-out motion-reduce:transition-none",
++												"border-[color-mix(in_oklch,var(--foreground)_14%,transparent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
++												kind === "added" && "border-dashed border-[var(--chart-2)]",
++												live && cn("plan-graph-node--live", LIVE[live].node),
++												id === selected && "border-ring shadow-[inset_0_0_0_1px_var(--ring)]",
++												near !== null && !near.has(id) && "opacity-35",
++											)}
++											style={{ left: box.x, top: box.y, width: box.w, height: box.h }}
++											onClick={() => setPicked(id)} onKeyDown={(event) => onNodeKey(event, id)}
++											onMouseEnter={() => setHot(id)} onFocus={() => setHot(id)} onBlur={() => setHot((current) => (current === id ? null : current))}>
++											{headIn.has(id) ? <span className={cn(pinClass, "-left-[5px] rounded-full")} style={{ top: 10 }} /> : null}
++											{headOut.has(id) ? <span className={cn(pinClass, "-right-[5px] rounded-full")} style={{ top: 10 }} /> : null}
++											{ins.map((pin, row) => (pin.unknown ? null : <span key={`in-${row}`} className={cn(pinClass, "-left-[5px]")} style={{ top: pinTop(row) }} />))}
++											{outs.map((_, row) => <span key={`out-${row}`} className={cn(pinClass, "-right-[5px]")} style={{ top: pinTop(row) }} />)}
++											<span className={cn("flex items-center gap-1.5 px-2.5", far ? "h-[62px]" : "h-7")}>
++												{group ? <StateGlyph group={group} className={far ? "size-5" : "size-3"} /> : null}
++												<span className={cn("font-mono font-semibold", far && "text-[22px]", state?.state === "cancelled" && "text-muted-foreground line-through")}>{id}</span>
++												<span className={cn("ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap", far ? "text-[15px]" : "text-[11px]")}>
++													{errors ? <span className="inline-flex items-center gap-0.5 text-status-needs-you"><X className={far ? "size-4" : "size-3"} aria-hidden="true" />{errors}</span>
++														: warnings ? <span className="inline-flex items-center gap-0.5 text-status-in-review"><TriangleAlert className={far ? "size-4" : "size-3"} aria-hidden="true" />{warnings}</span>
++														: kind ? <span>{versionText(kind)}</span>
++														: needsYou ? <span className="text-status-needs-you">{t("managedRuns.plan.graph.needsYou")}</span>
++														: null}
++												</span>
++											</span>
++											<span className={cn("h-[18px] truncate px-2.5 leading-[18px]", far ? "hidden" : "block", state?.state === "cancelled" && "text-muted-foreground line-through")}>{task.goal}</span>
++											<span className={cn("h-4 truncate px-2.5 text-[11px] leading-4 text-muted-foreground", far ? "hidden" : "block")}>{meta.filter(Boolean).join(" · ")}</span>
++											{rows > 0 ? (
++												<span className="mt-1 block">
++													{Array.from({ length: rows }, (_, row) => (
++														<span key={row} className={cn("flex h-[18px] justify-between gap-2.5 px-2.5 text-[11px] leading-[18px] text-muted-foreground", far && "invisible")}>
++															<span className={cn("min-w-0 truncate", ins[row]?.unknown && "text-status-needs-you")}>{ins[row] ? `${ins[row].unknown ? "? " : ""}${ins[row].label}` : ""}</span>
++															<span className="min-w-0 truncate">{outs[row] ?? ""}</span>
++														</span>
++													))}
++												</span>
++											) : null}
++										</button>
++									);
++								})}
++							</div>
++						</div>
++					</div>
++				</div>
++			</div>
++
++			{removed.length > 0 ? (
++				<p className="mt-2" data-testid="plan-graph-removed">
++					<span className="text-muted-foreground">{t("managedRuns.plan.graph.removed")}</span>{" "}
++					{removed.map((id, index) => (
++						<span key={id}>{index > 0 ? ", " : ""}<span className="font-mono line-through">{id}</span>{" "}{base?.tasks?.find((task) => task.id === id)?.goal ?? ""}</span>
++					))}
++				</p>
++			) : null}
++
++			<TaskDetail task={selected ? layout.tasks.get(selected) : undefined} plan={plan} edges={layout.edges} isTask={(id) => layout.tasks.has(id)}
++				state={selected ? stateOf.get(selected) : undefined} activity={selected ? activityText(activityOf(selected)) : ""}
++				found={selected ? checks.onTask.get(selected) ?? [] : []} preview={preview}
++				onPick={(id) => { setPicked(id); nodeRefs.current.get(id)?.focus(); }} onShowTask={onShowTask} />
++		</div>
++	);
++}
++
++// The review policy as the plan names it; "none" (null here) is said in words by the caller.
++function reviewPolicy(task: ManagedRunPlanTask): string | null {
++	const policy = task.review?.policy ?? "";
++	return policy === "none" ? null : policy.replace(/_/g, " ");
++}
++
++function Legend({ still }: { still: boolean }) {
++	const { t } = useTranslation();
++	const sample = (width: number, dash?: string) => (
++		<svg width="44" height="8" className="shrink-0" aria-hidden="true"><path d="M0,4 L44,4" className={TONES.line.stroke} strokeWidth={width} strokeDasharray={dash} /></svg>
++	);
++	const groups: PlanTaskGroup[] = ["working", "validating", "review", "needs", "done", "idle"];
++	return (
++		<ul className="m-0 grid list-none gap-1.5 p-0">
++			<li className="flex items-center gap-2">{sample(1.6)}<span>{t("managedRuns.plan.legend.contract")}</span></li>
++			<li className="flex items-center gap-2">{sample(1)}<span>{t("managedRuns.plan.legend.code")}</span></li>
++			<li className="flex items-center gap-2">{sample(1, "5 4")}<span>{t("managedRuns.plan.legend.order")}</span></li>
++			<li className="flex items-center gap-2">
++				<svg width="44" height="8" className="shrink-0" aria-hidden="true">
++					<path d="M0,4 L44,4" className={TONES.working.stroke} strokeWidth={1.4} />
++					{still ? null : <path d="M0,4 L44,4" className={cn("plan-graph-flow", TONES.working.stroke)} strokeWidth={3.2} strokeLinecap="round" strokeDasharray="3 37" />}
++				</svg>
++				<span>{t("managedRuns.plan.legend.running")}</span>
++			</li>
++			<li className="flex flex-wrap items-center gap-x-3 gap-y-1">
++				{groups.map((group) => <span key={group} className="inline-flex items-center gap-1"><StateGlyph group={group} className="size-3" />{t(`managedRuns.plan.legend.group.${group}`)}</span>)}
++			</li>
++		</ul>
++	);
++}
++
++// The picked task in full: what the node has no room for. It sits under the
++// graph, so the graph keeps the section's whole width, and has a least
++// height so picking another task does not move what is below much.
++function TaskDetail({ task, plan, edges, isTask, state, activity, found, preview, onPick, onShowTask }: {
++	task: ManagedRunPlanTask | undefined;
++	plan: ManagedRunPlanDocument;
++	edges: PlanGraphEdge[];
++	isTask: (id: string) => boolean;
++	state: ManagedRunTask | undefined;
++	activity: string;
++	found: ManagedRunPlanIssue[];
++	preview: ManagedRunMigrationPreview | undefined;
++	onPick: (id: string) => void;
++	onShowTask?: (taskId: string) => void;
++}) {
++	const { t } = useTranslation();
++	if (!task) return <p className="mt-3 min-h-[150px] text-muted-foreground">{t("managedRuns.plan.detail.empty")}</p>;
++	const pick = (id: string) => (
++		<button type="button" className="cursor-pointer border-0 bg-transparent p-0 font-mono text-xs text-foreground underline decoration-dotted" aria-label={t("managedRuns.plan.detail.select", { task: id })} onClick={() => onPick(id)}>{id}</button>
++	);
++	const edgeNote = (kind: string, artifact?: string) => <span className="text-muted-foreground">{[kind, artifact].filter(Boolean).join(" · ")}</span>;
++	const neededBy = edges.filter((edge) => edge.from === task.id);
++	const artifacts = (plan.artifacts ?? []).filter((artifact) => task.produces?.includes(artifact.id));
++	const versionLists = VERSION_LISTS.filter(([name]) => preview?.[name]?.includes(task.id));
++	const decides = Boolean(onShowTask && state?.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification"));
++	const heading = "mb-1 text-[11px] font-medium text-muted-foreground";
++	const pairs = "m-0 grid grid-cols-[max-content_1fr] gap-x-2.5 gap-y-0.5 [&_dd]:m-0 [&_dd]:min-w-0 [&_dd]:break-words [&_dt]:text-muted-foreground";
++	const list = "m-0 grid list-none gap-0.5 p-0";
++	return (
++		<div className="mt-3 grid min-h-[150px] grid-cols-[repeat(auto-fit,minmax(230px,1fr))] content-start gap-x-6 gap-y-2.5" role="region" aria-live="polite" aria-label={t("managedRuns.plan.node.name", { id: task.id })} data-testid="plan-graph-detail">
++			<p className="col-span-full"><span className="font-mono font-semibold">{task.id}</span>{" "}{task.goal}</p>
++			{state ? (
++				<div>
++					<h4 className={heading}>{t("managedRuns.plan.detail.now")}</h4>
++					<dl className={pairs}>
++						<dt>{t("managedRuns.plan.detail.state")}</dt><dd className="font-mono">{state.state}</dd>
++						{activity ? <><dt>{t("managedRuns.plan.detail.activity")}</dt><dd>{activity}</dd></> : null}
++						{state.attempt_n ? <><dt>{t("managedRuns.plan.detail.attempt")}</dt><dd className="tabular-nums">{state.attempt_n}</dd></> : null}
++						{state.hold_reason || state.wait_reason ? <><dt>{t("managedRuns.plan.detail.waits")}</dt><dd>{state.hold_reason || state.wait_reason}</dd></> : null}
++					</dl>
++					{decides ? <p className="mt-1.5"><Button size="sm" variant="outline" onClick={() => onShowTask?.(task.id)}>{t("managedRuns.plan.detail.decide")}</Button></p> : null}
++				</div>
++			) : null}
++			{versionLists.length > 0 ? (
++				<div>
++					<h4 className={heading}>{t("managedRuns.plan.detail.version")}</h4>
++					<ul className={list}>{versionLists.map(([name, key]) => <li key={name}>{t(`managedRuns.migration.list.${key}`)}</li>)}</ul>
++				</div>
++			) : null}
++			{found.length > 0 ? (
++				<div>
++					<h4 className={heading}>{t("managedRuns.plan.detail.check")}</h4>
++					<ul className={list}>{found.map((issue, index) => <li key={`${issue.code}-${index}`}><CheckMark issue={issue} />{" "}{issue.msg}</li>)}</ul>
++				</div>
++			) : null}
++			<div>
++				<h4 className={heading}>{t("managedRuns.plan.detail.doneWhen")}</h4>
++				<ul className={list}>
++					{(task.completion_criteria ?? []).map((criterion) => (
++						<li key={criterion.id}>{criterion.text}{" "}<span className="text-muted-foreground">{criterion.verify?.kind === "manual" ? t("managedRuns.plan.detail.ownerChecks") : criterion.verify?.check ?? ""}</span></li>
++					))}
++				</ul>
++			</div>
++			<div>
++				<h4 className={heading}>{t("managedRuns.plan.detail.mayChange")}</h4>
++				<p className="break-words font-mono">{(task.write_scope ?? []).join(", ")}</p>
++			</div>
++			{task.depends_on?.length ? (
++				<div>
++					<h4 className={heading}>{t("managedRuns.plan.detail.waitsFor")}</h4>
++					<ul className={list}>
++						{task.depends_on.map((dependency, index) => (
++							<li key={`${dependency.task}-${index}`}>
++								{isTask(dependency.task) && dependency.task !== task.id ? pick(dependency.task) : <span className="font-mono text-status-needs-you">{dependency.task}</span>}{" "}{edgeNote(dependency.kind ?? "", dependency.artifact)}
++							</li>
++						))}
++					</ul>
++				</div>
++			) : null}
++			{neededBy.length > 0 ? (
++				<div>
++					<h4 className={heading}>{t("managedRuns.plan.detail.neededBy")}</h4>
++					<ul className={list}>{neededBy.map((edge) => <li key={edge.index}>{pick(edge.to)}{" "}{edgeNote(edge.kind, edge.artifact)}</li>)}</ul>
++				</div>
++			) : null}
++			{artifacts.length > 0 ? (
++				<div>
++					<h4 className={heading}>{t("managedRuns.plan.detail.produces")}</h4>
++					<ul className={list}>{artifacts.map((artifact) => <li key={artifact.id}><span className="font-mono">{artifact.id}</span>{" "}<span className="text-muted-foreground">{[artifact.kind, artifact.paths?.join(", ")].filter(Boolean).join(" · ")}</span></li>)}</ul>
++				</div>
++			) : null}
++			<div>
++				<h4 className={heading}>{t("managedRuns.plan.detail.howItRuns")}</h4>
++				<dl className={pairs}>
++					<dt>{t("managedRuns.plan.detail.worker")}</dt><dd>{(task.role?.allowed_bindings ?? []).join(" | ")}</dd>
++					<dt>{t("managedRuns.plan.detail.review")}</dt><dd>{[reviewPolicy(task) ?? t("managedRuns.plan.node.noReview"), task.review?.provider_must_differ ? t("managedRuns.plan.detail.otherProvider") : ""].filter(Boolean).join(", ")}</dd>
++					<dt>{t("managedRuns.plan.detail.checks")}</dt><dd className="font-mono">{task.validation_profile_id ?? ""}</dd>
++					{task.risk ? <><dt>{t("managedRuns.plan.detail.risk")}</dt><dd>{task.risk}</dd></> : null}
++					<dt>{t("managedRuns.plan.detail.covers")}</dt><dd className="font-mono">{(task.requirement_ids ?? []).join(", ")}</dd>
++				</dl>
++			</div>
++		</div>
++	);
++}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index c57f3a105b..b37519bd07 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -262,12 +262,14 @@ describe("ManagedRunsView", () => {
+ 			migration: { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview",
+ 				preview: { carried: [], changed: ["T01"], removed: [], new: [], stale: [], stop: [], manifest_remove: [], paused: ["T01"] } },
+ 		});
+-		mocks.planVersions["run-a@sha256:v2"] = { runId: "run-a", planDigest: "sha256:other", plan: { tasks: [{ id: "T01", goal: "Something else" }] } };
++		mocks.planVersions["run-a@sha256:v2"] = { runId: "run-a", planDigest: "sha256:other", plan: { tasks: [{ id: "T01", goal: "Something else" }, { id: "T02", goal: "And its follow-up", depends_on: [{ task: "T01", kind: "code" }] }] } };
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
+ 		const notice = await screen.findByRole("status", { name: "New plan version" });
+ 		expect(await within(notice).findByRole("alert")).toHaveTextContent("sha256:other");
+ 		expect(notice).not.toHaveTextContent("Something else");
++		// Nor is it drawn as the version's graph (B22).
++		expect(within(notice).queryByRole("group", { name: "The new version as a graph" })).toBeNull();
+ 	});
+ 
+ 	it("shows an approved plan version waiting for open turns, and a version that cannot be approved", async () => {
+@@ -684,13 +686,164 @@ describe("ManagedRunsView", () => {
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
+ 		const plan = await screen.findByRole("region", { name: "Plan" });
++		// A plan with a dependency opens as the graph; the list is the same content one click away.
++		await user.click(await within(plan).findByRole("button", { name: "List" }));
+ 		expect(await within(plan).findByText("Create calc/mul.py")).toBeInTheDocument();
+ 		expect(within(plan).getByText("May change: calc/mul.py, tests/test_mul.py")).toBeInTheDocument();
+-		expect(within(plan).getByText("After: T01")).toBeInTheDocument();
++		// The dependency line also names the kind of each dependency.
++		expect(within(plan).getByText("After: T01 (code)")).toBeInTheDocument();
+ 		expect(within(plan).getByRole("list", { name: "Done when, for T01" })).toHaveTextContent("pytest passes");
+ 		expect(mocks.get).toHaveBeenCalledWith("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId: "run-a" } } });
+ 	});
+ 
++	// B22 G0: the plan as a graph. What the graph itself shows is tested in
++	// ManagedRunPlanGraph.test.tsx; these are the section's own rules.
++	const graphPlan = { runId: "run-a", planDigest: "sha256:plan", plan: {
++		artifacts: [{ id: "calc-api", kind: "interface", producer: "T01", paths: ["docs/api.md"] }],
++		tasks: [
++			{ id: "T01", goal: "Write the calc API contract", produces: ["calc-api"], write_scope: ["docs/api.md"] },
++			{ id: "T02", goal: "Implement divide", write_scope: ["calc/core.py"], depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }] },
++			{ id: "T03", goal: "Tests for divide", write_scope: ["tests/test_divide.py"], depends_on: [{ task: "T02", kind: "code" }] },
++		],
++	} };
++
++	it("opens a plan with dependencies as a graph and one without as the list, and sends no command from the graph (T-PG10, T-PG11)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval"), summary("run-b", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		mocks.details["run-b"] = detail("run-b", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		mocks.planDocs["run-a"] = graphPlan;
++		mocks.planDocs["run-b"] = { runId: "run-b", planDigest: "sha256:plan", plan: { tasks: [{ id: "T01", goal: "Create calc/mul.py" }, { id: "T02", goal: "Create calc/neg.py" }] } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		const graph = await within(plan).findByRole("group", { name: "Plan graph" });
++		expect(within(plan).getByRole("button", { name: "Graph" })).toHaveAttribute("aria-pressed", "true");
++		expect(within(graph).getAllByRole("button")).toHaveLength(3);
++		expect(plan).toHaveTextContent("sha256:plan");
++		// While the plan waits for its approval the nodes show how each task would run, not a state of the run.
++		expect(within(graph).getByRole("button", { name: /^Task T02\. Implement divide\. waits for T01$/ })).toBeInTheDocument();
++		// Everything in the graph can be used without a command going to the daemon.
++		await user.click(within(graph).getByRole("button", { name: /^Task T03/ }));
++		await user.click(within(plan).getByRole("button", { name: "Zoom out" }));
++		await user.click(within(plan).getByRole("button", { name: "Show T02" }));
++		await user.click(within(plan).getByRole("button", { name: "Legend" }));
++		await user.keyboard("{Escape}");
++		expect(mocks.post).not.toHaveBeenCalled();
++		// The approval is where it was: the run's own button.
++		expect(screen.getByRole("button", { name: "Approve plan" })).toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Hide details of run-a" }));
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		const flat = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(flat).findByText("Create calc/mul.py")).toBeInTheDocument();
++		expect(within(flat).queryByRole("group", { name: "Plan graph" })).toBeNull();
++		expect(within(flat).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
++		// The graph can still be asked for.
++		await user.click(within(flat).getByRole("button", { name: "Graph" }));
++		expect(within(flat).getByRole("group", { name: "Plan graph" })).toBeInTheDocument();
++	});
++
++	it("shows a plan with more tasks than the graph draws as the list only (T-PG11)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:plan", plan: { tasks: Array.from({ length: 41 }, (_, index) => ({
++			id: `T${String(index + 1).padStart(2, "0")}`, goal: `Goal ${index + 1}`, depends_on: index > 0 ? [{ task: "T01", kind: "order" }] : [],
++		})) } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(plan).findByText("Too many tasks to draw (41). The list shows them all.")).toBeInTheDocument();
++		expect(within(plan).getByText("Goal 41")).toBeInTheDocument();
++		expect(within(plan).queryByRole("group", { name: "Plan graph" })).toBeNull();
++		expect(within(plan).queryByRole("button", { name: "Graph" })).toBeNull();
++	});
++
++	it("puts the plan check of the run's plan request on the graph only while the plan waits for its approval", async () => {
++		const user = userEvent.setup();
++		const lint = { errors: [{ code: "E-REQ-UNCOVERED", severity: "error", where: "REQ-004", msg: "no task covers this requirement" }],
++			warnings: [{ code: "W-SCOPE-BROAD", severity: "warning", where: "task T02", msg: "write scope covers the whole repository" }] };
++		mocks.runs = [summary("run-a", "awaiting_plan_approval"), summary("run-b", "running")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["cancel_run"]);
++		mocks.details["run-b"] = detail("run-b", "running", ["cancel_run"], { plan_approved: true });
++		mocks.planDocs["run-a"] = graphPlan;
++		mocks.planDocs["run-b"] = { ...graphPlan, runId: "run-b" };
++		mocks.plans = ["run-a", "run-b"].map((runId) => ({ id: `plan-${runId}`, projectId: "demo", state: "created", runId, approvable: false, attempts: 1, questions: [], lint,
++			request: { packageId: "rp-1", requirements: [{ id: "REQ-01", text: "x" }] }, startedAt: "2026-12-21T00:00:00Z", updatedAt: "2026-12-21T00:00:00Z" }));
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(plan).findByText("Plan check: errors 1, warnings 1")).toBeInTheDocument();
++		// The finding that names no task stays in the list; the other is on its task.
++		expect(within(plan).getByTestId("plan-graph-checks")).toHaveTextContent("E-REQ-UNCOVERED REQ-004 no task covers this requirement");
++		expect(within(plan).getByRole("button", { name: /^Task T02\. .*check warnings: 1/ })).toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Hide details of run-a" }));
++
++		// A run that works: a request names no plan digest, so its report is not put on the plan in force.
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		const working = await screen.findByRole("region", { name: "Plan" });
++		await within(working).findByRole("group", { name: "Plan graph" });
++		expect(working).not.toHaveTextContent("Plan check");
++		expect(within(working).queryByRole("button", { name: /check warnings/ })).toBeNull();
++	});
++
++	it("shows the run's task states on the graph and leads from a task that needs the owner to its row (T-PG7)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		const run = detail("run-a", "running", ["cancel_run"], { plan_approved: true }, { activities: [{ kind: "candidate", taskId: "T02", started: "2026-12-21T00:00:00Z" }] });
++		(run.projection as { tasks: unknown[] }).tasks = [
++			{ id: "T01", state: "integrated", attempt_n: 1 },
++			{ id: "T02", state: "validating", attempt_n: 2 },
++			{ id: "T03", state: "waiting_input", wait_reason: "the worker asked about floats", allowed_actions: ["answer_clarification"] },
++		];
++		mocks.details["run-a"] = run;
++		mocks.planDocs["run-a"] = graphPlan;
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		const graph = await within(plan).findByRole("group", { name: "Plan graph" });
++		expect(within(graph).getByRole("button", { name: /^Task T02\. Implement divide\. state validating, checks running\./ })).toHaveAttribute("data-live", "validating");
++		const waiting = within(graph).getByRole("button", { name: /^Task T03\. Tests for divide\. state waiting_input\. needs you\./ });
++		expect(waiting).not.toHaveAttribute("data-live");
++		await user.click(waiting);
++		const shown = within(plan).getByTestId("plan-graph-detail");
++		expect(shown).toHaveTextContent("the worker asked about floats");
++		// The decision itself is made in the task's row: the graph only leads there.
++		await user.click(within(shown).getByRole("button", { name: "Decide in Tasks" }));
++		expect(document.activeElement).toBe(document.getElementById("managed-run-task-run-a-T03"));
++		expect(document.activeElement).toContainElement(screen.getByRole("textbox", { name: "Answer for T03" }));
++		expect(mocks.post).not.toHaveBeenCalled();
++	});
++
++	it("draws a new plan version from the document of the digest the approval names (T-PG8)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		const migration = { state: "proposed", plan_digest: "sha256:v2", approvable: true, request_revision: 1, preview_digest: "sha256:preview",
++			preview: { carried: ["T01"], changed: ["T02"], removed: ["T03"], new: ["T04"], stale: [], stop: [], manifest_remove: [], paused: ["T02"] } };
++		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], { plan_approved: true, migration });
++		mocks.planDocs["run-a"] = graphPlan;
++		mocks.planVersions["run-a@sha256:v2"] = { runId: "run-a", planDigest: "sha256:v2", plan: { tasks: [
++			{ id: "T01", goal: "Write the calc API contract", produces: ["calc-api"] },
++			{ id: "T02", goal: "Implement divide and modulo", depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }] },
++			{ id: "T04", goal: "Benchmark divide", depends_on: [{ task: "T02", kind: "code" }] },
++		] } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const notice = await screen.findByRole("status", { name: "New plan version" });
++		const version = await within(notice).findByRole("group", { name: "The new version as a graph" });
++		const graph = within(version).getByRole("group", { name: "Plan graph" });
++		// The kinds are the preview's; the task that leaves is named under the graph.
++		expect(within(graph).getByRole("button", { name: /^Task T04\. Benchmark divide\. in this version: added\./ })).toBeInTheDocument();
++		expect(within(graph).getByRole("button", { name: /^Task T02\. Implement divide and modulo\. in this version: changed\./ })).toBeInTheDocument();
++		expect(within(graph).queryByRole("button", { name: /^Task T03/ })).toBeNull();
++		expect(within(version).getByTestId("plan-graph-removed")).toHaveTextContent("Removed in this version: T03 Tests for divide");
++		// The Plan section still draws the plan in force.
++		const plan = screen.getByRole("region", { name: "Plan" });
++		expect(within(plan).getByRole("button", { name: /^Task T03/ })).toBeInTheDocument();
++		expect(within(plan).queryByRole("button", { name: /^Task T04/ })).toBeNull();
++	});
++
+ 	// The run's own poll is the only thing that tells the screen its plan changed:
+ 	// a migration lands at a safe point and a revised plan arrives from the
+ 	// planning agent, both some time after the owner's last command (F23).
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 3c94f19b10..ecebff0cea 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -6,6 +6,8 @@ import { Badge } from "./ui/badge";
+ import { Button } from "./ui/button";
+ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+ import { ConfirmDialog } from "./ConfirmDialog";
++import { ManagedRunPlanGraph } from "./ManagedRunPlanGraph";
++import { PLAN_GRAPH_MAX_TASKS } from "./managedRunPlanLayout";
+ import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
+ import { TopbarButton, topbarProjectLabelClass } from "./TopbarButton";
+ import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
+@@ -18,6 +20,7 @@ import {
+ 	exhaustedBudget,
+ 	canAskForPlanVersion,
+ 	planRevisionFromJob,
++	planReportOf,
+ 	lastCleanupOf,
+ 	projectionOf,
+ 	useManagedRun,
+@@ -41,6 +44,7 @@ import {
+ 	type ManagedRunCleanup,
+ 	type ManagedRunHost,
+ 	type ManagedRunMigration,
++	type ManagedRunPlanDocument,
+ 	type ManagedRunPlanTask,
+ 	type ManagedRunProjection,
+ 	type ManagedRunSummary,
+@@ -79,6 +83,16 @@ function phaseVariant(phase: string): "warning" | "success" | "neutral" | "outli
+ 
+ const ALL_PROJECTS = "__all__";
+ 
++// Where a task's row under "Tasks" is, so the plan graph can lead to it: the
++// owner's decisions about a task are made in that row only.
++const taskRowId = (runId: string, taskId: string) => `managed-run-task-${runId}-${taskId}`;
++
++// Whether a plan is drawn as a graph: one with a dependency between its
++// tasks, and not more tasks than the graph draws.
++function planHasEdges(plan: ManagedRunPlanDocument | undefined): boolean {
++	return (plan?.tasks ?? []).some((task) => (task.depends_on?.length ?? 0) > 0);
++}
++
+ // What a capacity wait waits for, as the host gate said it (CL-144).
+ const capacityResourceKeys = {
+ 	worker_slots: "managedRuns.capacity.resource.worker_slots",
+@@ -326,7 +340,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 			) : null}
+ 			{cleanup ? <CleanupResult report={cleanup} /> : null}
+ 			{run.migration ? (
+-				<PlanMigrationNotice runId={runId} migration={run.migration} busy={command.isPending}
++				<PlanMigrationNotice runId={runId} planDigest={run.plan_digest} migration={run.migration} busy={command.isPending}
+ 					onWithdraw={run.plan_approved ? () => { command.reset(); setPending("withdraw_plan"); } : undefined} />
+ 			) : null}
+ 			{run.apply_hint ? (
+@@ -351,7 +365,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				{!pending && !abandon && command.error ? <p role="alert" className="mb-2 rounded-md bg-destructive/10 px-3 py-2 text-destructive">{command.error.message}</p> : null}
+ 				{projection.tasks?.length ? (
+ 					<div className="divide-y divide-border">
+-						{projection.tasks.map((task) => <TaskRow key={task.id} task={task} activity={activities.find((activity) => activity.taskId === task.id)?.kind} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
++						{projection.tasks.map((task) => <TaskRow key={task.id} rowId={taskRowId(runId, task.id)} task={task} activity={activities.find((activity) => activity.taskId === task.id)?.kind} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
+ 					</div>
+ 				) : <p className="text-muted-foreground">{t("managedRuns.tasks.empty")}</p>}
+ 			</section>
+@@ -398,7 +412,12 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 			) : null}
+ 
+ 			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} working={canAskForPlanVersion(run)} migration={run.migration}
+-				roundsLeft={detail.data?.planningRoundsLeft} />
++				roundsLeft={detail.data?.planningRoundsLeft} tasks={projection.tasks} activities={activities}
++				onShowTask={(taskId) => {
++					const row = document.getElementById(taskRowId(runId, taskId));
++					row?.scrollIntoView?.({ block: "center" });
++					row?.focus();
++				}} />
+ 
+ 			{run.guidance ? (
+ 				<GuidanceSection guidance={run.guidance} busy={command.isPending}
+@@ -501,7 +520,7 @@ const MIGRATION_LISTS = [
+ // the run, as the engine worked it out. The approval names this preview, so
+ // what is listed here is what gets approved. "paused" only holds while the
+ // version waits for the owner.
+-function PlanMigrationNotice({ runId, migration, busy, onWithdraw }: { runId: string; migration: ManagedRunMigration; busy?: boolean; onWithdraw?: () => void }) {
++function PlanMigrationNotice({ runId, planDigest, migration, busy, onWithdraw }: { runId: string; planDigest?: string; migration: ManagedRunMigration; busy?: boolean; onWithdraw?: () => void }) {
+ 	const { t } = useTranslation();
+ 	const proposed = migration.state === "proposed";
+ 	// A guidance re-pin makes the run start its work over by the same steps
+@@ -515,8 +534,15 @@ function PlanMigrationNotice({ runId, migration, busy, onWithdraw }: { runId: st
+ 		...(preview?.changed ?? []).map((id) => [id, "changed"] as const),
+ 		...(preview?.new ?? []).map((id) => [id, "added"] as const),
+ 	]);
+-	const version = useManagedRunPlanVersion(runId, kinds.size > 0 ? migration.plan_digest : undefined);
++	// A re-pin keeps the plan, so there is no other document to read for it.
++	const version = useManagedRunPlanVersion(runId, kinds.size > 0 || !repin ? migration.plan_digest : undefined);
+ 	const defined = (version.data?.plan.tasks ?? []).filter((task) => kinds.has(task.id));
++	// The version as a graph, beside the plan in force: the tasks' kinds are
++	// the preview's, the lines are compared between the two documents. It is
++	// drawn from the document read by the digest the approval names.
++	const inForce = useManagedRunPlan(runId, planDigest);
++	const versionPlan = version.data?.plan;
++	const drawn = !repin && versionPlan && inForce.data && planHasEdges(versionPlan) && (versionPlan.tasks?.length ?? 0) <= PLAN_GRAPH_MAX_TASKS;
+ 	return (
+ 		<section role="status" aria-label={t(repin ? "managedRuns.repin.title" : "managedRuns.migration.title")} className="rounded-md bg-muted/40 px-3 py-2">
+ 			<h3 className="mb-1 text-xs font-medium">{t(repin ? "managedRuns.repin.inProgress" : proposed ? "managedRuns.migration.proposed" : "managedRuns.migration.approved")}</h3>
+@@ -533,6 +559,13 @@ function PlanMigrationNotice({ runId, migration, busy, onWithdraw }: { runId: st
+ 					))}
+ 				</dl>
+ 			) : null}
++			{drawn ? (
++				<div className="mt-2" role="group" aria-label={t("managedRuns.plan.version.graph")}>
++					<ManagedRunPlanGraph plan={versionPlan} base={inForce.data?.plan} preview={preview}
++						title={<h4 className="text-[11px] font-medium text-muted-foreground">{t("managedRuns.plan.version.graph")}</h4>} />
++				</div>
++			) : null}
++			{kinds.size === 0 && version.error ? <p role="alert" className="mt-2 text-destructive">{version.error.message}</p> : null}
+ 			{kinds.size > 0 ? (
+ 				<div className="mt-2" role="group" aria-label={t("managedRuns.migration.definitions")}>
+ 					<h4 className="text-[11px] font-medium text-muted-foreground">{t("managedRuns.migration.definitions")}</h4>
+@@ -648,7 +681,12 @@ function PlanTaskItem({ task, note }: { task: ManagedRunPlanTask; note?: string
+ 		<div className="py-2">
+ 			<p><span className="font-mono font-medium">{task.id}</span>{note ? <>{" "}<span className="text-muted-foreground">{note}</span></> : null}{" "}{task.goal}</p>
+ 			{task.write_scope?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.scope", { paths: task.write_scope.join(", ") })}</p> : null}
+-			{task.depends_on?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.dependsOn", { tasks: task.depends_on.map((dependency) => dependency.task).join(", ") })}</p> : null}
++			{/* What it waits for, with the kind of each dependency (and the artifact of a contract one). */}
++			{task.depends_on?.length ? (
++				<p className="mt-1 text-muted-foreground">
++					{t("managedRuns.plan.dependsOn", { tasks: task.depends_on.map((dependency) => dependency.kind ? t("managedRuns.plan.dependency", { task: dependency.task, kind: [dependency.kind, dependency.artifact].filter(Boolean).join(" ") }) : dependency.task).join(", ") })}
++				</p>
++			) : null}
+ 			{task.completion_criteria?.length ? (
+ 				<ul className="mt-1 list-none space-y-0.5 p-0 text-muted-foreground" aria-label={t("managedRuns.plan.criteria", { task: task.id })}>
+ 					{task.completion_criteria.map((criterion) => <li key={criterion.id}>{criterion.text}</li>)}
+@@ -724,7 +762,7 @@ function ApplyHintNotice({ hint, busy, packageReady, onApproveA3 }: { hint: Mana
+ 	);
+ }
+ 
+-function TaskRow({ task, activity, busy, onDecide }:{ task: ManagedRunTask; activity?: string; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
++function TaskRow({ rowId, task, activity, busy, onDecide }:{ rowId?: string; task: ManagedRunTask; activity?: string; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
+ 	const { t } = useTranslation();
+ 	const [answer, setAnswer] = useState("");
+ 	const [reason, setReason] = useState("");
+@@ -735,7 +773,7 @@ function TaskRow({ task, activity, busy, onDecide }:{ task: ManagedRunTask; acti
+ 	const canAnswer = task.allowed_actions?.includes("answer_clarification") ?? false;
+ 	const scope = canResolve ? task.scope_extension ?? [] : [];
+ 	return (
+-		<div className="py-2">
++		<div id={rowId} tabIndex={rowId ? -1 : undefined} className="py-2 outline-none focus-visible:bg-muted/40">
+ 			<div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+ 				<span className="font-mono font-medium">{task.id}</span>
+ 				<span className="font-mono text-muted-foreground">{task.state}</span>
+@@ -774,10 +812,19 @@ function TaskRow({ task, activity, busy, onDecide }:{ task: ManagedRunTask; acti
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+-function PlanSection({ runId, planDigest, awaitingApproval, working, migration, roundsLeft }: { runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean; migration?: { state?: string; plan_digest?: string }; roundsLeft?: number | null }) {
++function PlanSection({ runId, planDigest, awaitingApproval, working, migration, roundsLeft, tasks: runTasks, activities, onShowTask }: {
++	runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean; migration?: { state?: string; plan_digest?: string }; roundsLeft?: number | null;
++	tasks?: ManagedRunTask[]; activities?: Array<{ taskId?: string; kind: string }>; onShowTask?: (taskId: string) => void;
++}) {
+ 	const { t } = useTranslation();
+ 	const plan = useManagedRunPlan(runId, planDigest);
+ 	const tasks = plan.data?.plan.tasks ?? [];
++	// The plan as a graph or as the list (B22). A plan with a dependency opens
++	// as the graph, one without as the list; the choice is not remembered. A
++	// plan with more tasks than the graph draws is the list only.
++	const tooMany = tasks.length > PLAN_GRAPH_MAX_TASKS;
++	const [chosenView, setChosenView] = useState<"graph" | "list" | null>(null);
++	const view = tooMany ? "list" : chosenView ?? (planHasEdges(plan.data?.plan) ? "graph" : "list");
+ 	// A plan that waits for approval can be sent back with what should change,
+ 	// while the daemon still holds the request it was made from. A run that
+ 	// already works gets a new plan version instead, proposed for approval
+@@ -810,16 +857,42 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration,
+ 		if (sentAt !== null && sentAt !== moment) setSentAt(null);
+ 	}, [moment, sentAt]);
+ 	const sent = sentAt === moment;
++	// The plan check is shown while the plan waits for its approval: then the
++	// run's latest request that made a plan made this one. A request names no
++	// plan digest, so later (a version proposed and withdrawn, a migration)
++	// its report may be of another document, and is not put on this one.
++	const report = awaitingApproval ? planReportOf(job?.lint) : null;
++	const head = (
++		<>
++			<h3 className="text-xs font-medium">{t("managedRuns.plan.title")}</h3>
++			{plan.data?.planDigest ? <span className="font-mono text-[11px] text-muted-foreground" title={plan.data.planDigest}>{plan.data.planDigest.slice(0, 19)}</span> : null}
++		</>
++	);
++	const views = tasks.length > 0 && !tooMany ? (
++		<div role="group" aria-label={t("managedRuns.plan.view.label")} className="inline-flex items-center gap-1">
++			{(["graph", "list"] as const).map((name) => (
++				<Button key={name} size="sm" variant={view === name ? "secondary" : "outline"} aria-pressed={view === name} onClick={() => setChosenView(name)}>{t(`managedRuns.plan.view.${name}`)}</Button>
++			))}
++		</div>
++	) : null;
+ 	return (
+ 		<section aria-label={t("managedRuns.plan.title")}>
+-			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.plan.title")}</h3>
+-			{plan.isLoading ? <p role="status" className="text-muted-foreground">{t("managedRuns.plan.loading")}</p> : null}
+-			{plan.error ? <p role="alert" className="text-destructive">{plan.error.message}</p> : null}
+-			{tasks.length > 0 ? (
+-				<div className="divide-y divide-border">
+-					{tasks.map((task) => <PlanTaskItem key={task.id} task={task} />)}
+-				</div>
+-			) : null}
++			{view === "graph" && plan.data && tasks.length > 0 ? (
++				// The run's state is on the graph once the run works; a plan that waits for its approval shows how each task would run.
++				<ManagedRunPlanGraph plan={plan.data.plan} tasks={awaitingApproval ? undefined : runTasks} activities={awaitingApproval ? undefined : activities} report={report} title={head} actions={views} onShowTask={onShowTask} />
++			) : (
++				<>
++					<div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">{head}<span className="flex-1" />{views}</div>
++					{plan.isLoading ? <p role="status" className="text-muted-foreground">{t("managedRuns.plan.loading")}</p> : null}
++					{plan.error ? <p role="alert" className="text-destructive">{plan.error.message}</p> : null}
++					{tooMany ? <p role="status" className="mb-2 text-muted-foreground">{t("managedRuns.plan.graph.tooMany", { count: tasks.length })}</p> : null}
++					{tasks.length > 0 ? (
++						<div className="divide-y divide-border">
++							{tasks.map((task) => <PlanTaskItem key={task.id} task={task} />)}
++						</div>
++					) : null}
++				</>
++			)}
+ 			{(awaitingApproval || working) && job && noRounds ? (
+ 				<p role="status" className="mt-3 text-muted-foreground">{t(`managedRuns.plan.${texts}.noRounds`)}</p>
+ 			) : null}
+diff --git a/frontend/src/renderer/components/managedRunPlanLayout.test.ts b/frontend/src/renderer/components/managedRunPlanLayout.test.ts
+new file mode 100644
+index 0000000000..46d9d7f0a7
+--- /dev/null
++++ b/frontend/src/renderer/components/managedRunPlanLayout.test.ts
+@@ -0,0 +1,208 @@
++import { describe, expect, it } from "vitest";
++import type { ManagedRunPlanDocument, ManagedRunPlanTask } from "../hooks/useManagedRuns";
++import {
++	comparePlanEdges,
++	fitPlanGraphZoom,
++	layoutPlanGraph,
++	placePlanChecks,
++	planTaskGroup,
++	planTaskRuns,
++	planVersionKinds,
++	PLAN_GRAPH_ZOOMS,
++	stepPlanGraphZoom,
++} from "./managedRunPlanLayout";
++
++const task = (id: string, extra: Partial<ManagedRunPlanTask> = {}): ManagedRunPlanTask => ({ id, goal: `goal of ${id}`, ...extra });
++
++// T01 produces calc-api; T02 and T03 take it; T04 needs both; T05 only runs after T04.
++const plan: ManagedRunPlanDocument = {
++	artifacts: [{ id: "calc-api", kind: "interface", producer: "T01", paths: ["docs/api.md"] }],
++	tasks: [
++		task("T01", { produces: ["calc-api"] }),
++		task("T02", { depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }] }),
++		task("T03", { depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }] }),
++		task("T04", { depends_on: [{ task: "T02", kind: "code" }, { task: "T03", kind: "code" }] }),
++		task("T05", { depends_on: [{ task: "T04", kind: "order" }] }),
++	],
++};
++
++const boxes = (document: ManagedRunPlanDocument, width = 900) => Object.fromEntries(layoutPlanGraph(document, width).pos);
++
++describe("layoutPlanGraph", () => {
++	it("gives the same coordinates for the same plan and width (T-PG1)", () => {
++		const first = layoutPlanGraph(plan, 900);
++		const second = layoutPlanGraph(JSON.parse(JSON.stringify(plan)) as ManagedRunPlanDocument, 900);
++		expect(Object.fromEntries(second.pos)).toEqual(Object.fromEntries(first.pos));
++		expect(second.edges.map((edge) => edge.d)).toEqual(first.edges.map((edge) => edge.d));
++		expect(first.cols).toEqual([["T01"], ["T02", "T03"], ["T04"], ["T05"]]);
++	});
++
++	it("keeps the steps of the tasks it had when a task is added at the end (T-PG1)", () => {
++		const longer = { ...plan, tasks: [...plan.tasks!, task("T06", { depends_on: [{ task: "T02", kind: "code" }] })] };
++		const before = layoutPlanGraph(plan, 900);
++		const after = layoutPlanGraph(longer, 900);
++		for (const id of before.ids) expect(after.pos.get(id)!.rank).toBe(before.pos.get(id)!.rank);
++		expect(after.pos.get("T06")!.rank).toBe(2);
++	});
++
++	it("takes the plan document and the width only: a run's state is no input (T-PG2)", () => {
++		// The function has no parameter for task states or activities; a caller
++		// that re-renders on a state update gets the same boxes.
++		expect(layoutPlanGraph.length).toBe(2);
++		expect(boxes(plan)).toEqual(boxes(plan));
++	});
++
++	it("draws every task of a plan with a cycle, a self dependency, an unknown task and a repeated ID (T-PG3)", () => {
++		const odd: ManagedRunPlanDocument = {
++			tasks: [
++				task("A", { depends_on: [{ task: "C", kind: "order" }] }),
++				task("B", { depends_on: [{ task: "A", kind: "code" }, { task: "B", kind: "code" }, { task: "Z", kind: "code" }] }),
++				task("C", { depends_on: [{ task: "B", kind: "code" }] }),
++				task("B", { goal: "the second B is not drawn" }),
++			],
++		};
++		const layout = layoutPlanGraph(odd, 900);
++		expect(layout.ids).toEqual(["A", "B", "C"]);
++		expect(layout.tasks.get("B")?.goal).toBe("goal of B");
++		expect([...layout.pos.keys()]).toEqual(["A", "B", "C"]);
++		// The line that closes the cycle is the one back to the task the walk started from.
++		expect(layout.edges.filter((edge) => edge.back).map((edge) => `${edge.from}>${edge.to}`)).toEqual(["C>A"]);
++		expect(layout.cols).toEqual([["A"], ["B"], ["C"]]);
++		// A self dependency and an unknown task are no lines: they are rows on the task.
++		expect(layout.edges).toHaveLength(3);
++		expect(layout.ins.get("B")).toEqual([{ label: "B", unknown: true }, { label: "Z", unknown: true }]);
++		// The line back runs under the graph, which grows for it.
++		expect(layout.loops).toBe(1);
++		expect(layout.height).toBe(layout.inner + 2 * 16 + 26);
++	});
++
++	it("ends a contract line at the artifact's pins and the other kinds at the head, one line per dependency (T-PG4)", () => {
++		const both: ManagedRunPlanDocument = {
++			tasks: [
++				task("T01", { produces: ["calc-api"] }),
++				task("T02", { depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }, { task: "T01", kind: "code" }] }),
++			],
++		};
++		const layout = layoutPlanGraph(both, 900);
++		expect(layout.edges.map((edge) => [edge.kind, edge.artifact])).toEqual([["contract", "calc-api"], ["code", ""]]);
++		const [contract, code] = layout.edges;
++		const from = layout.pos.get("T01")!;
++		const to = layout.pos.get("T02")!;
++		const start = (d: string) => Number(/^M[\d.]+,([\d.]+)/.exec(d)![1]);
++		const end = (d: string) => Number(/,([\d.]+)$/.exec(d)![1]);
++		// The head pin is in the ID line; an artifact pin is in the task's first pin row, under the head.
++		expect(start(code.d)).toBe(from.y + 15);
++		expect(end(code.d)).toBe(to.y + 15);
++		expect(start(contract.d)).toBeGreaterThan(from.y + 62);
++		expect(end(contract.d)).toBeGreaterThan(to.y + 62);
++		expect(layout.ins.get("T02")).toEqual([{ label: "calc-api", from: "T01" }]);
++		expect(layout.outs.get("T01")).toEqual(["calc-api"]);
++		// A node with a pin row is higher by that row; nothing is measured.
++		expect(from.h).toBe(2 + 62 + 4 + 18 + 6);
++		expect(layoutPlanGraph({ tasks: [task("T01")] }, 900).pos.get("T01")!.h).toBe(2 + 62 + 6);
++	});
++
++	it("keeps the columns between their smallest and largest width and grows past the box when the steps do not fit", () => {
++		const narrow = layoutPlanGraph(plan, 320);
++		expect(narrow.pos.get("T01")!.w).toBe(172);
++		expect(narrow.width).toBeGreaterThan(320);
++		expect(layoutPlanGraph(plan, 4000).pos.get("T01")!.w).toBe(240);
++		expect(layoutPlanGraph({ tasks: [] }, 900)).toMatchObject({ ids: [], width: 0, height: 0 });
++	});
++});
++
++describe("comparePlanEdges", () => {
++	it("names the lines a new version adds and draws the ones it drops between tasks it still has", () => {
++		const version: ManagedRunPlanDocument = {
++			tasks: [
++				task("T01", { produces: ["calc-api"] }),
++				task("T02", { depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }] }),
++				task("T03", { depends_on: [{ task: "T01", kind: "contract", artifact: "calc-api" }] }),
++				// T04 no longer needs T03; T05 is gone; T06 is new.
++				task("T04", { depends_on: [{ task: "T02", kind: "code" }] }),
++				task("T06", { depends_on: [{ task: "T04", kind: "order" }] }),
++			],
++		};
++		const layout = layoutPlanGraph(version, 900);
++		const compared = comparePlanEdges(layout, plan);
++		expect([...compared.added]).toEqual(["T06|T04|order|"]);
++		// T04 -> T05 is not drawn: the version has no T05.
++		expect(compared.dropped.map((edge) => `${edge.from}>${edge.to}`)).toEqual(["T03>T04"]);
++		expect(compared.dropped[0]).toMatchObject({ dropped: true, back: false, kind: "code" });
++		expect(compared.height).toBe(layout.height);
++	});
++});
++
++describe("placePlanChecks", () => {
++	const report = {
++		errors: [
++			{ code: "E-DEP-KIND", severity: "error", where: "task T03 depends_on T01", msg: "a contract edge needs an artifact" },
++			{ code: "E-REQ-UNCOVERED", severity: "error", where: "REQ-004", msg: "no task covers this requirement" },
++			{ code: "E-DEP-MISSING", severity: "error", where: "task T99 depends_on T01", msg: "not a task of this plan" },
++		],
++		warnings: [
++			{ code: "W-SCOPE-OVERLAP", severity: "warning", where: "task T02, task T03", msg: "parallel tasks can both change a path" },
++			{ code: "W-MANUAL", severity: "warning", where: "task T05 criterion T05-C1", msg: "manual check" },
++		],
++	};
++
++	it("puts a finding on the tasks and the line its place names and keeps every other one (T-PG6)", () => {
++		const known = new Set(["T01", "T02", "T03", "T04", "T05"]);
++		const places = placePlanChecks(report, (id) => known.has(id));
++		expect(places.onEdge.get("T03|T01")?.map((issue) => issue.code)).toEqual(["E-DEP-KIND"]);
++		expect(places.onTask.get("T03")?.map((issue) => issue.code)).toEqual(["E-DEP-KIND", "W-SCOPE-OVERLAP"]);
++		expect(places.onTask.get("T02")?.map((issue) => issue.code)).toEqual(["W-SCOPE-OVERLAP"]);
++		expect(places.onTask.get("T05")?.map((issue) => issue.code)).toEqual(["W-MANUAL"]);
++		expect(places.rest.map((issue) => issue.code)).toEqual(["E-REQ-UNCOVERED", "E-DEP-MISSING"]);
++		// As many findings are shown as were received.
++		const shown = new Set([...places.rest, ...[...places.onTask.values()].flat()]);
++		expect(shown.size).toBe(report.errors.length + report.warnings.length);
++	});
++
++	it("has nothing to place without a report", () => {
++		expect(placePlanChecks(null, () => true)).toEqual({ onTask: new Map(), onEdge: new Map(), rest: [] });
++	});
++});
++
++describe("task states", () => {
++	it("marks a task as running by its state only (T-PG15)", () => {
++		const runs = (state: string) => planTaskRuns(planTaskGroup(state));
++		expect(["reserved", "implementing", "routing", "validating", "reviewing"].every(runs)).toBe(true);
++		expect(["held", "waiting_input", "adopted", "integrated", "pending", "blocked", "ready", "stale", "cancelled", "a_state_of_tomorrow", "constructor"].some(runs)).toBe(false);
++		expect(planTaskGroup("held")).toBe("needs");
++		expect(planTaskGroup("integrated")).toBe("done");
++		expect(planTaskGroup("a_state_of_tomorrow")).toBe("idle");
++	});
++
++	it("takes a task's kind in a new version from the first list of the preview that names it", () => {
++		const kinds = planVersionKinds({ carried: ["T01"], changed: ["T02", "T04"], removed: ["T07"], new: ["T04", "T09"], stale: ["T02", "T05"], stop: ["T05", "T06"], manifest_remove: [] });
++		expect(Object.fromEntries(kinds)).toEqual({ T04: "added", T09: "added", T02: "changed", T05: "stale", T06: "stop" });
++		expect(planVersionKinds(undefined).size).toBe(0);
++	});
++});
++
++describe("zoom", () => {
++	it("walks the fixed steps and stops at 30% and 150% (T-PG13)", () => {
++		let zoom = 1;
++		const down: number[] = [];
++		for (let i = 0; i < 12; i += 1) { zoom = stepPlanGraphZoom(zoom, -1); down.push(zoom); }
++		expect(down.slice(0, 7)).toEqual([0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3]);
++		expect(down[11]).toBe(0.3);
++		const up: number[] = [];
++		for (let i = 0; i < 12; i += 1) { zoom = stepPlanGraphZoom(zoom, 1); up.push(zoom); }
++		expect(up[up.length - 1]).toBe(1.5);
++		expect(new Set([...down, ...up]).size).toBe(PLAN_GRAPH_ZOOMS.length);
++		// From a fit zoom between two steps, the next step in either direction.
++		expect(stepPlanGraphZoom(0.57, 1)).toBe(0.6);
++		expect(stepPlanGraphZoom(0.57, -1)).toBe(0.5);
++	});
++
++	it("fits the whole graph into the box in both directions and never enlarges it (T-PG13)", () => {
++		expect(fitPlanGraphZoom(600, 1000, 300)).toBe(0.6);
++		// The height decides when the graph is higher than the box allows.
++		expect(fitPlanGraphZoom(1000, 1000, 1040)).toBe(0.5);
++		expect(fitPlanGraphZoom(2000, 1000, 300)).toBe(1);
++		expect(fitPlanGraphZoom(100, 1000, 300)).toBe(0.3);
++		expect(fitPlanGraphZoom(600, 0, 0)).toBe(1);
++	});
++});
+diff --git a/frontend/src/renderer/components/managedRunPlanLayout.ts b/frontend/src/renderer/components/managedRunPlanLayout.ts
+new file mode 100644
+index 0000000000..99f094e753
+--- /dev/null
++++ b/frontend/src/renderer/components/managedRunPlanLayout.ts
+@@ -0,0 +1,330 @@
++import type {
++	ManagedRunMigrationPreview,
++	ManagedRunPlanDocument,
++	ManagedRunPlanIssue,
++	ManagedRunPlanReport,
++	ManagedRunPlanTask,
++} from "../hooks/useManagedRuns";
++
++// The plan graph's layout (B22 G0): the plan document and a width in,
++// coordinates out. Nothing here reads the DOM or the run's state, so the same
++// plan and width always give the same picture, and a state update moves
++// nothing. No coordinate is stored anywhere: the plan document has no place
++// for one (its parser refuses unknown fields, and approvals name its digest).
++
++/** A plan with more tasks is shown as the list only. */
++export const PLAN_GRAPH_MAX_TASKS = 40;
++
++// Sizes in px at 100%. A node is a head (ID line, goal line, third line) and
++// one row per artifact pin; its height is counted from these, not measured.
++export const PLAN_NODE_HEAD = 62;
++export const PLAN_NODE_PIN_ROW = 18;
++export const PLAN_NODE_PINS_TOP = 4;
++const NODE_FOOT = 6;
++const NODE_BORDER = 2;
++const NODE_GAP = 14;
++const PAD = 16;
++const COLUMN_GAP = 52;
++const COLUMN_MIN = 172;
++const COLUMN_MAX = 240;
++/** Room under (and right of) the graph for a line that goes back to an earlier step. */
++const LOOP = 26;
++/** How far a pin sticks out of its node, and where the head pin sits. */
++const PIN_REACH = 5;
++const HEAD_PIN_Y = 15;
++
++export type PlanGraphPin = { label: string; from?: string; unknown?: boolean };
++export type PlanGraphBox = { x: number; y: number; w: number; h: number; rank: number };
++export type PlanGraphEdge = {
++	from: string;
++	to: string;
++	kind: string;
++	artifact: string;
++	/** Closes a cycle: drawn under the graph, left out of the ranking. */
++	back: boolean;
++	/** In the document the graph is compared with, not in this one. */
++	dropped?: boolean;
++	/** The SVG path. */
++	d: string;
++	/** What the edge is, for comparing two documents: two equal dependencies share it. */
++	key: string;
++	index: number;
++};
++export type PlanGraphLayout = {
++	ids: string[];
++	tasks: Map<string, ManagedRunPlanTask>;
++	pos: Map<string, PlanGraphBox>;
++	/** Artifact rows: what the task takes (left) and what it produces (right). */
++	ins: Map<string, PlanGraphPin[]>;
++	outs: Map<string, string[]>;
++	edges: PlanGraphEdge[];
++	/** The steps, left to right, each in the order its tasks are drawn. */
++	cols: string[][];
++	width: number;
++	height: number;
++	/** Height of the tallest step, and how many lines already run under the graph. */
++	inner: number;
++	loops: number;
++};
++
++export function planEdgeKey(edge: { from: string; to: string; kind: string; artifact?: string }): string {
++	return `${edge.to}|${edge.from}|${edge.kind}|${edge.artifact ?? ""}`;
++}
++
++function route(layout: Pick<PlanGraphLayout, "pos" | "ins" | "outs" | "inner">, edge: { from: string; to: string; artifact: string }, loop: number): { d: string; under: boolean } {
++	const a = layout.pos.get(edge.from)!;
++	const b = layout.pos.get(edge.to)!;
++	const outPin = edge.artifact ? (layout.outs.get(edge.from) ?? []).indexOf(edge.artifact) : -1;
++	const inPin = edge.artifact ? (layout.ins.get(edge.to) ?? []).findIndex((pin) => pin.label === edge.artifact && pin.from === edge.from) : -1;
++	const pinY = (box: PlanGraphBox, row: number) => box.y + 1 + PLAN_NODE_HEAD + PLAN_NODE_PINS_TOP + row * PLAN_NODE_PIN_ROW + PLAN_NODE_PIN_ROW / 2;
++	const y1 = outPin >= 0 ? pinY(a, outPin) : a.y + HEAD_PIN_Y;
++	const y2 = inPin >= 0 ? pinY(b, inPin) : b.y + HEAD_PIN_Y;
++	const x1 = a.x + a.w + PIN_REACH;
++	const x2 = b.x - PIN_REACH;
++	if (x2 > x1) {
++		const c = Math.max(22, (x2 - x1) / 2);
++		return { d: `M${x1},${y1} C${x1 + c},${y1} ${x2 - c},${y2} ${x2},${y2}`, under: false };
++	}
++	// Two tasks of one step (only a line a new version dropped): a bow at the right of the column.
++	if (a.rank === b.rank) return { d: `M${x1},${y1} C${x1 + 30},${y1} ${x1 + 30},${y2} ${x1},${y2}`, under: false };
++	// A line that points back: under both tasks, so it is seen as what it is.
++	const yb = PAD + layout.inner + 10 + (loop % 2) * 8;
++	return { d: `M${x1},${y1} C${x1 + 34},${y1} ${x1 + 34},${yb} ${x1},${yb} L${x2},${yb} C${x2 - 34},${yb} ${x2 - 34},${y2} ${x2},${y2}`, under: true };
++}
++
++/**
++ * Lays the plan's tasks out in steps from left to right. A task's step is the
++ * length of its longest chain of upstream tasks; inside a step the tasks
++ * follow where their upstream tasks sit, then the plan's order. width is the
++ * width of the box the graph is drawn in; a plan with more steps than fit is
++ * wider than the box and scrolls inside it.
++ */
++export function layoutPlanGraph(plan: ManagedRunPlanDocument, width: number): PlanGraphLayout {
++	const ids: string[] = [];
++	const tasks = new Map<string, ManagedRunPlanTask>();
++	// A repeated ID keeps its first task, as the engine's graph does.
++	for (const task of plan.tasks ?? []) {
++		if (typeof task?.id !== "string" || tasks.has(task.id)) continue;
++		tasks.set(task.id, task);
++		ids.push(task.id);
++	}
++	const order = new Map(ids.map((id, index) => [id, index]));
++
++	// Every dependency is one line. An upstream that is not a task of the plan
++	// (or the task itself) is no line: it stays a row on the task.
++	const raw: Array<{ from: string; to: string; kind: string; artifact: string }> = [];
++	const ins = new Map<string, PlanGraphPin[]>();
++	const outs = new Map<string, string[]>();
++	for (const id of ids) {
++		ins.set(id, []);
++		outs.set(id, [...new Set(tasks.get(id)?.produces ?? [])]);
++	}
++	for (const id of ids) {
++		for (const dependency of tasks.get(id)?.depends_on ?? []) {
++			const kind = dependency.kind ?? "";
++			const known = tasks.has(dependency.task) && dependency.task !== id;
++			if (!known) {
++				ins.get(id)!.push({ label: dependency.task, unknown: true });
++				continue;
++			}
++			const artifact = kind === "contract" ? dependency.artifact ?? "" : "";
++			raw.push({ from: dependency.task, to: id, kind, artifact });
++			if (artifact && !ins.get(id)!.some((pin) => pin.label === artifact && pin.from === dependency.task)) ins.get(id)!.push({ label: artifact, from: dependency.task });
++		}
++	}
++
++	// Lines that close a cycle: found by a depth-first walk in plan order
++	// (a line to a task on the path being walked). They are left out of the
++	// ranking only.
++	const down = new Map<string, number[]>(ids.map((id) => [id, []]));
++	raw.forEach((edge, index) => down.get(edge.from)!.push(index));
++	const seen = new Map<string, 1 | 2>();
++	const back = new Set<number>();
++	const visit = (id: string) => {
++		seen.set(id, 1);
++		for (const index of down.get(id)!) {
++			const next = raw[index].to;
++			if (seen.get(next) === 1) back.add(index);
++			else if (!seen.has(next)) visit(next);
++		}
++		seen.set(id, 2);
++	};
++	for (const id of ids) if (!seen.has(id)) visit(id);
++
++	const up = new Map<string, string[]>(ids.map((id) => [id, []]));
++	raw.forEach((edge, index) => { if (!back.has(index)) up.get(edge.to)!.push(edge.from); });
++	const rank = new Map<string, number>();
++	const rankOf = (id: string): number => {
++		const known = rank.get(id);
++		if (known !== undefined) return known;
++		const above = up.get(id)!;
++		const value = above.length ? 1 + Math.max(...above.map(rankOf)) : 0;
++		rank.set(id, value);
++		return value;
++	};
++	ids.forEach(rankOf);
++	const steps = ids.length ? 1 + Math.max(...ids.map((id) => rank.get(id)!)) : 0;
++	const cols: string[][] = Array.from({ length: steps }, () => []);
++	for (const id of ids) cols[rank.get(id)!].push(id);
++
++	// Order inside a step: where the upstream tasks sit in their own step
++	// (0..1), then plan order. One pass from the left.
++	const at = new Map<string, number>();
++	cols.forEach((col, step) => {
++		if (step > 0) {
++			const weight = new Map(col.map((id) => { const above = up.get(id)!; return [id, above.reduce((sum, other) => sum + at.get(other)!, 0) / above.length] as const; }));
++			col.sort((a, b) => weight.get(a)! - weight.get(b)! || order.get(a)! - order.get(b)!);
++		}
++		col.forEach((id, index) => at.set(id, (index + 0.5) / col.length));
++	});
++
++	const colWidth = Math.floor(Math.max(COLUMN_MIN, Math.min(COLUMN_MAX, (width - 2 * PAD - (steps - 1) * COLUMN_GAP) / Math.max(steps, 1))));
++	const rows = (id: string) => Math.max(ins.get(id)!.length, outs.get(id)!.length);
++	const heightOf = (id: string) => NODE_BORDER + PLAN_NODE_HEAD + (rows(id) ? PLAN_NODE_PINS_TOP + rows(id) * PLAN_NODE_PIN_ROW : 0) + NODE_FOOT;
++	const colHeight = cols.map((col) => col.reduce((sum, id) => sum + heightOf(id), 0) + (col.length - 1) * NODE_GAP);
++	const inner = Math.max(0, ...colHeight);
++	const pos = new Map<string, PlanGraphBox>();
++	cols.forEach((col, step) => {
++		let y = PAD + (inner - colHeight[step]) / 2;
++		for (const id of col) {
++			pos.set(id, { x: PAD + step * (colWidth + COLUMN_GAP), y: Math.round(y), w: colWidth, h: heightOf(id), rank: step });
++			y += heightOf(id) + NODE_GAP;
++		}
++	});
++
++	let loops = 0;
++	const edges = raw.map((edge, index): PlanGraphEdge => {
++		const line = route({ pos, ins, outs, inner }, edge, loops);
++		if (line.under) loops += 1;
++		return { ...edge, back: back.has(index), d: line.d, key: planEdgeKey(edge), index };
++	});
++	const under = loops > 0 ? LOOP : 0;
++	return {
++		ids, tasks, pos, ins, outs, edges, cols, inner, loops,
++		width: steps ? 2 * PAD + steps * colWidth + (steps - 1) * COLUMN_GAP + under : 0,
++		height: steps ? inner + 2 * PAD + under : 0,
++	};
++}
++
++/**
++ * A new plan version beside the plan in force: which lines of the version
++ * are new, and the lines it drops, drawn on the version's own coordinates
++ * (only between tasks the version still has). This compares two documents;
++ * what happens to each task is the engine's preview, not worked out here.
++ */
++export function comparePlanEdges(layout: PlanGraphLayout, base: ManagedRunPlanDocument): { added: Set<string>; dropped: PlanGraphEdge[]; width: number; height: number } {
++	const before = layoutPlanGraph(base, 0).edges;
++	const baseKeys = new Set(before.map((edge) => edge.key));
++	const nowKeys = new Set(layout.edges.map((edge) => edge.key));
++	let loops = layout.loops;
++	const dropped = before
++		.filter((edge) => !nowKeys.has(edge.key) && layout.pos.has(edge.from) && layout.pos.has(edge.to))
++		.map((edge, index): PlanGraphEdge => {
++			// The version may not have the artifact any more: the line ends at the task's head.
++			const line = route(layout, { from: edge.from, to: edge.to, artifact: "" }, loops);
++			if (line.under) loops += 1;
++			return { ...edge, back: false, dropped: true, d: line.d, index: layout.edges.length + index };
++		});
++	const grows = layout.loops === 0 && loops > 0 ? LOOP : 0;
++	return {
++		added: new Set(layout.edges.filter((edge) => !baseKeys.has(edge.key)).map((edge) => edge.key)),
++		dropped,
++		width: layout.width + grows,
++		height: layout.height + grows,
++	};
++}
++
++export type PlanCheckPlaces = {
++	onTask: Map<string, ManagedRunPlanIssue[]>;
++	/** By "<task>|<upstream>". */
++	onEdge: Map<string, ManagedRunPlanIssue[]>;
++	/** Findings whose place names no task of the plan: they stay in the list above the graph. */
++	rest: ManagedRunPlanIssue[];
++};
++
++/**
++ * Puts the plan check's findings on the graph. The check names a place in
++ * words ("task T02, task T03", "task T03 depends_on T01"); only a place that
++ * names tasks of this plan goes on a node or a line, and every other finding
++ * stays in the list, so none is lost. The findings are the engine's: nothing
++ * is checked here.
++ */
++export function placePlanChecks(report: ManagedRunPlanReport | null | undefined, isTask: (id: string) => boolean): PlanCheckPlaces {
++	const onTask = new Map<string, ManagedRunPlanIssue[]>();
++	const onEdge = new Map<string, ManagedRunPlanIssue[]>();
++	const rest: ManagedRunPlanIssue[] = [];
++	const add = (map: Map<string, ManagedRunPlanIssue[]>, key: string, issue: ManagedRunPlanIssue) => { map.set(key, [...(map.get(key) ?? []), issue]); };
++	for (const issue of [...(report?.errors ?? []), ...(report?.warnings ?? [])]) {
++		const edge = /^task (\S+) depends_on (\S+)$/.exec(issue.where);
++		if (edge && isTask(edge[1])) {
++			add(onEdge, `${edge[1]}|${edge[2]}`, issue);
++			add(onTask, edge[1], issue);
++			continue;
++		}
++		const named = [...new Set(issue.where.split(", ").map((part) => /^task (\S+)/.exec(part)?.[1]).filter((id): id is string => Boolean(id) && isTask(id!)))];
++		if (named.length === 0) rest.push(issue);
++		for (const id of named) add(onTask, id, issue);
++	}
++	return { onTask, onEdge, rest };
++}
++
++// How a task's state is drawn. The state itself is shown as the engine names
++// it; the group only picks the glyph and the status color.
++export type PlanTaskGroup = "working" | "validating" | "review" | "needs" | "done" | "idle";
++
++const TASK_GROUPS = new Map<string, PlanTaskGroup>([
++	["reserved", "working"],
++	["implementing", "working"],
++	["routing", "working"],
++	["validating", "validating"],
++	["reviewing", "review"],
++	["held", "needs"],
++	["waiting_input", "needs"],
++	["adopted", "done"],
++	["integrated", "done"],
++]);
++
++/** A state this build does not know is drawn as a waiting one, under its own name. */
++export function planTaskGroup(state: string): PlanTaskGroup {
++	return TASK_GROUPS.get(state) ?? "idle";
++}
++
++/** The groups of a task that runs now: its node and the lines into it are marked. */
++export function planTaskRuns(group: PlanTaskGroup | undefined): group is "working" | "validating" | "review" {
++	return group === "working" || group === "validating" || group === "review";
++}
++
++export type PlanVersionKind = "added" | "changed" | "stale" | "stop";
++
++/** What a new plan version does to each task, as the engine's preview lists it: the first list that names the task. */
++export function planVersionKinds(preview: ManagedRunMigrationPreview | undefined): Map<string, PlanVersionKind> {
++	const kinds = new Map<string, PlanVersionKind>();
++	const lists: Array<[string[] | undefined, PlanVersionKind]> = [[preview?.new, "added"], [preview?.changed, "changed"], [preview?.stale, "stale"], [preview?.stop, "stop"]];
++	for (const [list, kind] of lists) for (const id of list ?? []) if (!kinds.has(id)) kinds.set(id, kind);
++	return kinds;
++}
++
++// Zoom is a state of the view only: the graph is laid out once at 100% and
++// scaled as one piece, so zooming computes no coordinate again.
++export const PLAN_GRAPH_ZOOMS = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5] as const;
++/** Below this the nodes keep only the task ID and one mark. */
++export const PLAN_GRAPH_FAR = 0.7;
++/** The box is as high as the graph at 100%, up to this. */
++export const PLAN_GRAPH_BOX_MAX = 520;
++
++export function clampPlanGraphZoom(zoom: number): number {
++	return Math.max(PLAN_GRAPH_ZOOMS[0], Math.min(PLAN_GRAPH_ZOOMS[PLAN_GRAPH_ZOOMS.length - 1], zoom));
++}
++
++/** The next fixed step up (direction > 0) or down; the same value at either end. */
++export function stepPlanGraphZoom(zoom: number, direction: number): number {
++	const next = direction > 0 ? PLAN_GRAPH_ZOOMS.find((value) => value > zoom + 1e-9) : [...PLAN_GRAPH_ZOOMS].reverse().find((value) => value < zoom - 1e-9);
++	return next ?? clampPlanGraphZoom(zoom);
++}
++
++/** The zoom that shows the whole graph in the box, in both directions; never above 100%. */
++export function fitPlanGraphZoom(boxWidth: number, graphWidth: number, graphHeight: number): number {
++	if (graphWidth <= 0 || graphHeight <= 0) return 1;
++	const whole = Math.floor(Math.min(boxWidth / graphWidth, PLAN_GRAPH_BOX_MAX / graphHeight) * 100 + 1e-9) / 100;
++	return Math.max(PLAN_GRAPH_ZOOMS[0], Math.min(1, whole));
++}
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 143efa40c3..a5c7e216ff 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -440,14 +440,51 @@ export type ManagedRunPlanJob = components["schemas"]["ManagedRunPlanResponse"];
+ export type ManagedRunPlanInput = components["schemas"]["StartManagedRunPlanRequest"];
+ 
+ // The parts of a plan document (managed run plan schema v2) this screen shows.
++// A dependency is a typed edge: "contract" needs the named artifact of the
++// upstream task, "code" its integrated change, "order" only runs after it.
++export type ManagedRunPlanDependency = { task: string; kind?: string; artifact?: string };
+ export type ManagedRunPlanTask = {
+ 	id: string;
+ 	goal?: string;
+ 	write_scope?: string[];
+-	depends_on?: Array<{ task: string; kind?: string }>;
+-	completion_criteria?: Array<{ id: string; text: string }>;
++	depends_on?: ManagedRunPlanDependency[];
++	completion_criteria?: Array<{ id: string; text: string; verify?: { kind?: string; check?: string } }>;
++	/** IDs of the artifacts the task produces. */
++	produces?: string[];
++	role?: { worker?: string; allowed_bindings?: string[] };
++	review?: { policy?: string; provider_must_differ?: boolean };
++	risk?: string;
++	test_first?: boolean;
++	validation_profile_id?: string;
++	requirement_ids?: string[];
+ };
+-export type ManagedRunPlanDocument = { tasks?: ManagedRunPlanTask[] };
++export type ManagedRunPlanArtifact = { id: string; kind?: string; producer?: string; paths?: string[] };
++export type ManagedRunPlanDocument = { tasks?: ManagedRunPlanTask[]; artifacts?: ManagedRunPlanArtifact[] };
++
++/** One finding of the engine's plan check (plan.Issue): where names its place in words. */
++export type ManagedRunPlanIssue = { code: string; severity: string; where: string; msg: string };
++export type ManagedRunPlanReport = { errors: ManagedRunPlanIssue[]; warnings: ManagedRunPlanIssue[] };
++
++/**
++ * The plan check report a plan request carries (ManagedRunPlanResponse.lint),
++ * or null when there is none in the shape this screen reads. The report is
++ * the engine's: the screen does not check a plan itself.
++ */
++export function planReportOf(lint: unknown): ManagedRunPlanReport | null {
++	if (!lint || typeof lint !== "object") return null;
++	const issues = (value: unknown): ManagedRunPlanIssue[] =>
++		Array.isArray(value)
++			? value.flatMap((item) => {
++				if (!item || typeof item !== "object") return [];
++				const issue = item as Record<string, unknown>;
++				if (typeof issue.code !== "string") return [];
++				return [{ code: issue.code, severity: String(issue.severity ?? ""), where: String(issue.where ?? ""), msg: String(issue.msg ?? "") }];
++			})
++			: [];
++	const report = lint as Record<string, unknown>;
++	if (!Array.isArray(report.errors) && !Array.isArray(report.warnings)) return null;
++	return { errors: issues(report.errors), warnings: issues(report.warnings) };
++}
+ 
+ export const managedRunPlansQueryKey = ["managed-runs", "plans"] as const;
+ 
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index c66d2a0caa..74c1001c13 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3703,6 +3703,73 @@
+ 	"managedRuns.plan.scope": "Darf ändern: {{paths}}",
+ 	"managedRuns.plan.dependsOn": "Nach: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Fertig, wenn – für {{task}}",
++	"managedRuns.plan.view.label": "Plananzeige",
++	"managedRuns.plan.view.graph": "Graph",
++	"managedRuns.plan.view.list": "Liste",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "Plangraph",
++	"managedRuns.plan.graph.shape": "Aufgaben {{tasks}} · Schritte {{steps}} · nebeneinander bis zu {{wide}}",
++	"managedRuns.plan.graph.tooMany": "Zu viele Aufgaben zum Zeichnen ({{count}}). Die Liste zeigt alle.",
++	"managedRuns.plan.graph.removed": "In dieser Version entfernt:",
++	"managedRuns.plan.graph.needsYou": "braucht dich",
++	"managedRuns.plan.zoom.label": "Zoom",
++	"managedRuns.plan.zoom.out": "Verkleinern",
++	"managedRuns.plan.zoom.in": "Vergrößern",
++	"managedRuns.plan.zoom.reset": "Zoom {{percent}} %. Zurück auf 100 %",
++	"managedRuns.plan.zoom.fit": "Einpassen",
++	"managedRuns.plan.zoom.fitHint": "Den ganzen Graphen zeigen",
++	"managedRuns.plan.legend.title": "Legende",
++	"managedRuns.plan.legend.contract": "contract: braucht das genannte Artefakt (eckiger Pin)",
++	"managedRuns.plan.legend.code": "code: braucht die integrierte Änderung der Aufgabe",
++	"managedRuns.plan.legend.order": "order: läuft nur danach",
++	"managedRuns.plan.legend.running": "bewegte Punkte: die Aufgabe am Ende der Linie läuft gerade",
++	"managedRuns.plan.legend.group.working": "in Arbeit",
++	"managedRuns.plan.legend.group.validating": "wird validiert",
++	"managedRuns.plan.legend.group.review": "im Review",
++	"managedRuns.plan.legend.group.needs": "braucht dich",
++	"managedRuns.plan.legend.group.done": "übernommen oder integriert",
++	"managedRuns.plan.legend.group.idle": "wartet",
++	"managedRuns.plan.check.summary": "Planprüfung: Fehler {{errors}}, Warnungen {{warnings}}",
++	"managedRuns.plan.check.none": "Planprüfung: keine Befunde",
++	"managedRuns.plan.check.error": "Fehler",
++	"managedRuns.plan.check.warning": "Warnung",
++	"managedRuns.plan.node.name": "Aufgabe {{id}}",
++	"managedRuns.plan.node.state": "Zustand {{state}}",
++	"managedRuns.plan.node.errors": "Prüffehler: {{count}}",
++	"managedRuns.plan.node.warnings": "Prüfwarnungen: {{count}}",
++	"managedRuns.plan.node.version": "in dieser Version: {{kind}}",
++	"managedRuns.plan.node.waitsFor": "wartet auf {{tasks}}",
++	"managedRuns.plan.node.noReview": "kein Review",
++	"managedRuns.plan.node.risk": "Risiko {{risk}}",
++	"managedRuns.plan.node.testFirst": "Test zuerst",
++	"managedRuns.plan.version.kind.added": "hinzugefügt",
++	"managedRuns.plan.version.kind.changed": "geändert",
++	"managedRuns.plan.version.kind.stale": "beginnt neu",
++	"managedRuns.plan.version.kind.stop": "endet",
++	"managedRuns.plan.version.graph": "Die neue Version als Graph",
++	"managedRuns.plan.detail.empty": "Wähle eine Aufgabe, um sie hier zu sehen.",
++	"managedRuns.plan.detail.select": "{{task}} zeigen",
++	"managedRuns.plan.detail.now": "Jetzt",
++	"managedRuns.plan.detail.version": "In dieser Version",
++	"managedRuns.plan.detail.check": "Planprüfung",
++	"managedRuns.plan.detail.doneWhen": "Fertig, wenn",
++	"managedRuns.plan.detail.mayChange": "Darf ändern",
++	"managedRuns.plan.detail.waitsFor": "Wartet auf",
++	"managedRuns.plan.detail.neededBy": "Gebraucht von",
++	"managedRuns.plan.detail.produces": "Erzeugt",
++	"managedRuns.plan.detail.howItRuns": "So läuft sie",
++	"managedRuns.plan.detail.state": "Zustand",
++	"managedRuns.plan.detail.activity": "Aktivität",
++	"managedRuns.plan.detail.attempt": "Versuch",
++	"managedRuns.plan.detail.waits": "wartet",
++	"managedRuns.plan.detail.worker": "Worker",
++	"managedRuns.plan.detail.review": "Review",
++	"managedRuns.plan.detail.checks": "Prüfungen",
++	"managedRuns.plan.detail.risk": "Risiko",
++	"managedRuns.plan.detail.covers": "deckt ab",
++	"managedRuns.plan.detail.ownerChecks": "prüft der Eigentümer",
++	"managedRuns.plan.detail.otherProvider": "anderer Provider",
++	"managedRuns.plan.detail.decide": "In Tasks entscheiden",
+ 	"managedRuns.requests.title": "Plananfragen",
+ 	"managedRuns.requests.new": "Plan anfordern",
+ 	"managedRuns.requests.state.planning": "Wird geplant",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 094231281e..9e8791623e 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3684,6 +3684,73 @@
+ 	"managedRuns.plan.scope": "May change: {{paths}}",
+ 	"managedRuns.plan.dependsOn": "After: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Done when, for {{task}}",
++	"managedRuns.plan.view.label": "Plan view",
++	"managedRuns.plan.view.graph": "Graph",
++	"managedRuns.plan.view.list": "List",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "Plan graph",
++	"managedRuns.plan.graph.shape": "Tasks {{tasks}} · steps {{steps}} · side by side up to {{wide}}",
++	"managedRuns.plan.graph.tooMany": "Too many tasks to draw ({{count}}). The list shows them all.",
++	"managedRuns.plan.graph.removed": "Removed in this version:",
++	"managedRuns.plan.graph.needsYou": "needs you",
++	"managedRuns.plan.zoom.label": "Zoom",
++	"managedRuns.plan.zoom.out": "Zoom out",
++	"managedRuns.plan.zoom.in": "Zoom in",
++	"managedRuns.plan.zoom.reset": "Zoom {{percent}}%. Back to 100%",
++	"managedRuns.plan.zoom.fit": "Fit",
++	"managedRuns.plan.zoom.fitHint": "Show the whole graph",
++	"managedRuns.plan.legend.title": "Legend",
++	"managedRuns.plan.legend.contract": "contract: needs the named artifact (square pin)",
++	"managedRuns.plan.legend.code": "code: needs the task's integrated change",
++	"managedRuns.plan.legend.order": "order: only runs after",
++	"managedRuns.plan.legend.running": "moving dots: the task at the end of the line runs now",
++	"managedRuns.plan.legend.group.working": "working",
++	"managedRuns.plan.legend.group.validating": "validating",
++	"managedRuns.plan.legend.group.review": "in review",
++	"managedRuns.plan.legend.group.needs": "needs you",
++	"managedRuns.plan.legend.group.done": "adopted or integrated",
++	"managedRuns.plan.legend.group.idle": "waiting",
++	"managedRuns.plan.check.summary": "Plan check: errors {{errors}}, warnings {{warnings}}",
++	"managedRuns.plan.check.none": "Plan check: no findings",
++	"managedRuns.plan.check.error": "error",
++	"managedRuns.plan.check.warning": "warning",
++	"managedRuns.plan.node.name": "Task {{id}}",
++	"managedRuns.plan.node.state": "state {{state}}",
++	"managedRuns.plan.node.errors": "check errors: {{count}}",
++	"managedRuns.plan.node.warnings": "check warnings: {{count}}",
++	"managedRuns.plan.node.version": "in this version: {{kind}}",
++	"managedRuns.plan.node.waitsFor": "waits for {{tasks}}",
++	"managedRuns.plan.node.noReview": "no review",
++	"managedRuns.plan.node.risk": "{{risk}} risk",
++	"managedRuns.plan.node.testFirst": "test first",
++	"managedRuns.plan.version.kind.added": "added",
++	"managedRuns.plan.version.kind.changed": "changed",
++	"managedRuns.plan.version.kind.stale": "starts over",
++	"managedRuns.plan.version.kind.stop": "stops",
++	"managedRuns.plan.version.graph": "The new version as a graph",
++	"managedRuns.plan.detail.empty": "Select a task to see it here.",
++	"managedRuns.plan.detail.select": "Show {{task}}",
++	"managedRuns.plan.detail.now": "Now",
++	"managedRuns.plan.detail.version": "In this version",
++	"managedRuns.plan.detail.check": "Plan check",
++	"managedRuns.plan.detail.doneWhen": "Done when",
++	"managedRuns.plan.detail.mayChange": "May change",
++	"managedRuns.plan.detail.waitsFor": "Waits for",
++	"managedRuns.plan.detail.neededBy": "Needed by",
++	"managedRuns.plan.detail.produces": "Produces",
++	"managedRuns.plan.detail.howItRuns": "How it runs",
++	"managedRuns.plan.detail.state": "state",
++	"managedRuns.plan.detail.activity": "activity",
++	"managedRuns.plan.detail.attempt": "attempt",
++	"managedRuns.plan.detail.waits": "waits",
++	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.review": "review",
++	"managedRuns.plan.detail.checks": "checks",
++	"managedRuns.plan.detail.risk": "risk",
++	"managedRuns.plan.detail.covers": "covers",
++	"managedRuns.plan.detail.ownerChecks": "owner checks",
++	"managedRuns.plan.detail.otherProvider": "another provider",
++	"managedRuns.plan.detail.decide": "Decide in Tasks",
+ 	"managedRuns.requests.title": "Plan requests",
+ 	"managedRuns.requests.new": "Request a plan",
+ 	"managedRuns.requests.state.planning": "Planning",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index b735ed8e34..3cd2b61f7a 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3772,6 +3772,73 @@
+ 	"managedRuns.plan.scope": "Puede cambiar: {{paths}}",
+ 	"managedRuns.plan.dependsOn": "Después de: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Completada cuando, para {{task}}",
++	"managedRuns.plan.view.label": "Vista del plan",
++	"managedRuns.plan.view.graph": "Grafo",
++	"managedRuns.plan.view.list": "Lista",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "Grafo del plan",
++	"managedRuns.plan.graph.shape": "Tareas {{tasks}} · pasos {{steps}} · en paralelo hasta {{wide}}",
++	"managedRuns.plan.graph.tooMany": "Demasiadas tareas para dibujar ({{count}}). La lista las muestra todas.",
++	"managedRuns.plan.graph.removed": "Eliminadas en esta versión:",
++	"managedRuns.plan.graph.needsYou": "te necesita",
++	"managedRuns.plan.zoom.label": "Zoom",
++	"managedRuns.plan.zoom.out": "Alejar",
++	"managedRuns.plan.zoom.in": "Acercar",
++	"managedRuns.plan.zoom.reset": "Zoom {{percent}} %. Volver al 100 %",
++	"managedRuns.plan.zoom.fit": "Ajustar",
++	"managedRuns.plan.zoom.fitHint": "Mostrar todo el grafo",
++	"managedRuns.plan.legend.title": "Leyenda",
++	"managedRuns.plan.legend.contract": "contract: necesita el artefacto indicado (pin cuadrado)",
++	"managedRuns.plan.legend.code": "code: necesita el cambio integrado de la tarea",
++	"managedRuns.plan.legend.order": "order: solo se ejecuta después",
++	"managedRuns.plan.legend.running": "puntos en movimiento: la tarea al final de la línea se ejecuta ahora",
++	"managedRuns.plan.legend.group.working": "en curso",
++	"managedRuns.plan.legend.group.validating": "validando",
++	"managedRuns.plan.legend.group.review": "en revisión",
++	"managedRuns.plan.legend.group.needs": "te necesita",
++	"managedRuns.plan.legend.group.done": "adoptada o integrada",
++	"managedRuns.plan.legend.group.idle": "en espera",
++	"managedRuns.plan.check.summary": "Comprobación del plan: errores {{errors}}, advertencias {{warnings}}",
++	"managedRuns.plan.check.none": "Comprobación del plan: sin hallazgos",
++	"managedRuns.plan.check.error": "error",
++	"managedRuns.plan.check.warning": "advertencia",
++	"managedRuns.plan.node.name": "Tarea {{id}}",
++	"managedRuns.plan.node.state": "estado {{state}}",
++	"managedRuns.plan.node.errors": "errores de comprobación: {{count}}",
++	"managedRuns.plan.node.warnings": "advertencias de comprobación: {{count}}",
++	"managedRuns.plan.node.version": "en esta versión: {{kind}}",
++	"managedRuns.plan.node.waitsFor": "espera a {{tasks}}",
++	"managedRuns.plan.node.noReview": "sin revisión",
++	"managedRuns.plan.node.risk": "riesgo {{risk}}",
++	"managedRuns.plan.node.testFirst": "prueba primero",
++	"managedRuns.plan.version.kind.added": "añadida",
++	"managedRuns.plan.version.kind.changed": "cambiada",
++	"managedRuns.plan.version.kind.stale": "empieza de nuevo",
++	"managedRuns.plan.version.kind.stop": "se detiene",
++	"managedRuns.plan.version.graph": "La nueva versión como grafo",
++	"managedRuns.plan.detail.empty": "Selecciona una tarea para verla aquí.",
++	"managedRuns.plan.detail.select": "Mostrar {{task}}",
++	"managedRuns.plan.detail.now": "Ahora",
++	"managedRuns.plan.detail.version": "En esta versión",
++	"managedRuns.plan.detail.check": "Comprobación del plan",
++	"managedRuns.plan.detail.doneWhen": "Completada cuando",
++	"managedRuns.plan.detail.mayChange": "Puede cambiar",
++	"managedRuns.plan.detail.waitsFor": "Espera a",
++	"managedRuns.plan.detail.neededBy": "La necesitan",
++	"managedRuns.plan.detail.produces": "Produce",
++	"managedRuns.plan.detail.howItRuns": "Cómo se ejecuta",
++	"managedRuns.plan.detail.state": "estado",
++	"managedRuns.plan.detail.activity": "actividad",
++	"managedRuns.plan.detail.attempt": "intento",
++	"managedRuns.plan.detail.waits": "espera",
++	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.review": "revisión",
++	"managedRuns.plan.detail.checks": "comprobaciones",
++	"managedRuns.plan.detail.risk": "riesgo",
++	"managedRuns.plan.detail.covers": "cubre",
++	"managedRuns.plan.detail.ownerChecks": "lo comprueba el propietario",
++	"managedRuns.plan.detail.otherProvider": "otro provider",
++	"managedRuns.plan.detail.decide": "Decidir en Tasks",
+ 	"managedRuns.requests.title": "Solicitudes de plan",
+ 	"managedRuns.requests.new": "Solicitar un plan",
+ 	"managedRuns.requests.state.planning": "Planificando",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 53538c8379..bd2c0ad4b4 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3772,6 +3772,73 @@
+ 	"managedRuns.plan.scope": "Peut modifier : {{paths}}",
+ 	"managedRuns.plan.dependsOn": "Après : {{tasks}}",
+ 	"managedRuns.plan.criteria": "Terminée quand, pour {{task}}",
++	"managedRuns.plan.view.label": "Vue du plan",
++	"managedRuns.plan.view.graph": "Graphe",
++	"managedRuns.plan.view.list": "Liste",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "Graphe du plan",
++	"managedRuns.plan.graph.shape": "Tâches {{tasks}} · étapes {{steps}} · en parallèle jusqu'à {{wide}}",
++	"managedRuns.plan.graph.tooMany": "Trop de tâches à dessiner ({{count}}). La liste les montre toutes.",
++	"managedRuns.plan.graph.removed": "Retirées dans cette version :",
++	"managedRuns.plan.graph.needsYou": "à vous de décider",
++	"managedRuns.plan.zoom.label": "Zoom",
++	"managedRuns.plan.zoom.out": "Zoom arrière",
++	"managedRuns.plan.zoom.in": "Zoom avant",
++	"managedRuns.plan.zoom.reset": "Zoom {{percent}} %. Revenir à 100 %",
++	"managedRuns.plan.zoom.fit": "Ajuster",
++	"managedRuns.plan.zoom.fitHint": "Afficher tout le graphe",
++	"managedRuns.plan.legend.title": "Légende",
++	"managedRuns.plan.legend.contract": "contract : a besoin de l'artefact nommé (broche carrée)",
++	"managedRuns.plan.legend.code": "code : a besoin du changement intégré de la tâche",
++	"managedRuns.plan.legend.order": "order : s'exécute seulement après",
++	"managedRuns.plan.legend.running": "points en mouvement : la tâche au bout de la ligne s'exécute maintenant",
++	"managedRuns.plan.legend.group.working": "en cours",
++	"managedRuns.plan.legend.group.validating": "en validation",
++	"managedRuns.plan.legend.group.review": "en revue",
++	"managedRuns.plan.legend.group.needs": "à vous de décider",
++	"managedRuns.plan.legend.group.done": "adoptée ou intégrée",
++	"managedRuns.plan.legend.group.idle": "en attente",
++	"managedRuns.plan.check.summary": "Vérification du plan : erreurs {{errors}}, avertissements {{warnings}}",
++	"managedRuns.plan.check.none": "Vérification du plan : aucun constat",
++	"managedRuns.plan.check.error": "erreur",
++	"managedRuns.plan.check.warning": "avertissement",
++	"managedRuns.plan.node.name": "Tâche {{id}}",
++	"managedRuns.plan.node.state": "état {{state}}",
++	"managedRuns.plan.node.errors": "erreurs de vérification : {{count}}",
++	"managedRuns.plan.node.warnings": "avertissements de vérification : {{count}}",
++	"managedRuns.plan.node.version": "dans cette version : {{kind}}",
++	"managedRuns.plan.node.waitsFor": "attend {{tasks}}",
++	"managedRuns.plan.node.noReview": "sans revue",
++	"managedRuns.plan.node.risk": "risque {{risk}}",
++	"managedRuns.plan.node.testFirst": "test d'abord",
++	"managedRuns.plan.version.kind.added": "ajoutée",
++	"managedRuns.plan.version.kind.changed": "modifiée",
++	"managedRuns.plan.version.kind.stale": "recommence",
++	"managedRuns.plan.version.kind.stop": "s'arrête",
++	"managedRuns.plan.version.graph": "La nouvelle version en graphe",
++	"managedRuns.plan.detail.empty": "Sélectionnez une tâche pour la voir ici.",
++	"managedRuns.plan.detail.select": "Afficher {{task}}",
++	"managedRuns.plan.detail.now": "Maintenant",
++	"managedRuns.plan.detail.version": "Dans cette version",
++	"managedRuns.plan.detail.check": "Vérification du plan",
++	"managedRuns.plan.detail.doneWhen": "Terminée quand",
++	"managedRuns.plan.detail.mayChange": "Peut modifier",
++	"managedRuns.plan.detail.waitsFor": "Attend",
++	"managedRuns.plan.detail.neededBy": "Attendue par",
++	"managedRuns.plan.detail.produces": "Produit",
++	"managedRuns.plan.detail.howItRuns": "Comment elle s'exécute",
++	"managedRuns.plan.detail.state": "état",
++	"managedRuns.plan.detail.activity": "activité",
++	"managedRuns.plan.detail.attempt": "tentative",
++	"managedRuns.plan.detail.waits": "attend",
++	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.review": "revue",
++	"managedRuns.plan.detail.checks": "vérifications",
++	"managedRuns.plan.detail.risk": "risque",
++	"managedRuns.plan.detail.covers": "couvre",
++	"managedRuns.plan.detail.ownerChecks": "vérifié par le propriétaire",
++	"managedRuns.plan.detail.otherProvider": "un autre provider",
++	"managedRuns.plan.detail.decide": "Décider dans Tasks",
+ 	"managedRuns.requests.title": "Demandes de plan",
+ 	"managedRuns.requests.new": "Demander un plan",
+ 	"managedRuns.requests.state.planning": "Planification",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 473a9bdd5e..269fa12c17 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3703,6 +3703,73 @@
+ 	"managedRuns.plan.scope": "変更できるパス: {{paths}}",
+ 	"managedRuns.plan.dependsOn": "先行タスク: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}} の完了条件",
++	"managedRuns.plan.view.label": "計画の表示",
++	"managedRuns.plan.view.graph": "グラフ",
++	"managedRuns.plan.view.list": "リスト",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "計画グラフ",
++	"managedRuns.plan.graph.shape": "タスク {{tasks}} · 段階 {{steps}} · 並行 最大 {{wide}}",
++	"managedRuns.plan.graph.tooMany": "タスクが多すぎるため描画しません({{count}} 件)。リストにすべて表示されます。",
++	"managedRuns.plan.graph.removed": "このバージョンで削除:",
++	"managedRuns.plan.graph.needsYou": "要対応",
++	"managedRuns.plan.zoom.label": "ズーム",
++	"managedRuns.plan.zoom.out": "縮小",
++	"managedRuns.plan.zoom.in": "拡大",
++	"managedRuns.plan.zoom.reset": "ズーム {{percent}}%。100% に戻す",
++	"managedRuns.plan.zoom.fit": "全体",
++	"managedRuns.plan.zoom.fitHint": "グラフ全体を表示",
++	"managedRuns.plan.legend.title": "凡例",
++	"managedRuns.plan.legend.contract": "contract: 指定された成果物が必要(四角のピン)",
++	"managedRuns.plan.legend.code": "code: そのタスクの統合済みの変更が必要",
++	"managedRuns.plan.legend.order": "order: 順序のみ",
++	"managedRuns.plan.legend.running": "動く点: 線の先のタスクが今実行中",
++	"managedRuns.plan.legend.group.working": "作業中",
++	"managedRuns.plan.legend.group.validating": "検証中",
++	"managedRuns.plan.legend.group.review": "レビュー中",
++	"managedRuns.plan.legend.group.needs": "要対応",
++	"managedRuns.plan.legend.group.done": "採用または統合済み",
++	"managedRuns.plan.legend.group.idle": "待機",
++	"managedRuns.plan.check.summary": "計画チェック: エラー {{errors}}、警告 {{warnings}}",
++	"managedRuns.plan.check.none": "計画チェック: 指摘なし",
++	"managedRuns.plan.check.error": "エラー",
++	"managedRuns.plan.check.warning": "警告",
++	"managedRuns.plan.node.name": "タスク {{id}}",
++	"managedRuns.plan.node.state": "状態 {{state}}",
++	"managedRuns.plan.node.errors": "チェックのエラー: {{count}}",
++	"managedRuns.plan.node.warnings": "チェックの警告: {{count}}",
++	"managedRuns.plan.node.version": "このバージョンで: {{kind}}",
++	"managedRuns.plan.node.waitsFor": "{{tasks}} を待つ",
++	"managedRuns.plan.node.noReview": "レビューなし",
++	"managedRuns.plan.node.risk": "リスク {{risk}}",
++	"managedRuns.plan.node.testFirst": "テスト優先",
++	"managedRuns.plan.version.kind.added": "追加",
++	"managedRuns.plan.version.kind.changed": "変更",
++	"managedRuns.plan.version.kind.stale": "やり直し",
++	"managedRuns.plan.version.kind.stop": "停止",
++	"managedRuns.plan.version.graph": "新しいバージョンのグラフ",
++	"managedRuns.plan.detail.empty": "タスクを選ぶとここに表示されます。",
++	"managedRuns.plan.detail.select": "{{task}} を表示",
++	"managedRuns.plan.detail.now": "現在",
++	"managedRuns.plan.detail.version": "このバージョンで",
++	"managedRuns.plan.detail.check": "計画チェック",
++	"managedRuns.plan.detail.doneWhen": "完了条件",
++	"managedRuns.plan.detail.mayChange": "変更できるパス",
++	"managedRuns.plan.detail.waitsFor": "待つタスク",
++	"managedRuns.plan.detail.neededBy": "このタスクを待つタスク",
++	"managedRuns.plan.detail.produces": "成果物",
++	"managedRuns.plan.detail.howItRuns": "実行方法",
++	"managedRuns.plan.detail.state": "状態",
++	"managedRuns.plan.detail.activity": "アクティビティ",
++	"managedRuns.plan.detail.attempt": "試行",
++	"managedRuns.plan.detail.waits": "待機",
++	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.review": "レビュー",
++	"managedRuns.plan.detail.checks": "チェック",
++	"managedRuns.plan.detail.risk": "リスク",
++	"managedRuns.plan.detail.covers": "対応する要件",
++	"managedRuns.plan.detail.ownerChecks": "オーナーが確認",
++	"managedRuns.plan.detail.otherProvider": "別の provider",
++	"managedRuns.plan.detail.decide": "Tasks で決定",
+ 	"managedRuns.requests.title": "計画リクエスト",
+ 	"managedRuns.requests.new": "計画を依頼",
+ 	"managedRuns.requests.state.planning": "計画中",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 30b5cfcd85..1bf0f94855 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3703,6 +3703,73 @@
+ 	"managedRuns.plan.scope": "바꿀 수 있는 경로: {{paths}}",
+ 	"managedRuns.plan.dependsOn": "선행 태스크: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}}의 완료 조건",
++	"managedRuns.plan.view.label": "계획 보기",
++	"managedRuns.plan.view.graph": "그래프",
++	"managedRuns.plan.view.list": "목록",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "계획 그래프",
++	"managedRuns.plan.graph.shape": "태스크 {{tasks}} · 단계 {{steps}} · 나란히 최대 {{wide}}",
++	"managedRuns.plan.graph.tooMany": "태스크가 너무 많아 그리지 않습니다({{count}}개). 목록에 모두 있습니다.",
++	"managedRuns.plan.graph.removed": "이 버전에서 빠짐:",
++	"managedRuns.plan.graph.needsYou": "결정 필요",
++	"managedRuns.plan.zoom.label": "줌",
++	"managedRuns.plan.zoom.out": "축소",
++	"managedRuns.plan.zoom.in": "확대",
++	"managedRuns.plan.zoom.reset": "줌 {{percent}}%. 100%로 되돌리기",
++	"managedRuns.plan.zoom.fit": "맞춤",
++	"managedRuns.plan.zoom.fitHint": "그래프 전체 보기",
++	"managedRuns.plan.legend.title": "범례",
++	"managedRuns.plan.legend.contract": "contract: 이름 붙은 산출물이 필요함(사각 핀)",
++	"managedRuns.plan.legend.code": "code: 그 태스크의 통합된 변경이 필요함",
++	"managedRuns.plan.legend.order": "order: 순서만 정함",
++	"managedRuns.plan.legend.running": "움직이는 점: 선이 끝나는 태스크가 지금 실행 중",
++	"managedRuns.plan.legend.group.working": "작업 중",
++	"managedRuns.plan.legend.group.validating": "검증 중",
++	"managedRuns.plan.legend.group.review": "리뷰 중",
++	"managedRuns.plan.legend.group.needs": "결정 필요",
++	"managedRuns.plan.legend.group.done": "채택 또는 통합됨",
++	"managedRuns.plan.legend.group.idle": "대기",
++	"managedRuns.plan.check.summary": "계획 검사: 오류 {{errors}}, 경고 {{warnings}}",
++	"managedRuns.plan.check.none": "계획 검사: 지적 없음",
++	"managedRuns.plan.check.error": "오류",
++	"managedRuns.plan.check.warning": "경고",
++	"managedRuns.plan.node.name": "태스크 {{id}}",
++	"managedRuns.plan.node.state": "상태 {{state}}",
++	"managedRuns.plan.node.errors": "검사 오류: {{count}}",
++	"managedRuns.plan.node.warnings": "검사 경고: {{count}}",
++	"managedRuns.plan.node.version": "이 버전에서: {{kind}}",
++	"managedRuns.plan.node.waitsFor": "{{tasks}}을(를) 기다림",
++	"managedRuns.plan.node.noReview": "리뷰 없음",
++	"managedRuns.plan.node.risk": "위험도 {{risk}}",
++	"managedRuns.plan.node.testFirst": "테스트 먼저",
++	"managedRuns.plan.version.kind.added": "더해짐",
++	"managedRuns.plan.version.kind.changed": "바뀜",
++	"managedRuns.plan.version.kind.stale": "다시 시작",
++	"managedRuns.plan.version.kind.stop": "멈춤",
++	"managedRuns.plan.version.graph": "새 버전의 그래프",
++	"managedRuns.plan.detail.empty": "태스크를 고르면 여기에 보입니다.",
++	"managedRuns.plan.detail.select": "{{task}} 보기",
++	"managedRuns.plan.detail.now": "지금",
++	"managedRuns.plan.detail.version": "이 버전에서",
++	"managedRuns.plan.detail.check": "계획 검사",
++	"managedRuns.plan.detail.doneWhen": "완료 조건",
++	"managedRuns.plan.detail.mayChange": "바꿀 수 있는 경로",
++	"managedRuns.plan.detail.waitsFor": "기다리는 태스크",
++	"managedRuns.plan.detail.neededBy": "이 태스크를 기다리는 태스크",
++	"managedRuns.plan.detail.produces": "산출물",
++	"managedRuns.plan.detail.howItRuns": "실행 방식",
++	"managedRuns.plan.detail.state": "상태",
++	"managedRuns.plan.detail.activity": "활동",
++	"managedRuns.plan.detail.attempt": "시도",
++	"managedRuns.plan.detail.waits": "대기",
++	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.review": "리뷰",
++	"managedRuns.plan.detail.checks": "검사",
++	"managedRuns.plan.detail.risk": "위험도",
++	"managedRuns.plan.detail.covers": "덮는 요구",
++	"managedRuns.plan.detail.ownerChecks": "소유자 확인",
++	"managedRuns.plan.detail.otherProvider": "다른 provider",
++	"managedRuns.plan.detail.decide": "Tasks에서 결정",
+ 	"managedRuns.requests.title": "계획 요청",
+ 	"managedRuns.requests.new": "계획 요청",
+ 	"managedRuns.requests.state.planning": "계획 중",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 0e4525ad3c..1968840f47 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3772,6 +3772,73 @@
+ 	"managedRuns.plan.scope": "Pode alterar: {{paths}}",
+ 	"managedRuns.plan.dependsOn": "Depois de: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Concluída quando, para {{task}}",
++	"managedRuns.plan.view.label": "Visualização do plano",
++	"managedRuns.plan.view.graph": "Grafo",
++	"managedRuns.plan.view.list": "Lista",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "Grafo do plano",
++	"managedRuns.plan.graph.shape": "Tarefas {{tasks}} · etapas {{steps}} · em paralelo até {{wide}}",
++	"managedRuns.plan.graph.tooMany": "Tarefas demais para desenhar ({{count}}). A lista mostra todas.",
++	"managedRuns.plan.graph.removed": "Removidas nesta versão:",
++	"managedRuns.plan.graph.needsYou": "precisa de você",
++	"managedRuns.plan.zoom.label": "Zoom",
++	"managedRuns.plan.zoom.out": "Diminuir zoom",
++	"managedRuns.plan.zoom.in": "Aumentar zoom",
++	"managedRuns.plan.zoom.reset": "Zoom {{percent}}%. Voltar para 100%",
++	"managedRuns.plan.zoom.fit": "Ajustar",
++	"managedRuns.plan.zoom.fitHint": "Mostrar o grafo inteiro",
++	"managedRuns.plan.legend.title": "Legenda",
++	"managedRuns.plan.legend.contract": "contract: precisa do artefato indicado (pino quadrado)",
++	"managedRuns.plan.legend.code": "code: precisa da alteração integrada da tarefa",
++	"managedRuns.plan.legend.order": "order: só executa depois",
++	"managedRuns.plan.legend.running": "pontos em movimento: a tarefa no fim da linha está em execução",
++	"managedRuns.plan.legend.group.working": "em andamento",
++	"managedRuns.plan.legend.group.validating": "validando",
++	"managedRuns.plan.legend.group.review": "em revisão",
++	"managedRuns.plan.legend.group.needs": "precisa de você",
++	"managedRuns.plan.legend.group.done": "adotada ou integrada",
++	"managedRuns.plan.legend.group.idle": "aguardando",
++	"managedRuns.plan.check.summary": "Verificação do plano: erros {{errors}}, avisos {{warnings}}",
++	"managedRuns.plan.check.none": "Verificação do plano: nenhum apontamento",
++	"managedRuns.plan.check.error": "erro",
++	"managedRuns.plan.check.warning": "aviso",
++	"managedRuns.plan.node.name": "Tarefa {{id}}",
++	"managedRuns.plan.node.state": "estado {{state}}",
++	"managedRuns.plan.node.errors": "erros de verificação: {{count}}",
++	"managedRuns.plan.node.warnings": "avisos de verificação: {{count}}",
++	"managedRuns.plan.node.version": "nesta versão: {{kind}}",
++	"managedRuns.plan.node.waitsFor": "aguarda {{tasks}}",
++	"managedRuns.plan.node.noReview": "sem revisão",
++	"managedRuns.plan.node.risk": "risco {{risk}}",
++	"managedRuns.plan.node.testFirst": "teste primeiro",
++	"managedRuns.plan.version.kind.added": "adicionada",
++	"managedRuns.plan.version.kind.changed": "alterada",
++	"managedRuns.plan.version.kind.stale": "recomeça",
++	"managedRuns.plan.version.kind.stop": "para",
++	"managedRuns.plan.version.graph": "A nova versão como grafo",
++	"managedRuns.plan.detail.empty": "Selecione uma tarefa para vê-la aqui.",
++	"managedRuns.plan.detail.select": "Mostrar {{task}}",
++	"managedRuns.plan.detail.now": "Agora",
++	"managedRuns.plan.detail.version": "Nesta versão",
++	"managedRuns.plan.detail.check": "Verificação do plano",
++	"managedRuns.plan.detail.doneWhen": "Concluída quando",
++	"managedRuns.plan.detail.mayChange": "Pode alterar",
++	"managedRuns.plan.detail.waitsFor": "Aguarda",
++	"managedRuns.plan.detail.neededBy": "Aguardada por",
++	"managedRuns.plan.detail.produces": "Produz",
++	"managedRuns.plan.detail.howItRuns": "Como executa",
++	"managedRuns.plan.detail.state": "estado",
++	"managedRuns.plan.detail.activity": "atividade",
++	"managedRuns.plan.detail.attempt": "tentativa",
++	"managedRuns.plan.detail.waits": "aguarda",
++	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.review": "revisão",
++	"managedRuns.plan.detail.checks": "verificações",
++	"managedRuns.plan.detail.risk": "risco",
++	"managedRuns.plan.detail.covers": "cobre",
++	"managedRuns.plan.detail.ownerChecks": "verificado pelo proprietário",
++	"managedRuns.plan.detail.otherProvider": "outro provider",
++	"managedRuns.plan.detail.decide": "Decidir em Tasks",
+ 	"managedRuns.requests.title": "Solicitações de plano",
+ 	"managedRuns.requests.new": "Solicitar um plano",
+ 	"managedRuns.requests.state.planning": "Planejando",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 32f4a61a70..aeba34b627 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3685,6 +3685,73 @@
+ 	"managedRuns.plan.scope": "可修改: {{paths}}",
+ 	"managedRuns.plan.dependsOn": "前置任务: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}} 的完成条件",
++	"managedRuns.plan.view.label": "计划视图",
++	"managedRuns.plan.view.graph": "图",
++	"managedRuns.plan.view.list": "列表",
++	"managedRuns.plan.dependency": "{{task}} ({{kind}})",
++	"managedRuns.plan.graph.label": "计划图",
++	"managedRuns.plan.graph.shape": "任务 {{tasks}} · 阶段 {{steps}} · 并行最多 {{wide}}",
++	"managedRuns.plan.graph.tooMany": "任务过多,不绘制({{count}} 个)。列表中显示全部任务。",
++	"managedRuns.plan.graph.removed": "此版本中移除:",
++	"managedRuns.plan.graph.needsYou": "需要你处理",
++	"managedRuns.plan.zoom.label": "缩放",
++	"managedRuns.plan.zoom.out": "缩小",
++	"managedRuns.plan.zoom.in": "放大",
++	"managedRuns.plan.zoom.reset": "缩放 {{percent}}%。恢复到 100%",
++	"managedRuns.plan.zoom.fit": "适应",
++	"managedRuns.plan.zoom.fitHint": "显示整个图",
++	"managedRuns.plan.legend.title": "图例",
++	"managedRuns.plan.legend.contract": "contract: 需要指定的产物(方形引脚)",
++	"managedRuns.plan.legend.code": "code: 需要该任务已集成的更改",
++	"managedRuns.plan.legend.order": "order: 仅规定顺序",
++	"managedRuns.plan.legend.running": "移动的点: 线末端的任务正在运行",
++	"managedRuns.plan.legend.group.working": "工作中",
++	"managedRuns.plan.legend.group.validating": "验证中",
++	"managedRuns.plan.legend.group.review": "评审中",
++	"managedRuns.plan.legend.group.needs": "需要你处理",
++	"managedRuns.plan.legend.group.done": "已采纳或已集成",
++	"managedRuns.plan.legend.group.idle": "等待",
++	"managedRuns.plan.check.summary": "计划检查: 错误 {{errors}},警告 {{warnings}}",
++	"managedRuns.plan.check.none": "计划检查: 无问题",
++	"managedRuns.plan.check.error": "错误",
++	"managedRuns.plan.check.warning": "警告",
++	"managedRuns.plan.node.name": "任务 {{id}}",
++	"managedRuns.plan.node.state": "状态 {{state}}",
++	"managedRuns.plan.node.errors": "检查错误: {{count}}",
++	"managedRuns.plan.node.warnings": "检查警告: {{count}}",
++	"managedRuns.plan.node.version": "在此版本中: {{kind}}",
++	"managedRuns.plan.node.waitsFor": "等待 {{tasks}}",
++	"managedRuns.plan.node.noReview": "不评审",
++	"managedRuns.plan.node.risk": "{{risk}} 风险",
++	"managedRuns.plan.node.testFirst": "测试先行",
++	"managedRuns.plan.version.kind.added": "新增",
++	"managedRuns.plan.version.kind.changed": "已更改",
++	"managedRuns.plan.version.kind.stale": "重新开始",
++	"managedRuns.plan.version.kind.stop": "停止",
++	"managedRuns.plan.version.graph": "新版本的图",
++	"managedRuns.plan.detail.empty": "选择一个任务以在此查看。",
++	"managedRuns.plan.detail.select": "显示 {{task}}",
++	"managedRuns.plan.detail.now": "现在",
++	"managedRuns.plan.detail.version": "在此版本中",
++	"managedRuns.plan.detail.check": "计划检查",
++	"managedRuns.plan.detail.doneWhen": "完成条件",
++	"managedRuns.plan.detail.mayChange": "可更改的路径",
++	"managedRuns.plan.detail.waitsFor": "等待的任务",
++	"managedRuns.plan.detail.neededBy": "等待此任务的任务",
++	"managedRuns.plan.detail.produces": "产物",
++	"managedRuns.plan.detail.howItRuns": "运行方式",
++	"managedRuns.plan.detail.state": "状态",
++	"managedRuns.plan.detail.activity": "活动",
++	"managedRuns.plan.detail.attempt": "尝试",
++	"managedRuns.plan.detail.waits": "等待",
++	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.review": "评审",
++	"managedRuns.plan.detail.checks": "检查",
++	"managedRuns.plan.detail.risk": "风险",
++	"managedRuns.plan.detail.covers": "覆盖的需求",
++	"managedRuns.plan.detail.ownerChecks": "由所有者确认",
++	"managedRuns.plan.detail.otherProvider": "另一个 provider",
++	"managedRuns.plan.detail.decide": "在 Tasks 中决定",
+ 	"managedRuns.requests.title": "计划请求",
+ 	"managedRuns.requests.new": "请求计划",
+ 	"managedRuns.requests.state.planning": "计划中",
+diff --git a/frontend/src/renderer/styles.css b/frontend/src/renderer/styles.css
+index 1d6d3bb751..0d1da53e37 100644
+--- a/frontend/src/renderer/styles.css
++++ b/frontend/src/renderer/styles.css
+@@ -2050,6 +2050,54 @@ textarea,
+ 	}
+ }
+ 
++/* Plan graph of a managed run: a task that runs now. Its node has a ring in
++ * the task's own status color that breathes, and dots move along the lines
++ * into it. Only opacity and the dash offset change: nothing moves or resizes.
++ * With reduced motion the ring stands still and the dots are not drawn; the
++ * status color on the border and the lines stays. */
++@keyframes plan-graph-live {
++	0%,
++	100% {
++		opacity: 0.2;
++	}
++	50% {
++		opacity: 1;
++	}
++}
++
++@keyframes plan-graph-flow {
++	from {
++		stroke-dashoffset: 40;
++	}
++	to {
++		stroke-dashoffset: 0;
++	}
++}
++
++.plan-graph-node--live::after {
++	position: absolute;
++	inset: -1px;
++	border-radius: inherit;
++	box-shadow: 0 0 0 3px color-mix(in oklch, var(--plan-graph-status) 45%, transparent);
++	pointer-events: none;
++	content: "";
++	animation: plan-graph-live 1.8s ease-in-out infinite;
++}
++
++.plan-graph-flow {
++	animation: plan-graph-flow 1.4s linear infinite;
++}
++
++@media (prefers-reduced-motion: reduce) {
++	.plan-graph-node--live::after {
++		animation: none;
++		opacity: 1;
++	}
++	.plan-graph-flow {
++		display: none;
++	}
++}
++
+ @keyframes ao-startup-logo-breathe {
+ 	0%,
+ 	100% {
