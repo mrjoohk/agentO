@@ -2037,3 +2037,32 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에서의 확인: 재구성 뒤 종 단추의 수, turn 동안 Run의 Step 수. 다음 실측에서 본다 |
 
 진척: 값 그대로. F32·F33은 16차 실측이 찾은 작은 결함이고, 이번에 B16·B01의 남은 것에서 빠진다. 실제 daemon 확인은 다음 실측의 몫이다. Σ 3081, 96.28%. 수용 시험 87% 그대로.
+
+### 6.106 17차 실측: b77의 실제 daemon 확인 (2026-12-21, 새 PC)
+
+사용자가 "b77 실측"을 고르고 시나리오를 "미리 허락"했다. 계획에서 벗어난 곳은 없었다.
+- Run: `run-plan-56ea7893bd4a`. 16차 데이터는 `~/.ao-e2e.pre17`로 옮겨 두었다.
+- 절차: `b12_runbook.md` 28절.
+- 구독 사용: 계획 에이전트 1번, Codex attempt 1개, Claude 리뷰 1번.
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | `setup -MaxWorkers 2` → `host.max_validations` 2 → `isolation-check`(5/5) → `start -AllowOrigin http://localhost:5199`(그 origin 200, `127.0.0.1:5199` 403) → `register` |
+| 계획 | 드라이버로 같은 요구 3개를 보냈다(12:55:30). 23초 뒤 태스크 1개의 계획이 나왔고 질문은 없었다. 화면 "Approve plan" |
+| turn 끝의 지연(b76, F33의 거르기와 함께) | T01의 turn이 03:57:54.065(UTC)에 끝나고 0.173초 뒤 원장에 `CompletionReported`(seq 8)가 남았다. 16차는 0.216초, 13~15차는 평균 약 1.5초였다 |
+| 거르기를 지난 신호(F33) | 그 worker 세션의 `session_updated`는 137개다(turn 1분 34초 동안 124개). daemon의 거르기 규칙을 AO 변경 기록(`change_log`)에 그대로 적용하면 지나는 것은 5개다: 처음 본 쉼, 일함, turn 끝의 쉼, 정리 때의 나감 두 번(끝 표시 전후). 읽기 전용으로 셌다. daemon은 넘긴 수를 따로 남기지 않아 Run의 Step 수는 직접 세지 못했다 |
+| 최종 패키지 | 12:58:16(seq 16). 종 단추 "1 unread notifications"(`…:run:apply:16`) |
+| 대상 이동 | 12:58:58에 시험 저장소 `main`에 README 한 줄을 commit했다(adc82b5 → 6f5e415). 1초 뒤 원장에 `UnmanagedObserved`(seq 17)가 남고, 화면 "Activity outside this run"에 이동이 보였다 |
+| 재구성 뒤 알림(F32) | 화면 "Approve apply"(12:59:20) → 거부(`ApplyFailed`, seq 19) → 재구성(seq 20~23) → 새 패키지(seq 24, 12:59:24.810). 재구성 동안 앞 알림(apply:16)은 열린 채였다. 12:59:24.885에 새 알림(apply:24)과 함께 읽음으로 닫혔다. API `unreadCount` 1, `unresolvedCount` 1, 종 단추 "1 unread notifications"(16차는 2) |
+| 적용 | 다시 화면 "Approve apply"(A1) → `main` 6f5e415 → 1a9910c(소유자 commit 위). pytest 6개 통과. `python -I`로는 pytest를 찾지 못해 보통 모드로 돌렸다 |
+| 적용 뒤 알림 | apply:24는 닫히고 읽지 않음으로 남아 종 단추는 1이다. CL-154의 사용자 결정 "교체한 알림만 읽음 처리"대로다: 끝난 결정의 알림은 닫기만 한다 |
+| 정리 | 화면 "Clean up work trees" → `WorkspacesCleaned`(seq 27). 작업 트리, 브랜치, 검증용 작업 트리가 지워졌다 |
+| 되돌리기 | 개발 서버 종료 → `stop` → `start`(기본): `localhost:5199`·`127.0.0.1:5199` 403, `app://renderer` 200 → `stop` |
+| 기록 | `b12\logs\facts-run17-ui.txt`(27건), `samples-run17-ui.jsonl`(106), `sse-run17-ui.log`(163) |
+| 찾은 것 | 없음 |
+
+진척:
+- B12 91 → 92. b77을 실제 daemon과 화면에서 확인했다.
+- B16과 B01은 그대로다. F32·F33의 실제 확인이 남은 것에서 빠진다.
+
+Σ 3081 → 3083, 96.28% → 96.34%. 수용 시험 87% 그대로.
