@@ -376,6 +376,7 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F31 | 계획 라운드(Run마다 3)가 다해도 "Ask for a new plan version"이 열려 있다. 계획 에이전트가 돌고 제안까지 낸 뒤에야 엔진이 `budget exhausted: planning rounds`로 거부한다(구독 호출 하나가 버려짐). 남은 라운드는 화면에 없다 | **고침(12-20, b75, CL-154, 6.102)**: 엔진 `PlanningRoundsLeft`. AO는 남은 라운드가 0이면 계획 에이전트를 부르기 전에 409로 거부하고, Run 상세의 `planningRoundsLeft`로 알린다. 화면은 0이면 요청 양식 대신 안내를 보인다. 실제 daemon 확인(12-21 16차 실측, 6.104): 라운드 0에서 화면은 양식 대신 안내를 보이고, API 요청은 409(209 ms)로 계획 에이전트를 부르지 않았다 |
 | F32 | 실제 재구성(적용 거부 → 재구성 → 새 패키지)에서 앞의 적용 승인 알림이 읽지 않음으로 남아 종 단추가 "2 unread notifications"다(열린 알림 1). 재구성 동안 Run이 적용 대기를 떠나므로 서비스가 그 알림을 결정이 끝난 것으로 닫고(`Resolve`), 새 패키지의 알림은 새 결정으로 온다. b75의 교체 경로(`ResolveReplaced`)는 두 결정을 한 Step에서 볼 때만 탄다 | **고침(12-21, b77, CL-156, 6.105)**: Run이 거부된 적용 뒤 다시 짜이는 동안 적용 승인의 알림을 그대로 두고, 새 패키지(또는 보류)가 오면 교체 경로가 읽음으로 닫는다. 그동안 취소되면 전처럼 닫는다. 실제 daemon 확인(12-21, 17차 6.106): 재구성 동안 앞 알림이 열린 채였고, 새 패키지 때 읽음으로 닫혀 종 단추가 1이었다 |
 | F33 | b76의 깨우기가 지나치게 잦다. AO는 대화 기록(turn·활동)의 trigger도 `session_updated`를 내서, worker turn 하나(1분 48초) 동안 그 세션의 신호가 약 120번 왔다. 서비스는 그때마다 Run을 깨워 Step한다(git 읽기 포함). turn의 끝을 아는 지연은 0.216초로 줄었다 | **고침(12-21, b77, CL-156, 6.105)**: daemon의 구독이 세션마다 마지막 활동 상태와 끝을 기억하고 바뀐 신호만 넘긴다(16차의 신호 125개 → 5개). turn의 끝·묻기·세션의 끝은 여전히 바로 본다. 실제 daemon 확인(12-21, 17차 6.106): turn의 끝을 0.173초에 알았다. 그 세션의 신호 137개 가운데 거르기를 지나는 것은 5개다(AO 변경 기록에 같은 규칙을 적용해 셈) |
+| F34 | 결과를 다시 쓰는 검증도 host의 검증 슬롯과 메모리를 기다린다. 엔진(`check`)이 host에 먼저 묻고(`admitValidation`), 앞의 통과 결과를 다시 쓸 수 있는지는 그 뒤 검증 runner(`Run`, `Prior`)가 본다. 18차에서 T02만 든 통합 검증이 메모리 바닥으로 2분 16초 기다린 뒤 T02 후보의 결과를 0 ms로 다시 썼고, 그동안 T01의 리뷰도 `integration_first`로 그 뒤에 섰다. 다시 쓰는 검증은 작업 트리도 메모리도 쓰지 않는다 | 다음 단계에서 정함 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -683,3 +684,29 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
 - 거르기를 지난 신호의 수는 AO DB의 `change_log`(`session_updated`)를 읽기 전용으로 읽어, 세션마다 마지막 활동 상태와 끝이 바뀐 행만 센다. daemon은 이 수를 따로 남기지 않는다.
 - 적용 뒤 종 단추의 1은 끝난 결정의 알림이다. CL-154의 사용자 결정대로 닫기만 하고 읽음으로 하지 않는다.
 - 시험 저장소의 pytest는 `python -I`로는 찾지 못한다. 내려받은 트리에서 보통 모드(`python -m pytest -q -p no:cacheprovider`)로 돌린다.
+
+## 29. 18차 실측(실제 Run의 후보 검증 병렬) — 2026-12-21
+
+결과 표는 `evaluation_plan.md` 6.107절이다. 사용자가 "후보 검증 병렬 실측"을 고르고 시나리오를 "미리 허락"했다.
+
+준비:
+- 17차 데이터를 `C:\Users\user\.ao-e2e.pre18`로 옮겨 보관했다.
+- 28절과 같다: `$env:B12_CODEX_DIR`, `setup -MaxWorkers 2`, `isolation-check`, `start -AllowOrigin http://localhost:5199`, `register`.
+- `setup` 뒤 `data\managedrun\config.json`에서 `host.max_validations`를 2로, 검증 profile `pytest`에 60초 검사를 더했다:
+  `{"id": "settle", "required": true, "timeout_sec": 180, "argv": ["python", "-I", "-B", "-c", "import time; time.sleep(60)"]}`.
+  이 저장소의 pytest는 1초쯤이라 그대로는 두 검증이 겹칠 수 없다.
+- 요청 파일: 요구 2개(곱셈, 나눗셈, `packageId` b12-calc-round18). 메모에 "요구마다 태스크 하나로 나눈다(REQ-01은 T01, REQ-02는 T02). 두 태스크는 서로 다른 파일만 바꾸므로 함께 진행할 수 있다"를 적었다.
+- daemon을 띄운 뒤 commit 여유가 4.6 GB였다(다른 프로젝트 세션의 평가가 메모리를 씀). 그 프로그램은 건드리지 않고, 계획 에이전트를 부르기 전에 commit 여유가 14 GB 넘게 두 번 이어질 때까지 기다렸다.
+
+절차와 결과:
+1. 드라이버로 요청 → 24초 뒤 태스크 2개의 계획. 화면 "Approve plan".
+2. 기준선(약 61초) 뒤 worker 둘이 함께 돌았다. 두 turn은 9초 차이로 끝났다.
+3. 두 후보 검증이 52.8초 동안 함께 돌았다(표본 24개, 화면의 검증 2/2, pool 작업 트리 둘).
+4. 그 뒤 다른 세션의 평가가 다시 메모리를 써 통합 검증이 2분 16초 기다렸고, T01의 리뷰는 그 뒤에 섰다. 그 통합 검증은 결과를 0 ms로 다시 썼다(F34).
+5. 최종 패키지 → 화면 "Approve apply"(A1) → pytest 4개 통과 → 화면 "Clean up work trees".
+6. 기록을 `b12\logs\facts-run18-ui.txt`, `samples-run18-ui.jsonl`, `sse-run18-ui.log`로 옮겼다. 개발 서버 종료 → `stop` → `start`(기본)로 403 확인 → `stop`.
+
+알아 둘 것:
+- 후보 검증이 겹치려면 검증이 worker 둘의 끝 차이보다 길어야 한다. 이번 두 turn은 9초 차이였다.
+- 겹침은 2초 표본의 `activities`(종류 `candidate`, 태스크 둘)와 원장의 `ValidationCompleted` 시각에서 `duration_ms`를 빼 잰다.
+- 이 PC는 다른 프로젝트 세션(GPU 평가)이 몇 분씩 10 GB 넘는 메모리를 쓴다. 실측 전에 자원 예약 상태와 commit 여유를 본다.
