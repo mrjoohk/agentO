@@ -1,0 +1,83 @@
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+index a2274c6e73..b6b5b66ca4 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+@@ -242,7 +242,7 @@ describe("ManagedRunPlanGraph", () => {
+ 				task("T08", "Benchmark both", { depends_on: [{ task: "T02", kind: "code" }] }),
+ 			],
+ 		};
+-		const preview = { carried: ["T01", "T02", "T03", "T04", "T05"], changed: ["T06"], removed: ["T07"], new: ["T08"], stale: [], stop: [], manifest_remove: [], paused: ["T06"] };
++		const preview = { carried: ["T01", "T02", "T03", "T04", "T05"], changed: ["T06"], removed: ["T07"], new: ["T08"], stale: [], stop: ["T06/att-9f2c"], manifest_remove: [], paused: ["T06"] };
+ 		const view = render(<ManagedRunPlanGraph plan={version} base={plan} preview={preview} />);
+ 		const node = (id: string) => view.container.querySelector<HTMLButtonElement>(`button[data-task="${id}"]`)!;
+ 		expect(node("T08")).toHaveAccessibleName("Task T08. Benchmark both. in this version: added. waits for T02");
+@@ -257,7 +257,7 @@ describe("ManagedRunPlanGraph", () => {
+ 		expect(Object.keys(tones).some((edge) => edge.endsWith(">T07"))).toBe(false);
+ 		expect(screen.getByTestId("plan-graph-removed")).toHaveTextContent("Removed in this version: T07 Release notes");
+ 		await user.click(node("T06"));
+-		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("In this versionStart again under the new definitionPaused until you decide");
++		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("In this versionStart again under the new definitionAttempts that endPaused until you decide");
+ 	});
+ 
+ 	it("keeps unknown and self dependencies on the task and draws a cycle's line back as an error only when the check says so (T-PG3)", () => {
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+index 1037304db7..0da94a338d 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+@@ -19,6 +19,7 @@ import {
+ 	layoutPlanGraph,
+ 	placePlanChecks,
+ 	planTaskGroup,
++	planStoppedTask,
+ 	planTaskRuns,
+ 	planVersionKinds,
+ 	stepPlanGraphZoom,
+@@ -516,7 +517,8 @@ function TaskDetail({ task, plan, edges, isTask, state, activity, found, preview
+ 	const edgeNote = (kind: string, artifact?: string) => <span className="text-muted-foreground">{[kind, artifact].filter(Boolean).join(" · ")}</span>;
+ 	const neededBy = edges.filter((edge) => edge.from === task.id);
+ 	const artifacts = (plan.artifacts ?? []).filter((artifact) => task.produces?.includes(artifact.id));
+-	const versionLists = VERSION_LISTS.filter(([name]) => preview?.[name]?.includes(task.id));
++	// The attempts a version ends are listed as "<task>/<attempt>"; the other lists name tasks.
++	const versionLists = VERSION_LISTS.filter(([name]) => preview?.[name]?.some((entry) => (name === "stop" ? planStoppedTask(entry) : entry) === task.id));
+ 	const decides = Boolean(onShowTask && state?.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification"));
+ 	const heading = "mb-1 text-[11px] font-medium text-muted-foreground";
+ 	const pairs = "m-0 grid grid-cols-[max-content_1fr] gap-x-2.5 gap-y-0.5 [&_dd]:m-0 [&_dd]:min-w-0 [&_dd]:break-words [&_dt]:text-muted-foreground";
+diff --git a/frontend/src/renderer/components/managedRunPlanLayout.test.ts b/frontend/src/renderer/components/managedRunPlanLayout.test.ts
+index 46d9d7f0a7..bc50bd12c4 100644
+--- a/frontend/src/renderer/components/managedRunPlanLayout.test.ts
++++ b/frontend/src/renderer/components/managedRunPlanLayout.test.ts
+@@ -175,7 +175,8 @@ describe("task states", () => {
+ 	});
+ 
+ 	it("takes a task's kind in a new version from the first list of the preview that names it", () => {
+-		const kinds = planVersionKinds({ carried: ["T01"], changed: ["T02", "T04"], removed: ["T07"], new: ["T04", "T09"], stale: ["T02", "T05"], stop: ["T05", "T06"], manifest_remove: [] });
++		const kinds = planVersionKinds({ carried: ["T01"], changed: ["T02", "T04"], removed: ["T07"], new: ["T04", "T09"], stale: ["T02", "T05"], stop: ["T05/att-1a", "T06/att-2b"], manifest_remove: [] });
++		// The attempts a version ends come as "<task>/<attempt>": the kind is the task's.
+ 		expect(Object.fromEntries(kinds)).toEqual({ T04: "added", T09: "added", T02: "changed", T05: "stale", T06: "stop" });
+ 		expect(planVersionKinds(undefined).size).toBe(0);
+ 	});
+diff --git a/frontend/src/renderer/components/managedRunPlanLayout.ts b/frontend/src/renderer/components/managedRunPlanLayout.ts
+index 99f094e753..b85fef4bc4 100644
+--- a/frontend/src/renderer/components/managedRunPlanLayout.ts
++++ b/frontend/src/renderer/components/managedRunPlanLayout.ts
+@@ -296,10 +296,19 @@ export function planTaskRuns(group: PlanTaskGroup | undefined): group is "workin
+ 
+ export type PlanVersionKind = "added" | "changed" | "stale" | "stop";
+ 
++/**
++ * The task an entry of the preview's "stop" list names. The engine lists the
++ * attempts a version ends as "<task>/<attempt>"; the other lists name tasks.
++ */
++export function planStoppedTask(entry: string): string {
++	const cut = entry.indexOf("/");
++	return cut < 0 ? entry : entry.slice(0, cut);
++}
++
+ /** What a new plan version does to each task, as the engine's preview lists it: the first list that names the task. */
+ export function planVersionKinds(preview: ManagedRunMigrationPreview | undefined): Map<string, PlanVersionKind> {
+ 	const kinds = new Map<string, PlanVersionKind>();
+-	const lists: Array<[string[] | undefined, PlanVersionKind]> = [[preview?.new, "added"], [preview?.changed, "changed"], [preview?.stale, "stale"], [preview?.stop, "stop"]];
++	const lists: Array<[string[] | undefined, PlanVersionKind]> = [[preview?.new, "added"], [preview?.changed, "changed"], [preview?.stale, "stale"], [preview?.stop?.map(planStoppedTask), "stop"]];
+ 	for (const [list, kind] of lists) for (const id of list ?? []) if (!kinds.has(id)) kinds.set(id, kind);
+ 	return kinds;
+ }

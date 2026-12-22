@@ -377,6 +377,9 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F32 | 실제 재구성(적용 거부 → 재구성 → 새 패키지)에서 앞의 적용 승인 알림이 읽지 않음으로 남아 종 단추가 "2 unread notifications"다(열린 알림 1). 재구성 동안 Run이 적용 대기를 떠나므로 서비스가 그 알림을 결정이 끝난 것으로 닫고(`Resolve`), 새 패키지의 알림은 새 결정으로 온다. b75의 교체 경로(`ResolveReplaced`)는 두 결정을 한 Step에서 볼 때만 탄다 | **고침(12-21, b77, CL-156, 6.105)**: Run이 거부된 적용 뒤 다시 짜이는 동안 적용 승인의 알림을 그대로 두고, 새 패키지(또는 보류)가 오면 교체 경로가 읽음으로 닫는다. 그동안 취소되면 전처럼 닫는다. 실제 daemon 확인(12-21, 17차 6.106): 재구성 동안 앞 알림이 열린 채였고, 새 패키지 때 읽음으로 닫혀 종 단추가 1이었다 |
 | F33 | b76의 깨우기가 지나치게 잦다. AO는 대화 기록(turn·활동)의 trigger도 `session_updated`를 내서, worker turn 하나(1분 48초) 동안 그 세션의 신호가 약 120번 왔다. 서비스는 그때마다 Run을 깨워 Step한다(git 읽기 포함). turn의 끝을 아는 지연은 0.216초로 줄었다 | **고침(12-21, b77, CL-156, 6.105)**: daemon의 구독이 세션마다 마지막 활동 상태와 끝을 기억하고 바뀐 신호만 넘긴다(16차의 신호 125개 → 5개). turn의 끝·묻기·세션의 끝은 여전히 바로 본다. 실제 daemon 확인(12-21, 17차 6.106): turn의 끝을 0.173초에 알았다. 그 세션의 신호 137개 가운데 거르기를 지나는 것은 5개다(AO 변경 기록에 같은 규칙을 적용해 셈) |
 | F34 | 결과를 다시 쓰는 검증도 host의 검증 슬롯과 메모리를 기다린다. 엔진(`check`)이 host에 먼저 묻고(`admitValidation`), 앞의 통과 결과를 다시 쓸 수 있는지는 그 뒤 검증 runner(`Run`, `Prior`)가 본다. 18차에서 T02만 든 통합 검증이 메모리 바닥으로 2분 16초 기다린 뒤 T02 후보의 결과를 0 ms로 다시 썼고, 그동안 T01의 리뷰도 `integration_first`로 그 뒤에 섰다. 다시 쓰는 검증은 작업 트리도 메모리도 쓰지 않는다 | 다음 단계에서 정함 |
+| F35 | 실측이 아니라 B23 설계 검토(2026-12-21)에서 코드로 찾음. 리뷰어가 worker와 다른 회사인지를 binding의 **이름**으로 견준다. 시험 설정의 `worker-claude`와 `review-claude`는 이름이 달라서, 같은 Claude인데도 최종 패키지에 `different_provider`로 적힌다(`engine/integrate.go`). 다른 회사의 리뷰를 요구하는 태스크(`provider_must_differ`)가 한도에 걸리면 `worker-claude`로 넘어가는 것도 막지 못한다(`router/handoff.go`: 규칙 함수를 그 이름들로 불러 확인). 리뷰 정책 `different_provider`는 리뷰를 시작할 때 확인하지 않는다. 지금까지의 실측은 worker가 모두 Codex라 드러나지 않았다 | 고침(12-21, b79, CL-159, 6.109): 모델 회사로 견준다. 모르면 다르다고 하지 않는다. 계획 검사, 인계, 리뷰 시작에서 막고 최종 패키지에 양쪽 회사를 적는다. 실제 Claude worker로는 아직 |
+| F36 | 19차에서 찾음. 새 계획 버전의 미리보기에서 끝낼 attempt 목록 `stop`은 `T03/att-55f56b7fc309`처럼 "태스크/attempt"인데, 계획 그래프(b78)는 태스크 ID와 그대로 견줬다. 그 태스크의 상세에 "Attempts that end" 줄이 빠지고, `stop`에만 있는 태스크는 구분 표시도 받지 못한다. 화면 시험의 견본이 `stop`을 태스크 ID로 줬다 | 고침(12-21, b80, CL-160, 6.110): `/` 앞을 태스크로 읽는다. 실제 데이터로 확인 |
+| F37 | 19차에서 찾음. 계획 그래프는 "실행 중" 고리와 들어오는 선의 흐르는 점을 태스크의 상태 이름으로만 붙인다. 새 버전이 걸려 worker가 끝난 뒤 멈춘 `implementing`(`wait_reason` `plan_migration_proposed`, turn 닫힘, 19차에서 3분 29초)과 검증 슬롯을 기다리는 `validating`도 실행 중으로 그린다. 태스크 목록 줄과 상세는 대기 사유를 보인다 | 다음 단계에서 정함. 후보: 태스크에 `wait_reason`이나 `hold_reason`이 있으면 고리와 흐르는 점을 붙이지 않는다 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -710,3 +713,32 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
 - 후보 검증이 겹치려면 검증이 worker 둘의 끝 차이보다 길어야 한다. 이번 두 turn은 9초 차이였다.
 - 겹침은 2초 표본의 `activities`(종류 `candidate`, 태스크 둘)와 원장의 `ValidationCompleted` 시각에서 `duration_ms`를 빼 잰다.
 - 이 PC는 다른 프로젝트 세션(GPU 평가)이 몇 분씩 10 GB 넘는 메모리를 쓴다. 실측 전에 자원 예약 상태와 commit 여유를 본다.
+
+## 30. 19차 실측(계획 그래프를 실제 daemon의 화면에서) — 2026-12-21
+
+결과 표는 `evaluation_plan.md` 6.110절이다. 사용자가 "계획 그래프 실제 daemon 화면 확인"을 요청하고 범위를 "실행·새 버전까지 보고 취소"로, 계획 검사 표시는 "보지 않음"으로 골랐다. 새 버전 승인, 적용 승인, 계획 에이전트 호출은 범위에 없다.
+
+준비:
+- 18차 데이터를 `C:\Users\user\.ao-e2e.pre19`로 옮겨 보관했다.
+- 29절과 같다: `$env:B12_CODEX_DIR`, `setup -MaxWorkers 2`, `isolation-check`, `start -AllowOrigin http://localhost:5199`, `register`.
+- `setup` 뒤 `data\managedrun\config.json`의 검증 profile `pytest`와 `pytest-policy`에 30초 검사를 더했다:
+  `{"id": "settle", "required": true, "timeout_sec": 180, "argv": ["python", "-I", "-B", "-c", "import time; time.sleep(30)"]}`.
+  `host.max_validations`는 그대로 1이다. 검증 중과 리뷰 중이 화면에 몇 표본 동안 보이게 하려는 것이다.
+- 개발 서버 `ao-renderer-web-daemon`(5199), 페이지 `http://localhost:5199/#/managed-runs`.
+
+순서:
+1. `create -Plan nine` → Run 상세를 연다. 승인 대기의 그래프(노드, 선, 모양 요약, digest, 줌, List·Graph, 상세).
+2. 화면 "Approve plan". 2초마다 노드의 글·좌표를 daemon의 Run 상세와 견준다(페이지 안에서 `fetch`로 같은 daemon을 읽어 `button[data-task]`의 글과 `data-live`, `path[data-flow]`와 견줌).
+3. T01·T02가 통합되고 T03이 일하는 동안 `propose-migration -Plan nine-v2`. 알림 안의 버전 그래프를 미리보기와 견준다.
+4. 화면 "Withdraw plan version" → Run이 이어지는 것을 본다.
+5. 화면 "Cancel run" → 취소된 Run의 그래프. 테마를 어둡게 바꿔 본다.
+6. 화면 "Clean up work trees". 일하던 worker가 있으면 한 번 더 누른다(첫 번째는 남기고, 두 번째에 에이전트를 멈춘다).
+7. `reports`로 기록을 남기고, 개발 서버 종료 → `stop` → `start`(기본)로 403을 확인 → `stop`.
+
+알아 둘 것:
+- 드라이버로 만든 Run에는 계획 요청이 없어 계획 검사 표시가 그래프에 나오지 않는다. 그것을 보려면 계획 에이전트가 만든 계획이 필요하다(구독 사용).
+- 미리보기의 `stop`은 "태스크/attempt"다. 나머지 목록은 태스크 ID다(F36).
+- 새 버전이 걸려 있는 동안 끝난 worker의 태스크는 `implementing`인 채 멈춘다. 그래프는 그것을 실행 중으로 그린다(F37).
+- 화면 소스를 고치다 형 오류가 나면 개발 서버가 페이지를 통째로 다시 읽는다. 페이지 안에 심은 기록은 그때 사라진다.
+- 취소한 Run의 일하던 worker는 정리를 두 번 눌러야 멈춘다. 저장되지 않은 변경이 있는 작업 트리는 남는다.
+- 이번 Run의 Codex 세션 4개가 `~/.codex`에 남아 있다. 18차의 세션 둘도 그대로다. 보관은 사용자가 정한다.

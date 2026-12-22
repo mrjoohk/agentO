@@ -2115,3 +2115,54 @@ b44(계획 이행)·b43(재구성)을 실제 daemon과 실제 Codex worker로 �
 | 하지 않은 것 | 실제 daemon에 붙인 화면 확인(T-PG12): origin 허용과 계획 승인이 필요해 다음 실측에서 본다. 축소 모션을 OS 설정으로 켠 화면. 포장한 앱(Electron)에서의 확인. 태스크가 많은 실제 계획에서 건너뛰는 선의 읽기(OQ-PG4)와 처음 배율(OQ-PG7) |
 
 진척: 값 그대로. G0은 P0 밖이다(B22). Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.109 리뷰어 독립을 모델 회사로 판단: 엔진과 AO patch b79 (2026-12-21, 새 PC, CL-159)
+
+B23 설계 검토가 찾은 F35의 고침이다. 결정과 규칙은 CL-159, 설계는 `b23_account_aware_assignment_design.md` 7절. 구독은 쓰지 않았고 daemon도 띄우지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 고치기 전의 재현 | 규칙 함수 `router.DecideHandoff`를 시험 설정의 이름(`worker-codex`, `worker-claude`, `review-claude`)과 "다른 회사의 리뷰 필수"로 불러 `handoff → worker-claude`를 확인 |
+| 새 시험(엔진) | `TestLintReviewerFromAnotherProvider`(6가지), `TestDecideHandoffKeepsTheReviewerIndependent`(5가지), `TestE2EPackageNamesTheReviewersProvider`(다른 회사·같은 회사·모름, 설정을 바꾸고 재구성한 패키지도 같은 말), `TestE2EHandoffKeepsTheReviewIndependent`(필수면 기다림, 아니면 인계하고 패키지에 worker 둘을 적음), `TestE2EPlanNeedsAReviewerOfAnotherProvider`, `TestE2EReviewWaitsForAReviewerOfAnotherProvider`(보류, 같은 설정의 retry는 다시 보류, 고친 설정의 retry는 worker turn 없이 리뷰 1번으로 끝남) |
+| 새 시험(AO 서비스) | `TestBindingVendors`, `TestReviewerVendorSetting`, `TestFinalPackageNamesTheVendorsOfTheSettings`(worker가 `codex`인 프로젝트와 `claude-code`인 프로젝트를 서비스로 끝까지 돌려 패키지의 글과 계획 검사를 봄), `TestPolicyRefFollowsTheEnforcedSettings`에 `vendor` 경우 |
+| 변이 확인 | 고친 곳 8군데를 하나씩 되돌림(이름으로 견줌 둘, 정책 칸 무시, 리뷰 시작의 보류 없음, retry가 worker로 감, 인계된 worker를 빼고 셈, 패키지가 지금 설정을 씀, 검사에 회사를 넘기지 않음). 8개 모두 시험이 잡음 |
+| 엔진 전체 | 25개 패키지 통과, 실패 0(engine 855.2초) |
+| AO | 서비스 132.4초, 세션 어댑터 37.1초, daemon 8.8초(알려진 Windows 실패 `TestStabilizeWorkingDirectoryChdirsToDataDir`은 건너뜀), httpd 9.7초, SQLite 저장소 50.7초: 모두 통과 |
+| AO patch | patch 작업 트리 HEAD `419f768dfe`(b79), tree `5f6ff3312dc3b228ac004473677ec4319dace159`. `package_check.sh e16e6f002 419f768dfe`: patch 69개 적용, 같은 tree, 빌드, 서비스·httpd 시험 통과, PACKAGE CHECK OK |
+| `ao.exe` | 12-21 21:37에 b79까지로 다시 빌드. 띄우지 않았다 |
+| 하지 않은 것 | 엔진의 비동기 검증 방식 전체(`MANAGEDRUN_ASYNC_CHECKS=1`, `MANAGEDRUN_RUN_VALIDATIONS=3`)와 회귀 스크립트. AO 서비스 시험은 비동기 방식으로 돈다. 실제 daemon과 실제 Claude worker에서의 확인 |
+
+진척: 값 그대로(찾은 결함의 고침). Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.110 19차 실측: 계획 그래프를 실제 daemon의 화면에서 봄, 찾은 F36의 고침 b80 (2026-12-21, 새 PC, CL-160)
+
+사용자가 "계획 그래프 실제 daemon 화면 확인"을 요청하고 범위를 "실행·새 버전까지 보고 취소"로, 계획 검사 표시는 "보지 않음"으로 골랐다. 6.108이 남긴 T-PG12다. P0 밖(B22)이다.
+- Run: `run-d50f63c9b23a`(드라이버 계획 nine: 태스크 4개, T03이 T01을 `code`로 기다림). 18차 데이터는 `~/.ao-e2e.pre19`로 옮겨 두었다.
+- 절차: `b12_runbook.md` 30절. 설계 문서의 기록: `b22_plan_graph_design.md` 14절.
+- `ao.exe`는 실측 때 b77 빌드였다(b78은 화면만). 화면은 개발 서버가 AO 작업본의 소스를 읽었다. 대상 브랜치는 바뀌지 않았다(`main` adc82b5 그대로).
+- 구독 사용: Codex attempt 4개(T01·T02·T03은 끝까지, T04는 시작 21초 뒤 취소됐고 그 worker는 두 번째 정리가 멈출 때까지 1분 54초 돌았다), Claude 리뷰 2번. 계획 에이전트는 부르지 않았다.
+- 시각은 한국 시각이다(원장은 UTC, 9시간 앞).
+
+| 항목 | 결과 |
+|---|---|
+| 준비 | 18차와 같다(`setup -MaxWorkers 2`, `isolation-check` 5/5, `start -AllowOrigin http://localhost:5199`, `register`). 검증 중 상태가 화면에 보이도록 시험 데이터의 검증 profile `pytest`·`pytest-policy`에 30초 검사(`settle`)를 더했다. `host.max_validations`는 1 |
+| 화면과 daemon의 대조 | 화면 안에서 2초마다 그래프 노드의 글·좌표와 daemon의 Run 상세를 견줘 기록했다. 승인 대기부터 새 버전 제안까지 상태가 어긋난 표본 0건, 좌표가 바뀐 표본 0건. 그 뒤(거두기·취소·정리)는 단계마다 한 번씩 견줬고 모두 같았다. daemon의 Run 상세는 2초마다 따로 남겼다(266개, 상태가 다른 구간 20개) |
+| 승인 대기(21:19) | "Plan" 구역이 그래프로 열렸다. 노드 4개, 선 `T01>T03`(code) 하나, "Tasks 4 · steps 2 · side by side up to 3", digest `sha256:9bc54c84f4f0`. 노드 셋째 줄 `worker-codex · independent session`. 계획 요청이 없는 Run이라 계획 검사 표시는 없다(설계 7절의 한계 그대로). 줌 100 → 80 → 100%에서 좌표 그대로, List·Graph 전환, T03 상세의 "Waits for T01 code" |
+| 계획 승인(화면, 21:19:52) | T01·T02 `reserved` → `implementing · attempt 1`, 노드에 고리(`plan-graph-live` 1.8초, 움직임 `running`). T03 `blocked`(`dependency:T01`), T04 `ready`(worker 상한 2). 들어오는 선이 없는 첫 태스크라 흐르는 점은 없다 |
+| 검증·리뷰(21:20:57~21:22:10) | T01 `validating · checks running`(후보 검증 31.1초) → `reviewing · reviewer running` → 21:21:40 `integrated`. T02는 검증 슬롯을 기다리는 동안 `validating`(글에 "checks running" 없음), 이어 검증 31.4초 → 리뷰 → 21:22:10 `integrated`. 끝난 태스크는 체크 글리프이고 고리가 없다 |
+| 들어오는 선(21:22:01~) | T01이 통합되자 T03이 `reserved` → `implementing`이 되고, 선 `T01>T03`이 작업 중 색(`rgb(37, 99, 235)`)이 되며 흐르는 점이 붙었다(`plan-graph-flow` 1.4초, 움직임 `running`). 거둔 뒤 T03이 `validating`이 되자 선도 검증 중 색이 됐다 |
+| 새 버전 제안(21:22:35, `propose-migration -Plan nine-v2`) | 알림 안에 "The new version as a graph". T01 `changed`, T05 `added`(파선 테두리), T03 `starts over`, T02는 표시 없음, "Removed in this version: T04 …", digest `sha256:26712ad18e49`. daemon의 미리보기(승계 T02, 변경 T01, 제거 T04, 신규 T05, stale T03, 끝낼 attempt `T03/att-55f56b7fc309`, 멈춤 T01·T03·T04)와 같다. "Plan" 구역은 그대로 효력 있는 계획과 실행 상태를 보였고, T04는 `blocked`(`plan_migration_proposed`) |
+| 찾은 것 F36(고침) | 미리보기의 `stop`은 "태스크/attempt"로 오는데 그래프가 태스크 ID와 그대로 견줘, T03 상세의 "In this version"에 "Attempts that end" 줄이 빠졌다. 노드의 구분 표시는 T03이 `stale`에도 있어 맞았다. 화면 시험의 견본이 `stop`을 태스크 ID로 줘서 놓쳤다. `/` 앞을 태스크로 읽게 고치고(CL-160) 그 자리에서 실제 데이터로 "Start again, built on a changed task · Attempts that end · Paused until you decide" 세 줄을 확인했다 |
+| 찾은 것 F37(열림) | 21:23:04에 T03의 worker가 끝났지만 새 버전이 걸려 있어 태스크는 `implementing`인 채 멈췄다(`wait_reason` `plan_migration_proposed`, turn 닫힘). 21:26:33에 거둘 때까지 3분 29초다. 그래프는 고리와 흐르는 점을 상태 이름으로만 붙이므로(설계 결정 PG-18, `planTaskGroup`) 그동안 "실행 중"으로 그렸다. 태스크 목록 줄은 대기 사유를 보였다. 코드와 2초 표본으로 확인했고, 그 구간의 그래프를 따로 찍지는 않았다. 슬롯을 기다리는 `validating`도 같은 종류다 |
+| 거두기(화면, 21:26:33) | "Withdraw plan version" → 확인. 알림과 버전 그래프가 사라지고 Run이 이어졌다: T03 후보 고정·`validating · checks running`, T04 `reserved` → `implementing` |
+| 취소(화면, 21:26:58) | "Cancel run" → 확인. T03·T04 `cancelled`: 글에 취소선, 고리와 흐르는 점 없음, 선은 보통 색. 어두운 테마로 바꿔 바탕·노드·글자·선이 토큰 값으로 바뀌는 것을 봤다 |
+| 정리(화면, 21:27:43과 21:28:31) | 첫 번째: 작업 트리 3개와 그 브랜치, 검증 pool 폴더를 지우고 T04의 것은 "the worker session is still working"으로 남김. 두 번째: T04의 에이전트를 멈추고, 저장되지 않은 변경(`calc/sign.py`, `tests/test_sign.py`) 때문에 작업 트리는 남김(b74의 동작). 그 작업 트리와 브랜치 `ao/mr/att-26421810e2ca`는 시험 데이터 안에 남아 있다 |
+| 되돌리기 | 개발 서버 종료 → `stop` → `start`(기본): `localhost:5199`·`127.0.0.1:5199` 403, `app://renderer` 200 → `stop`. 30초 검사는 시험 데이터(`~/.ao-e2e`)의 설정에만 있다 |
+| 고침의 시험 | 배치 시험과 그래프 시험 하나씩을 엔진의 모양(`T06/att-…`)으로 바꿨다. 고침을 되돌리면 둘 다 실패한다(2 실패, 22 통과). 고친 뒤 배치·그래프·화면 시험 91개 통과, `npm run typecheck` 통과 |
+| AO patch | `b80_managedrun_plan_graph_stopped_attempts.patch`(화면 파일 4개, 17줄 더하고 5줄 뺌). patch 작업 트리 HEAD `cb5ece8f22`(b80), tree `e8799f2c91b183d54ad224fc2c6c7a0b702415b2`. `package_check.sh e16e6f002 cb5ece8f22`: patch 70개 적용, 같은 tree, 빌드, 서비스 95.679초·httpd 9.336초 통과, PACKAGE CHECK OK. `ao.exe`는 다시 빌드하지 않았다(화면만) |
+| 기록 | `b12\logs\facts-run19-ui.txt`(드라이버 `reports`), `facts-run19-ui-all.txt`(사실 34개 전부), `samples-run19-ui.jsonl` |
+| 보지 않은 것 | 계획 검사 표시(계획 에이전트가 만든 계획이 필요), 새 버전을 승인한 뒤의 그래프, 태스크가 많은 계획(OQ-PG4·OQ-PG7), 축소 모션, 포장한 앱. F37의 구간을 화면에서 따로 보지 않았다 |
+
+남은 것: 이 Run의 Codex 세션 4개가 `~/.codex`에 남아 있다(보관은 사용자가 정한다). F37은 다음 단계에서 정한다.
+
+진척: 값 그대로(P0 밖 B22의 확인과 찾은 결함의 고침). Σ 3085, 96.41%. 수용 시험 87% 그대로.
