@@ -120,11 +120,10 @@ type Deps struct {
 	// owner's and say nothing about it (F35). A task that needs such a review
 	// is not planned, handed off or reviewed without it.
 	Vendor func(binding string) string
-	// WorkerRules returns, for one plan check, the owner's rules on which
-	// worker binding may take a task of a risk: the reason a binding is
-	// refused, "" for one that may. It is asked once per check, so its answers
-	// are of one moment. Nil: every binding the plan names may.
-	WorkerRules func() func(binding, risk string) string
+	// WorkerRules returns, for one plan check, the owner's rules on the
+	// workers tasks name. It is asked once per check, so its answers are of
+	// one moment. Nil: every binding the plan allows may take every task.
+	WorkerRules func() *plan.WorkerRules
 	// PaidBindings are CLI bindings that bill an API. A task is never handed
 	// off to one (D09: no automatic switch to a paid API).
 	PaidBindings map[string]bool

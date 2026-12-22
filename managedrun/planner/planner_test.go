@@ -180,3 +180,105 @@ func TestAssemble(t *testing.T) {
 		}
 	}
 }
+
+// assigning are defaults with workers the agent assigns itself (B23 S2).
+func assigning() planner.Defaults {
+	d := defaults()
+	d.WorkerBindings, d.ReviewerVendor = nil, "anthropic"
+	d.Workers = []planner.WorkerInfo{{ID: "codex.gpt-6.3-astra.high", Vendor: "openai", Sandboxed: true, Note: "hard changes"},
+		{ID: "claude-code.claude-opus-5-5.high", Vendor: "anthropic", MaxRisk: "medium", Note: "careful\nedits"}, {ID: "agy.other"}}
+	return d
+}
+
+func TestBriefHasTheAgentAssignWorkers(t *testing.T) {
+	r, _ := request().Normalize()
+	d, err := assigning().Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.WorkerBinding != "codex.gpt-6.3-astra.high" || len(d.WorkerBindings) != 3 {
+		t.Fatalf("defaults %+v", d)
+	}
+	text := planner.RenderBrief(planner.Brief{Request: r, Defaults: d})
+	for _, want := range []string{"## Workers", "- codex.gpt-6.3-astra.high | openai | up to high risk | sandbox | hard changes\n",
+		"- claude-code.claude-opus-5-5.high | anthropic | up to medium risk | no sandbox | careful edits\n",
+		"- agy.other | company unknown | up to high risk | no sandbox | (no note)\n", "- reviewer: review-cli (anthropic)",
+		"one to 3 worker ids", "take\n  codex.gpt-6.3-astra.high.", `"role": {"allowed_bindings": ["<worker id>"], "fit": "any", "reason": "..."}`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("brief lacks %q", want)
+		}
+	}
+	if strings.Contains(text, "Leave role.allowed_bindings") || strings.Contains(text, "worker bindings (role") {
+		t.Error("the brief also says to leave the workers out")
+	}
+	// Without workers to assign nothing of it is in the brief.
+	od, _ := defaults().Normalize()
+	old := planner.RenderBrief(planner.Brief{Request: r, Defaults: od})
+	for _, not := range []string{"## Workers", "role.fit", `"role"`, "- reviewer:"} {
+		if strings.Contains(old, not) {
+			t.Errorf("a brief without workers to assign has %q", not)
+		}
+	}
+	d = assigning()
+	d.Workers[0].ID = "a b"
+	if _, err := d.Normalize(); !errors.Is(err, planner.ErrDefaults) {
+		t.Fatalf("worker id: %v", err)
+	}
+}
+
+func TestAssembleKeepsWhatTheAgentAssigned(t *testing.T) {
+	r, _ := request().Normalize()
+	d, _ := assigning().Normalize()
+	raw, err := planner.Assemble(json.RawMessage(`{"tasks": [{"id": "T01", "role": {"allowed_bindings": ["agy.other"], "fit": "ordered", "reason": "why"}}, {"id": "T02"}]}`), r, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := p.Tasks[0].Role; len(a.AllowedBindings) != 1 || a.AllowedBindings[0] != "agy.other" || a.Fit != plan.FitOrdered || a.Reason != "why" || a.Worker != "implementer" {
+		t.Fatalf("role %+v", a)
+	}
+	if b := p.Tasks[1].Role.AllowedBindings; len(b) != 0 {
+		t.Fatalf("a task without a worker got %v", b)
+	}
+	if got := strings.Join(p.Providers.AllowedBindings, ","); got != "agy.other,claude-code.claude-opus-5-5.high,codex.gpt-6.3-astra.high,review-cli" {
+		t.Fatalf("list of the plan %s", got)
+	}
+	// The next brief shows the agent its own assignment.
+	if part, _ := planner.Part(raw); !strings.Contains(part, `"reason": "why"`) || !strings.Contains(part, `"fit": "ordered"`) {
+		t.Fatalf("part %s", part)
+	}
+}
+
+func TestCheckWorkersSaysWhatTheAgentOwes(t *testing.T) {
+	role := func(reason, fit string, workers ...string) plan.Role {
+		return plan.Role{AllowedBindings: workers, Fit: fit, Reason: reason}
+	}
+	for name, tc := range map[string]struct {
+		role plan.Role
+		want []string
+	}{
+		"one worker with a reason": {role("why", "", "a"), nil},
+		"two that both fit":        {role("why", plan.FitAny, "a", "b"), nil},
+		"no reason":                {role("  ", "", "a"), []string{"role.reason is missing"}},
+		"two without a fit":        {role("why", "", "a", "b"), []string{"role.fit is missing"}},
+		"twice, and too many":      {role("why", plan.FitAny, "a", "a", "b", "c"), []string{"named twice", "4 workers are named"}},
+	} {
+		p := &plan.Plan{Tasks: []plan.Task{{ID: "T01", Role: tc.role}}}
+		got := planner.CheckWorkers(p, assigning(), nil)
+		if len(got) != len(tc.want) {
+			t.Errorf("%s: %+v", name, got)
+			continue
+		}
+		for i, w := range tc.want {
+			if !strings.Contains(got[i].Msg, w) || got[i].Where != "task T01" {
+				t.Errorf("%s: %+v", name, got[i])
+			}
+		}
+		if len(planner.CheckWorkers(p, assigning(), map[string]bool{"T01": true})) != 0 || len(planner.CheckWorkers(p, defaults(), nil)) != 0 {
+			t.Errorf("%s: asked about a settled task or without workers to assign", name)
+		}
+	}
+}

@@ -223,9 +223,22 @@ type Dependency struct {
 
 // Role selects the worker role and CLI bindings.
 type Role struct {
-	Worker          string   `json:"worker,omitempty"`
+	Worker string `json:"worker,omitempty"`
+	// AllowedBindings are the workers that may do the task, best first.
 	AllowedBindings []string `json:"allowed_bindings,omitempty"`
+	// Fit says how they compare: FitAny when each is good enough, FitOrdered
+	// (or empty) when the order matters.
+	Fit string `json:"fit,omitempty"`
+	// Reason is one sentence on why these workers. It is for the owner who
+	// approves the plan: another wording is not another task (TaskDigest).
+	Reason string `json:"reason,omitempty"`
 }
+
+// Values of Role.Fit.
+const (
+	FitAny     = "any"
+	FitOrdered = "ordered"
+)
 
 // Review is the task review policy.
 type Review struct {

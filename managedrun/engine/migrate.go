@@ -170,7 +170,7 @@ func (c *Controller) proposeMigration(ctx context.Context, st *runState, princip
 	case r.Migration != nil && r.Migration.State == fact.MigrationStateApproved:
 		return fact.Fact{}, fmt.Errorf("%w: an approved plan migration is still in progress", ErrInvalidState)
 	}
-	p, report, pd, err := c.checkPlan(ctx, cmd.Plan, cmd.Requirements, r.RequestRevision, &st.plan.Base)
+	p, report, pd, err := c.checkPlan(ctx, cmd.Plan, cmd.Requirements, r.RequestRevision, st.plan)
 	*rep = report
 	switch {
 	case errors.Is(err, plan.ErrSchema), errors.Is(err, ErrBadBase), errors.Is(err, gitx.ErrGitTooOld):

@@ -160,14 +160,14 @@ func TestE2EReviewWaitsForAReviewerOfAnotherProvider(t *testing.T) {
 func TestE2EOwnerRulesOnWorkersReachThePlanCheck(t *testing.T) {
 	w := newWorld(t, 0, nil)
 	checks := 0
-	w.rules = func() func(binding, risk string) string {
+	w.rules = func() *plan.WorkerRules {
 		checks++
-		return func(binding, risk string) string {
+		return &plan.WorkerRules{Refuse: func(binding, risk string) string {
 			if binding == "worker-cli" && risk == plan.RiskHigh {
 				return "excluded by the owner"
 			}
 			return ""
-		}
+		}}
 	}
 	w.c = w.controller(w.repo.Runner)
 	p := w.plan(task("T01", "one", "src/t01.txt"), task("T02", "two", "src/t02.txt"))

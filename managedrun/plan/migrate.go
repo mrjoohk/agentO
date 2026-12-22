@@ -27,11 +27,11 @@ type Diff struct {
 }
 
 // TaskDigest is the digest of what a task is: the task without its limits
-// (a budget, not the work), with the artifacts it produces and consumes.
+// (a budget, not the work) and the reason for its workers (a remark), with the artifacts it produces and consumes.
 // Two versions of a task with the same digest are the same work.
 func TaskDigest(p *Plan, t *Task) (digest.Digest, error) {
 	def := *t
-	def.Limits = TaskLimits{}
+	def.Limits, def.Role.Reason = TaskLimits{}, ""
 	arts := map[string]any{}
 	for _, id := range t.Produces {
 		if a, ok := p.Artifact(id); ok {

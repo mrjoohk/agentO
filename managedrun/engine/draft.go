@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
@@ -115,6 +116,10 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 			if st.manifest.Version > 0 {
 				readAt = st.manifest.CurrentTip()
 			}
+			if len(d.Workers) > 0 {
+				d.Workers = offeredTo(inForce, d.Workers)
+				d.WorkerBindings, d.WorkerBinding = nil, ""
+			}
 			progress = &planner.Progress{Tip: readAt}
 			for _, t := range inForce.Tasks {
 				state := "not started"
@@ -147,6 +152,7 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 	if d.ReviewerBinding == "" {
 		d.ReviewerBinding = c.d.ReviewerBinding
 	}
+	d.ReviewerVendor = c.vendor(d.ReviewerBinding)
 	d.IgnoreCase = c.d.IgnoreCase
 	if d, err = d.Normalize(); err != nil {
 		return DraftOutcome{}, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
@@ -294,7 +300,6 @@ func (c *Controller) checkDraft(ctx context.Context, pr planner.Proposal, req pl
 	if err != nil {
 		return schema(err), nil, plan.Report{}
 	}
-	var keep *plan.Base
 	if inForce != nil {
 		next, err := plan.Parse(raw)
 		if err != nil {
@@ -313,13 +318,36 @@ func (c *Controller) checkDraft(ctx context.Context, pr planner.Proposal, req pl
 		if _, err := plan.DiffPlans(inForce, next); err != nil {
 			return schema(err), raw, plan.Report{}
 		}
-		keep = &inForce.Base
 	}
-	_, rep, _, err = c.checkPlan(ctx, raw, req.Coverage(), req.Revision, keep)
+	p, rep, _, err := c.checkPlan(ctx, raw, req.Coverage(), req.Revision, inForce)
 	if err != nil {
 		return schema(err), nil, plan.Report{}
 	}
-	return rep.Errors, raw, rep
+	// What only the agent is asked for comes back to it, but does not keep the
+	// owner from approving the plan: it is not in the report.
+	return append(append([]plan.Issue{}, rep.Errors...), planner.CheckWorkers(p, d, settledTasks(inForce, p))...), raw, rep
+}
+
+// offeredTo limits the workers the agent may assign to those a new version of
+// the plan in force can name: a plan migration keeps the run's list. A run
+// whose list has none of them keeps the workers its tasks have.
+func offeredTo(inForce *plan.Plan, workers []planner.WorkerInfo) []planner.WorkerInfo {
+	out := []planner.WorkerInfo{}
+	for _, w := range workers {
+		if slices.Contains(inForce.Providers.AllowedBindings, w.ID) {
+			out = append(out, w)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for i := range inForce.Tasks {
+		b := inForce.Binding(&inForce.Tasks[i])
+		if b != "" && !slices.ContainsFunc(out, func(w planner.WorkerInfo) bool { return w.ID == b }) {
+			out = append(out, planner.WorkerInfo{ID: b})
+		}
+	}
+	return out
 }
 
 // progressState says where a task of a working run stands, for the brief of

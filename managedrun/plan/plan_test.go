@@ -358,13 +358,13 @@ func TestLintReviewerFromAnotherProvider(t *testing.T) {
 // with the task's risk, the plan-wide one when it names none.
 func TestLintOwnerRulesOnWorkers(t *testing.T) {
 	asked := map[string]bool{}
-	opt := LintOptions{RefuseWorker: func(b, risk string) string {
+	opt := LintOptions{Workers: &WorkerRules{Refuse: func(b, risk string) string {
 		asked[b+"/"+risk] = true
 		if b == "weak" && risk == RiskHigh {
 			return "it takes tasks up to medium risk"
 		}
 		return ""
-	}}
+	}}}
 	p := basePlan()
 	p.Providers.AllowedBindings = append([]string{"plan-wide"}, append(p.Providers.AllowedBindings, "weak")...)
 	p.Tasks[0].Risk, p.Tasks[0].Role.AllowedBindings = RiskHigh, []string{"weak"}
@@ -382,9 +382,50 @@ func TestLintOwnerRulesOnWorkers(t *testing.T) {
 	if n != 1 || !asked["weak/high"] || !asked["plan-wide/medium"] {
 		t.Fatalf("%d refusals, asked %v, errors %+v", n, asked, r.Errors)
 	}
+	// A task kept from the plan in force is not asked about again.
+	opt.Settled = map[string]bool{p.Tasks[0].ID: true}
+	if r := Lint(p, reqs(), opt); r.Has(CodeProvider) {
+		t.Fatalf("settled task refused: %+v", r.Errors)
+	}
+	opt.Settled = nil
 	p.Tasks[0].Risk = RiskLow
 	if r := Lint(p, reqs(), opt); r.Has(CodeProvider) {
 		t.Fatalf("allowed task refused: %+v", r.Errors)
+	}
+	// Where tasks must name their workers the plan-wide list is no default.
+	opt.Workers.MustName = true
+	if r := Lint(p, reqs(), opt); len(r.Errors) != 1 || r.Errors[0].Where != "task "+p.Tasks[1].ID || !strings.Contains(r.Errors[0].Msg, "names no worker") {
+		t.Fatalf("a task without a worker: %+v", r.Errors)
+	}
+}
+
+// How a task's workers compare and why they were chosen (B23 S2): only the
+// known words, a digest that is what it was without them, and a reason whose
+// wording does not make the task another one.
+func TestTaskWorkersFitAndReason(t *testing.T) {
+	p := basePlan()
+	plain, _ := Digest(p)
+	if raw, _ := json.Marshal(p.Tasks[0].Role); strings.Contains(string(raw), "fit") || strings.Contains(string(raw), "reason") {
+		t.Fatalf("role %s", raw)
+	}
+	work, _ := TaskDigest(p, &p.Tasks[0])
+	p.Tasks[0].Role.Reason = "it changes a parser"
+	if d, _ := Digest(p); d == plain {
+		t.Fatal("the reason is not in what the owner approves")
+	}
+	if d, _ := TaskDigest(p, &p.Tasks[0]); d != work {
+		t.Fatal("a reason made another task")
+	}
+	p.Tasks[0].Role.Fit = FitAny
+	if d, _ := TaskDigest(p, &p.Tasks[0]); d == work {
+		t.Fatal("the fit is part of the task")
+	}
+	if r := Lint(p, reqs(), LintOptions{}); r.Has(CodeProvider) {
+		t.Fatalf("fit any: %+v", r.Errors)
+	}
+	p.Tasks[0].Role.Fit = "best"
+	if r := Lint(p, reqs(), LintOptions{}); !r.Has(CodeProvider) {
+		t.Fatal("an unknown fit passed")
 	}
 }
 

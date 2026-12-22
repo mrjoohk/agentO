@@ -1,0 +1,572 @@
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index dffea8ab29..3a8f800ccd 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -7,6 +7,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"maps"
+ 	"slices"
+ 	"sort"
+ 	"strings"
+@@ -462,9 +463,12 @@ func (s *Service) findPlan(ctx context.Context, runID string, d digest.Digest) (
+ // planDefaults are the owner's values of an agent-made plan (CL-72). The
+ // engine resolves the target's commit and lists the validation profiles.
+ //
+-// With a pool the workers are its offered candidates besides the named
+-// bindings. A task that names none gets plan_defaults.worker_binding, else the
+-// first of pool.default that can start, else the first offered candidate.
++// With a pool the agent assigns the workers itself (B23 S2): the offered
++// candidates, those of pool.default that can start, and the named bindings.
++// The one it takes when no note speaks for another is
++// plan_defaults.worker_binding, else the first of pool.default that can start,
++// else the first offered. With nothing of the pool to offer, tasks get their
++// worker from the settings, as without a pool.
+ func planDefaults(projectID string, cfg ProjectConfig, pool Pool) planner.Defaults {
+ 	d := cfg.PlanDefaults
+ 	out := planner.Defaults{ProjectID: projectID, TargetRef: d.TargetRef, OwnerPolicyVersion: d.OwnerPolicyVersion,
+@@ -500,5 +504,16 @@ func planDefaults(projectID string, cfg ProjectConfig, pool Pool) planner.Defaul
+ 	if out.WorkerBinding == "" && len(offered) > 0 {
+ 		add(offered[0])
+ 	}
++	vendor := vendorOf(cfg)
++	for _, c := range pool.Candidates {
++		if slices.Contains(out.WorkerBindings, c.ID) {
++			out.Workers = append(out.Workers, planner.WorkerInfo{ID: c.ID, Vendor: c.Vendor, MaxRisk: c.MaxRisk, Sandboxed: ConfinedHarness(c.CLI), Note: c.Note})
++		}
++	}
++	if len(out.Workers) > 0 {
++		for _, b := range slices.Sorted(maps.Keys(cfg.WorkerBindings)) {
++			out.Workers = append(out.Workers, planner.WorkerInfo{ID: b, Vendor: vendor(b), Sandboxed: ConfinedHarness(cfg.WorkerBindings[b])})
++		}
++	}
+ 	return out
+ }
+diff --git a/backend/internal/service/managedrun/pool.go b/backend/internal/service/managedrun/pool.go
+index 8796e31581..808dc74892 100644
+--- a/backend/internal/service/managedrun/pool.go
++++ b/backend/internal/service/managedrun/pool.go
+@@ -35,7 +35,8 @@ type PoolConfig struct {
+ 	Models map[string]PoolModel `json:"models,omitempty"`
+ 	// Exclude leaves registered things out.
+ 	Exclude PoolExclude `json:"exclude,omitempty"`
+-	// Default are the candidates of a task that names none, best first.
++	// Default are candidates the planning agent is offered whatever Offer
++	// says; it takes the first that can start when no note speaks for another.
+ 	Default []string `json:"default,omitempty"`
+ }
+ 
+@@ -436,17 +437,17 @@ func (s *Service) registry(ctx context.Context) (Registry, error) {
+ 	return s.d.Registry(ctx)
+ }
+ 
+-// workerRules is engine.Deps.WorkerRules: which worker a plan's task may
+-// name. A worker_bindings name is the owner's own setting and always may; a
++// workerRules is engine.Deps.WorkerRules: every task names its workers, and
++// which it may name. A worker_bindings name is the owner's own setting and always may; a
+ // candidate must be in the list as it is now, startable, and trusted with the
+ // task's risk. Nil without a pool: nothing is checked, as before.
+-func (s *Service) workerRules(cfg ProjectConfig) func() func(binding, risk string) string {
++func (s *Service) workerRules(cfg ProjectConfig) func() *plan.WorkerRules {
+ 	if cfg.Pool == nil {
+ 		return nil
+ 	}
+-	return func() func(binding, risk string) string {
++	return func() *plan.WorkerRules {
+ 		p := s.pool(context.Background(), cfg)
+-		return func(binding, risk string) string {
++		return &plan.WorkerRules{MustName: true, Refuse: func(binding, risk string) string {
+ 			if _, ok := cfg.WorkerBindings[binding]; ok {
+ 				return ""
+ 			}
+@@ -467,7 +468,7 @@ func (s *Service) workerRules(cfg ProjectConfig) func() func(binding, risk strin
+ 				return fmt.Sprintf("it takes tasks up to %s risk, this one is %s", c.MaxRisk, risk)
+ 			}
+ 			return ""
+-		}
++		}}
+ 	}
+ }
+ 
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+index 9d3ff206dd..b8eb055189 100644
+--- a/backend/internal/service/managedrun/pool_test.go
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -203,7 +203,8 @@ func TestPoolRulesOnThePlansWorkers(t *testing.T) {
+ 	cfg.WorkerBindings = map[string]string{"named": "codex"}
+ 	reads := 0
+ 	s := &Service{d: Deps{Registry: func(context.Context) (Registry, error) { reads++; return registered(), nil }}}
+-	refuse := s.workerRules(cfg)()
++	rules := s.workerRules(cfg)()
++	refuse := rules.Refuse
+ 	for _, tc := range []struct{ binding, risk, want string }{
+ 		{"named", "high", ""}, {"codex.gpt-6.3-astra.medium", "high", ""}, {"codex.gpt-6-luna.medium", "low", ""},
+ 		{"codex.gpt-6-luna.medium", "medium", "up to low risk"},
+@@ -214,6 +215,9 @@ func TestPoolRulesOnThePlansWorkers(t *testing.T) {
+ 			t.Errorf("%s at %s: %q, want %q", tc.binding, tc.risk, got, tc.want)
+ 		}
+ 	}
++	if !rules.MustName {
++		t.Fatal("a task may leave its workers out")
++	}
+ 	if reads != 1 {
+ 		t.Fatalf("one plan check read the registry %d times", reads)
+ 	}
+@@ -235,10 +239,26 @@ func TestPlannerIsOfferedThePool(t *testing.T) {
+ 	if !slices.Equal(d.WorkerBindings, []string{"codex.gpt-6.3-astra.medium", "claude-code.claude-opus-5-5.high"}) || d.WorkerBinding != "codex.gpt-6.3-astra.medium" {
+ 		t.Fatalf("defaults %+v", d)
+ 	}
++	// The agent sees what the owner said of each (B23 S2); a note's model with
++	// a limit, and a named binding, are there as such.
++	cfg.Pool.Models["claude-opus-5-5"] = PoolModel{Note: "careful edits", MaxRisk: "medium"}
++	cfg.WorkerBindings = map[string]string{"mine": "codex"}
++	if d = planDefaults("mer", cfg, list()); !reflect.DeepEqual(d.Workers, []planner.WorkerInfo{
++		{ID: "codex.gpt-6.3-astra.medium", Vendor: "openai", MaxRisk: "high", Sandboxed: true, Note: "n"},
++		{ID: "claude-code.claude-opus-5-5.high", Vendor: "anthropic", MaxRisk: "medium", Note: "careful edits"},
++		{ID: "mine", Vendor: "openai", Sandboxed: true}}) || d.WorkerBinding != "codex.gpt-6.3-astra.medium" {
++		t.Fatalf("workers %+v, default %s", d.Workers, d.WorkerBinding)
++	}
++	// Without anything of the pool to offer the named binding is given to
++	// tasks, as before.
++	if d = planDefaults("mer", cfg, Pool{}); len(d.Workers) != 0 || !slices.Equal(d.WorkerBindings, []string{"mine"}) {
++		t.Fatalf("nothing to offer: %+v", d)
++	}
++	cfg.WorkerBindings = nil
+ 	// The owner's default may be a model without a note; one that cannot
+ 	// start is passed over.
+ 	cfg.Pool.Default = []string{"agy.gemini-4-neon-high", "codex.gpt-6-luna.medium"}
+-	if d = planDefaults("mer", cfg, list()); d.WorkerBinding != "codex.gpt-6-luna.medium" || len(d.WorkerBindings) != 3 {
++	if d = planDefaults("mer", cfg, list()); d.WorkerBinding != "codex.gpt-6-luna.medium" || len(d.WorkerBindings) != 3 || len(d.Workers) != 3 {
+ 		t.Fatalf("defaults %+v", d)
+ 	}
+ 	cfg.PlanDefaults.WorkerBinding = "claude-code.claude-opus-5-5.high"
+@@ -347,3 +367,66 @@ func TestRunOnACandidateOfThePool(t *testing.T) {
+ 		t.Fatalf("accounts %+v", a)
+ 	}
+ }
++
++// B23 S2 through the service: the planning agent gets the owner's list with
++// the notes, gives two tasks to workers of two companies with its reasons, and
++// the run works on them; the owner reads the assignment in the plan.
++func TestPlanningAgentAssignsModelsToTasks(t *testing.T) {
++	f := newFixture(t)
++	cfg := f.svc.d.Config.Projects["mer"]
++	cfg.WorkerBindings = nil
++	cfg.Pool = &PoolConfig{Models: map[string]PoolModel{"gpt-6.3-astra": {Note: "hard changes", Efforts: []string{"high"}}, "claude-opus-5-5": {Note: "careful edits", MaxRisk: "medium"}},
++		Exclude: PoolExclude{Models: []string{"gemini-pro-*"}, Accounts: []string{"acc-2"}}}
++	f.svc.d.Config.Projects["mer"] = cfg
++	f.svc.d.Registry = func(context.Context) (Registry, error) { return registered(), nil }
++	ctx, stop := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	t.Cleanup(func() { stop(); <-done })
++
++	two := func(first, second string) string {
++		task := func(id, file, role string) string {
++			return `{"id": "` + id + `", "requirement_ids": ["REQ-01"], "goal": "g", "write_scope": ["src/` + file + `"], "role": ` + role + `,
++ "completion_criteria": [{"id": "` + id + `-C1", "text": "checks pass", "verify": {"kind": "auto", "check": "unit"}}]}`
++		}
++		return `{"plan": {"tasks": [` + task("T01", "t01.txt", first) + "," + task("T02", "t02.txt", second) + `]}}`
++	}
++	good := two(`{"allowed_bindings": ["codex.gpt-6.3-astra.high", "claude-code.claude-opus-5-5.high"], "fit": "ordered", "reason": "it changes the parser"}`,
++		`{"allowed_bindings": ["claude-code.claude-opus-5-5.high"], "reason": "a small text"}`)
++	// First without any worker for T02, then as asked.
++	f.planner.set(two(`{"allowed_bindings": ["codex.gpt-6.3-astra.high"], "reason": "r"}`, `{}`), good)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "assign", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	job := f.waitPlan(t, "assign", PlanCreated, PlanFailed, PlanNeedsInput)
++	if job.State != PlanCreated || job.Attempts != 2 || job.Error != "" {
++		t.Fatalf("job %+v", job)
++	}
++	brief := f.planner.brief(0)
++	for _, want := range []string{"- codex.gpt-6.3-astra.high | openai | up to high risk | sandbox | hard changes",
++		"- claude-code.claude-opus-5-5.high | anthropic | up to medium risk | no sandbox | careful edits", "- reviewer: review-cli (anthropic)"} {
++		if !strings.Contains(brief, want) {
++			t.Errorf("brief lacks %q", want)
++		}
++	}
++	// What the owner left out, has no note, or is an account is not shown.
++	for _, not := range []string{"gemini", "luna", "acc-2", "device-"} {
++		if strings.Contains(brief, not) {
++			t.Errorf("brief shows %q", not)
++		}
++	}
++	if !strings.Contains(f.planner.brief(1), "at task T02: the task names no worker") {
++		t.Errorf("second brief:\n%s", f.planner.brief(1))
++	}
++	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, job.RunID, approvePlanCmd("a-1", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, job.RunID, fact.PhaseAwaitingApplyApproval)
++	if a, b := pr.Task("T01").Binding, pr.Task("T02").Binding; a != "codex.gpt-6.3-astra.high" || b != "claude-code.claude-opus-5-5.high" {
++		t.Fatalf("workers %s, %s", a, b)
++	}
++	pkg := string(pr.Run.FinalPackage.Package)
++	if !strings.Contains(pkg, "T01: different_provider: worker codex.gpt-6.3-astra.high (openai)") || !strings.Contains(pkg, "T02: independent_session: worker claude-code.claude-opus-5-5.high (anthropic)") {
++		t.Fatalf("package %s", pkg)
++	}
++}
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+index b6b5b66ca4..9840838092 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+@@ -260,6 +260,22 @@ describe("ManagedRunPlanGraph", () => {
+ 		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("In this versionStart again under the new definitionAttempts that endPaused until you decide");
+ 	});
+ 
++	it("shows a task's workers short on the node, and with the agent's reason in the detail (B23)", async () => {
++		const user = userEvent.setup();
++		const plan = { tasks: [
++			task("T01", "Parser", { role: { allowed_bindings: ["codex.gpt-6.3-astra.high", "claude-code.claude-opus-5-5.high"], fit: "ordered", reason: "it changes the parser" } }),
++			task("T02", "Text", { depends_on: [{ task: "T01", kind: "code" }], role: { allowed_bindings: ["codex.gpt-6-luna.medium"] } }),
++		] };
++		const view = render(<ManagedRunPlanGraph plan={plan} />);
++		const node = (id: string) => view.container.querySelector<HTMLButtonElement>(`button[data-task="${id}"]`)!;
++		expect(node("T01")).toHaveTextContent("codex.gpt-6.3-astra.high +1");
++		expect(node("T01")).not.toHaveTextContent("claude-code");
++		await user.click(node("T01"));
++		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("workercodex.gpt-6.3-astra.high, otherwise claude-code.claude-opus-5-5.highwhyit changes the parser");
++		await user.click(node("T02"));
++		expect(screen.getByTestId("plan-graph-detail")).not.toHaveTextContent("why");
++	});
++
+ 	it("keeps unknown and self dependencies on the task and draws a cycle's line back as an error only when the check says so (T-PG3)", () => {
+ 		const odd: ManagedRunPlanDocument = { tasks: [
+ 			task("A", "First", { depends_on: [{ task: "C", kind: "order" }] }),
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+index 0da94a338d..eeaf0f7010 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+@@ -4,6 +4,7 @@ import { Check, Circle, CircleAlert, Contrast, Minus, Plus, TriangleAlert, X } f
+ import { Button } from "./ui/button";
+ import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
+ import { cn } from "../lib/utils";
++import { taskWorkersShort, taskWorkersText } from "./managedRunTaskWorkers";
+ import type {
+ 	ManagedRunMigrationPreview,
+ 	ManagedRunPlanDocument,
+@@ -385,7 +386,7 @@ export function ManagedRunPlanGraph({ plan, base, preview, tasks, activities, re
+ 									const rows = Math.max(ins.length, outs.length);
+ 									const meta = state
+ 										? [state.state, activity, state.attempt_n ? t("managedRuns.tasks.attempt", { n: state.attempt_n }) : ""]
+-										: [task.role?.allowed_bindings?.join(" | "), reviewPolicy(task) ?? t("managedRuns.plan.node.noReview"), task.risk && task.risk !== "low" ? t("managedRuns.plan.node.risk", { risk: task.risk }) : "", task.test_first ? t("managedRuns.plan.node.testFirst") : ""];
++										: [taskWorkersShort(task), reviewPolicy(task) ?? t("managedRuns.plan.node.noReview"), task.risk && task.risk !== "low" ? t("managedRuns.plan.node.risk", { risk: task.risk }) : "", task.test_first ? t("managedRuns.plan.node.testFirst") : ""];
+ 									const name = [
+ 										t("managedRuns.plan.node.name", { id }),
+ 										task.goal,
+@@ -589,7 +590,8 @@ function TaskDetail({ task, plan, edges, isTask, state, activity, found, preview
+ 			<div>
+ 				<h4 className={heading}>{t("managedRuns.plan.detail.howItRuns")}</h4>
+ 				<dl className={pairs}>
+-					<dt>{t("managedRuns.plan.detail.worker")}</dt><dd>{(task.role?.allowed_bindings ?? []).join(" | ")}</dd>
++					<dt>{t("managedRuns.plan.detail.worker")}</dt><dd>{taskWorkersText(t, task)}</dd>
++					{task.role?.reason ? <><dt>{t("managedRuns.plan.detail.why")}</dt><dd>{task.role.reason}</dd></> : null}
+ 					<dt>{t("managedRuns.plan.detail.review")}</dt><dd>{[reviewPolicy(task) ?? t("managedRuns.plan.node.noReview"), task.review?.provider_must_differ ? t("managedRuns.plan.detail.otherProvider") : ""].filter(Boolean).join(", ")}</dd>
+ 					<dt>{t("managedRuns.plan.detail.checks")}</dt><dd className="font-mono">{task.validation_profile_id ?? ""}</dd>
+ 					{task.risk ? <><dt>{t("managedRuns.plan.detail.risk")}</dt><dd>{task.risk}</dd></> : null}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 6ff9ba14a9..d7ecad5a4f 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1173,6 +1173,27 @@ describe("ManagedRunsView", () => {
+ 		expect(others).toHaveTextContent("Accounts: device-codex (default), acc-2 (excluded)");
+ 	});
+ 
++	it("shows which workers the planning agent chose for each task and why, before the plan is approved (B23)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan"]);
++		const role = (reason: string, fit: string | undefined, ...workers: string[]) => ({ allowed_bindings: workers, fit, reason });
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:plan", plan: { tasks: [
++			{ id: "T01", goal: "one", role: role("it changes the parser", "ordered", "codex.gpt-6.3-astra.high", "claude-code.claude-opus-5-5.high") },
++			{ id: "T02", goal: "two", role: role("a text", "any", "codex.gpt-6-luna.medium", "claude-code.claude-opus-5-5.high") },
++			{ id: "T03", goal: "three", role: role("", undefined, "worker-codex") },
++		] } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(plan).findByText("Worker: codex.gpt-6.3-astra.high, otherwise claude-code.claude-opus-5-5.high")).toBeInTheDocument();
++		expect(within(plan).getByText("Why: it changes the parser")).toBeInTheDocument();
++		expect(within(plan).getByText("Worker: any of codex.gpt-6-luna.medium, claude-code.claude-opus-5-5.high")).toBeInTheDocument();
++		expect(within(plan).getByText("Worker: worker-codex")).toBeInTheDocument();
++		expect(within(plan).getAllByText(/^Why:/)).toHaveLength(2);
++		expect(within(plan).getByText(/A task starts on the first worker named/)).toBeInTheDocument();
++	});
++
+ 	it("says what to do when no model is offered, and shows nothing without a candidate list", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index c196a2d5ca..9005d9c818 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -7,6 +7,7 @@ import { Button } from "./ui/button";
+ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+ import { ConfirmDialog } from "./ConfirmDialog";
+ import { ManagedRunPlanGraph } from "./ManagedRunPlanGraph";
++import { taskWorkers, taskWorkersText } from "./managedRunTaskWorkers";
+ import { PLAN_GRAPH_MAX_TASKS } from "./managedRunPlanLayout";
+ import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
+ import { TopbarButton, topbarProjectLabelClass } from "./TopbarButton";
+@@ -674,13 +675,15 @@ function CleanupResult({ report }: { report: ManagedRunCleanup }) {
+ }
+ 
+ // One task of a plan document: its goal, the paths it may change, what it
+-// waits for and when it counts as done. note says what the task is in a new
++// waits for and when it counts as done, who does it and why. note says what the task is in a new
+ // plan version (changed, new).
+ function PlanTaskItem({ task, note }: { task: ManagedRunPlanTask; note?: string }) {
+ 	const { t } = useTranslation();
+ 	return (
+ 		<div className="py-2">
+ 			<p><span className="font-mono font-medium">{task.id}</span>{note ? <>{" "}<span className="text-muted-foreground">{note}</span></> : null}{" "}{task.goal}</p>
++			{taskWorkers(task).length > 0 ? <p className="mt-1 break-words text-muted-foreground">{t("managedRuns.plan.workers.label", { workers: taskWorkersText(t, task) })}</p> : null}
++			{task.role?.reason ? <p className="mt-1 break-words text-muted-foreground">{t("managedRuns.plan.workers.reason", { reason: task.role.reason })}</p> : null}
+ 			{task.write_scope?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.scope", { paths: task.write_scope.join(", ") })}</p> : null}
+ 			{/* What it waits for, with the kind of each dependency (and the artifact of a contract one). */}
+ 			{task.depends_on?.length ? (
+@@ -894,6 +897,7 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration,
+ 					) : null}
+ 				</>
+ 			)}
++			{tasks.some((task) => taskWorkers(task).length > 1) ? <p className="mt-2 text-[11px] text-muted-foreground">{t("managedRuns.plan.workers.starts")}</p> : null}
+ 			{(awaitingApproval || working) && job && noRounds ? (
+ 				<p role="status" className="mt-3 text-muted-foreground">{t(`managedRuns.plan.${texts}.noRounds`)}</p>
+ 			) : null}
+diff --git a/frontend/src/renderer/components/managedRunTaskWorkers.ts b/frontend/src/renderer/components/managedRunTaskWorkers.ts
+new file mode 100644
+index 0000000000..6238644d5b
+--- /dev/null
++++ b/frontend/src/renderer/components/managedRunTaskWorkers.ts
+@@ -0,0 +1,23 @@
++import type { TFunction } from "i18next";
++import type { ManagedRunPlanTask } from "../hooks/useManagedRuns";
++
++/** The workers a plan names for a task, best first. */
++export function taskWorkers(task: ManagedRunPlanTask): string[] {
++	return task.role?.allowed_bindings ?? [];
++}
++
++/** The workers in words: one, "any of" those that each fit, or the first and what stands in for it. */
++export function taskWorkersText(t: TFunction, task: ManagedRunPlanTask): string {
++	const [first, ...others] = taskWorkers(task);
++	if (!first) return "";
++	if (others.length === 0) return first;
++	return task.role?.fit === "any"
++		? t("managedRuns.plan.workers.any", { workers: [first, ...others].join(", ") })
++		: t("managedRuns.plan.workers.ordered", { worker: first, others: others.join(", ") });
++}
++
++/** The same in the room of a graph node: the first and how many more. */
++export function taskWorkersShort(task: ManagedRunPlanTask): string {
++	const [first, ...others] = taskWorkers(task);
++	return first ? (others.length > 0 ? `${first} +${others.length}` : first) : "";
++}
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 005dc26dd0..70d3741fcb 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -451,7 +451,8 @@ export type ManagedRunPlanTask = {
+ 	completion_criteria?: Array<{ id: string; text: string; verify?: { kind?: string; check?: string } }>;
+ 	/** IDs of the artifacts the task produces. */
+ 	produces?: string[];
+-	role?: { worker?: string; allowed_bindings?: string[] };
++	/** Who may do it, best first; fit "any" when each is good enough; reason is the planning agent's. */
++	role?: { worker?: string; allowed_bindings?: string[]; fit?: string; reason?: string };
+ 	review?: { policy?: string; provider_must_differ?: boolean };
+ 	risk?: string;
+ 	test_first?: boolean;
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 08e5ea7a31..02c56d7de6 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3701,6 +3701,11 @@
+ 	"managedRuns.plan.title": "Plan",
+ 	"managedRuns.plan.loading": "Plan wird geladen…",
+ 	"managedRuns.plan.scope": "Darf ändern: {{paths}}",
++	"managedRuns.plan.workers.label": "Worker: {{workers}}",
++	"managedRuns.plan.workers.any": "einer von {{workers}}",
++	"managedRuns.plan.workers.ordered": "{{worker}}, sonst {{others}}",
++	"managedRuns.plan.workers.reason": "Grund: {{reason}}",
++	"managedRuns.plan.workers.starts": "Eine Aufgabe beginnt mit dem ersten genannten Worker. Ein anderer übernimmt nur, wenn der erste sein Abolimit erreicht.",
+ 	"managedRuns.plan.dependsOn": "Nach: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Fertig, wenn – für {{task}}",
+ 	"managedRuns.plan.view.label": "Plananzeige",
+@@ -3763,6 +3768,7 @@
+ 	"managedRuns.plan.detail.attempt": "Versuch",
+ 	"managedRuns.plan.detail.waits": "wartet",
+ 	"managedRuns.plan.detail.worker": "Worker",
++	"managedRuns.plan.detail.why": "Grund",
+ 	"managedRuns.plan.detail.review": "Review",
+ 	"managedRuns.plan.detail.checks": "Prüfungen",
+ 	"managedRuns.plan.detail.risk": "Risiko",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index fc116e3e1e..5e3902eac8 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3682,6 +3682,11 @@
+ 	"managedRuns.plan.title": "Plan",
+ 	"managedRuns.plan.loading": "Loading plan…",
+ 	"managedRuns.plan.scope": "May change: {{paths}}",
++	"managedRuns.plan.workers.label": "Worker: {{workers}}",
++	"managedRuns.plan.workers.any": "any of {{workers}}",
++	"managedRuns.plan.workers.ordered": "{{worker}}, otherwise {{others}}",
++	"managedRuns.plan.workers.reason": "Why: {{reason}}",
++	"managedRuns.plan.workers.starts": "A task starts on the first worker named. Another one takes over only when the first reaches its subscription limit.",
+ 	"managedRuns.plan.dependsOn": "After: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Done when, for {{task}}",
+ 	"managedRuns.plan.view.label": "Plan view",
+@@ -3744,6 +3749,7 @@
+ 	"managedRuns.plan.detail.attempt": "attempt",
+ 	"managedRuns.plan.detail.waits": "waits",
+ 	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.why": "why",
+ 	"managedRuns.plan.detail.review": "review",
+ 	"managedRuns.plan.detail.checks": "checks",
+ 	"managedRuns.plan.detail.risk": "risk",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index f6e048b4c3..9885bc237d 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3770,6 +3770,11 @@
+ 	"managedRuns.plan.title": "Plan",
+ 	"managedRuns.plan.loading": "Cargando plan…",
+ 	"managedRuns.plan.scope": "Puede cambiar: {{paths}}",
++	"managedRuns.plan.workers.label": "Worker: {{workers}}",
++	"managedRuns.plan.workers.any": "cualquiera de {{workers}}",
++	"managedRuns.plan.workers.ordered": "{{worker}}, si no {{others}}",
++	"managedRuns.plan.workers.reason": "Motivo: {{reason}}",
++	"managedRuns.plan.workers.starts": "Una tarea empieza con el primer worker indicado. Otro la toma solo cuando el primero alcanza el límite de su suscripción.",
+ 	"managedRuns.plan.dependsOn": "Después de: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Completada cuando, para {{task}}",
+ 	"managedRuns.plan.view.label": "Vista del plan",
+@@ -3832,6 +3837,7 @@
+ 	"managedRuns.plan.detail.attempt": "intento",
+ 	"managedRuns.plan.detail.waits": "espera",
+ 	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.why": "motivo",
+ 	"managedRuns.plan.detail.review": "revisión",
+ 	"managedRuns.plan.detail.checks": "comprobaciones",
+ 	"managedRuns.plan.detail.risk": "riesgo",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 7854572582..803ed42a76 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3770,6 +3770,11 @@
+ 	"managedRuns.plan.title": "Plan",
+ 	"managedRuns.plan.loading": "Chargement du plan…",
+ 	"managedRuns.plan.scope": "Peut modifier : {{paths}}",
++	"managedRuns.plan.workers.label": "Worker : {{workers}}",
++	"managedRuns.plan.workers.any": "l'un de {{workers}}",
++	"managedRuns.plan.workers.ordered": "{{worker}}, sinon {{others}}",
++	"managedRuns.plan.workers.reason": "Raison : {{reason}}",
++	"managedRuns.plan.workers.starts": "Une tâche commence avec le premier worker indiqué. Un autre ne prend le relais que lorsque le premier atteint la limite de son abonnement.",
+ 	"managedRuns.plan.dependsOn": "Après : {{tasks}}",
+ 	"managedRuns.plan.criteria": "Terminée quand, pour {{task}}",
+ 	"managedRuns.plan.view.label": "Vue du plan",
+@@ -3832,6 +3837,7 @@
+ 	"managedRuns.plan.detail.attempt": "tentative",
+ 	"managedRuns.plan.detail.waits": "attend",
+ 	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.why": "raison",
+ 	"managedRuns.plan.detail.review": "revue",
+ 	"managedRuns.plan.detail.checks": "vérifications",
+ 	"managedRuns.plan.detail.risk": "risque",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index bf5e005f58..a9cbe6d807 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3701,6 +3701,11 @@
+ 	"managedRuns.plan.title": "計画",
+ 	"managedRuns.plan.loading": "計画を読み込んでいます…",
+ 	"managedRuns.plan.scope": "変更できるパス: {{paths}}",
++	"managedRuns.plan.workers.label": "ワーカー: {{workers}}",
++	"managedRuns.plan.workers.any": "{{workers}} のいずれか",
++	"managedRuns.plan.workers.ordered": "{{worker}}、できなければ {{others}}",
++	"managedRuns.plan.workers.reason": "理由: {{reason}}",
++	"managedRuns.plan.workers.starts": "タスクは最初に書かれたワーカーで始まります。ほかのワーカーは、そのワーカーがサブスクリプションの上限に達したときだけ引き継ぎます。",
+ 	"managedRuns.plan.dependsOn": "先行タスク: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}} の完了条件",
+ 	"managedRuns.plan.view.label": "計画の表示",
+@@ -3763,6 +3768,7 @@
+ 	"managedRuns.plan.detail.attempt": "試行",
+ 	"managedRuns.plan.detail.waits": "待機",
+ 	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.why": "理由",
+ 	"managedRuns.plan.detail.review": "レビュー",
+ 	"managedRuns.plan.detail.checks": "チェック",
+ 	"managedRuns.plan.detail.risk": "リスク",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 91339f6dc4..e2c5658e7c 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3701,6 +3701,11 @@
+ 	"managedRuns.plan.title": "계획",
+ 	"managedRuns.plan.loading": "계획을 불러오는 중…",
+ 	"managedRuns.plan.scope": "바꿀 수 있는 경로: {{paths}}",
++	"managedRuns.plan.workers.label": "작업자: {{workers}}",
++	"managedRuns.plan.workers.any": "{{workers}} 중 아무나",
++	"managedRuns.plan.workers.ordered": "{{worker}}, 안 되면 {{others}}",
++	"managedRuns.plan.workers.reason": "이유: {{reason}}",
++	"managedRuns.plan.workers.starts": "태스크는 처음 적힌 작업자로 시작합니다. 다른 작업자는 그 작업자가 구독 한도에 걸렸을 때만 이어받습니다.",
+ 	"managedRuns.plan.dependsOn": "선행 태스크: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}}의 완료 조건",
+ 	"managedRuns.plan.view.label": "계획 보기",
+@@ -3763,6 +3768,7 @@
+ 	"managedRuns.plan.detail.attempt": "시도",
+ 	"managedRuns.plan.detail.waits": "대기",
+ 	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.why": "이유",
+ 	"managedRuns.plan.detail.review": "리뷰",
+ 	"managedRuns.plan.detail.checks": "검사",
+ 	"managedRuns.plan.detail.risk": "위험도",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 5b50509e35..633faf8c32 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3770,6 +3770,11 @@
+ 	"managedRuns.plan.title": "Plano",
+ 	"managedRuns.plan.loading": "Carregando plano…",
+ 	"managedRuns.plan.scope": "Pode alterar: {{paths}}",
++	"managedRuns.plan.workers.label": "Worker: {{workers}}",
++	"managedRuns.plan.workers.any": "qualquer um de {{workers}}",
++	"managedRuns.plan.workers.ordered": "{{worker}}, senão {{others}}",
++	"managedRuns.plan.workers.reason": "Motivo: {{reason}}",
++	"managedRuns.plan.workers.starts": "Uma tarefa começa no primeiro worker indicado. Outro só assume quando o primeiro atinge o limite da assinatura.",
+ 	"managedRuns.plan.dependsOn": "Depois de: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Concluída quando, para {{task}}",
+ 	"managedRuns.plan.view.label": "Visualização do plano",
+@@ -3832,6 +3837,7 @@
+ 	"managedRuns.plan.detail.attempt": "tentativa",
+ 	"managedRuns.plan.detail.waits": "aguarda",
+ 	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.why": "motivo",
+ 	"managedRuns.plan.detail.review": "revisão",
+ 	"managedRuns.plan.detail.checks": "verificações",
+ 	"managedRuns.plan.detail.risk": "risco",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 0436727b02..b9b3c4eb10 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3683,6 +3683,11 @@
+ 	"managedRuns.plan.title": "计划",
+ 	"managedRuns.plan.loading": "正在加载计划…",
+ 	"managedRuns.plan.scope": "可修改: {{paths}}",
++	"managedRuns.plan.workers.label": "执行者：{{workers}}",
++	"managedRuns.plan.workers.any": "{{workers}} 中任意一个",
++	"managedRuns.plan.workers.ordered": "{{worker}}，否则 {{others}}",
++	"managedRuns.plan.workers.reason": "理由：{{reason}}",
++	"managedRuns.plan.workers.starts": "任务从列出的第一个执行者开始。只有当它达到订阅限额时，其他执行者才会接手。",
+ 	"managedRuns.plan.dependsOn": "前置任务: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}} 的完成条件",
+ 	"managedRuns.plan.view.label": "计划视图",
+@@ -3745,6 +3750,7 @@
+ 	"managedRuns.plan.detail.attempt": "尝试",
+ 	"managedRuns.plan.detail.waits": "等待",
+ 	"managedRuns.plan.detail.worker": "worker",
++	"managedRuns.plan.detail.why": "理由",
+ 	"managedRuns.plan.detail.review": "评审",
+ 	"managedRuns.plan.detail.checks": "检查",
+ 	"managedRuns.plan.detail.risk": "风险",

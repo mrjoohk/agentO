@@ -43,12 +43,34 @@ func (e *TargetBusyError) Error() string {
 // Is makes errors.Is(err, ErrTargetBusy) true.
 func (e *TargetBusyError) Is(target error) bool { return target == ErrTargetBusy }
 
+// settledTasks are the tasks of next that are the same work in the plan in
+// force (nil: none).
+func settledTasks(inForce, next *plan.Plan) map[string]bool {
+	out := map[string]bool{}
+	if inForce == nil {
+		return out
+	}
+	for i := range next.Tasks {
+		t := &next.Tasks[i]
+		old, ok := inForce.Task(t.ID)
+		if !ok {
+			continue
+		}
+		a, aerr := plan.TaskDigest(inForce, old)
+		b, berr := plan.TaskDigest(next, t)
+		out[t.ID] = aerr == nil && berr == nil && a == b
+	}
+	return out
+}
+
 // checkPlan parses and lints a proposed plan against the repository and the
 // request revision the run is at. A returned error means nothing may be
 // recorded; lint problems are in the report. A new version for an approved
-// run (keep, the base of the plan in force) keeps the run's base, wherever
-// the target is now: the run started there.
-func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requirements, runRevision int, keep *plan.Base) (*plan.Plan, plan.Report, digest.Digest, error) {
+// run (inForce, the plan it works by) keeps the run's base, wherever the
+// target is now: the run started there. Tasks it keeps as they are were
+// checked against the owner's rules on workers when they were approved; the
+// lists behind those rules may have moved since.
+func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requirements, runRevision int, inForce *plan.Plan) (*plan.Plan, plan.Report, digest.Digest, error) {
 	p, err := plan.Parse(raw)
 	if err != nil {
 		return nil, plan.Report{}, "", err
@@ -56,8 +78,8 @@ func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requir
 	if _, err := gitx.CheckVersion(ctx, c.d.Git, gitx.MinVersion); err != nil {
 		return nil, plan.Report{}, "", err
 	}
-	if keep != nil {
-		if p.Base != *keep {
+	if inForce != nil {
+		if keep := inForce.Base; p.Base != keep {
 			return nil, plan.Report{}, "", fmt.Errorf("%w: a new plan version keeps the run's base %s at %s", ErrBadBase, keep.TargetRef, short(keep.ExpectedTargetSHA))
 		}
 	} else {
@@ -74,7 +96,7 @@ func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requir
 	}
 	opt := plan.LintOptions{IgnoreCase: c.d.IgnoreCase, ReviewerBinding: c.d.ReviewerBinding, Vendor: c.d.Vendor}
 	if c.d.WorkerRules != nil {
-		opt.RefuseWorker = c.d.WorkerRules()
+		opt.Workers, opt.Settled = c.d.WorkerRules(), settledTasks(inForce, p)
 	}
 	rep := plan.Lint(p, reqs, opt)
 	if reqs.Revision != 0 && reqs.Revision != runRevision {

@@ -112,6 +112,23 @@ type ProfileInfo struct {
 	Checks []string `json:"checks"`
 }
 
+// WorkerInfo is a worker the agent may assign, as the brief shows it.
+type WorkerInfo struct {
+	// ID is the binding a task names.
+	ID string
+	// Vendor is the company of its model, "" when it is not known.
+	Vendor string
+	// MaxRisk is the highest task risk it may take ("" is high).
+	MaxRisk string
+	// Sandboxed is true when what it runs stays in the workspace sandbox.
+	Sandboxed bool
+	// Note is the owner's line on what it is good for.
+	Note string
+}
+
+// MaxWorkersPerTask bounds how many workers the agent names for one task.
+const MaxWorkersPerTask = 3
+
 // Defaults are the values the owner fixes for every plan of a project and
 // the facts the agent plans against.
 type Defaults struct {
@@ -124,6 +141,13 @@ type Defaults struct {
 	WorkerBindings  []string
 	WorkerBinding   string
 	ReviewerBinding string
+	// ReviewerVendor is the company of the reviewer's model, "" unknown.
+	ReviewerVendor string
+	// Workers, when set, are the workers the agent assigns to tasks itself
+	// (B23), in the order it is shown them: every task then names its workers
+	// and why. WorkerBinding is what it takes when nothing speaks for another.
+	// Empty: tasks get WorkerBinding, as the owner set it.
+	Workers []WorkerInfo
 	// Profiles are the registered validation profiles; ValidationProfile is
 	// the one a task gets when it names none, IntegrationProfile and
 	// FinalProfile check the integrated result.
@@ -144,6 +168,17 @@ func (d Defaults) Normalize() (Defaults, error) {
 		return bad("project, target ref and base commit are required")
 	}
 	d.WorkerBindings = append([]string{}, d.WorkerBindings...)
+	for _, w := range d.Workers {
+		if !plan.ValidID(w.ID) {
+			return bad("worker %q is not a valid id", w.ID)
+		}
+		if !has(d.WorkerBindings, w.ID) {
+			d.WorkerBindings = append(d.WorkerBindings, w.ID)
+		}
+	}
+	if len(d.Workers) > 0 && d.WorkerBinding == "" {
+		d.WorkerBinding = d.Workers[0].ID
+	}
 	sort.Strings(d.WorkerBindings)
 	if len(d.WorkerBindings) == 0 {
 		return bad("no worker binding")
@@ -275,7 +310,11 @@ func RenderBrief(b Brief) string {
 	p("")
 	p("## Project")
 	p("- target %s at commit %s", d.TargetRef, d.BaseSHA)
-	p("- worker bindings (role.allowed_bindings): %s; default %s", strings.Join(d.WorkerBindings, ", "), d.WorkerBinding)
+	if len(d.Workers) == 0 {
+		p("- worker bindings (role.allowed_bindings): %s; default %s", strings.Join(d.WorkerBindings, ", "), d.WorkerBinding)
+	} else {
+		p("- reviewer: %s (%s)", d.ReviewerBinding, orUnknown(d.ReviewerVendor))
+	}
 	for _, pr := range d.Profiles {
 		p("- validation profile %s, checks: %s", pr.ID, strings.Join(pr.Checks, ", "))
 	}
@@ -284,6 +323,25 @@ func RenderBrief(b Brief) string {
 	p("- at most %d tasks, %d running side by side", lim.MaxTasks, lim.MaxParallelWorkers)
 	if d.IgnoreCase {
 		p("- paths are compared without case")
+	}
+	if len(d.Workers) > 0 {
+		p("")
+		p("## Workers")
+		p("You decide which of these does each task. One line each: the worker id, the company of its model, the highest")
+		p("task risk it may take, whether what it runs stays in a sandbox, and what the owner says it is good for.")
+		for _, w := range d.Workers {
+			risk, box, note := w.MaxRisk, "no sandbox", oneLine(w.Note)
+			if risk == "" {
+				risk = plan.RiskHigh
+			}
+			if w.Sandboxed {
+				box = "sandbox"
+			}
+			if note == "" {
+				note = "(no note)"
+			}
+			p("- %s | %s | up to %s risk | %s | %s", w.ID, orUnknown(w.Vendor), risk, box, note)
+		}
 	}
 	if b.Guidance != "" {
 		p("")
@@ -355,8 +413,21 @@ func RenderBrief(b Brief) string {
 	p("- Every completion criterion has verify: {\"kind\":\"auto\",\"check\":\"<check id of the task's validation profile>\"}")
 	p("  or {\"kind\":\"manual\"}.")
 	p("- Task ids are T01, T02, ...; criterion ids are <task>-C1, ...; ids use letters, digits, '.', '_' and '-'.")
-	p("- Leave role.allowed_bindings and validation_profile_id out to get the defaults. Do not write any other plan")
-	p("  field than the ones in the format below: the owner's settings fill the rest.")
+	if len(d.Workers) == 0 {
+		p("- Leave role.allowed_bindings and validation_profile_id out to get the defaults. Do not write any other plan")
+		p("  field than the ones in the format below: the owner's settings fill the rest.")
+	} else {
+		p("- Every task names its workers in role. allowed_bindings: one to %d worker ids of the list above that can do this", MaxWorkersPerTask)
+		p("  task, best first; when more than one company's worker can, name more than one company. fit: \"any\" when each of")
+		p("  them is good enough, \"ordered\" when the first is clearly better. reason: one sentence on why, from the task")
+		p("  itself. How much is left of a subscription is not a reason: it changes before the task starts.")
+		p("- Choose by the notes; a worker's name says nothing about what it can do. When no note speaks for another, take")
+		p("  %s. Set a task's risk by the task, not by the worker you want: a worker takes no task", d.WorkerBinding)
+		p("  above its risk. When a task's review.policy is \"different_provider\", its first worker must be of another")
+		p("  company than the reviewer.")
+		p("- Leave validation_profile_id out to get the default. Do not write any other plan field than the ones in the")
+		p("  format below: the owner's settings fill the rest.")
+	}
 	p("- If the request cannot be planned without an answer from the owner, ask instead of guessing.")
 	p("")
 	p("## Answer format")
@@ -365,6 +436,9 @@ func RenderBrief(b Brief) string {
 	p(`{"plan": {"tasks": [{"id": "T01", "requirement_ids": ["REQ-01"], "goal": "...",`)
 	p(` "completion_criteria": [{"id": "T01-C1", "text": "...", "verify": {"kind": "auto", "check": "<check id>"}}],`)
 	p(` "depends_on": [{"task": "T00", "kind": "code"}], "write_scope": ["src/**"], "risk": "low",`)
+	if len(d.Workers) > 0 {
+		p(` "role": {"allowed_bindings": ["<worker id>"], "fit": "any", "reason": "..."},`)
+	}
 	p(` "limits": {"repair_rounds": 2, "agent_minutes": 30}}],`)
 	p(` "resources": {"<name>": {"paths": ["..."]}},`)
 	p(` "artifacts": [{"id": "A1", "kind": "interface", "producer": "T01", "paths": ["..."]}]}}`)
@@ -374,6 +448,49 @@ func RenderBrief(b Brief) string {
 	p(`{"questions": ["..."]}`)
 	p("```")
 	return w.String()
+}
+
+// CheckWorkers lists what the agent still owes on the workers it assigned:
+// things the owner's approval does not depend on, so they are not errors of
+// the plan. Tasks in settled are kept from the plan in force and not asked
+// about. Nothing is owed when the agent assigns no workers.
+func CheckWorkers(p *plan.Plan, d Defaults, settled map[string]bool) []plan.Issue {
+	out := []plan.Issue{}
+	if len(d.Workers) == 0 {
+		return out
+	}
+	for _, t := range p.Tasks {
+		if settled[t.ID] {
+			continue
+		}
+		owe := func(format string, a ...any) {
+			out = append(out, plan.Issue{Code: plan.CodeProvider, Severity: "error", Where: "task " + t.ID, Msg: fmt.Sprintf(format, a...)})
+		}
+		seen := map[string]bool{}
+		for _, b := range t.Role.AllowedBindings {
+			if seen[b] {
+				owe("worker %q is named twice", b)
+			}
+			seen[b] = true
+		}
+		if n := len(t.Role.AllowedBindings); n > MaxWorkersPerTask {
+			owe("%d workers are named, at most %d", n, MaxWorkersPerTask)
+		}
+		if len(t.Role.AllowedBindings) > 1 && t.Role.Fit == "" {
+			owe("role.fit is missing: %q when each worker is good enough, %q when the first is clearly better", plan.FitAny, plan.FitOrdered)
+		}
+		if strings.TrimSpace(t.Role.Reason) == "" {
+			owe("role.reason is missing: one sentence on why these workers")
+		}
+	}
+	return out
+}
+
+func orUnknown(vendor string) string {
+	if vendor == "" {
+		return "company unknown"
+	}
+	return vendor
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -468,7 +585,9 @@ func Assemble(agent json.RawMessage, r Request, d Defaults) ([]byte, error) {
 	}
 	for i := range pt.Tasks {
 		t := &pt.Tasks[i]
-		if len(t.Role.AllowedBindings) == 0 {
+		if len(t.Role.AllowedBindings) == 0 && len(d.Workers) == 0 {
+			// With workers to assign a task left without one stays so: the
+			// plan check says it, a silent default would not.
 			t.Role.AllowedBindings = []string{d.WorkerBinding}
 		}
 		if t.Role.Worker == "" {

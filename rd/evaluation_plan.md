@@ -2186,3 +2186,21 @@ B23의 S1이다. 설계는 `b23_account_aware_assignment_design.md` 4절. P0 밖
 | 하지 않은 것 | 후보로 실제 worker를 띄우는 것과 실제 계획 에이전트(둘 다 구독 사용), 회귀 스크립트, `internal/service/agent`의 시험(이 PC에서는 임시 폴더의 권한 때문에 전부터 실패한다. 이번에 바꾸지 않은 패키지다) |
 
 진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.112 계획 에이전트가 태스크마다 모델을 고름: 엔진과 AO patch b82 (2026-12-22, 새 PC, CL-163)
+
+B23의 S2다. 설계는 `b23_account_aware_assignment_design.md` 4.3절과 4.5절. P0 밖이다. 구독은 쓰지 않았고 daemon도 띄우지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 새 시험(계획·지시문) | `TestTaskWorkersFitAndReason`(칸이 없으면 전과 같은 모양, 이유의 글은 태스크를 바꾸지 않음, 모르는 `fit` 거부), `TestLintOwnerRulesOnWorkers`(이름을 꼭 적음, 그대로 두는 태스크는 묻지 않음), `TestBriefHasTheAgentAssignWorkers`(후보 표, 후보가 없으면 지시문에 없음), `TestAssembleKeepsWhatTheAgentAssigned`, `TestCheckWorkersSaysWhatTheAgentOwes` |
+| 새 시험(엔진) | `TestDraftPlanHasTheAgentAssignWorkers`(후보 없음, 목록 밖, 제외, 이유 없음이 차례로 되돌아가고 다섯째 답으로 Run이 그 worker로 돎), `TestDraftPlanWithoutAReasonIsTheOwnersToApprove`, `TestDraftVersionKeepsAssignedTasksWhenTheRulesMoved`(새 버전: 승인된 목록 안에서만, 제외된 모델로 끝난 태스크는 그대로, 새 태스크는 규칙대로) |
+| 새 시험(AO 서비스) | `TestPlanningAgentAssignsModelsToTasks`: 계획 요청 → 되돌림 1번 → 태스크 둘을 Codex와 Claude 후보에 배정 → 승인 → 최종 패키지. 제외한 모델·설명 없는 모델·계정 ID는 지시문에 없음 |
+| 화면 시험 | 계획 목록과 그래프에 후보·대안·이유. 관리 실행 화면, 그래프, 배치, 번역까지 117개 통과, 형 검사 통과. 문자열 6개를 8개 언어로 더함 |
+| 변이 확인 | 13군데를 하나씩 망가뜨림. 13개 모두 시험이 잡음 |
+| 전체 시험 | 엔진 25개 패키지 통과. engine은 183개 시험을 다섯으로 나눠 동시에 돌렸고 183개 통과, 실패 0. AO 서비스 전체 통과(224.5초), 세션 어댑터 72.1초, daemon 5.7초, SQLite 저장소 26.0초, httpd·controllers의 관리 실행 시험 통과 |
+| 화면 확인 | 개발 서버에 견본 계획(태스크 셋: 후보 하나, `any` 둘, `ordered` 둘)을 넣어 봄(daemon 없음). 목록에 "any of …", "…, otherwise …", 이유, 언제 넘어가는지. 그래프 노드는 첫 후보와 "+1", 상세에 전부. 가로 넘침 없음 |
+| AO patch | `b82_managedrun_agent_assigns_models.patch`(17개 파일). patch 작업 트리 HEAD `19b7f57fbc`(b82), tree `98118772d0047d314f8f473d7b4e4b79b7eafa43`. `package_check.sh e16e6f002 19b7f57fbc`: patch 72개 적용, 같은 tree, 빌드, 서비스 101.515초·httpd 9.211초 통과, PACKAGE CHECK OK |
+| 하지 않은 것 | 실제 계획 에이전트(T-AQ26)와 실제 worker(구독 사용), 회귀 스크립트. 전체 엔진 시험 뒤에 지시문의 두 문장을 다듬었고, 지시문 시험과 계획 초안 시험을 다시 돌려 통과했다 |
+
+진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.

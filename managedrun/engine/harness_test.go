@@ -302,7 +302,7 @@ type world struct {
 	// differ).
 	vendors map[string]string
 	// rules are the owner's rules on workers (nil: none).
-	rules func() func(binding, risk string) string
+	rules func() *plan.WorkerRules
 	// ready says whether a binding's CLI can take a task (nil: all can).
 	ready func(binding string) bool
 	// unmanaged reports the project's activity outside managed runs when set.

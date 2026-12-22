@@ -122,10 +122,22 @@ type LintOptions struct {
 	// is left out (a plan looked at without a host).
 	ReviewerBinding string
 	Vendor          func(binding string) string
-	// RefuseWorker is the owner's rule on which worker binding may take a
-	// task of a risk ("" counts as medium): the reason it may not, "" when it
-	// may. Nil: every binding the plan allows may.
-	RefuseWorker func(binding, risk string) string
+	// Workers are the owner's rules on workers. Nil: every binding the plan
+	// allows may take every task.
+	Workers *WorkerRules
+	// Settled are the tasks a new version of an approved plan keeps as they
+	// are: the rules on workers are not asked about them again.
+	Settled map[string]bool
+}
+
+// WorkerRules are the owner's rules on which workers tasks name.
+type WorkerRules struct {
+	// Refuse gives the reason a worker binding may not take a task of a risk
+	// ("" counts as medium), "" when it may.
+	Refuse func(binding, risk string) string
+	// MustName is true when every task names its workers itself: the
+	// plan-wide list is what tasks may choose from, not a default.
+	MustName bool
 }
 
 func withVendor(binding, vendor string) string {
@@ -569,18 +581,27 @@ func (l *linter) policy() {
 				l.err(CodeProvider, "task "+t.ID, "binding %q is not in providers.allowed_bindings", b)
 			}
 		}
-		if l.opt.RefuseWorker != nil {
+		switch t.Role.Fit {
+		case "", FitAny, FitOrdered:
+		default:
+			l.err(CodeProvider, "task "+t.ID, "role.fit %q: %s or %s", t.Role.Fit, FitAny, FitOrdered)
+		}
+		if w := l.opt.Workers; w != nil && !l.opt.Settled[t.ID] {
 			risk := t.Risk
 			if risk == "" {
 				risk = RiskMedium
 			}
 			bindings := t.Role.AllowedBindings
-			if len(bindings) == 0 {
+			switch {
+			case len(bindings) > 0:
+			case w.MustName:
+				l.err(CodeProvider, "task "+t.ID, "the task names no worker (role.allowed_bindings)")
+			default:
 				t := t
 				bindings = []string{p.Binding(&t)}
 			}
 			for _, b := range bindings {
-				if why := l.opt.RefuseWorker(b, risk); b != "" && why != "" {
+				if why := w.Refuse(b, risk); b != "" && why != "" {
 					l.err(CodeProvider, "task "+t.ID, "binding %q may not take this task: %s", b, why)
 				}
 			}
