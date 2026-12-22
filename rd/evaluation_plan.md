@@ -2166,3 +2166,23 @@ B23 설계 검토가 찾은 F35의 고침이다. 결정과 규칙은 CL-159, 설
 남은 것: 이 Run의 Codex 세션 4개가 `~/.codex`에 남아 있다(보관은 사용자가 정한다). F37은 다음 단계에서 정한다.
 
 진척: 값 그대로(P0 밖 B22의 확인과 찾은 결함의 고침). Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.111 AO에 등록된 모델·계정에서 만드는 후보 목록: 엔진과 AO patch b81 (2026-12-22, 새 PC, CL-162)
+
+B23의 S1이다. 설계는 `b23_account_aware_assignment_design.md` 4절. P0 밖이다. 구독은 쓰지 않았다(계획을 검사만 하고 승인하지 않음, 세션 0개).
+
+| 항목 | 결과 |
+|---|---|
+| 엔진 시험 | 25개 패키지 통과. engine은 180개 시험을 다섯으로 나눠 동시에 돌렸고 180개 통과, 실패 0. 새 시험: `TestLintOwnerRulesOnWorkers`, `TestE2EOwnerRulesOnWorkersReachThePlanCheck` |
+| AO 서비스 시험 | 전체 통과(227.4초, 다른 시험과 함께 돎). 새 시험 9개(`pool_test.go`): 목록 만들기(강도 있음·없음·이름에 들어 있음, 제외, 설명 없음, 회사), 빼기와 경고, 설정 검사, 정책 digest(설명·새 모델은 그대로, 제외·위험도는 바뀜, `pool` 없는 프로젝트는 전과 같음), 계획의 worker 규칙, 계획 에이전트에게 주는 것, 후보의 세션(모델·강도·계정), 서비스를 끝까지 지나는 Run |
+| 그 밖의 AO 시험 | 세션 어댑터(인계로 뜬 세션도 후보의 모델로 시작), daemon(실제 SQLite에서 등록 정보 읽기), 저장소, httpd 통과. 알려진 Windows 실패 `TestStabilizeWorkingDirectoryChdirsToDataDir`은 건너뜀 |
+| 화면 시험 | 관리 실행 화면 69개, 계획 그래프, 번역까지 102개 통과. 형 검사 통과. 문자열 12개를 8개 언어로 더함 |
+| 변이 확인 | 13군데를 하나씩 망가뜨림. 12개를 시험이 잡음. 나머지 하나는 앞의 조건에 이미 들어 있는 중복 조건이라 지웠다 |
+| 실제 daemon | 따로 만든 데이터 폴더와 포트(3927)로 띄움. 8초 뒤 이 PC의 모델 44개(Codex 9, Claude 14, Antigravity 21: `gemini-pro-*` 둘은 제외)가 목록에 나옴. 설명을 적은 Codex·Claude 모델만 "줌"이고 Antigravity는 이유와 함께 "준비되지 않음". 계획 검사: 허용한 후보는 통과, 위험도 초과·제외·준비되지 않음·목록에 없음은 각각의 이유로 `E-PROVIDER`, Claude worker에 Claude 리뷰어를 두고 다른 회사의 리뷰를 요구하면 `E-REVIEW-POLICY`. 끝난 뒤 daemon을 끔 |
+| 실제 daemon에서 찾아 고친 것 | 첫 실행에서 Claude의 저장된 로그인 토큰이 만료돼 AO가 목록을 읽지 못했는데, 화면에는 설명을 적은 모델이 "AO에 없다"고만 나왔다. AO가 남긴 이유를 먼저 보이게 했다 |
+| 화면 확인 | 개발 서버에 위의 실제 응답과 견본 Run을 넣어 봄(daemon 없음, 견본 서버). "Models a plan can use"에 2/44, 설명, "up to medium risk", "runs outside the sandbox", 확인할 것, 접힌 42개와 이유, 계정이 보임. 가로 넘침 없음. 본 뒤에 확인할 것의 제목만 바꿨다 |
+| AO patch | `b81_managedrun_candidate_pool.patch`(31 files changed, 1680 insertions(+), 41 deletions(-)). patch 작업 트리 HEAD `d303a641c8`(b81), tree `4006e94f6c61909dfb4a1cfdd6a7952f4213fdfe`. `package_check.sh e16e6f002 d303a641c8`: patch 71개 적용, 같은 tree, 빌드, 서비스 88.478초·httpd 9.326초 통과, PACKAGE CHECK OK |
+| `ao.exe` | 12-22에 b81까지로 다시 빌드 |
+| 하지 않은 것 | 후보로 실제 worker를 띄우는 것과 실제 계획 에이전트(둘 다 구독 사용), 회귀 스크립트, `internal/service/agent`의 시험(이 PC에서는 임시 폴더의 권한 때문에 전부터 실패한다. 이번에 바꾸지 않은 패키지다) |
+
+진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.

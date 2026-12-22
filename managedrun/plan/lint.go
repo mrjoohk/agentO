@@ -116,12 +116,16 @@ type Requirements struct {
 type LintOptions struct {
 	// IgnoreCase compares paths case-insensitively (core.ignorecase).
 	IgnoreCase bool
-	// ReviewerBinding is the binding the host reviews with and Vendors the
-	// model provider of each binding. With a reviewer, a task whose review
+	// ReviewerBinding is the binding the host reviews with and Vendor the
+	// model provider of a binding ("" or nil: not known). With a reviewer, a task whose review
 	// must come from another provider is checked against it. Empty: the check
 	// is left out (a plan looked at without a host).
 	ReviewerBinding string
-	Vendors         map[string]string
+	Vendor          func(binding string) string
+	// RefuseWorker is the owner's rule on which worker binding may take a
+	// task of a risk ("" counts as medium): the reason it may not, "" when it
+	// may. Nil: every binding the plan allows may.
+	RefuseWorker func(binding, risk string) string
 }
 
 func withVendor(binding, vendor string) string {
@@ -565,6 +569,22 @@ func (l *linter) policy() {
 				l.err(CodeProvider, "task "+t.ID, "binding %q is not in providers.allowed_bindings", b)
 			}
 		}
+		if l.opt.RefuseWorker != nil {
+			risk := t.Risk
+			if risk == "" {
+				risk = RiskMedium
+			}
+			bindings := t.Role.AllowedBindings
+			if len(bindings) == 0 {
+				t := t
+				bindings = []string{p.Binding(&t)}
+			}
+			for _, b := range bindings {
+				if why := l.opt.RefuseWorker(b, risk); b != "" && why != "" {
+					l.err(CodeProvider, "task "+t.ID, "binding %q may not take this task: %s", b, why)
+				}
+			}
+		}
 		switch t.Review.Policy {
 		case "", ReviewIndependentSession, ReviewDifferentProvider:
 		case ReviewNone:
@@ -577,9 +597,13 @@ func (l *linter) policy() {
 		if r := l.opt.ReviewerBinding; r != "" && t.NeedsDifferentProvider() {
 			// The first binding gets the work; a handoff checks its target.
 			t := t
-			if b := p.Binding(&t); !DifferentProvider(l.opt.Vendors[b], l.opt.Vendors[r]) {
+			vendor := l.opt.Vendor
+			if vendor == nil {
+				vendor = func(string) string { return "" }
+			}
+			if b := p.Binding(&t); !DifferentProvider(vendor(b), vendor(r)) {
 				l.err(CodeReviewPolicy, "task "+t.ID, "the review must come from another provider, but worker %s and reviewer %s are not known to differ",
-					withVendor(b, l.opt.Vendors[b]), withVendor(r, l.opt.Vendors[r]))
+					withVendor(b, vendor(b)), withVendor(r, vendor(r)))
 			}
 		}
 		switch t.Risk {

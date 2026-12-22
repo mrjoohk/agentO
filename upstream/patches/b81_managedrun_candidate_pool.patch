@@ -1,0 +1,2342 @@
+diff --git a/backend/internal/adapters/managedrunsession/handoff_test.go b/backend/internal/adapters/managedrunsession/handoff_test.go
+index a035a96cf8..efd696ad9d 100644
+--- a/backend/internal/adapters/managedrunsession/handoff_test.go
++++ b/backend/internal/adapters/managedrunsession/handoff_test.go
+@@ -3,9 +3,11 @@ package managedrunsession
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -23,6 +25,59 @@ import (
+ // attempt branch, and the work the first worker left uncommitted is in the
+ // new work tree. The attempt, its branch and its evidence stay the same.
+ func TestEngineHandsOffToAnotherHarness(t *testing.T) {
++	named := Config{Harnesses: map[string]domain.AgentHarness{"worker-cli": domain.HarnessCodex, "worker-b": domain.HarnessClaudeCode}}
++	f := engineHandsOff(t, named, "worker-cli", "worker-b")
++	for i, sp := range f.spawns {
++		// A named binding says only the harness: the rest is AO's.
++		if sp.AgentConfig.Model != "" || sp.AgentConfig.Effort != "" || sp.EffortOverride || sp.AgentAccountID != "" {
++			t.Fatalf("spawn %d of a named binding: %+v", i, sp)
++		}
++	}
++}
++
++// The same with candidates of a pool (B23): the first session and the one of
++// the handoff each start with their binding's model, effort and account.
++func TestEngineStartsCandidatesWithTheirModel(t *testing.T) {
++	const first, second = "codex.gpt-6.3-astra.high", "claude-code.claude-haiku-4-5"
++	pool := Config{Launch: func(_ context.Context, binding string) (Launch, error) {
++		switch binding {
++		case first:
++			return Launch{Harness: domain.HarnessCodex, Model: "gpt-6.3-astra", Effort: "high", AccountID: "acc-1"}, nil
++		case second:
++			return Launch{Harness: domain.HarnessClaudeCode, Model: "claude-haiku-4-5"}, nil
++		}
++		return Launch{}, errors.New("not a worker")
++	}}
++	f := engineHandsOff(t, pool, first, second)
++	a, b := f.spawns[0], f.spawns[1]
++	if a.AgentConfig.Model != "gpt-6.3-astra" || a.AgentConfig.Effort != "high" || !a.EffortOverride || a.AgentAccountID != "acc-1" || a.AgentConfig.Permissions != domain.PermissionModeAuto {
++		t.Fatalf("first session %+v", a)
++	}
++	if b.AgentConfig.Model != "claude-haiku-4-5" || b.AgentConfig.Effort != "" || b.EffortOverride || b.AgentAccountID != "" {
++		t.Fatalf("session of the handoff %+v", b)
++	}
++	ad, err := New(Config{Sessions: f, Conversations: f, Git: f.git, ProjectID: "mer", Repo: f.repo, Launch: pool.Launch})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := ad.Create(context.Background(), engine.WorkspaceSpec{RunID: "r", TaskID: "T", AttemptID: "att-x", Binding: "other", Branch: "b", BaseSHA: "c"}); err == nil || !strings.Contains(err.Error(), "not a worker") {
++		t.Fatalf("an unknown binding: %v", err)
++	}
++}
++
++// The hash of a create request: a named binding keeps the one it had, and a
++// model is part of a candidate's.
++func TestLaunchHash(t *testing.T) {
++	if got := (Launch{Harness: "codex", AccountID: "x"}).hashed(); got != "codex" {
++		t.Fatalf("named %q", got)
++	}
++	if a, b := (Launch{Harness: "codex", Model: "m", Effort: "low"}).hashed(), (Launch{Harness: "codex", Model: "m", Effort: "high"}).hashed(); a == b || a == "codex" {
++		t.Fatalf("candidates %q %q", a, b)
++	}
++}
++
++func engineHandsOff(t *testing.T, workers Config, first, second string) *fakeAO {
++	t.Helper()
+ 	ctx := context.Background()
+ 	g := testGit(t)
+ 	repo, base := newRepo(t, g)
+@@ -43,7 +98,7 @@ func TestEngineHandsOffToAnotherHarness(t *testing.T) {
+ 		return "```json\n" + `{"status":"done","summary":"t01","rules_digest":"` + testRules + `"}` + "\n```", nil
+ 	}
+ 	a, err := New(Config{Sessions: f, Conversations: f, Git: f.git, ProjectID: "mer", Repo: f.repo, PollInterval: time.Millisecond,
+-		Harnesses: map[string]domain.AgentHarness{"worker-cli": domain.HarnessCodex, "worker-b": domain.HarnessClaudeCode}})
++		Harnesses: workers.Harnesses, Launch: workers.Launch})
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -63,10 +118,10 @@ func TestEngineHandsOffToAnotherHarness(t *testing.T) {
+ 		SchemaVersion: plan.SchemaVersion, ProjectID: "mer", Request: plan.Request{PackageID: "rp", Revision: 1},
+ 		Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
+ 		Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: base},
+-		Providers:   plan.Providers{AllowedBindings: []string{"worker-cli", "worker-b", "review-cli"}},
++		Providers:   plan.Providers{AllowedBindings: []string{first, second, "review-cli"}},
+ 		Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
+ 		Tasks: []plan.Task{{ID: "T01", Goal: "add the 2+2 case", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"src/t01.txt"},
+-			ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{"worker-cli", "worker-b"}},
++			ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{first, second}},
+ 			CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
+ 	}
+ 	raw, _ := json.Marshal(p)
+@@ -85,7 +140,7 @@ func TestEngineHandsOffToAnotherHarness(t *testing.T) {
+ 		t.Fatalf("phase %s (%s) err %v tasks %+v", pr.Run.Phase, pr.Run.WaitReason, err, pr.Tasks)
+ 	}
+ 	tv := pr.Task("T01")
+-	if tv.Binding != "worker-b" || tv.AttemptN != 1 || len(tv.Routes) != 1 || tv.Routes[0].Action != fact.ActHandoff {
++	if tv.Binding != second || tv.AttemptN != 1 || len(tv.Routes) != 1 || tv.Routes[0].Action != fact.ActHandoff {
+ 		t.Fatalf("task %+v", tv)
+ 	}
+ 	if len(f.spawns) != 2 || f.spawns[0].Harness != domain.HarnessCodex || f.spawns[1].Harness != domain.HarnessClaudeCode ||
+@@ -99,7 +154,8 @@ func TestEngineHandsOffToAnotherHarness(t *testing.T) {
+ 	if got := gitRun(t, g, repo, "show", tv.Snapshot+":src/t01.txt"); got != "2+2=4" {
+ 		t.Fatalf("candidate file %q", got)
+ 	}
+-	if pr.Run.Breakers["worker-cli"] != fact.BreakerLimited {
++	if pr.Run.Breakers[first] != fact.BreakerLimited {
+ 		t.Fatalf("breakers %v", pr.Run.Breakers)
+ 	}
++	return f
+ }
+diff --git a/backend/internal/adapters/managedrunsession/rotate.go b/backend/internal/adapters/managedrunsession/rotate.go
+index b1695113de..fe0c91bc36 100644
+--- a/backend/internal/adapters/managedrunsession/rotate.go
++++ b/backend/internal/adapters/managedrunsession/rotate.go
+@@ -87,9 +87,9 @@ func (a *Adapter) Rotate(ctx context.Context, req engine.WorkerRequest) (engine.
+ 	if err != nil {
+ 		return engine.WorkspaceInfo{}, err
+ 	}
+-	harness, ok := a.cfg.Harnesses[req.Binding]
+-	if !ok {
+-		return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: no AO harness for binding %q", req.Binding)
++	worker, err := a.launch(ctx, req.Binding)
++	if err != nil {
++		return engine.WorkspaceInfo{}, err
+ 	}
+ 	ref := fmt.Sprintf("%s%d", rotateRefs(req.AttemptID), seq)
+ 	capture, captured, err := gitx.ResolveRef(ctx, a.cfg.Git, a.cfg.Repo, ref)
+@@ -160,14 +160,16 @@ func (a *Adapter) Rotate(ctx context.Context, req engine.WorkerRequest) (engine.
+ 		if rec, err = a.cfg.Sessions.Spawn(ctx, ports.SpawnConfig{
+ 			ProjectID:         a.cfg.ProjectID,
+ 			Kind:              domain.KindWorker,
+-			Harness:           harness,
++			Harness:           worker.Harness,
+ 			Branch:            branch,
+ 			RequestedMode:     domain.SessionModeChat,
+-			AgentConfig:       domain.AgentConfig{Permissions: a.cfg.Permissions},
++			AgentConfig:       worker.config(a.cfg.Permissions),
++			EffortOverride:    worker.Effort != "",
++			AgentAccountID:    worker.AccountID,
+ 			DisplayName:       fmt.Sprintf("managed %s/%s r%d", req.RunID, req.TaskID, seq),
+ 			KeepDisplayName:   true,
+ 			ClientRequestID:   key,
+-			ClientRequestHash: string(digest.OfBytes([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s", req.RunID, req.TaskID, req.AttemptID, seq, branch, harness)))),
++			ClientRequestHash: string(digest.OfBytes([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s\x00%s", req.RunID, req.TaskID, req.AttemptID, seq, branch, worker.hashed())))),
+ 		}); err != nil {
+ 			return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: spawn session for %s rotation %d: %w", req.AttemptID, seq, err)
+ 		}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index eb74698b43..9227c6903f 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -64,6 +64,47 @@ type Conversations interface {
+ 	PendingInteractions(ctx context.Context, session domain.SessionID) (bool, error)
+ }
+ 
++// Launch is what a worker session starts.
++type Launch struct {
++	Harness domain.AgentHarness
++	// Model and Effort are passed to the session; empty: as AO's project
++	// settings and the CLI have them.
++	Model, Effort string
++	// AccountID is the AO account it runs under; empty: AO's default.
++	AccountID string
++}
++
++// launch resolves a worker binding of a plan.
++func (a *Adapter) launch(ctx context.Context, binding string) (Launch, error) {
++	if h, ok := a.cfg.Harnesses[binding]; ok {
++		return Launch{Harness: h}, nil
++	}
++	if a.cfg.Launch == nil {
++		return Launch{}, fmt.Errorf("managedrunsession: no AO harness for binding %q", binding)
++	}
++	l, err := a.cfg.Launch(ctx, binding)
++	if err != nil {
++		return Launch{}, fmt.Errorf("managedrunsession: binding %q: %w", binding, err)
++	}
++	return l, nil
++}
++
++// config is the session's agent settings.
++func (l Launch) config(permissions domain.PermissionMode) domain.AgentConfig {
++	return domain.AgentConfig{Permissions: permissions, Model: l.Model, Effort: l.Effort}
++}
++
++// hashed is what the create request's hash says of the worker: the harness,
++// and the model when the binding names one (a named binding's hash is what it
++// was). The account is not part of it: a create that is asked for again may
++// find another default.
++func (l Launch) hashed() string {
++	if l.Model == "" && l.Effort == "" {
++		return string(l.Harness)
++	}
++	return string(l.Harness) + "\x00" + l.Model + "\x00" + l.Effort
++}
++
+ // Config wires an Adapter.
+ type Config struct {
+ 	Sessions      Sessions
+@@ -75,6 +116,9 @@ type Config struct {
+ 	Repo      string
+ 	// Harnesses maps the plan's worker bindings to AO harnesses.
+ 	Harnesses map[string]domain.AgentHarness
++	// Launch says what a worker binding that is not in Harnesses starts (a
++	// candidate of the project's pool, B23). Nil: only Harnesses.
++	Launch func(ctx context.Context, binding string) (Launch, error)
+ 	// Permissions is the permission mode of the worker sessions (empty:
+ 	// auto — the provider's own sandbox and reviewer, no prompt for routine
+ 	// actions; it does not inherit a project preference such as bypass).
+@@ -169,9 +213,9 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 	} else if ok && rec.Metadata.WorkspacePath != "" {
+ 		return engine.WorkspaceInfo{Path: rec.Metadata.WorkspacePath}, nil
+ 	}
+-	harness, ok := a.cfg.Harnesses[spec.Binding]
+-	if !ok {
+-		return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: no AO harness for binding %q", spec.Binding)
++	worker, err := a.launch(ctx, spec.Binding)
++	if err != nil {
++		return engine.WorkspaceInfo{}, err
+ 	}
+ 	if spec.Branch == "" || spec.BaseSHA == "" {
+ 		return engine.WorkspaceInfo{}, errors.New("managedrunsession: attempt branch and base commit are required")
+@@ -187,14 +231,16 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 	rec, err := a.cfg.Sessions.Spawn(ctx, ports.SpawnConfig{
+ 		ProjectID:         a.cfg.ProjectID,
+ 		Kind:              domain.KindWorker,
+-		Harness:           harness,
++		Harness:           worker.Harness,
+ 		Branch:            spec.Branch,
+ 		RequestedMode:     domain.SessionModeChat,
+-		AgentConfig:       domain.AgentConfig{Permissions: a.cfg.Permissions},
++		AgentConfig:       worker.config(a.cfg.Permissions),
++		EffortOverride:    worker.Effort != "",
++		AgentAccountID:    worker.AccountID,
+ 		DisplayName:       fmt.Sprintf("managed %s/%s", spec.RunID, spec.TaskID),
+ 		KeepDisplayName:   true,
+ 		ClientRequestID:   key,
+-		ClientRequestHash: string(digest.OfBytes([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", spec.RunID, spec.TaskID, spec.AttemptID, spec.BaseSHA, spec.Branch, harness)))),
++		ClientRequestHash: string(digest.OfBytes([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", spec.RunID, spec.TaskID, spec.AttemptID, spec.BaseSHA, spec.Branch, worker.hashed())))),
+ 	})
+ 	release()
+ 	if err != nil {
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 2330affd5a..9576880077 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -4,7 +4,10 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"fmt"
+ 	"log/slog"
++	"maps"
++	"slices"
+ 	"sync"
+ 	"time"
+ 
+@@ -13,6 +16,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
+ 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+@@ -62,10 +66,11 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		Receipts: store.ManagedRunReceipts(time.Now),
+ 		Projects: store,
+ 		Git:      git,
+-		Agents:   managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git),
++		Agents:   managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git, managedRunRegistry(store)),
+ 		Notify:   notifications,
+ 		Logger:   log,
+ 		CLIReady: managedRunCLIReadiness(agents),
++		Registry: managedRunRegistry(store),
+ 		Sessions: func(ctx context.Context, projectID string) ([]managedrunsvc.ProjectSession, error) {
+ 			recs, err := store.ListSessions(ctx, domain.ProjectID(projectID))
+ 			if err != nil {
+@@ -95,6 +100,74 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 	})
+ }
+ 
++// managedRunRegistryStore is where AO keeps the model lists its CLIs reported
++// and its accounts.
++type managedRunRegistryStore interface {
++	ListAgentModelCatalogs(ctx context.Context) ([]ports.CachedAgentModelCatalog, error)
++	ListAgentAccounts(ctx context.Context) ([]domain.AgentAccount, error)
++	GetAgentAccountDefault(ctx context.Context, p domain.AgentAccountProvider) (string, bool, error)
++}
++
++// managedRunRegistry reads what AO has registered (B23) from its store. AO
++// refreshes the model lists itself; this asks no CLI, so a plan check does not
++// wait for one. Accounts are passed on by ID, never with their e-mail.
++func managedRunRegistry(store managedRunRegistryStore) func(context.Context) (managedrunsvc.Registry, error) {
++	return func(ctx context.Context) (managedrunsvc.Registry, error) {
++		rows, err := store.ListAgentModelCatalogs(ctx)
++		if err != nil {
++			return managedrunsvc.Registry{}, err
++		}
++		saved, err := store.ListAgentAccounts(ctx)
++		if err != nil {
++			return managedrunsvc.Registry{}, err
++		}
++		// Both CLIs with accounts are listed even before they reported a model:
++		// an excluded account must be known whatever the lists say.
++		clis := map[string]managedrunsvc.RegisteredCLI{}
++		for _, h := range []domain.AgentHarness{domain.HarnessClaudeCode, domain.HarnessCodex} {
++			clis[string(h)] = managedrunsvc.RegisteredCLI{CLI: string(h)}
++		}
++		for _, row := range rows {
++			if row.ProjectID != "" {
++				continue // the list of one project's own settings
++			}
++			var catalog ports.AgentModelCatalog
++			if err := json.Unmarshal([]byte(row.CatalogJSON), &catalog); err != nil {
++				return managedrunsvc.Registry{}, fmt.Errorf("model list of %s: %w", row.AgentID, err)
++			}
++			c := managedrunsvc.RegisteredCLI{CLI: row.AgentID, Error: row.RefreshError}
++			for _, m := range catalog.Models {
++				c.Models = append(c.Models, managedrunsvc.RegisteredModel{ID: m.ID, Label: m.Label, Efforts: m.Efforts, DefaultEffort: m.DefaultEffort})
++			}
++			clis[row.AgentID] = c
++		}
++		out := managedrunsvc.Registry{}
++		for _, name := range slices.Sorted(maps.Keys(clis)) {
++			c := clis[name]
++			if p, ok := domain.AgentAccountProviderFor(domain.AgentHarness(name)); ok {
++				ids := []string{domain.DeviceAgentAccountID(p)}
++				for _, a := range saved {
++					if a.Provider == p {
++						ids = append(ids, a.ID)
++					}
++				}
++				def, _, err := store.GetAgentAccountDefault(ctx, p)
++				if err != nil {
++					return managedrunsvc.Registry{}, err
++				}
++				if !slices.Contains(ids, def) {
++					def = ids[0] // none picked, or the picked one was removed
++				}
++				for _, id := range ids {
++					c.Accounts = append(c.Accounts, managedrunsvc.RegisteredAccount{ID: id, Default: id == def})
++				}
++			}
++			out.CLIs = append(out.CLIs, c)
++		}
++		return out, nil
++	}
++}
++
+ // managedRunSessionChanges passes the sessions AO's change feed reports as
+ // updated (B01) to the managed runs, which step the run whose worker turn is
+ // open there. Only a change of the session's activity state or of its end
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index aa78fe5e47..58c3de0d1d 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -4,11 +4,14 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"log/slog"
++	"reflect"
++	"slices"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
+ )
+@@ -289,3 +292,64 @@ func TestSessionStatesPassOnlyChangesOfTheActivityState(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// AO's registry as managed runs read it (B23), from the real store: the model
++// lists of the CLIs themselves (not one project's), the accounts by ID with
++// the one AO starts sessions on, and never an e-mail.
++func TestManagedRunRegistryReadsModelsAndAccountsFromTheStore(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	read := managedRunRegistry(store)
++	reg, err := read(ctx)
++	if err != nil || len(reg.CLIs) != 2 || reg.CLIs[0].CLI != "claude-code" || len(reg.CLIs[0].Models) != 0 ||
++		!slices.Equal(reg.CLIs[1].Accounts, []managedrunsvc.RegisteredAccount{{ID: "device-codex", Default: true}}) {
++		t.Fatalf("empty store: %+v, %v", reg, err)
++	}
++
++	save := func(agent, project, models string) {
++		t.Helper()
++		if err := store.UpsertAgentModelCatalog(ctx, ports.CachedAgentModelCatalog{AgentID: agent, ProjectID: project, CatalogJSON: `{"models":` + models + `}`, FetchedAt: time.Now()}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	save("codex", "", `[{"id":"gpt-6.3-astra","label":"GPT-6.3-Astra","efforts":["low","high"],"defaultEffort":"low"}]`)
++	save("agy", "", `[{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"}]`)
++	save("codex", "proj", `[{"id":"only-there","label":"x"}]`)
++	for _, a := range []domain.AgentAccount{{ID: "acc-1", Provider: domain.AgentAccountProviderCodex, Home: t.TempDir(), Email: "dev@example.com"},
++		{ID: "acc-2", Provider: domain.AgentAccountProviderClaude, Home: t.TempDir(), Email: "dev@example.com"}} {
++		a.CreatedAt = time.Now()
++		if err := store.CreateAgentAccount(ctx, a); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := store.SetAgentAccountDefault(ctx, domain.AgentAccountProviderCodex, "acc-1"); err != nil {
++		t.Fatal(err)
++	}
++	// A picked default that was removed: AO starts on the computer's own.
++	if err := store.SetAgentAccountDefault(ctx, domain.AgentAccountProviderClaude, "acc-gone"); err != nil {
++		t.Fatal(err)
++	}
++	if reg, err = read(ctx); err != nil {
++		t.Fatal(err)
++	}
++	want := managedrunsvc.Registry{CLIs: []managedrunsvc.RegisteredCLI{
++		{CLI: "agy", Models: []managedrunsvc.RegisteredModel{{ID: "gemini-4-neon-high", Label: "Gemini Neon (High)"}}},
++		{CLI: "claude-code", Accounts: []managedrunsvc.RegisteredAccount{{ID: "device-claude", Default: true}, {ID: "acc-2"}}},
++		{CLI: "codex", Models: []managedrunsvc.RegisteredModel{{ID: "gpt-6.3-astra", Label: "GPT-6.3-Astra", Efforts: []string{"low", "high"}, DefaultEffort: "low"}},
++			Accounts: []managedrunsvc.RegisteredAccount{{ID: "device-codex"}, {ID: "acc-1", Default: true}}},
++	}}
++	if !reflect.DeepEqual(reg, want) {
++		t.Fatalf("registry %+v, want %+v", reg, want)
++	}
++	if err := store.UpsertAgentModelCatalog(ctx, ports.CachedAgentModelCatalog{AgentID: "claude-code", CatalogJSON: `{"models":[]}`, FetchedAt: time.Now(),
++		RefreshState: "error", RefreshError: "login token expired", Generation: 1}); err != nil {
++		t.Fatal(err)
++	}
++	if reg, err = read(ctx); err != nil || reg.CLIs[1].Error != "login token expired" || reg.CLIs[2].Error != "" {
++		t.Fatalf("a list that could not be read: %+v, %v", reg.CLIs, err)
++	}
++	save("codex", "", `[{"id":`)
++	if _, err := read(ctx); err == nil {
++		t.Fatal("a broken model list was read")
++	}
++}
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index fda2c6394d..ff28c39630 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -19045,12 +19045,109 @@ components:
+       - startedAt
+       - updatedAt
+       type: object
++    ManagedRunPool:
++      properties:
++        accounts:
++          description: AO's accounts by ID; empty for a remote caller.
++          items:
++            $ref: '#/components/schemas/ManagedRunPoolAccount'
++          type: array
++        models:
++          items:
++            $ref: '#/components/schemas/ManagedRunPoolModel'
++          type: array
++        offer:
++          description: 'Which models the planning agent is offered: those with a note,
++            or all.'
++          enum:
++          - described
++          - all
++          type: string
++        warnings:
++          description: Settings that match nothing AO has registered, and model lists
++            AO could not read.
++          items:
++            type: string
++          type: array
++      required:
++      - offer
++      - models
++      - accounts
++      - warnings
++      type: object
++    ManagedRunPoolAccount:
++      properties:
++        cli:
++          type: string
++        default:
++          type: boolean
++        excluded:
++          type: boolean
++        id:
++          type: string
++      required:
++      - cli
++      - id
++      - default
++      - excluded
++      type: object
++    ManagedRunPoolModel:
++      properties:
++        cli:
++          type: string
++        confined:
++          description: AO keeps such a worker in the workspace sandbox.
++          type: boolean
++        label:
++          type: string
++        maxRisk:
++          enum:
++          - low
++          - medium
++          - high
++          type: string
++        model:
++          type: string
++        note:
++          type: string
++        offered:
++          type: boolean
++        reason:
++          type: string
++        state:
++          enum:
++          - ready
++          - not_ready
++          - unknown
++          type: string
++        vendor:
++          description: Company of the model; left out when its name does not say.
++          type: string
++        workers:
++          description: The worker bindings a plan can name, one per reasoning effort.
++          items:
++            type: string
++          type: array
++      required:
++      - cli
++      - model
++      - label
++      - maxRisk
++      - workers
++      - offered
++      - confined
++      - state
++      type: object
+     ManagedRunReadinessResponse:
+       properties:
+         bindings:
+           items:
+             $ref: '#/components/schemas/ManagedRunBindingReadiness'
+           type: array
++        pool:
++          $ref: '#/components/schemas/ManagedRunPool'
++          description: The candidate list made from what AO has registered; left out
++            for a project without one.
+         projectId:
+           type: string
+       required:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index bbf92820ba..adabc9704a 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -319,6 +319,9 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunReadinessQuery":                  "ManagedRunReadinessQuery",
+ 	"ControllersManagedRunBindingReadiness":                "ManagedRunBindingReadiness",
+ 	"ControllersManagedRunReadinessResponse":               "ManagedRunReadinessResponse",
++	"ControllersManagedRunPool":                            "ManagedRunPool",
++	"ControllersManagedRunPoolModel":                       "ManagedRunPoolModel",
++	"ControllersManagedRunPoolAccount":                     "ManagedRunPoolAccount",
+ 	"ControllersManagedRunPlanDocumentResponse":            "ManagedRunPlanDocumentResponse",
+ 	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 9d148d4e11..01032f0878 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4092,6 +4092,39 @@ type ManagedRunBindingReadiness struct {
+ type ManagedRunReadinessResponse struct {
+ 	ProjectID string                       `json:"projectId"`
+ 	Bindings  []ManagedRunBindingReadiness `json:"bindings"`
++	Pool      *ManagedRunPool              `json:"pool,omitempty" description:"The candidate list made from what AO has registered; left out for a project without one."`
++}
++
++// ManagedRunPool is a project's candidate list: the models AO has registered
++// and the owner did not exclude.
++type ManagedRunPool struct {
++	Offer    string                  `json:"offer" enum:"described,all" description:"Which models the planning agent is offered: those with a note, or all."`
++	Models   []ManagedRunPoolModel   `json:"models"`
++	Accounts []ManagedRunPoolAccount `json:"accounts" description:"AO's accounts by ID; empty for a remote caller."`
++	Warnings []string                `json:"warnings" description:"Settings that match nothing AO has registered, and model lists AO could not read."`
++}
++
++// ManagedRunPoolModel is one model of the candidate list.
++type ManagedRunPoolModel struct {
++	CLI      string   `json:"cli"`
++	Model    string   `json:"model"`
++	Label    string   `json:"label"`
++	Vendor   string   `json:"vendor,omitempty" description:"Company of the model; left out when its name does not say."`
++	Note     string   `json:"note,omitempty"`
++	MaxRisk  string   `json:"maxRisk" enum:"low,medium,high"`
++	Workers  []string `json:"workers" description:"The worker bindings a plan can name, one per reasoning effort."`
++	Offered  bool     `json:"offered"`
++	Confined bool     `json:"confined" description:"AO keeps such a worker in the workspace sandbox."`
++	State    string   `json:"state" enum:"ready,not_ready,unknown"`
++	Reason   string   `json:"reason,omitempty"`
++}
++
++// ManagedRunPoolAccount is one AO account of a CLI.
++type ManagedRunPoolAccount struct {
++	CLI      string `json:"cli"`
++	ID       string `json:"id"`
++	Default  bool   `json:"default"`
++	Excluded bool   `json:"excluded"`
+ }
+ 
+ // ManagedRunRemoteResponse is the state of remote access to managed runs.
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 15cd125f5d..7c60c6d383 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -278,6 +278,15 @@ func (c *ManagedRunsController) readiness(w http.ResponseWriter, r *http.Request
+ 	for _, b := range pr.Bindings {
+ 		out.Bindings = append(out.Bindings, ManagedRunBindingReadiness(b))
+ 	}
++	if p := pr.Pool; p != nil {
++		out.Pool = &ManagedRunPool{Offer: p.Offer, Models: make([]ManagedRunPoolModel, 0, len(p.Models)), Accounts: make([]ManagedRunPoolAccount, 0, len(p.Accounts)), Warnings: append([]string{}, p.Warnings...)}
++		for _, m := range p.Models {
++			out.Pool.Models = append(out.Pool.Models, ManagedRunPoolModel(m))
++		}
++		for _, a := range p.Accounts {
++			out.Pool.Accounts = append(out.Pool.Accounts, ManagedRunPoolAccount(a))
++		}
++	}
+ 	envelope.WriteJSON(w, http.StatusOK, out)
+ }
+ 
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index baed1a8095..1fd2b3f68b 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -11,6 +11,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -163,6 +164,9 @@ type ProjectConfig struct {
+ 	// WorkerBindings maps the plan's worker bindings to AO harnesses
+ 	// (e.g. "worker-cli": "codex").
+ 	WorkerBindings map[string]string `json:"worker_bindings"`
++	// Pool makes the workers from what AO has registered (B23): its accounts
++	// and models, less what the owner excludes. Nil: worker_bindings only.
++	Pool *PoolConfig `json:"pool,omitempty"`
+ 	// ReviewerBinding is the binding the engine reviews with; Reviewers
+ 	// says how each reviewer binding runs.
+ 	ReviewerBinding string                    `json:"reviewer_binding"`
+@@ -267,9 +271,16 @@ func LoadConfig(dataDir string) (Config, error) {
+ }
+ 
+ func (p ProjectConfig) check() error {
+-	if len(p.WorkerBindings) == 0 {
++	if len(p.WorkerBindings) == 0 && p.Pool == nil {
+ 		return errors.New("worker_bindings is empty")
+ 	}
++	if p.Pool != nil {
++		if err := p.Pool.check(); err != nil {
++			return err
++		}
++	}
++	// A worker is a binding of worker_bindings or, with a pool, a candidate.
++	worker := func(b string) bool { return workerCLI(p, b) != "" }
+ 	if p.ReviewerBinding == "" {
+ 		return errors.New("reviewer_binding is empty")
+ 	}
+@@ -297,7 +308,7 @@ func (p ProjectConfig) check() error {
+ 		return fmt.Errorf("worker_permission_mode %q: managed workers run in the workspace sandbox and need accept-edits or auto", p.WorkerPermissionMode)
+ 	}
+ 	for _, b := range p.PaidBindings {
+-		if _, ok := p.WorkerBindings[b]; !ok {
++		if !worker(b) {
+ 			return fmt.Errorf("paid_bindings: %q is not a worker binding", b)
+ 		}
+ 	}
+@@ -313,7 +324,8 @@ func (p ProjectConfig) check() error {
+ 		}
+ 	}
+ 	for b, mb := range p.Memory.Workers {
+-		if _, ok := p.WorkerBindings[b]; !ok {
++		// With a pool an estimate can be for a whole CLI too.
++		if !worker(b) && (p.Pool == nil || !slices.Contains(poolCLIs, b)) {
+ 			return fmt.Errorf("memory.workers: %q is not a worker binding", b)
+ 		}
+ 		if mb < 0 {
+@@ -344,7 +356,7 @@ func (p ProjectConfig) check() error {
+ 	}
+ 	d := p.PlanDefaults
+ 	if d.WorkerBinding != "" {
+-		if _, ok := p.WorkerBindings[d.WorkerBinding]; !ok {
++		if !worker(d.WorkerBinding) {
+ 			return fmt.Errorf("plan_defaults.worker_binding: %q is not a worker binding", d.WorkerBinding)
+ 		}
+ 	}
+diff --git a/backend/internal/service/managedrun/hostgate.go b/backend/internal/service/managedrun/hostgate.go
+index b4a86be721..4a61b21c2d 100644
+--- a/backend/internal/service/managedrun/hostgate.go
++++ b/backend/internal/service/managedrun/hostgate.go
+@@ -84,6 +84,9 @@ func (g *hostGate) need(req engine.HostRequest) int64 {
+ 		if v := pm.Workers[req.Binding]; v > 0 {
+ 			return int64(v)
+ 		}
++		if c, ok := parseCandidate(req.Binding); ok && pm.Workers[c.CLI] > 0 {
++			return int64(pm.Workers[c.CLI])
++		}
+ 		return g.lim.workerMB
+ 	case engine.WorkReview:
+ 		if pm.ReviewerMB > 0 {
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 9636d744e0..dffea8ab29 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -7,6 +7,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"time"
+@@ -133,7 +134,7 @@ func (s *Service) StartPlan(ctx context.Context, in PlanInput) (PlanJob, error)
+ 	if in.RunID == "" && !in.Queue && !repeated {
+ 		// The agent's call is not spent on a plan that cannot become a run.
+ 		// (A repeated request ID is the same job, whatever became of it.)
+-		busy, err := pc.c.TargetBusy(ctx, in.ProjectID, planDefaults(in.ProjectID, cfg).TargetRef)
++		busy, err := pc.c.TargetBusy(ctx, in.ProjectID, planDefaults(in.ProjectID, cfg, Pool{}).TargetRef)
+ 		if err != nil {
+ 			return PlanJob{}, engineError(err)
+ 		}
+@@ -343,7 +344,7 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 		return
+ 	}
+ 	cfg := s.d.Config.Projects[in.ProjectID]
+-	di := engine.DraftInput{ID: fmt.Sprintf("%s.r%d", id, in.Request.Revision), Request: in.Request, Defaults: planDefaults(in.ProjectID, cfg),
++	di := engine.DraftInput{ID: fmt.Sprintf("%s.r%d", id, in.Request.Revision), Request: in.Request, Defaults: planDefaults(in.ProjectID, cfg, s.pool(ctx, cfg)),
+ 		Feedback: in.feedback}
+ 	if in.migrate {
+ 		// Answers do not raise the revision of a new plan version: each draft
+@@ -460,7 +461,11 @@ func (s *Service) findPlan(ctx context.Context, runID string, d digest.Digest) (
+ 
+ // planDefaults are the owner's values of an agent-made plan (CL-72). The
+ // engine resolves the target's commit and lists the validation profiles.
+-func planDefaults(projectID string, cfg ProjectConfig) planner.Defaults {
++//
++// With a pool the workers are its offered candidates besides the named
++// bindings. A task that names none gets plan_defaults.worker_binding, else the
++// first of pool.default that can start, else the first offered candidate.
++func planDefaults(projectID string, cfg ProjectConfig, pool Pool) planner.Defaults {
+ 	d := cfg.PlanDefaults
+ 	out := planner.Defaults{ProjectID: projectID, TargetRef: d.TargetRef, OwnerPolicyVersion: d.OwnerPolicyVersion,
+ 		WorkerBinding: d.WorkerBinding, ReviewerBinding: cfg.ReviewerBinding, ValidationProfile: d.ValidationProfileID,
+@@ -471,5 +476,29 @@ func planDefaults(projectID string, cfg ProjectConfig) planner.Defaults {
+ 	for b := range cfg.WorkerBindings {
+ 		out.WorkerBindings = append(out.WorkerBindings, b)
+ 	}
++	if cfg.Pool == nil {
++		return out
++	}
++	offered := pool.offered()
++	out.WorkerBindings = append(out.WorkerBindings, offered...)
++	add := func(id string) {
++		if out.WorkerBinding == "" {
++			out.WorkerBinding = id
++		}
++		if !slices.Contains(out.WorkerBindings, id) {
++			out.WorkerBindings = append(out.WorkerBindings, id)
++		}
++	}
++	if out.WorkerBinding != "" {
++		add(out.WorkerBinding)
++	}
++	for _, id := range cfg.Pool.Default {
++		if c, ok := pool.find(id); ok && c.State != CLINotReady {
++			add(id)
++		}
++	}
++	if out.WorkerBinding == "" && len(offered) > 0 {
++		add(offered[0])
++	}
+ 	return out
+ }
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index 44b7f3e6f5..5d4eb008e9 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -382,12 +382,12 @@ func TestPlanSettings(t *testing.T) {
+ 	if CLIPlanner(ok) == nil || CLIPlanner(base()) != nil {
+ 		t.Fatal("CLI planner does not follow the planner setting")
+ 	}
+-	d := planDefaults("mer", ok)
++	d := planDefaults("mer", ok, Pool{})
+ 	if d.ProjectID != "mer" || d.TargetRef != "refs/heads/dev" || d.WorkerBinding != "worker-b" || len(d.WorkerBindings) != 2 ||
+ 		d.ReviewerBinding != "review-cli" || d.OwnerPolicyVersion != "op-7" {
+ 		t.Fatalf("defaults %+v", d)
+ 	}
+-	if d := planDefaults("mer", base()); d.TargetRef != "refs/heads/main" {
++	if d := planDefaults("mer", base(), Pool{}); d.TargetRef != "refs/heads/main" {
+ 		t.Fatalf("default target %q", d.TargetRef)
+ 	}
+ 	for name, change := range map[string]func(*ProjectConfig){
+diff --git a/backend/internal/service/managedrun/policy.go b/backend/internal/service/managedrun/policy.go
+index 8370ba9854..42119ed702 100644
+--- a/backend/internal/service/managedrun/policy.go
++++ b/backend/internal/service/managedrun/policy.go
+@@ -12,7 +12,8 @@ import (
+ // owner_policy_version; may be empty) and a digest of the settings that
+ // decide what a run's agents may be and how its work is judged: the worker
+ // and reviewer bindings, the validation profiles, path case, the workers'
+-// permission mode and which bindings are paid. Guidance has its own
++// permission mode, which bindings are paid, and what a pool leaves out or
++// limits (not what AO has registered). Guidance has its own
+ // snapshot; the host's capacity settings and the planner are not policy.
+ //
+ // The settings are read when the daemon starts, so a change takes effect,
+@@ -20,7 +21,7 @@ import (
+ func policyRef(cfg ProjectConfig) engine.PolicyRef {
+ 	paid := append([]string{}, cfg.PaidBindings...)
+ 	sort.Strings(paid)
+-	return engine.PolicyRef{Version: cfg.PlanDefaults.OwnerPolicyVersion, Digest: digest.MustOf(map[string]any{
++	p := map[string]any{
+ 		"schema":                 "managed-run/owner-policy/v1",
+ 		"worker_bindings":        cfg.WorkerBindings,
+ 		"reviewer_binding":       cfg.ReviewerBinding,
+@@ -29,5 +30,10 @@ func policyRef(cfg ProjectConfig) engine.PolicyRef {
+ 		"ignore_case":            cfg.IgnoreCase,
+ 		"worker_permission_mode": cfg.WorkerPermissionMode,
+ 		"paid_bindings":          paid,
+-	})}
++	}
++	if cfg.Pool != nil {
++		// Left out without a pool: such a project's digest is what it was.
++		p["pool"] = cfg.Pool.policy()
++	}
++	return engine.PolicyRef{Version: cfg.PlanDefaults.OwnerPolicyVersion, Digest: digest.MustOf(p)}
+ }
+diff --git a/backend/internal/service/managedrun/pool.go b/backend/internal/service/managedrun/pool.go
+new file mode 100644
+index 0000000000..8796e31581
+--- /dev/null
++++ b/backend/internal/service/managedrun/pool.go
+@@ -0,0 +1,516 @@
++package managedrun
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"maps"
++	"path"
++	"slices"
++	"sort"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++)
++
++// The candidate list (B23 S1, CL-161): the workers of a project made from
++// what AO has registered (its accounts and the models its CLIs report)
++// instead of one setting per worker. The owner writes what to leave out,
++// how much a model may be trusted with, and one line on what it is good for.
++//
++// A candidate is a CLI, a model and a reasoning effort. Its ID,
++// "<cli>.<model>[.<effort>]", is the worker binding a plan names. It says
++// everything a session needs, so a run goes on when the model has left AO's
++// list. The account is not part of it: it is chosen when a session starts.
++
++// PoolConfig turns the candidate list on for a project.
++type PoolConfig struct {
++	// Offer says which models the planning agent is offered: "described"
++	// (default: those with a note, for AO's list does not say what a model is
++	// good for) or "all".
++	Offer string `json:"offer,omitempty"`
++	// Models are the owner's words on models, by model ID.
++	Models map[string]PoolModel `json:"models,omitempty"`
++	// Exclude leaves registered things out.
++	Exclude PoolExclude `json:"exclude,omitempty"`
++	// Default are the candidates of a task that names none, best first.
++	Default []string `json:"default,omitempty"`
++}
++
++// PoolModel is what the owner says about one model.
++type PoolModel struct {
++	// Note is one line on what the model is good for; the planning agent
++	// reads it as it is.
++	Note string `json:"note,omitempty"`
++	// Efforts are the reasoning efforts to offer (default: the model's own
++	// default, else "high").
++	Efforts []string `json:"efforts,omitempty"`
++	// MaxRisk is the highest task risk the model may take (default high).
++	MaxRisk string `json:"max_risk,omitempty"`
++}
++
++// PoolExclude lists what is never used: CLIs, AO account IDs, and model IDs
++// ("*" matches any part).
++type PoolExclude struct {
++	CLIs     []string `json:"clis,omitempty"`
++	Accounts []string `json:"accounts,omitempty"`
++	Models   []string `json:"models,omitempty"`
++}
++
++// Values of PoolConfig.Offer.
++const (
++	OfferDescribed = "described"
++	OfferAll       = "all"
++)
++
++// poolCLIs are the CLIs a managed worker can be, in the order candidates are
++// listed: the one AO keeps in a sandbox first.
++var poolCLIs = []string{string(domain.HarnessCodex), string(domain.HarnessClaudeCode), string(domain.HarnessAgy)}
++
++// efforts are the reasoning efforts a candidate ID can end in, weakest first.
++var efforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
++
++// Registry is what AO has registered, as it is stored: reading it asks no
++// CLI and waits for none.
++type Registry struct {
++	CLIs []RegisteredCLI
++}
++
++// RegisteredCLI is one CLI with the models it reported and AO's accounts.
++type RegisteredCLI struct {
++	CLI string
++	// Error is why AO's last try to read the model list failed; the models
++	// are then those of the try before it, or none.
++	Error    string
++	Models   []RegisteredModel
++	Accounts []RegisteredAccount
++}
++
++// RegisteredModel is one entry of a CLI's model list.
++type RegisteredModel struct {
++	ID, Label     string
++	Efforts       []string
++	DefaultEffort string
++}
++
++// RegisteredAccount is one of AO's accounts, by ID only.
++type RegisteredAccount struct {
++	ID string
++	// Default marks the account AO starts new sessions on.
++	Default bool
++}
++
++func (r Registry) cli(name string) RegisteredCLI {
++	for _, c := range r.CLIs {
++		if c.CLI == name {
++			return c
++		}
++	}
++	return RegisteredCLI{CLI: name}
++}
++
++// Candidate is one worker a plan can name.
++type Candidate struct {
++	ID, CLI, Model, Effort string
++	Label                  string
++	// Vendor is the company of the model, "" when its name does not say.
++	Vendor  string
++	Note    string
++	MaxRisk string
++	// Offered is true when the planning agent gets to choose it.
++	Offered bool
++	State   string
++	Reason  string
++}
++
++// Pool is the candidate list of a project at one moment.
++type Pool struct {
++	Candidates []Candidate
++	// Warnings name settings that match nothing AO has registered, and model
++	// lists AO could not read.
++	Warnings []string
++}
++
++func (p Pool) find(id string) (Candidate, bool) {
++	for _, c := range p.Candidates {
++		if c.ID == id {
++			return c, true
++		}
++	}
++	return Candidate{}, false
++}
++
++// offered are the IDs the planning agent may choose from, in list order.
++func (p Pool) offered() []string {
++	out := []string{}
++	for _, c := range p.Candidates {
++		if c.Offered {
++			out = append(out, c.ID)
++		}
++	}
++	return out
++}
++
++func candidateID(cli, model, effort string) string {
++	if effort == "" {
++		return cli + "." + model
++	}
++	return cli + "." + model + "." + effort
++}
++
++// parseCandidate reads a candidate ID back. It needs no list: an approved
++// plan keeps meaning the same worker.
++func parseCandidate(id string) (Candidate, bool) {
++	cli, model, ok := strings.Cut(id, ".")
++	if !ok || !slices.Contains(poolCLIs, cli) || model == "" {
++		return Candidate{}, false
++	}
++	c := Candidate{ID: id, CLI: cli, Model: model}
++	if i := strings.LastIndex(model, "."); i > 0 && slices.Contains(efforts, model[i+1:]) {
++		c.Model, c.Effort = model[:i], model[i+1:]
++	}
++	c.Vendor = modelVendor(cli, c.Model)
++	return c, true
++}
++
++// modelVendor is the company of a CLI's model. Antigravity runs models of
++// several companies, so there the model's name decides.
++func modelVendor(cli, model string) string {
++	if v := harnessVendors[domain.AgentHarness(cli)]; v != "" {
++		return v
++	}
++	if cli != string(domain.HarnessAgy) {
++		return ""
++	}
++	for prefix, v := range map[string]string{"gemini-": "google", "claude-": "anthropic", "gpt-": "openai"} {
++		if strings.HasPrefix(model, prefix) {
++			return v
++		}
++	}
++	return ""
++}
++
++func (e PoolExclude) cli(name string) bool { return slices.Contains(e.CLIs, name) }
++
++func (e PoolExclude) model(id string) bool {
++	for _, pat := range e.Models {
++		if ok, _ := path.Match(pat, id); ok {
++			return true
++		}
++	}
++	return false
++}
++
++// account is the AO account a session of the CLI starts on when some are
++// excluded: AO's default, else the first other one that is not excluded. It is
++// named, not left to AO: AO moves on from a default that is signed out, and
++// could take an excluded one. ok is false when every account is excluded; a
++// CLI without accounts in AO has none to name.
++func (e PoolExclude) account(c RegisteredCLI) (id string, ok bool) {
++	if len(c.Accounts) == 0 {
++		return "", true
++	}
++	for _, a := range c.Accounts {
++		if a.Default && !slices.Contains(e.Accounts, a.ID) {
++			return a.ID, true
++		}
++	}
++	for _, a := range c.Accounts {
++		if !slices.Contains(e.Accounts, a.ID) {
++			return a.ID, true
++		}
++	}
++	return "", false
++}
++
++// buildPool makes the candidate list. It is a pure function: the same
++// settings, registry and readiness give the same list.
++func buildPool(cfg ProjectConfig, reg Registry, states map[string]CLIReadiness) Pool {
++	out := Pool{Candidates: []Candidate{}, Warnings: []string{}}
++	if cfg.Pool == nil {
++		return out
++	}
++	pc := *cfg.Pool
++	warn := func(format string, a ...any) { out.Warnings = append(out.Warnings, fmt.Sprintf(format, a...)) }
++	known := map[string]bool{}
++	for _, name := range poolCLIs {
++		c := reg.cli(name)
++		for _, m := range c.Models {
++			known[m.ID] = true
++		}
++		if pc.Exclude.cli(name) {
++			continue
++		}
++		if c.Error != "" {
++			// Said before the names that then match nothing.
++			warn("%s: AO could not read the model list: %s", name, c.Error)
++		}
++		state, reason := stateOf(states, name)
++		if _, ok := pc.Exclude.account(c); !ok {
++			state, reason = CLINotReady, "every account of this CLI is excluded"
++		}
++		if name == string(domain.HarnessAgy) && state != CLINotReady {
++			// B23 S3: AO looks for a separate ACP server this CLI replaced.
++			state, reason = CLINotReady, "AO cannot start Antigravity as a managed worker yet"
++		}
++		models := append([]RegisteredModel{}, c.Models...)
++		sort.SliceStable(models, func(i, j int) bool { return models[i].ID < models[j].ID })
++		for _, m := range models {
++			if pc.Exclude.model(m.ID) {
++				continue
++			}
++			own, described := pc.Models[m.ID]
++			described = described && own.Note != ""
++			maxRisk := own.MaxRisk
++			if maxRisk == "" {
++				maxRisk = plan.RiskHigh
++			}
++			for _, e := range offeredEfforts(m, own, warn) {
++				id := candidateID(name, m.ID, e)
++				if back, ok := parseCandidate(id); !ok || !plan.ValidID(id) || back.Effort != e {
++					warn("model %q of %s cannot be named in a plan", m.ID, name)
++					continue
++				}
++				cand := Candidate{ID: id, CLI: name, Model: m.ID, Effort: e, Label: m.Label, Vendor: modelVendor(name, m.ID),
++					Note: own.Note, MaxRisk: maxRisk, State: state, Reason: reason}
++				if slices.Contains(cfg.PaidBindings, id) {
++					cand.State, cand.Reason = CLINotReady, "it bills an API (paid_bindings)"
++				}
++				cand.Offered = cand.State != CLINotReady && (described || pc.Offer == OfferAll)
++				out.Candidates = append(out.Candidates, cand)
++			}
++		}
++	}
++	for _, id := range slices.Sorted(maps.Keys(pc.Models)) {
++		if !known[id] {
++			warn("models: AO has no model %q", id)
++		}
++	}
++	for _, pat := range pc.Exclude.Models {
++		hit := false
++		for id := range known {
++			ok, _ := path.Match(pat, id)
++			hit = hit || ok
++		}
++		if !hit {
++			warn("exclude.models: %q matches no model AO has", pat)
++		}
++	}
++	for _, id := range pc.Exclude.Accounts {
++		if !registeredAccount(reg, id) {
++			warn("exclude.accounts: AO has no account %q", id)
++		}
++	}
++	for _, id := range pc.Default {
++		if _, ok := out.find(id); !ok {
++			warn("default: %q is not in the candidate list", id)
++		}
++	}
++	return out
++}
++
++func registeredAccount(reg Registry, id string) bool {
++	for _, c := range reg.CLIs {
++		for _, a := range c.Accounts {
++			if a.ID == id {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++// offeredEfforts are the efforts of a model that become candidates: the
++// owner's, else the model's default, else "high" when the model takes
++// efforts, else none.
++func offeredEfforts(m RegisteredModel, own PoolModel, warn func(string, ...any)) []string {
++	if len(own.Efforts) > 0 {
++		out := []string{}
++		for _, e := range efforts {
++			if slices.Contains(own.Efforts, e) && slices.Contains(m.Efforts, e) {
++				out = append(out, e)
++			}
++		}
++		for _, e := range own.Efforts {
++			if !slices.Contains(out, e) {
++				warn("models: %q takes no effort %q", m.ID, e)
++			}
++		}
++		return out
++	}
++	switch {
++	case m.DefaultEffort != "" && slices.Contains(efforts, m.DefaultEffort):
++		return []string{m.DefaultEffort}
++	case slices.Contains(m.Efforts, "high"):
++		return []string{"high"}
++	}
++	return []string{""}
++}
++
++// check validates what cannot be right whatever AO has registered. Names
++// that match nothing are warnings of the list (Pool.Warnings), except a CLI's:
++// those are few and fixed, and a mistyped exclusion must not pass.
++func (p PoolConfig) check() error {
++	switch p.Offer {
++	case "", OfferDescribed, OfferAll:
++	default:
++		return fmt.Errorf("pool.offer %q: described or all", p.Offer)
++	}
++	for _, id := range slices.Sorted(maps.Keys(p.Models)) {
++		if m := p.Models[id]; riskRank(m.MaxRisk) < 0 {
++			return fmt.Errorf("pool.models.%s.max_risk %q: low, medium or high", id, m.MaxRisk)
++		} else if strings.ContainsAny(m.Note, "\r\n") {
++			return fmt.Errorf("pool.models.%s.note must be one line", id)
++		}
++	}
++	for _, c := range p.Exclude.CLIs {
++		if !slices.Contains(poolCLIs, c) {
++			return fmt.Errorf("pool.exclude.clis: %q is not one of %s", c, strings.Join(poolCLIs, ", "))
++		}
++	}
++	for _, pat := range p.Exclude.Models {
++		if _, err := path.Match(pat, ""); err != nil || pat == "" {
++			return fmt.Errorf("pool.exclude.models: %q is not a pattern", pat)
++		}
++	}
++	for _, id := range p.Default {
++		if _, ok := parseCandidate(id); !ok {
++			return fmt.Errorf("pool.default: %q is not a candidate ID (<cli>.<model>[.<effort>])", id)
++		}
++	}
++	return nil
++}
++
++// policy is the part of the pool that is owner policy (draft 9.1): what is
++// left out and what a model may be trusted with. The registered models, the
++// notes and what is offered are not: AO's list changing does not hold a run.
++func (p PoolConfig) policy() map[string]any {
++	sorted := func(xs []string) []string {
++		out := append([]string{}, xs...)
++		sort.Strings(out)
++		return out
++	}
++	risks := map[string]string{}
++	for id, m := range p.Models {
++		if m.MaxRisk != "" && m.MaxRisk != plan.RiskHigh {
++			risks[id] = m.MaxRisk
++		}
++	}
++	return map[string]any{"exclude_clis": sorted(p.Exclude.CLIs), "exclude_accounts": sorted(p.Exclude.Accounts),
++		"exclude_models": sorted(p.Exclude.Models), "max_risk": risks}
++}
++
++// riskRank orders task risks; "" is the default (high for a model's limit)
++// and an unknown word is -1.
++func riskRank(r string) int {
++	switch r {
++	case plan.RiskLow:
++		return 0
++	case plan.RiskMedium:
++		return 1
++	case plan.RiskHigh, "":
++		return 2
++	}
++	return -1
++}
++
++// pool reads AO's registry and makes the project's candidate list.
++func (s *Service) pool(ctx context.Context, cfg ProjectConfig) Pool {
++	if cfg.Pool == nil {
++		return buildPool(cfg, Registry{}, nil)
++	}
++	reg, err := s.registry(ctx)
++	p := buildPool(cfg, reg, s.cliStates(ctx))
++	if err != nil {
++		p.Warnings = append(p.Warnings, "AO's accounts and models could not be read: "+err.Error())
++	}
++	return p
++}
++
++func (s *Service) registry(ctx context.Context) (Registry, error) {
++	if s.d.Registry == nil {
++		return Registry{}, errors.New("this host does not read them")
++	}
++	return s.d.Registry(ctx)
++}
++
++// workerRules is engine.Deps.WorkerRules: which worker a plan's task may
++// name. A worker_bindings name is the owner's own setting and always may; a
++// candidate must be in the list as it is now, startable, and trusted with the
++// task's risk. Nil without a pool: nothing is checked, as before.
++func (s *Service) workerRules(cfg ProjectConfig) func() func(binding, risk string) string {
++	if cfg.Pool == nil {
++		return nil
++	}
++	return func() func(binding, risk string) string {
++		p := s.pool(context.Background(), cfg)
++		return func(binding, risk string) string {
++			if _, ok := cfg.WorkerBindings[binding]; ok {
++				return ""
++			}
++			parsed, ok := parseCandidate(binding)
++			if !ok {
++				return "it is not a worker of this project"
++			}
++			if cfg.Pool.Exclude.cli(parsed.CLI) || cfg.Pool.Exclude.model(parsed.Model) {
++				return "the owner excluded it"
++			}
++			c, ok := p.find(binding)
++			switch {
++			case !ok:
++				return "it is not in the candidate list"
++			case c.State == CLINotReady:
++				return "it is not ready: " + c.Reason
++			case riskRank(risk) > riskRank(c.MaxRisk):
++				return fmt.Sprintf("it takes tasks up to %s risk, this one is %s", c.MaxRisk, risk)
++			}
++			return ""
++		}
++	}
++}
++
++// workerCLI is the AO harness of a worker binding, "" for an unknown one.
++func workerCLI(cfg ProjectConfig, binding string) string {
++	if h, ok := cfg.WorkerBindings[binding]; ok {
++		return h
++	}
++	if cfg.Pool != nil {
++		if c, ok := parseCandidate(binding); ok {
++			return c.CLI
++		}
++	}
++	return ""
++}
++
++// launchOf is what the session adapter starts for a candidate: its CLI,
++// model and effort, on the account AO picks or, when the owner excluded
++// some, on a named one (PoolExclude.account).
++func launchOf(cfg ProjectConfig, registry func(context.Context) (Registry, error)) func(context.Context, string) (managedrunsession.Launch, error) {
++	if cfg.Pool == nil {
++		return nil
++	}
++	return func(ctx context.Context, binding string) (managedrunsession.Launch, error) {
++		c, ok := parseCandidate(binding)
++		if !ok {
++			return managedrunsession.Launch{}, errors.New("it is not a worker of this project")
++		}
++		if cfg.Pool.Exclude.cli(c.CLI) || cfg.Pool.Exclude.model(c.Model) {
++			return managedrunsession.Launch{}, errors.New("the owner excluded it")
++		}
++		l := managedrunsession.Launch{Harness: domain.AgentHarness(c.CLI), Model: c.Model, Effort: c.Effort}
++		if len(cfg.Pool.Exclude.Accounts) == 0 || registry == nil {
++			return l, nil
++		}
++		reg, err := registry(ctx)
++		if err != nil {
++			// Without the list the default could be the excluded one.
++			return managedrunsession.Launch{}, fmt.Errorf("read AO's accounts: %w", err)
++		}
++		if l.AccountID, ok = cfg.Pool.Exclude.account(reg.cli(c.CLI)); !ok {
++			return managedrunsession.Launch{}, errors.New("every account of this CLI is excluded")
++		}
++		return l, nil
++	}
++}
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+new file mode 100644
+index 0000000000..9d3ff206dd
+--- /dev/null
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -0,0 +1,349 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"reflect"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/digest"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/planner"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// registered is what the CLIs of the development PC reported on 2026-12-21,
++// shortened: efforts with a default (Codex), without one (Claude), none at
++// all, and in the model's name (Antigravity).
++func registered() Registry {
++	five := []string{"low", "medium", "high", "xhigh", "max"}
++	return Registry{CLIs: []RegisteredCLI{
++		{CLI: "agy", Models: []RegisteredModel{{ID: "gemini-pro-orchestrator", Label: "Orchestrator (Carbon)"}, {ID: "gemini-4-neon-high", Label: "Gemini Neon (High)"},
++			{ID: "claude-opus-5-5-high", Label: "Claude Opus 5.5 (High)"}}},
++		{CLI: "claude-code", Models: []RegisteredModel{{ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Efforts: five}, {ID: "claude-haiku-4-5-20251001", Label: "Claude Haiku 4.5"}},
++			Accounts: []RegisteredAccount{{ID: "device-claude", Default: true}, {ID: "acc-2"}}},
++		{CLI: "codex", Models: []RegisteredModel{{ID: "gpt-6.3-astra", Label: "GPT-6.3-Astra", Efforts: append(slices.Clone(five), "ultra"), DefaultEffort: "medium"},
++			{ID: "gpt-6-luna", Label: "GPT-6-Luna", Efforts: five, DefaultEffort: "medium"}},
++			Accounts: []RegisteredAccount{{ID: "device-codex", Default: true}}},
++		{CLI: "unreal-agent", Models: []RegisteredModel{{ID: "gpt-6-astra"}}},
++	}}
++}
++
++func poolConfig(p PoolConfig) ProjectConfig {
++	return ProjectConfig{Pool: &p, ReviewerBinding: "review", Reviewers: map[string]ReviewerConfig{"review": {Kind: "claude"}}}
++}
++
++func idsOf(p Pool) []string {
++	out := []string{}
++	for _, c := range p.Candidates {
++		out = append(out, c.ID)
++	}
++	return out
++}
++
++func TestPoolIsMadeFromWhatAOHasRegistered(t *testing.T) {
++	cfg := poolConfig(PoolConfig{Models: map[string]PoolModel{
++		"gpt-6.3-astra":      {Note: "hard changes", Efforts: []string{"high", "medium"}},
++		"claude-opus-5-5":    {Note: "careful edits", MaxRisk: "medium"},
++		"gemini-4-neon-high": {Note: "long files"},
++		"gpt-6-luna":         {MaxRisk: "low"}, // no note: listed, not offered
++	}, Exclude: PoolExclude{Models: []string{"gemini-pro-*"}}})
++	states := map[string]CLIReadiness{"codex": {State: CLIReady}, "agy": {State: CLIReady}}
++	p := buildPool(cfg, registered(), states)
++	want := []string{"codex.gpt-6-luna.medium", "codex.gpt-6.3-astra.medium", "codex.gpt-6.3-astra.high",
++		"claude-code.claude-haiku-4-5-20251001", "claude-code.claude-opus-5-5.high", "agy.claude-opus-5-5-high", "agy.gemini-4-neon-high"}
++	if got := idsOf(p); !slices.Equal(got, want) {
++		t.Fatalf("candidates %v, want %v", got, want)
++	}
++	if got := p.offered(); !slices.Equal(got, []string{"codex.gpt-6.3-astra.medium", "codex.gpt-6.3-astra.high", "claude-code.claude-opus-5-5.high"}) {
++		t.Fatalf("offered %v", got)
++	}
++	if len(p.Warnings) != 0 {
++		t.Fatalf("warnings %v", p.Warnings)
++	}
++	opus, _ := p.find("claude-code.claude-opus-5-5.high")
++	if opus.Vendor != "anthropic" || opus.MaxRisk != "medium" || opus.Note != "careful edits" || opus.State != CLIUnknown || opus.Label != "Claude Opus 5.5" {
++		t.Fatalf("opus %+v", opus)
++	}
++	for id, vendor := range map[string]string{"agy.claude-opus-5-5-high": "anthropic", "agy.gemini-4-neon-high": "google"} {
++		if c, _ := p.find(id); c.Vendor != vendor || c.State != CLINotReady || c.Offered {
++			t.Fatalf("Antigravity candidate %+v", c)
++		}
++	}
++	if again := buildPool(cfg, registered(), states); !reflect.DeepEqual(again, p) {
++		t.Fatal("the same input made another list")
++	}
++	// Every ID can be read back without the list, and named in a plan.
++	for _, c := range p.Candidates {
++		back, ok := parseCandidate(c.ID)
++		if !ok || back.CLI != c.CLI || back.Model != c.Model || back.Effort != c.Effort || back.Vendor != c.Vendor || !plan.ValidID(c.ID) {
++			t.Errorf("%s read back as %+v", c.ID, back)
++		}
++	}
++	cfg.Pool.Offer = OfferAll
++	if got := buildPool(cfg, registered(), states).offered(); len(got) != 5 {
++		t.Fatalf("offer all: %v", got)
++	}
++}
++
++func TestPoolLeavesOutAndWarns(t *testing.T) {
++	cfg := poolConfig(PoolConfig{Offer: OfferAll,
++		Models:  map[string]PoolModel{"gone-1": {Note: "x"}, "claude-haiku-4-5-20251001": {Efforts: []string{"high"}}},
++		Exclude: PoolExclude{CLIs: []string{"agy"}, Accounts: []string{"device-codex", "nobody"}, Models: []string{"o1*"}},
++		Default: []string{"codex.gpt-9.high"}})
++	p := buildPool(cfg, registered(), map[string]CLIReadiness{"claude-code": {State: CLINotReady, Reason: "signed out"}})
++	for _, c := range p.Candidates {
++		switch {
++		case c.CLI == "agy":
++			t.Errorf("excluded CLI listed: %+v", c)
++		case c.CLI == "codex" && (c.State != CLINotReady || !strings.Contains(c.Reason, "every account")):
++			t.Errorf("no account left: %+v", c)
++		case c.CLI == "claude-code" && c.Reason != "signed out":
++			t.Errorf("signed out: %+v", c)
++		case c.Offered:
++			t.Errorf("offered: %+v", c)
++		}
++	}
++	all := strings.Join(p.Warnings, "\n")
++	for _, want := range []string{`no model "gone-1"`, `takes no effort "high"`, `"nobody"`, `"o1*" matches no model`, `"codex.gpt-9.high" is not in`} {
++		if !strings.Contains(all, want) {
++			t.Errorf("no warning with %s in:\n%s", want, all)
++		}
++	}
++	// A list AO could not read is said first: the names after it match nothing
++	// for that reason (found on a real daemon: Claude's saved login expired).
++	unread := Registry{CLIs: []RegisteredCLI{{CLI: "claude-code", Error: "the saved login token expired"}}}
++	if p := buildPool(poolConfig(PoolConfig{Models: map[string]PoolModel{"claude-opus-5-5": {Note: "n"}}}), unread, nil); len(p.Warnings) != 2 ||
++		p.Warnings[0] != "claude-code: AO could not read the model list: the saved login token expired" {
++		t.Fatalf("unread list: %v", p.Warnings)
++	}
++	// A model whose name cannot be told from an effort, or named at all, is
++	// left out rather than run as something else.
++	odd := Registry{CLIs: []RegisteredCLI{{CLI: "codex", Models: []RegisteredModel{{ID: "gpt-7.high"}, {ID: "org/gpt"}, {ID: "gpt-7" + strings.Repeat("x", 60)}}}}}
++	if p := buildPool(poolConfig(PoolConfig{}), odd, nil); len(p.Candidates) != 0 || len(p.Warnings) != 3 {
++		t.Fatalf("odd names: %+v", p)
++	}
++	// Without a pool nothing is listed.
++	if p := buildPool(ProjectConfig{}, registered(), nil); len(p.Candidates) != 0 || len(p.Warnings) != 0 {
++		t.Fatalf("no pool: %+v", p)
++	}
++}
++
++func TestPoolSettingsCheck(t *testing.T) {
++	if err := poolConfig(PoolConfig{Default: []string{"codex.gpt-6.3-astra.high"}}).check(); err != nil {
++		t.Fatalf("a pool needs no worker_bindings: %v", err)
++	}
++	cfg := poolConfig(PoolConfig{})
++	cfg.PaidBindings, cfg.PlanDefaults.WorkerBinding = []string{"codex.gpt-6-luna.high"}, "codex.gpt-6.3-astra.high"
++	cfg.Memory.Workers = map[string]int{"codex": 900, "claude-code.claude-opus-5-5.high": 1200}
++	if err := cfg.check(); err != nil {
++		t.Fatalf("candidates in the other settings: %v", err)
++	}
++	for want, p := range map[string]PoolConfig{
++		"offer":          {Offer: "some"},
++		"max_risk":       {Models: map[string]PoolModel{"m": {MaxRisk: "huge"}}},
++		"one line":       {Models: map[string]PoolModel{"m": {Note: "a\nb"}}},
++		"exclude.clis":   {Exclude: PoolExclude{CLIs: []string{"claude"}}},
++		"exclude.models": {Exclude: PoolExclude{Models: []string{"["}}},
++		"pool.default":   {Default: []string{"gpt-6.3-astra"}},
++	} {
++		if err := poolConfig(p).check(); err == nil || !strings.Contains(err.Error(), want) {
++			t.Errorf("%s: %v", want, err)
++		}
++	}
++	// Without a pool a candidate ID is not a worker, as before.
++	old := ProjectConfig{WorkerBindings: map[string]string{"w": "codex"}, ReviewerBinding: "review", Reviewers: map[string]ReviewerConfig{"review": {Kind: "claude"}},
++		PaidBindings: []string{"codex.gpt-6-luna.high"}}
++	if err := old.check(); err == nil {
++		t.Error("paid_bindings names a candidate without a pool")
++	}
++}
++
++// What AO has registered, the notes and what is offered may change under an
++// open run; what the owner excludes or limits holds it (AT56, AQ-16).
++func TestPoolPolicyIsTheOwnersRulesOnly(t *testing.T) {
++	base := poolConfig(PoolConfig{Models: map[string]PoolModel{"gpt-6.3-astra": {Note: "a", MaxRisk: "medium"}}, Exclude: PoolExclude{Models: []string{"b", "a"}}})
++	ref := policyRef(base).Digest
++	same := map[string]PoolConfig{
++		"a note":          {Models: map[string]PoolModel{"gpt-6.3-astra": {Note: "b", MaxRisk: "medium"}}, Exclude: PoolExclude{Models: []string{"a", "b"}}},
++		"a new model":     {Models: map[string]PoolModel{"gpt-6.3-astra": {MaxRisk: "medium"}, "new": {Note: "n", MaxRisk: "high"}}, Exclude: PoolExclude{Models: []string{"a", "b"}}},
++		"offer, defaults": {Offer: OfferAll, Default: []string{"codex.x"}, Models: map[string]PoolModel{"gpt-6.3-astra": {MaxRisk: "medium"}}, Exclude: PoolExclude{Models: []string{"a", "b"}}},
++	}
++	for name, p := range same {
++		if policyRef(poolConfig(p)).Digest != ref {
++			t.Errorf("%s moved the policy", name)
++		}
++	}
++	for name, p := range map[string]PoolConfig{
++		"a limit":      {Exclude: PoolExclude{Models: []string{"a", "b"}}},
++		"an exclusion": {Models: map[string]PoolModel{"gpt-6.3-astra": {MaxRisk: "medium"}}, Exclude: PoolExclude{Models: []string{"a"}}},
++		"an account":   {Models: map[string]PoolModel{"gpt-6.3-astra": {MaxRisk: "medium"}}, Exclude: PoolExclude{Models: []string{"a", "b"}, Accounts: []string{"x"}}},
++	} {
++		if policyRef(poolConfig(p)).Digest == ref {
++			t.Errorf("%s did not move the policy", name)
++		}
++	}
++	// A project without a pool keeps the digest its open runs have.
++	old := ProjectConfig{WorkerBindings: map[string]string{"w": "codex"}, ReviewerBinding: "r", Reviewers: map[string]ReviewerConfig{"r": {Kind: "claude"}},
++		ValidationProfiles: map[string]validate.Profile{"n": {ID: "n"}}}
++	if got := policyRef(old).Digest; got != digest.MustOf(map[string]any{"schema": "managed-run/owner-policy/v1", "worker_bindings": old.WorkerBindings,
++		"reviewer_binding": "r", "reviewers": old.Reviewers, "validation_profiles": old.ValidationProfiles, "ignore_case": false,
++		"worker_permission_mode": "", "paid_bindings": []string{}}) {
++		t.Fatal("the policy of a project without a pool changed")
++	}
++}
++
++func TestPoolRulesOnThePlansWorkers(t *testing.T) {
++	cfg := poolConfig(PoolConfig{Models: map[string]PoolModel{"gpt-6-luna": {MaxRisk: "low"}}, Exclude: PoolExclude{Models: []string{"claude-haiku*"}}})
++	cfg.WorkerBindings = map[string]string{"named": "codex"}
++	reads := 0
++	s := &Service{d: Deps{Registry: func(context.Context) (Registry, error) { reads++; return registered(), nil }}}
++	refuse := s.workerRules(cfg)()
++	for _, tc := range []struct{ binding, risk, want string }{
++		{"named", "high", ""}, {"codex.gpt-6.3-astra.medium", "high", ""}, {"codex.gpt-6-luna.medium", "low", ""},
++		{"codex.gpt-6-luna.medium", "medium", "up to low risk"},
++		{"codex.gpt-6.3-astra.low", "low", "not in the candidate list"}, {"codex.gpt-9.high", "low", "not in the candidate list"},
++		{"claude-code.claude-haiku-4-5-20251001", "low", "excluded"}, {"agy.gemini-4-neon-high", "low", "not ready"}, {"worker-x", "low", "not a worker"},
++	} {
++		if got := refuse(tc.binding, tc.risk); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
++			t.Errorf("%s at %s: %q, want %q", tc.binding, tc.risk, got, tc.want)
++		}
++	}
++	if reads != 1 {
++		t.Fatalf("one plan check read the registry %d times", reads)
++	}
++	if s.workerRules(ProjectConfig{}) != nil {
++		t.Fatal("rules without a pool")
++	}
++	if !s.bindingReady(cfg, "codex.gpt-6.3-astra.medium") || s.bindingReady(cfg, "agy.gemini-4-neon-high") || s.bindingReady(cfg, "codex.gpt-9.high") || !s.bindingReady(cfg, "named") {
++		t.Fatal("readiness for a handoff")
++	}
++	if v := vendorOf(cfg); v("codex.gpt-6.3-astra.medium") != "openai" || v("agy.claude-opus-5-5-high") != "anthropic" || v("named") != "openai" || v("review") != "anthropic" || v("x") != "" {
++		t.Fatal("vendors of the candidates")
++	}
++}
++
++func TestPlannerIsOfferedThePool(t *testing.T) {
++	cfg := poolConfig(PoolConfig{Models: map[string]PoolModel{"claude-opus-5-5": {Note: "n"}, "gpt-6.3-astra": {Note: "n"}}})
++	list := func() Pool { return buildPool(cfg, registered(), nil) }
++	d := planDefaults("mer", cfg, list())
++	if !slices.Equal(d.WorkerBindings, []string{"codex.gpt-6.3-astra.medium", "claude-code.claude-opus-5-5.high"}) || d.WorkerBinding != "codex.gpt-6.3-astra.medium" {
++		t.Fatalf("defaults %+v", d)
++	}
++	// The owner's default may be a model without a note; one that cannot
++	// start is passed over.
++	cfg.Pool.Default = []string{"agy.gemini-4-neon-high", "codex.gpt-6-luna.medium"}
++	if d = planDefaults("mer", cfg, list()); d.WorkerBinding != "codex.gpt-6-luna.medium" || len(d.WorkerBindings) != 3 {
++		t.Fatalf("defaults %+v", d)
++	}
++	cfg.PlanDefaults.WorkerBinding = "claude-code.claude-opus-5-5.high"
++	if d = planDefaults("mer", cfg, list()); d.WorkerBinding != "claude-code.claude-opus-5-5.high" {
++		t.Fatalf("defaults %+v", d)
++	}
++	// With nothing to offer the plan request fails with a reason, before an
++	// agent is asked.
++	empty := planDefaults("mer", poolConfig(PoolConfig{}), Pool{})
++	empty.BaseSHA = "x"
++	if _, err := empty.Normalize(); !errors.Is(err, planner.ErrDefaults) || !strings.Contains(err.Error(), "no worker") {
++		t.Fatalf("empty pool: %v", err)
++	}
++}
++
++func TestCandidateStartsWithItsModelAndAllowedAccount(t *testing.T) {
++	reg := registered()
++	read := func(context.Context) (Registry, error) { return reg, nil }
++	launch := launchOf(poolConfig(PoolConfig{}), read)
++	l, err := launch(context.Background(), "codex.gpt-6.3-astra.high")
++	if err != nil || l.Harness != domain.HarnessCodex || l.Model != "gpt-6.3-astra" || l.Effort != "high" || l.AccountID != "" {
++		t.Fatalf("launch %+v, %v", l, err)
++	}
++	// A model that has left the list still starts: the run was approved with it.
++	if l, err = launch(context.Background(), "claude-code.claude-old"); err != nil || l.Model != "claude-old" || l.Effort != "" {
++		t.Fatalf("launch %+v, %v", l, err)
++	}
++	for exclude, want := range map[string]string{"device-claude": "acc-2", "acc-2": "device-claude"} {
++		l, err := launchOf(poolConfig(PoolConfig{Exclude: PoolExclude{Accounts: []string{exclude}}}), read)(context.Background(), "claude-code.claude-opus-5-5.high")
++		if err != nil || l.AccountID != want {
++			t.Errorf("without %s: %+v, %v", exclude, l, err)
++		}
++	}
++	for name, tc := range map[string]struct {
++		ex PoolExclude
++		id string
++	}{
++		"no account left": {PoolExclude{Accounts: []string{"device-codex"}}, "codex.gpt-6.3-astra.high"},
++		"excluded CLI":    {PoolExclude{CLIs: []string{"codex"}}, "codex.gpt-6.3-astra.high"},
++		"excluded model":  {PoolExclude{Models: []string{"gpt-*"}}, "codex.gpt-6.3-astra.high"},
++		"not a worker":    {PoolExclude{}, "worker-x"},
++	} {
++		if l, err := launchOf(poolConfig(PoolConfig{Exclude: tc.ex}), read)(context.Background(), tc.id); err == nil {
++			t.Errorf("%s: started %+v", name, l)
++		}
++	}
++	broken := launchOf(poolConfig(PoolConfig{Exclude: PoolExclude{Accounts: []string{"x"}}}), func(context.Context) (Registry, error) { return Registry{}, errors.New("disk") })
++	if _, err := broken(context.Background(), "codex.gpt-6.3-astra.high"); err == nil {
++		t.Error("started although the excluded account could not be told")
++	}
++	if launchOf(ProjectConfig{}, read) != nil {
++		t.Error("a launcher without a pool")
++	}
++}
++
++// Through the service: a run on a candidate of the pool goes to its final
++// package with the model's company, an excluded one is refused by the plan
++// check, and the readiness view shows the list.
++func TestRunOnACandidateOfThePool(t *testing.T) {
++	f := newFixture(t)
++	cfg := f.svc.d.Config.Projects["mer"]
++	cfg.WorkerBindings = nil
++	cfg.Pool = &PoolConfig{Models: map[string]PoolModel{"gpt-6.3-astra": {Note: "hard changes", Efforts: []string{"high"}}},
++		Exclude: PoolExclude{Models: []string{"gpt-6-luna"}, Accounts: []string{"acc-2"}}}
++	f.svc.d.Config.Projects["mer"] = cfg
++	f.svc.d.Registry = func(context.Context) (Registry, error) { return registered(), nil }
++	ctx, stop := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	t.Cleanup(func() { stop(); <-done })
++
++	create := func(worker string, queue bool) CreateResult {
++		t.Helper()
++		var p plan.Plan
++		if err := json.Unmarshal(f.plan(t), &p); err != nil {
++			t.Fatal(err)
++		}
++		p.Providers.AllowedBindings, p.Tasks[0].Role.AllowedBindings = []string{worker, "review-cli"}, []string{worker}
++		r, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: mustJSON(t, p), Queue: queue, Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return r
++	}
++	run := create("codex.gpt-6.3-astra.high", false).RunID
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("a-1", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	if !strings.Contains(string(pr.Run.FinalPackage.Package), "different_provider: worker codex.gpt-6.3-astra.high (openai), reviewer review-cli (anthropic)") {
++		t.Fatalf("package %s", pr.Run.FinalPackage.Package)
++	}
++	if lint := string(create("codex.gpt-6-luna.medium", true).Lint); !strings.Contains(lint, plan.CodeProvider) || !strings.Contains(lint, "the owner excluded it") {
++		t.Fatalf("excluded model: %s", lint)
++	}
++
++	rd, err := f.svc.Readiness(ctx, "mer")
++	if err != nil || rd.Pool == nil || rd.Pool.Offer != OfferDescribed || len(rd.Pool.Models) != 6 || len(rd.Pool.Accounts) != 3 {
++		t.Fatalf("readiness %+v, %v", rd.Pool, err)
++	}
++	m := rd.Pool.Models[0]
++	if m.Model != "gpt-6.3-astra" || !m.Offered || !m.Confined || !slices.Equal(m.Workers, []string{"codex.gpt-6.3-astra.high"}) || rd.Pool.Models[1].Confined {
++		t.Fatalf("models %+v", rd.Pool.Models)
++	}
++	if a := rd.Pool.Accounts; !a[1].Excluded || a[0].Excluded {
++		t.Fatalf("accounts %+v", a)
++	}
++}
+diff --git a/backend/internal/service/managedrun/readiness.go b/backend/internal/service/managedrun/readiness.go
+index 9d8a1ee8f1..4be0242ceb 100644
+--- a/backend/internal/service/managedrun/readiness.go
++++ b/backend/internal/service/managedrun/readiness.go
+@@ -2,6 +2,7 @@ package managedrun
+ 
+ import (
+ 	"context"
++	"slices"
+ 	"sort"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+@@ -48,6 +49,78 @@ type BindingReadiness struct {
+ type ProjectReadiness struct {
+ 	ProjectID string             `json:"projectId"`
+ 	Bindings  []BindingReadiness `json:"bindings"`
++	// Pool is the candidate list (B23), nil for a project without one.
++	Pool *PoolReadiness `json:"pool,omitempty"`
++}
++
++// PoolReadiness is a project's candidate list for the owner to look at: one
++// entry per model AO has registered and the owner did not exclude.
++type PoolReadiness struct {
++	// Offer is described or all: which models the planning agent is offered.
++	Offer    string           `json:"offer"`
++	Models   []PoolModelState `json:"models"`
++	Accounts []PoolAccount    `json:"accounts"`
++	Warnings []string         `json:"warnings"`
++}
++
++// PoolModelState is one model of the list.
++type PoolModelState struct {
++	CLI    string `json:"cli"`
++	Model  string `json:"model"`
++	Label  string `json:"label"`
++	Vendor string `json:"vendor,omitempty"`
++	Note   string `json:"note,omitempty"`
++	// MaxRisk is the highest task risk the owner lets it take.
++	MaxRisk string `json:"maxRisk"`
++	// Workers are the IDs a plan can name, one per reasoning effort.
++	Workers []string `json:"workers"`
++	Offered bool     `json:"offered"`
++	// Confined is true when AO keeps such a worker in the workspace sandbox.
++	Confined bool   `json:"confined"`
++	State    string `json:"state"`
++	Reason   string `json:"reason,omitempty"`
++}
++
++// PoolAccount is one AO account of a CLI of the list, by ID.
++type PoolAccount struct {
++	CLI      string `json:"cli"`
++	ID       string `json:"id"`
++	Default  bool   `json:"default"`
++	Excluded bool   `json:"excluded"`
++}
++
++// poolReadiness is the list as the owner sees it. Account IDs are left out
++// for a remote caller.
++func (s *Service) poolReadiness(ctx context.Context, cfg ProjectConfig, remote bool) *PoolReadiness {
++	if cfg.Pool == nil {
++		return nil
++	}
++	p := s.pool(ctx, cfg)
++	out := &PoolReadiness{Offer: cfg.Pool.Offer, Models: []PoolModelState{}, Accounts: []PoolAccount{}, Warnings: p.Warnings}
++	if out.Offer == "" {
++		out.Offer = OfferDescribed
++	}
++	for _, c := range p.Candidates {
++		if n := len(out.Models); n > 0 && out.Models[n-1].CLI == c.CLI && out.Models[n-1].Model == c.Model {
++			m := &out.Models[n-1]
++			m.Workers = append(m.Workers, c.ID)
++			m.Offered = m.Offered || c.Offered
++			continue
++		}
++		out.Models = append(out.Models, PoolModelState{CLI: c.CLI, Model: c.Model, Label: c.Label, Vendor: c.Vendor, Note: c.Note,
++			MaxRisk: c.MaxRisk, Workers: []string{c.ID}, Offered: c.Offered, Confined: ConfinedHarness(c.CLI), State: c.State, Reason: c.Reason})
++	}
++	if remote {
++		return out
++	}
++	if reg, err := s.registry(ctx); err == nil {
++		for _, c := range reg.CLIs {
++			for _, a := range c.Accounts {
++				out.Accounts = append(out.Accounts, PoolAccount{CLI: c.CLI, ID: a.ID, Default: a.Default, Excluded: slices.Contains(cfg.Pool.Exclude.Accounts, a.ID)})
++			}
++		}
++	}
++	return out
+ }
+ 
+ // cliOf maps a reviewer or planner kind to AO's harness ID.
+@@ -86,6 +159,10 @@ func stateOf(states map[string]CLIReadiness, cli string) (string, string) {
+ // bindingReady is the engine's view for handoffs: only a binding AO knows
+ // to be not ready is refused.
+ func (s *Service) bindingReady(cfg ProjectConfig, binding string) bool {
++	if _, named := cfg.WorkerBindings[binding]; !named && cfg.Pool != nil {
++		c, ok := s.pool(context.Background(), cfg).find(binding)
++		return ok && c.State != CLINotReady
++	}
+ 	state, _ := stateOf(s.cliStates(context.Background()), cfg.WorkerBindings[binding])
+ 	return state != CLINotReady
+ }
+@@ -129,5 +206,6 @@ func (s *Service) Readiness(ctx context.Context, projectID string) (ProjectReadi
+ 		state, reason := stateOf(states, cli)
+ 		out.Bindings = append(out.Bindings, BindingReadiness{Binding: PlannerBinding, Role: "planner", CLI: cli, State: state, Reason: reason})
+ 	}
++	out.Pool = s.poolReadiness(ctx, cfg, acc.remote)
+ 	return out, nil
+ }
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index cf9d6840d3..98ded21531 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -88,6 +88,9 @@ type Deps struct {
+ 	// CLIReady reads AO's agent readiness, by harness ID (AT17). Nil: the
+ 	// readiness of every binding is unknown.
+ 	CLIReady func(ctx context.Context) map[string]CLIReadiness
++	// Registry reads the accounts and models AO has registered, as stored
++	// (B23): it must not ask a CLI. Nil: a project's pool is empty.
++	Registry func(ctx context.Context) (Registry, error)
+ 	// Sessions lists the AO sessions of a project, so that an open run can
+ 	// warn about sessions no managed run drives (AT49). Nil: only commits
+ 	// on the target ref are seen.
+@@ -183,15 +186,16 @@ func New(d Deps) (*Service, error) {
+ }
+ 
+ // AOAgents is the daemon's Agents: AO sessions for work trees and workers
+-// (B15), the headless CLI reviewer (CL-55).
+-func AOAgents(sessions managedrunsession.Sessions, conversations managedrunsession.Conversations, git gitx.Runner) Agents {
++// (B15), the headless CLI reviewer (CL-55). registry finds the account a
++// candidate of a pool starts on (Deps.Registry; nil: AO's default).
++func AOAgents(sessions managedrunsession.Sessions, conversations managedrunsession.Conversations, git gitx.Runner, registry func(context.Context) (Registry, error)) Agents {
+ 	return func(projectID, repo string, cfg ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
+ 		harnesses := map[string]domain.AgentHarness{}
+ 		for b, h := range cfg.WorkerBindings {
+ 			harnesses[b] = domain.AgentHarness(h)
+ 		}
+ 		a, err := managedrunsession.New(managedrunsession.Config{Sessions: sessions, Conversations: conversations, Git: git,
+-			ProjectID: domain.ProjectID(projectID), Repo: repo, Harnesses: harnesses,
++			ProjectID: domain.ProjectID(projectID), Repo: repo, Harnesses: harnesses, Launch: launchOf(cfg, registry),
+ 			Permissions: domain.PermissionMode(cfg.WorkerPermissionMode)})
+ 		if err != nil {
+ 			return nil, nil, nil, err
+@@ -265,7 +269,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	c, err := engine.New(engine.Deps{
+ 		Facts: noticingFacts{Store: s.d.Facts, project: projectID, hub: &s.changes}, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+-		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, Vendors: bindingVendors(cfg),
++		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, Vendor: vendorOf(cfg), WorkerRules: s.workerRules(cfg),
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 		// Validations and reviews run in the background of the controller: a
+ 		// command, or another run of the project, does not wait for checks
+diff --git a/backend/internal/service/managedrun/vendors.go b/backend/internal/service/managedrun/vendors.go
+index 97ea98016b..efb27940d8 100644
+--- a/backend/internal/service/managedrun/vendors.go
++++ b/backend/internal/service/managedrun/vendors.go
+@@ -5,7 +5,7 @@ import "github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ // The company of each binding's model (engine.Deps.Vendors, F35). A review
+ // counts as from another provider only when both companies are known and
+ // differ, so a CLI that runs models of several companies (Antigravity,
+-// OpenCode, ...) has none here until its binding names a model.
++// OpenCode, ...) has none here; a candidate of the pool names its model.
+ var (
+ 	harnessVendors = map[domain.AgentHarness]string{
+ 		domain.HarnessCodex:      "openai",
+@@ -15,6 +15,19 @@ var (
+ 	kindVendors = map[string]string{"codex": "openai", "claude": "anthropic"}
+ )
+ 
++// vendorOf is engine.Deps.Vendor for the project: the bindings of its
++// settings, and the candidates of its pool by their model.
++func vendorOf(cfg ProjectConfig) func(binding string) string {
++	named := bindingVendors(cfg)
++	return func(binding string) string {
++		if v, ok := named[binding]; ok || cfg.Pool == nil {
++			return v
++		}
++		c, _ := parseCandidate(binding)
++		return c.Vendor
++	}
++}
++
+ // bindingVendors maps the project's worker and reviewer bindings to their
+ // companies. A name used for both sides with two companies says nothing.
+ func bindingVendors(cfg ProjectConfig) map[string]string {
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 4fddd51222..ce94b91494 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6611,8 +6611,46 @@ export interface components {
+             /** Format: date-time */
+             updatedAt: string;
+         };
++        ManagedRunPool: {
++            /** @description AO's accounts by ID; empty for a remote caller. */
++            accounts: components["schemas"]["ManagedRunPoolAccount"][];
++            models: components["schemas"]["ManagedRunPoolModel"][];
++            /**
++             * @description Which models the planning agent is offered: those with a note, or all.
++             * @enum {string}
++             */
++            offer: "described" | "all";
++            /** @description Settings that match nothing AO has registered, and model lists AO could not read. */
++            warnings: string[];
++        };
++        ManagedRunPoolAccount: {
++            cli: string;
++            default: boolean;
++            excluded: boolean;
++            id: string;
++        };
++        ManagedRunPoolModel: {
++            cli: string;
++            /** @description AO keeps such a worker in the workspace sandbox. */
++            confined: boolean;
++            label: string;
++            /** @enum {string} */
++            maxRisk: "low" | "medium" | "high";
++            model: string;
++            note?: string;
++            offered: boolean;
++            reason?: string;
++            /** @enum {string} */
++            state: "ready" | "not_ready" | "unknown";
++            /** @description Company of the model; left out when its name does not say. */
++            vendor?: string;
++            /** @description The worker bindings a plan can name, one per reasoning effort. */
++            workers: string[];
++        };
+         ManagedRunReadinessResponse: {
+             bindings: components["schemas"]["ManagedRunBindingReadiness"][];
++            /** @description The candidate list made from what AO has registered; left out for a project without one. */
++            pool?: components["schemas"]["ManagedRunPool"];
+             projectId: string;
+         };
+         ManagedRunRemoteResponse: {
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index b37519bd07..6ff9ba14a9 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
+ 	planVersions: {} as Record<string, unknown>,
+ 	remote: null as Record<string, unknown> | null,
+ 	readiness: [] as Array<Record<string, unknown>>,
++	pool: undefined as Record<string, unknown> | undefined,
+ 	diffs: {} as Record<string, unknown>,
+ 	workspaces: [{ id: "demo", name: "Demo" }] as Array<{ id: string; name: string }>,
+ 	evidence: {} as Record<string, unknown>,
+@@ -75,6 +76,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.planDocs = {};
+ 		mocks.planVersions = {};
+ 		mocks.readiness = [];
++		mocks.pool = undefined;
+ 		mocks.diffs = {};
+ 		mocks.workspaces = [{ id: "demo", name: "Demo" }];
+ 		mocks.evidence = {};
+@@ -96,7 +98,7 @@ describe("ManagedRunsView", () => {
+ 			if (path === "/api/v1/managed-runs/{runId}/diff") return { data: mocks.diffs[init?.params?.path?.runId ?? ""] ?? { runId: "", base: "aaa", tip: "", final: false, files: [], patch: "", truncated: false }, error: undefined };
+ 			if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans }, error: undefined };
+ 			if (path === "/api/v1/managed-run-remote") return { data: mocks.remote, error: undefined };
+-			if (path === "/api/v1/managed-run-readiness") return { data: { projectId: "demo", bindings: mocks.readiness }, error: undefined };
++			if (path === "/api/v1/managed-run-readiness") return { data: { projectId: "demo", bindings: mocks.readiness, pool: mocks.pool }, error: undefined };
+ 			return { data: undefined, error: `unexpected ${path}` };
+ 		});
+ 	});
+@@ -1140,6 +1142,54 @@ describe("ManagedRunsView", () => {
+ 		expect(mocks.get).toHaveBeenCalledWith("/api/v1/managed-run-readiness", { params: { query: { projectId: "demo" } } });
+ 	});
+ 
++	it("lists the models AO has registered, with the owner's note, the limits and why others are not offered (B23)", async () => {
++		const user = userEvent.setup();
++		const model = (over: Record<string, unknown>) => ({ cli: "codex", model: "m", label: "M", maxRisk: "high", workers: ["codex.m"], offered: true, confined: true, state: "ready", ...over });
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan"]);
++		mocks.pool = {
++			offer: "described",
++			models: [
++				model({ model: "gpt-6.3-astra", label: "GPT-6.3-Astra", note: "hard changes" }),
++				model({ cli: "claude-code", model: "claude-opus-5-5", label: "Claude Opus 5.5", note: "careful edits", maxRisk: "medium", confined: false, state: "unknown" }),
++				model({ model: "gpt-6-luna", label: "GPT-6-Luna", offered: false }),
++				model({ cli: "agy", model: "gemini-4-neon-high", label: "", note: "long files", offered: false, confined: false, state: "not_ready", reason: "AO cannot start Antigravity" }),
++			],
++			accounts: [{ cli: "codex", id: "device-codex", default: true, excluded: false }, { cli: "claude-code", id: "acc-2", default: false, excluded: true }],
++			warnings: ['models: AO has no model "gone-1"'],
++		};
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "Models a plan can use" });
++		expect(section).toHaveTextContent("2 of 4 registered models are offered to the planning agent.");
++		const [astra, opus] = within(section).getAllByRole("listitem");
++		expect(astra).toHaveTextContent("GPT-6.3-Astracodexhard changes");
++		expect(opus).toHaveTextContent("Claude Opus 5.5claude-codeup to medium riskruns outside the sandboxnot checkedcareful edits");
++		expect(section).toHaveTextContent('models: AO has no model "gone-1"');
++		const others = within(section).getByText("Not offered (2)").closest("details")!;
++		expect(others).not.toHaveAttribute("open");
++		expect(others).toHaveTextContent("GPT-6-Lunacodexno note");
++		expect(others).toHaveTextContent("gemini-4-neon-highagyAO cannot start Antigravity");
++		expect(others).toHaveTextContent("Accounts: device-codex (default), acc-2 (excluded)");
++	});
++
++	it("says what to do when no model is offered, and shows nothing without a candidate list", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan"]);
++		mocks.pool = { offer: "described", models: [], accounts: [], warnings: [] };
++		const view = renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByRole("region", { name: "Models a plan can use" })).toHaveTextContent("Give a model a one-line note in the settings");
++		view.unmount();
++		mocks.pool = undefined;
++		mocks.readiness = [{ binding: "worker-codex", role: "worker", cli: "codex", state: "ready" }];
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		await screen.findByRole("region", { name: "CLI readiness" });
++		expect(screen.queryByRole("region", { name: "Models a plan can use" })).toBeNull();
++	});
++
+ 	it("shows the files the apply would change and the patch on request", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 })];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index ecebff0cea..c196a2d5ca 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -35,6 +35,7 @@ import {
+ 	useManagedRunPlanVersion,
+ 	useManagedRunPlans,
+ 	useManagedRunReadiness,
++	type ManagedRunPool,
+ 	useManagedRunRemote,
+ 	useManagedRuns,
+ 	useStartManagedRunPlan,
+@@ -917,9 +918,10 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration,
+ function ReadinessSection({ projectId }: { projectId: string }) {
+ 	const { t } = useTranslation();
+ 	const readiness = useManagedRunReadiness(projectId);
+-	const bindings = readiness.data ?? [];
++	const bindings = readiness.data?.bindings ?? [];
++	const pool = readiness.data?.pool;
+ 	if (readiness.error) return <p role="alert" className="text-destructive">{readiness.error.message}</p>;
+-	if (bindings.length === 0) return null;
++	if (bindings.length === 0 && !pool) return null;
+ 	return (
+ 		<section aria-label={t("managedRuns.readiness.title")}>
+ 			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.readiness.title")}</h3>
+@@ -934,6 +936,65 @@ function ReadinessSection({ projectId }: { projectId: string }) {
+ 					</li>
+ 				))}
+ 			</ul>
++			{pool ? <CandidateModels pool={pool} /> : null}
++		</section>
++	);
++}
++
++// The models of the project's candidate list: those the planning agent is
++// offered with the owner's note on each, the others behind a disclosure with
++// why they are not, and what the owner should look at (a setting that
++// matches nothing, a model list AO could not read).
++function CandidateModels({ pool }: { pool: ManagedRunPool }) {
++	const { t } = useTranslation();
++	const offered = pool.models.filter((model) => model.offered);
++	const others = pool.models.filter((model) => !model.offered);
++	const name = (model: ManagedRunPool["models"][number]) => (
++		<>
++			<span>{model.label || model.model}</span>
++			<span className="font-mono text-muted-foreground">{model.cli}</span>
++		</>
++	);
++	return (
++		<section aria-label={t("managedRuns.pool.title")} className="mt-3">
++			<h4 className="mb-1 text-xs font-medium">{t("managedRuns.pool.title")}</h4>
++			<p className="mb-2 text-muted-foreground">{offered.length > 0 ? t("managedRuns.pool.summary", { offered: offered.length, total: pool.models.length }) : t("managedRuns.pool.none")}</p>
++			<ul className="list-none space-y-1 p-0">
++				{offered.map((model) => (
++					<li key={`${model.cli}/${model.model}`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
++						{name(model)}
++						{model.maxRisk !== "high" ? <span className="text-muted-foreground">{t(`managedRuns.pool.maxRisk.${model.maxRisk}`)}</span> : null}
++						{model.confined ? null : <span className="text-muted-foreground">{t("managedRuns.pool.unconfined")}</span>}
++						{model.state === "unknown" ? <span className="text-muted-foreground">{t("managedRuns.readiness.state.unknown")}</span> : null}
++						{model.note ? <span className="min-w-0 basis-full break-words text-muted-foreground">{model.note}</span> : null}
++					</li>
++				))}
++			</ul>
++			{pool.warnings.length > 0 ? (
++				<div role="status" className="mt-2">
++					<p>{t("managedRuns.pool.warnings")}</p>
++					<ul className="list-disc pl-5 text-muted-foreground">{pool.warnings.map((warning) => <li key={warning} className="break-words">{warning}</li>)}</ul>
++				</div>
++			) : null}
++			{others.length > 0 || pool.accounts.length > 0 ? (
++				<details className="mt-2">
++					<summary className="cursor-pointer text-muted-foreground">{t("managedRuns.pool.others", { count: others.length })}</summary>
++					<ul className="mt-1 list-none space-y-0.5 p-0">
++						{others.map((model) => (
++							<li key={`${model.cli}/${model.model}`} className="flex flex-wrap items-center gap-x-3">
++								{name(model)}
++								<span className="text-muted-foreground">{model.state === "not_ready" ? model.reason || t("managedRuns.readiness.state.not_ready") : t("managedRuns.pool.noNote")}</span>
++							</li>
++						))}
++					</ul>
++					{pool.accounts.length > 0 ? (
++						<p className="mt-2 text-muted-foreground">
++							{t("managedRuns.pool.accounts")}:{" "}
++							{pool.accounts.map((account) => `${account.id}${account.excluded ? ` (${t("managedRuns.pool.account.excluded")})` : account.default ? ` (${t("managedRuns.pool.account.default")})` : ""}`).join(", ")}
++						</p>
++					) : null}
++				</details>
++			) : null}
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index a5c7e216ff..005dc26dd0 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -634,16 +634,17 @@ export function planRevisionFromJob(job: ManagedRunPlanJob | undefined, runId: s
+ }
+ 
+ export type ManagedRunBindingReadiness = components["schemas"]["ManagedRunBindingReadiness"];
++export type ManagedRunPool = components["schemas"]["ManagedRunPool"];
+ 
+-/** The project's bindings and whether their CLIs can run now. */
++/** The project's bindings and whether their CLIs can run now, and its candidate list when it has one. */
+ export function useManagedRunReadiness(projectId: string | null) {
+ 	return useQuery({
+ 		queryKey: ["managed-runs", "readiness", projectId],
+ 		queryFn: async () => {
+-			if (!projectId) return [];
++			if (!projectId) return { bindings: [] as ManagedRunBindingReadiness[], pool: undefined };
+ 			const { data, error } = await apiClient.GET("/api/v1/managed-run-readiness", { params: { query: { projectId } } });
+ 			if (error) throw new Error(apiErrorMessage(error));
+-			return data?.bindings ?? [];
++			return { bindings: data?.bindings ?? [], pool: data?.pool };
+ 		},
+ 		enabled: Boolean(projectId),
+ 		refetchInterval: 30_000,
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 74c1001c13..08e5ea7a31 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3810,6 +3810,18 @@
+ 	"managedRuns.readiness.state.not_ready": "nicht bereit",
+ 	"managedRuns.readiness.state.unknown": "nicht geprüft",
+ 	"managedRuns.readiness.paid": "rechnet über eine API ab",
++	"managedRuns.pool.title": "Modelle, die ein Plan verwenden kann",
++	"managedRuns.pool.summary": "{{offered}} von {{total}} registrierten Modellen werden dem Planungsagenten angeboten.",
++	"managedRuns.pool.none": "Dem Planungsagenten wird kein Modell angeboten. Geben Sie einem Modell in den Einstellungen (pool.models) eine einzeilige Notiz.",
++	"managedRuns.pool.maxRisk.low": "nur Aufgaben mit geringem Risiko",
++	"managedRuns.pool.maxRisk.medium": "bis mittleres Risiko",
++	"managedRuns.pool.unconfined": "läuft außerhalb der Sandbox",
++	"managedRuns.pool.others": "Nicht angeboten ({{count}})",
++	"managedRuns.pool.noNote": "keine Notiz",
++	"managedRuns.pool.accounts": "Konten",
++	"managedRuns.pool.account.default": "Standard",
++	"managedRuns.pool.account.excluded": "ausgeschlossen",
++	"managedRuns.pool.warnings": "Bitte prüfen",
+ 	"managedRuns.changes.title": "Änderungen",
+ 	"managedRuns.changes.final": "Das finale Paket gegenüber der Basis: Genau das wird beim Freigeben angewendet.",
+ 	"managedRuns.changes.soFar": "Bisher integriert, gegenüber der Basis. Das finale Paket kann noch abweichen.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 9e8791623e..fc116e3e1e 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3791,6 +3791,18 @@
+ 	"managedRuns.readiness.state.not_ready": "not ready",
+ 	"managedRuns.readiness.state.unknown": "not checked",
+ 	"managedRuns.readiness.paid": "bills an API",
++	"managedRuns.pool.title": "Models a plan can use",
++	"managedRuns.pool.summary": "{{offered}} of {{total}} registered models are offered to the planning agent.",
++	"managedRuns.pool.none": "No model is offered to the planning agent. Give a model a one-line note in the settings (pool.models).",
++	"managedRuns.pool.maxRisk.low": "low-risk tasks only",
++	"managedRuns.pool.maxRisk.medium": "up to medium risk",
++	"managedRuns.pool.unconfined": "runs outside the sandbox",
++	"managedRuns.pool.others": "Not offered ({{count}})",
++	"managedRuns.pool.noNote": "no note",
++	"managedRuns.pool.accounts": "Accounts",
++	"managedRuns.pool.account.default": "default",
++	"managedRuns.pool.account.excluded": "excluded",
++	"managedRuns.pool.warnings": "To check",
+ 	"managedRuns.changes.title": "Changes",
+ 	"managedRuns.changes.final": "The final package against the base: this is what approving the apply applies.",
+ 	"managedRuns.changes.soFar": "Integrated so far, against the base. The final package may still differ.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 3cd2b61f7a..f6e048b4c3 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3879,6 +3879,18 @@
+ 	"managedRuns.readiness.state.not_ready": "no lista",
+ 	"managedRuns.readiness.state.unknown": "sin comprobar",
+ 	"managedRuns.readiness.paid": "factura por API",
++	"managedRuns.pool.title": "Modelos que puede usar un plan",
++	"managedRuns.pool.summary": "Se ofrecen {{offered}} de {{total}} modelos registrados al agente de planificación.",
++	"managedRuns.pool.none": "No se ofrece ningún modelo al agente de planificación. Añade una nota de una línea a un modelo en los ajustes (pool.models).",
++	"managedRuns.pool.maxRisk.low": "solo tareas de riesgo bajo",
++	"managedRuns.pool.maxRisk.medium": "hasta riesgo medio",
++	"managedRuns.pool.unconfined": "se ejecuta fuera del sandbox",
++	"managedRuns.pool.others": "No ofrecidos ({{count}})",
++	"managedRuns.pool.noNote": "sin nota",
++	"managedRuns.pool.accounts": "Cuentas",
++	"managedRuns.pool.account.default": "predeterminada",
++	"managedRuns.pool.account.excluded": "excluida",
++	"managedRuns.pool.warnings": "Para revisar",
+ 	"managedRuns.changes.title": "Cambios",
+ 	"managedRuns.changes.final": "El paquete final frente a la base: esto es lo que se aplica al aprobar.",
+ 	"managedRuns.changes.soFar": "Integrado hasta ahora, frente a la base. El paquete final aún puede diferir.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index bd2c0ad4b4..7854572582 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3879,6 +3879,18 @@
+ 	"managedRuns.readiness.state.not_ready": "non prête",
+ 	"managedRuns.readiness.state.unknown": "non vérifiée",
+ 	"managedRuns.readiness.paid": "facturée via une API",
++	"managedRuns.pool.title": "Modèles utilisables par un plan",
++	"managedRuns.pool.summary": "{{offered}} modèles enregistrés sur {{total}} sont proposés à l'agent de planification.",
++	"managedRuns.pool.none": "Aucun modèle n'est proposé à l'agent de planification. Ajoutez une note d'une ligne à un modèle dans les réglages (pool.models).",
++	"managedRuns.pool.maxRisk.low": "tâches à faible risque uniquement",
++	"managedRuns.pool.maxRisk.medium": "jusqu'au risque moyen",
++	"managedRuns.pool.unconfined": "s'exécute hors du bac à sable",
++	"managedRuns.pool.others": "Non proposés ({{count}})",
++	"managedRuns.pool.noNote": "sans note",
++	"managedRuns.pool.accounts": "Comptes",
++	"managedRuns.pool.account.default": "par défaut",
++	"managedRuns.pool.account.excluded": "exclu",
++	"managedRuns.pool.warnings": "À vérifier",
+ 	"managedRuns.changes.title": "Modifications",
+ 	"managedRuns.changes.final": "Le paquet final par rapport à la base : c'est ce qu'applique l'approbation.",
+ 	"managedRuns.changes.soFar": "Intégré jusqu'ici, par rapport à la base. Le paquet final peut encore différer.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 269fa12c17..bf5e005f58 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3810,6 +3810,18 @@
+ 	"managedRuns.readiness.state.not_ready": "未準備",
+ 	"managedRuns.readiness.state.unknown": "未確認",
+ 	"managedRuns.readiness.paid": "API 課金",
++	"managedRuns.pool.title": "計画で使えるモデル",
++	"managedRuns.pool.summary": "登録済みモデル {{total}} 件のうち {{offered}} 件を計画エージェントに提示します。",
++	"managedRuns.pool.none": "計画エージェントに提示するモデルがありません。設定 (pool.models) でモデルに一行の説明を付けてください。",
++	"managedRuns.pool.maxRisk.low": "低リスクのタスクのみ",
++	"managedRuns.pool.maxRisk.medium": "中リスクまで",
++	"managedRuns.pool.unconfined": "サンドボックス外で実行",
++	"managedRuns.pool.others": "提示しない ({{count}})",
++	"managedRuns.pool.noNote": "説明なし",
++	"managedRuns.pool.accounts": "アカウント",
++	"managedRuns.pool.account.default": "既定",
++	"managedRuns.pool.account.excluded": "除外",
++	"managedRuns.pool.warnings": "確認してください",
+ 	"managedRuns.changes.title": "変更",
+ 	"managedRuns.changes.final": "ベースに対する最終パッケージです。適用を承認するとこの内容が適用されます。",
+ 	"managedRuns.changes.soFar": "これまでに統合された内容です。最終パッケージは変わる可能性があります。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 1bf0f94855..91339f6dc4 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3810,6 +3810,18 @@
+ 	"managedRuns.readiness.state.not_ready": "준비 안 됨",
+ 	"managedRuns.readiness.state.unknown": "확인 안 됨",
+ 	"managedRuns.readiness.paid": "API 과금",
++	"managedRuns.pool.title": "계획이 쓸 수 있는 모델",
++	"managedRuns.pool.summary": "등록된 모델 {{total}}개 가운데 {{offered}}개를 계획 에이전트에게 줍니다.",
++	"managedRuns.pool.none": "계획 에이전트에게 주는 모델이 없습니다. 설정(pool.models)에서 모델에 한 줄 설명을 적으세요.",
++	"managedRuns.pool.maxRisk.low": "위험이 낮은 태스크만",
++	"managedRuns.pool.maxRisk.medium": "위험 보통까지",
++	"managedRuns.pool.unconfined": "sandbox 밖에서 실행",
++	"managedRuns.pool.others": "주지 않음 ({{count}})",
++	"managedRuns.pool.noNote": "설명 없음",
++	"managedRuns.pool.accounts": "계정",
++	"managedRuns.pool.account.default": "기본",
++	"managedRuns.pool.account.excluded": "제외",
++	"managedRuns.pool.warnings": "확인할 것",
+ 	"managedRuns.changes.title": "변경",
+ 	"managedRuns.changes.final": "기준 대비 최종 패키지입니다. 적용을 승인하면 이 내용이 적용됩니다.",
+ 	"managedRuns.changes.soFar": "지금까지 통합된 내용입니다. 최종 패키지는 달라질 수 있습니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 1968840f47..5b50509e35 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3879,6 +3879,18 @@
+ 	"managedRuns.readiness.state.not_ready": "não pronta",
+ 	"managedRuns.readiness.state.unknown": "não verificada",
+ 	"managedRuns.readiness.paid": "cobra por API",
++	"managedRuns.pool.title": "Modelos que um plano pode usar",
++	"managedRuns.pool.summary": "{{offered}} de {{total}} modelos registrados são oferecidos ao agente de planejamento.",
++	"managedRuns.pool.none": "Nenhum modelo é oferecido ao agente de planejamento. Adicione uma nota de uma linha a um modelo nas configurações (pool.models).",
++	"managedRuns.pool.maxRisk.low": "somente tarefas de baixo risco",
++	"managedRuns.pool.maxRisk.medium": "até risco médio",
++	"managedRuns.pool.unconfined": "executa fora do sandbox",
++	"managedRuns.pool.others": "Não oferecidos ({{count}})",
++	"managedRuns.pool.noNote": "sem nota",
++	"managedRuns.pool.accounts": "Contas",
++	"managedRuns.pool.account.default": "padrão",
++	"managedRuns.pool.account.excluded": "excluída",
++	"managedRuns.pool.warnings": "Para verificar",
+ 	"managedRuns.changes.title": "Alterações",
+ 	"managedRuns.changes.final": "O pacote final em relação à base: é isto que a aprovação aplica.",
+ 	"managedRuns.changes.soFar": "Integrado até agora, em relação à base. O pacote final ainda pode mudar.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index aeba34b627..0436727b02 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3792,6 +3792,18 @@
+ 	"managedRuns.readiness.state.not_ready": "未就绪",
+ 	"managedRuns.readiness.state.unknown": "未检查",
+ 	"managedRuns.readiness.paid": "按 API 计费",
++	"managedRuns.pool.title": "计划可用的模型",
++	"managedRuns.pool.summary": "已登记的 {{total}} 个模型中有 {{offered}} 个提供给规划代理。",
++	"managedRuns.pool.none": "没有模型提供给规划代理。请在设置 (pool.models) 中为模型写一行说明。",
++	"managedRuns.pool.maxRisk.low": "仅限低风险任务",
++	"managedRuns.pool.maxRisk.medium": "最高中等风险",
++	"managedRuns.pool.unconfined": "在沙箱外运行",
++	"managedRuns.pool.others": "未提供 ({{count}})",
++	"managedRuns.pool.noNote": "无说明",
++	"managedRuns.pool.accounts": "账户",
++	"managedRuns.pool.account.default": "默认",
++	"managedRuns.pool.account.excluded": "已排除",
++	"managedRuns.pool.warnings": "请检查",
+ 	"managedRuns.changes.title": "更改",
+ 	"managedRuns.changes.final": "最终包相对于基线的更改:批准应用后将应用这些内容。",
+ 	"managedRuns.changes.soFar": "目前已集成的内容(相对于基线)。最终包仍可能不同。",

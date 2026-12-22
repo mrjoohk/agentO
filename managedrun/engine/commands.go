@@ -72,7 +72,11 @@ func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requir
 			return nil, plan.Report{}, "", fmt.Errorf("%w: %s is at %s, plan expects %s", ErrBadBase, p.Base.TargetRef, cur, p.Base.ExpectedTargetSHA)
 		}
 	}
-	rep := plan.Lint(p, reqs, plan.LintOptions{IgnoreCase: c.d.IgnoreCase, ReviewerBinding: c.d.ReviewerBinding, Vendors: c.d.Vendors})
+	opt := plan.LintOptions{IgnoreCase: c.d.IgnoreCase, ReviewerBinding: c.d.ReviewerBinding, Vendor: c.d.Vendor}
+	if c.d.WorkerRules != nil {
+		opt.RefuseWorker = c.d.WorkerRules()
+	}
+	rep := plan.Lint(p, reqs, opt)
 	if reqs.Revision != 0 && reqs.Revision != runRevision {
 		rep.Errors = append(rep.Errors, plan.Issue{Code: plan.CodeSchema, Severity: "error", Where: "requirements.revision",
 			Msg: fmt.Sprintf("requirements are for request revision %d, the request is at %d", reqs.Revision, runRevision)})

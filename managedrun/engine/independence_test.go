@@ -154,3 +154,27 @@ func TestE2EReviewWaitsForAReviewerOfAnotherProvider(t *testing.T) {
 		t.Fatalf("%d worker turns and %d reviews, want one of each", n, r)
 	}
 }
+
+// The owner's rules on workers reach the plan check of a new run (B23): asked
+// once per check, and a refused binding makes the plan not approvable.
+func TestE2EOwnerRulesOnWorkersReachThePlanCheck(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	checks := 0
+	w.rules = func() func(binding, risk string) string {
+		checks++
+		return func(binding, risk string) string {
+			if binding == "worker-cli" && risk == plan.RiskHigh {
+				return "excluded by the owner"
+			}
+			return ""
+		}
+	}
+	w.c = w.controller(w.repo.Runner)
+	p := w.plan(task("T01", "one", "src/t01.txt"), task("T02", "two", "src/t02.txt"))
+	p.Tasks[1].Risk = plan.RiskHigh
+	raw, _ := json.Marshal(p)
+	_, rep, err := w.c.CreateRun(ctx, "owner", engine.CreateRunInput{ProjectID: "proj", Plan: raw, Requirements: reqIDs(p)})
+	if err != nil || rep.Approvable() || !rep.Has(plan.CodeProvider) || checks != 1 {
+		t.Fatalf("err %v, %d checks, report %+v", err, checks, rep)
+	}
+}

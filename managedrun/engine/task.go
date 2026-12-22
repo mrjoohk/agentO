@@ -816,11 +816,11 @@ func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) rou
 			continue
 		}
 		ready := st.proj.Run.Breakers[b] != fact.BreakerLimited && (c.d.BindingReady == nil || c.d.BindingReady(b))
-		alts = append(alts, router.Binding{Name: b, Ready: ready, Paid: c.d.PaidBindings[b], Vendor: c.d.Vendors[b]})
+		alts = append(alts, router.Binding{Name: b, Ready: ready, Paid: c.d.PaidBindings[b], Vendor: c.vendor(b)})
 	}
 	in := router.HandoffInput{Class: router.FQuota, Current: tv.Binding, Now: c.now(), WaitLimit: c.d.QuotaWaitLimit,
 		HandoffRemaining: st.led.Remaining(tv.ID, budget.Handoff), Alternatives: alts,
-		Reviewer: c.d.ReviewerBinding, ReviewerVendor: c.d.Vendors[c.d.ReviewerBinding], RequireDifferentReviewer: pt.NeedsDifferentProvider()}
+		Reviewer: c.d.ReviewerBinding, ReviewerVendor: c.vendor(c.d.ReviewerBinding), RequireDifferentReviewer: pt.NeedsDifferentProvider()}
 	if at, ok := st.proj.Run.BreakerResetAt[tv.Binding]; ok {
 		in.ResetAt = &at
 	}

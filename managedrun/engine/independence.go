@@ -7,11 +7,19 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/router"
 )
 
+// vendor is the company of a binding's model, "" when it is not known.
+func (c *Controller) vendor(binding string) string {
+	if c.d.Vendor == nil {
+		return ""
+	}
+	return c.d.Vendor(binding)
+}
+
 // reviewParties names the reviewer and every binding that worked on the
 // attempt: the one it was reserved for and those it was handed off to. A
 // candidate of a handed-off attempt holds the work of all of them.
 func (c *Controller) reviewParties(st *runState, attempt string) fact.ReviewParties {
-	party := func(b string) fact.Party { return fact.Party{Binding: b, Vendor: c.d.Vendors[b]} }
+	party := func(b string) fact.Party { return fact.Party{Binding: b, Vendor: c.vendor(b)} }
 	p := fact.ReviewParties{Reviewer: party(c.d.ReviewerBinding), Workers: []fact.Party{}}
 	seen := map[string]bool{"": true}
 	add := func(b string) {

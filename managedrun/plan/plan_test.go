@@ -343,7 +343,7 @@ func TestLintReviewerFromAnotherProvider(t *testing.T) {
 		p := basePlan()
 		p.Tasks[0].Review = tc.review
 		b := p.Binding(&p.Tasks[0])
-		opt := LintOptions{ReviewerBinding: "the-reviewer", Vendors: map[string]string{b: tc.worker, "the-reviewer": tc.reviewer}}
+		opt := LintOptions{ReviewerBinding: "the-reviewer", Vendor: func(x string) string { return map[string]string{b: tc.worker, "the-reviewer": tc.reviewer}[x] }}
 		if r := Lint(p, reqs(), opt); r.Has(CodeReviewPolicy) != tc.bad {
 			t.Errorf("%s: %+v", tc.name, r.Errors)
 		}
@@ -351,6 +351,40 @@ func TestLintReviewerFromAnotherProvider(t *testing.T) {
 		if r := Lint(p, reqs(), LintOptions{}); r.Has(CodeReviewPolicy) {
 			t.Errorf("%s without a reviewer: %+v", tc.name, r.Errors)
 		}
+	}
+}
+
+// The owner's rules on workers: every binding a task names is asked about
+// with the task's risk, the plan-wide one when it names none.
+func TestLintOwnerRulesOnWorkers(t *testing.T) {
+	asked := map[string]bool{}
+	opt := LintOptions{RefuseWorker: func(b, risk string) string {
+		asked[b+"/"+risk] = true
+		if b == "weak" && risk == RiskHigh {
+			return "it takes tasks up to medium risk"
+		}
+		return ""
+	}}
+	p := basePlan()
+	p.Providers.AllowedBindings = append([]string{"plan-wide"}, append(p.Providers.AllowedBindings, "weak")...)
+	p.Tasks[0].Risk, p.Tasks[0].Role.AllowedBindings = RiskHigh, []string{"weak"}
+	p.Tasks[1].Risk, p.Tasks[1].Role.AllowedBindings = "", nil
+	r := Lint(p, reqs(), opt)
+	n := 0
+	for _, is := range r.Errors {
+		if is.Code == CodeProvider {
+			n++
+			if is.Where != "task "+p.Tasks[0].ID || !strings.Contains(is.Msg, "up to medium risk") {
+				t.Errorf("issue %+v", is)
+			}
+		}
+	}
+	if n != 1 || !asked["weak/high"] || !asked["plan-wide/medium"] {
+		t.Fatalf("%d refusals, asked %v, errors %+v", n, asked, r.Errors)
+	}
+	p.Tasks[0].Risk = RiskLow
+	if r := Lint(p, reqs(), opt); r.Has(CodeProvider) {
+		t.Fatalf("allowed task refused: %+v", r.Errors)
 	}
 }
 
