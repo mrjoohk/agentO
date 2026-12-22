@@ -270,6 +270,18 @@ func (t *Task) ReviewPolicy() string {
 	return t.Review.Policy
 }
 
+// NeedsDifferentProvider reports whether the task's review must come from
+// another model provider than the one that did the work. The plan can say it
+// as the review policy or as provider_must_differ.
+func (t *Task) NeedsDifferentProvider() bool {
+	return t.Review.ProviderMustDiffer || t.Review.Policy == ReviewDifferentProvider
+}
+
+// DifferentProvider reports whether two model providers ("openai",
+// "anthropic") are known to be different companies. An unknown one ("") is
+// never different: independence is claimed only when it is known.
+func DifferentProvider(a, b string) bool { return a != "" && b != "" && a != b }
+
 // Binding returns the CLI binding the task runs on: the first binding of its
 // role, else the first plan-wide binding.
 func (p *Plan) Binding(t *Task) string {

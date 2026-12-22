@@ -298,6 +298,9 @@ type world struct {
 	planner engine.Planner
 	// paid are the bindings that bill an API (never a handoff target).
 	paid map[string]bool
+	// vendors are the companies of the bindings' models (newWorld: all three
+	// differ).
+	vendors map[string]string
 	// ready says whether a binding's CLI can take a task (nil: all can).
 	ready func(binding string) bool
 	// unmanaged reports the project's activity outside managed runs when set.
@@ -348,7 +351,7 @@ func newWorld(t *testing.T, limit int, files map[string]string) *world {
 	n := 0
 	w := &world{t: t, repo: r, base: base, facts: fact.NewMemStore(clock), effects: effect.NewMemStore(clock),
 		receipts: engine.NewMemReceipts(), worker: newFakeWorker(), reviewer: &fakeReviewer{}, clock: clock, ids: &n,
-		dataDir: t.TempDir(), limit: limit}
+		dataDir: t.TempDir(), limit: limit, vendors: map[string]string{"worker-cli": "maker-a", "worker-b": "maker-b", "review-cli": "maker-r"}}
 	w.c = w.controller(r.Runner)
 	return w
 }
@@ -395,7 +398,7 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 		Worker: worker, Reviewer: reviewer, Profiles: profiles,
 		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", Clock: w.clock, Host: w.host,
 		AsyncChecks: w.async || asyncSuite, RunValidations: w.runValidationsOrSuite(), AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone, ChecksStarted: w.checksStarted, WaitsChanged: w.waitsChanged,
-		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
+		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Vendors: w.vendors, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
 		NewID: func(prefix string) string { *w.ids++; return fmt.Sprintf("%s-%03d", prefix, *w.ids) },
 	})
 	if err != nil {

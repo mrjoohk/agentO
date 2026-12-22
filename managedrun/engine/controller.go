@@ -113,6 +113,12 @@ type Deps struct {
 	UnmanagedEvery time.Duration
 	// ReviewerBinding is the CLI binding used for reviews.
 	ReviewerBinding string
+	// Vendors is the company of each binding's model, for workers and
+	// reviewers ("openai", "anthropic"). A review counts as from a different
+	// provider only when both are known and differ; binding names are the
+	// owner's and say nothing about it (F35). A task that needs such a review
+	// is not planned, handed off or reviewed without it.
+	Vendors map[string]string
 	// PaidBindings are CLI bindings that bill an API. A task is never handed
 	// off to one (D09: no automatic switch to a paid API).
 	PaidBindings map[string]bool

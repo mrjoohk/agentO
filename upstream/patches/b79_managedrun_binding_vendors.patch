@@ -1,0 +1,211 @@
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index fb8a004923..baed1a8095 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -11,6 +11,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+@@ -227,6 +228,10 @@ type ReviewerConfig struct {
+ 	Bin        string   `json:"bin,omitempty"`
+ 	Argv       []string `json:"argv,omitempty"`
+ 	TimeoutSec int      `json:"timeout_sec,omitempty"`
++	// Vendor is the company of the model an argv runs ("openai",
++	// "anthropic", "google"). A known kind has its own. Without it an argv
++	// reviewer is never counted as from another provider than the worker.
++	Vendor string `json:"vendor,omitempty"`
+ }
+ 
+ // LoadConfig reads the settings of dataDir. A missing file is an empty
+@@ -278,6 +283,14 @@ func (p ProjectConfig) check() error {
+ 	default:
+ 		return fmt.Errorf("reviewer %q needs kind claude or codex, or an argv", p.ReviewerBinding)
+ 	}
++	for b, r := range p.Reviewers {
++		if r.Vendor != strings.ToLower(strings.TrimSpace(r.Vendor)) {
++			return fmt.Errorf("reviewer %q: vendor %q must be lower case without spaces around it", b, r.Vendor)
++		}
++		if len(r.Argv) == 0 && r.Vendor != "" && r.Vendor != kindVendors[r.Kind] {
++			return fmt.Errorf("reviewer %q: vendor %q is not the one of kind %s; vendor is for an argv", b, r.Vendor, r.Kind)
++		}
++	}
+ 	switch domain.PermissionMode(p.WorkerPermissionMode) {
+ 	case "", domain.PermissionModeAcceptEdits, domain.PermissionModeAuto:
+ 	default:
+diff --git a/backend/internal/service/managedrun/policy_test.go b/backend/internal/service/managedrun/policy_test.go
+index e2b79fd682..d485c4d5c6 100644
+--- a/backend/internal/service/managedrun/policy_test.go
++++ b/backend/internal/service/managedrun/policy_test.go
+@@ -33,7 +33,10 @@ func TestPolicyRefFollowsTheEnforcedSettings(t *testing.T) {
+ 		"a check": func(p *ProjectConfig) {
+ 			p.ValidationProfiles = map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{{ID: "unit", Required: false, Argv: []string{"go", "test"}}}}}
+ 		},
+-		"the reviewer":      func(p *ProjectConfig) { p.Reviewers = map[string]ReviewerConfig{"review-cli": {Kind: "codex"}} },
++		"the reviewer": func(p *ProjectConfig) { p.Reviewers = map[string]ReviewerConfig{"review-cli": {Kind: "codex"}} },
++		"a reviewer's vendor": func(p *ProjectConfig) {
++			p.Reviewers = map[string]ReviewerConfig{"review-cli": {Kind: "claude", Vendor: "anthropic"}}
++		},
+ 		"a worker binding":  func(p *ProjectConfig) { p.WorkerBindings = map[string]string{"worker-a": "codex"} },
+ 		"the paid bindings": func(p *ProjectConfig) { p.PaidBindings = []string{"worker-a"} },
+ 		"permission mode":   func(p *ProjectConfig) { p.WorkerPermissionMode = "accept-edits" },
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 70323c617d..cf9d6840d3 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -265,7 +265,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	c, err := engine.New(engine.Deps{
+ 		Facts: noticingFacts{Store: s.d.Facts, project: projectID, hub: &s.changes}, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+-		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding,
++		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, Vendors: bindingVendors(cfg),
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 		// Validations and reviews run in the background of the controller: a
+ 		// command, or another run of the project, does not wait for checks
+diff --git a/backend/internal/service/managedrun/vendors.go b/backend/internal/service/managedrun/vendors.go
+new file mode 100644
+index 0000000000..97ea98016b
+--- /dev/null
++++ b/backend/internal/service/managedrun/vendors.go
+@@ -0,0 +1,37 @@
++package managedrun
++
++import "github.com/aoagents/agent-orchestrator/backend/internal/domain"
++
++// The company of each binding's model (engine.Deps.Vendors, F35). A review
++// counts as from another provider only when both companies are known and
++// differ, so a CLI that runs models of several companies (Antigravity,
++// OpenCode, ...) has none here until its binding names a model.
++var (
++	harnessVendors = map[domain.AgentHarness]string{
++		domain.HarnessCodex:      "openai",
++		domain.HarnessClaudeCode: "anthropic",
++		domain.HarnessGemini:     "google",
++	}
++	kindVendors = map[string]string{"codex": "openai", "claude": "anthropic"}
++)
++
++// bindingVendors maps the project's worker and reviewer bindings to their
++// companies. A name used for both sides with two companies says nothing.
++func bindingVendors(cfg ProjectConfig) map[string]string {
++	out := map[string]string{}
++	for b, h := range cfg.WorkerBindings {
++		out[b] = harnessVendors[domain.AgentHarness(h)]
++	}
++	for b, r := range cfg.Reviewers {
++		v := kindVendors[r.Kind]
++		if len(r.Argv) > 0 {
++			// The command decides what runs, whatever the kind says.
++			v = r.Vendor
++		}
++		if w, both := out[b]; both && w != v {
++			v = ""
++		}
++		out[b] = v
++	}
++	return out
++}
+diff --git a/backend/internal/service/managedrun/vendors_test.go b/backend/internal/service/managedrun/vendors_test.go
+new file mode 100644
+index 0000000000..9e7c637b8f
+--- /dev/null
++++ b/backend/internal/service/managedrun/vendors_test.go
+@@ -0,0 +1,95 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++)
++
++func TestBindingVendors(t *testing.T) {
++	got := bindingVendors(ProjectConfig{
++		WorkerBindings: map[string]string{"worker-codex": "codex", "worker-claude": "claude-code", "worker-agy": "agy", "cli": "codex"},
++		Reviewers: map[string]ReviewerConfig{
++			"review-claude": {Kind: "claude"}, "review-codex": {Kind: "codex"},
++			"script": {Argv: []string{"review.exe"}}, "named": {Argv: []string{"review.exe"}, Vendor: "google"},
++			"claude-by-argv": {Kind: "claude", Argv: []string{"review.exe"}},
++			"cli":            {Kind: "claude"},
++		},
++	})
++	want := map[string]string{"worker-codex": "openai", "worker-claude": "anthropic", "worker-agy": "", "review-claude": "anthropic",
++		"review-codex": "openai", "script": "", "named": "google", "claude-by-argv": "", "cli": ""}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("vendors %v, want %v", got, want)
++	}
++}
++
++func TestReviewerVendorSetting(t *testing.T) {
++	cfg := func(r ReviewerConfig) ProjectConfig {
++		return ProjectConfig{WorkerBindings: map[string]string{"w": "codex"}, ReviewerBinding: "r", Reviewers: map[string]ReviewerConfig{"r": r}}
++	}
++	for _, r := range []ReviewerConfig{{Kind: "claude"}, {Kind: "claude", Vendor: "anthropic"}, {Argv: []string{"x"}, Vendor: "google"}} {
++		if err := cfg(r).check(); err != nil {
++			t.Errorf("%+v: %v", r, err)
++		}
++	}
++	for _, r := range []ReviewerConfig{{Kind: "claude", Vendor: "openai"}, {Argv: []string{"x"}, Vendor: " Google"}} {
++		if err := cfg(r).check(); err == nil || !strings.Contains(err.Error(), "vendor") {
++			t.Errorf("%+v: %v", r, err)
++		}
++	}
++}
++
++// F35 through the service: the run's final package says from the settings
++// which companies worked and reviewed. A project whose worker and reviewer
++// are both Claude, under two names, does not claim another provider, and a
++// plan that asks for one is not approvable there.
++func TestFinalPackageNamesTheVendorsOfTheSettings(t *testing.T) {
++	for harness, want := range map[string]string{
++		"codex":       "T01: different_provider: worker worker-cli (openai), reviewer review-cli (anthropic)",
++		"claude-code": "T01: independent_session: worker worker-cli (anthropic), reviewer review-cli (anthropic)",
++	} {
++		t.Run(harness, func(t *testing.T) {
++			f := newFixture(t)
++			cfg := f.svc.d.Config.Projects["mer"]
++			cfg.WorkerBindings = map[string]string{"worker-cli": harness}
++			f.svc.d.Config.Projects["mer"] = cfg
++			ctx, stop := context.WithCancel(context.Background())
++			done := f.svc.Start(ctx)
++			t.Cleanup(func() { stop(); <-done })
++
++			run := f.createRun(t, "mer")
++			pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++			if _, err := f.svc.Command(ctx, run, approvePlanCmd("a-1", pr, t)); err != nil {
++				t.Fatal(err)
++			}
++			pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++			var pkg finalpkg.Package
++			if err := json.Unmarshal(pr.Run.FinalPackage.Package, &pkg); err != nil {
++				t.Fatal(err)
++			}
++			if got := pkg.Risk.ReviewIndependence; len(got) != 1 || got[0] != want {
++				t.Fatalf("package says %q, want %q", got, want)
++			}
++
++			var p plan.Plan
++			if err := json.Unmarshal(f.plan(t), &p); err != nil {
++				t.Fatal(err)
++			}
++			p.Tasks[0].Review.Policy = plan.ReviewDifferentProvider
++			created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: mustJSON(t, p), Queue: true,
++				Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if refused := strings.Contains(string(created.Lint), plan.CodeReviewPolicy); refused != (harness == "claude-code") {
++				t.Fatalf("plan that asks for another provider: %s", created.Lint)
++			}
++		})
++	}
++}

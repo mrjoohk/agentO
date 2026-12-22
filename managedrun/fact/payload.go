@@ -7,6 +7,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/guidance"
+	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 )
 
 // Payloads of the fact types. Fields that Derive reads are typed; detailed
@@ -225,6 +226,11 @@ type PushGuard struct {
 // the configuration as it is now.
 const HoldPushGuard = "push guard"
 
+// HoldReviewer starts the reason of a hold of a validated candidate that has
+// no reviewer it may be reviewed by. A retry asks for the review again: the
+// worker has nothing to do.
+const HoldReviewer = "reviewer independence"
+
 // Completion statuses reported by a worker.
 const (
 	ReportDone       = "done"
@@ -305,6 +311,51 @@ type ReviewCompletedPayload struct {
 	Blocking  bool            `json:"blocking"`
 	Verdict   string          `json:"verdict"`
 	Triaged   json.RawMessage `json:"triaged,omitempty"`
+	// Parties are the reviewer and the workers of the reviewed attempt when
+	// the review started (left out by versions before CL-159).
+	Parties *ReviewParties `json:"parties,omitempty"`
+}
+
+// Party is a CLI binding with the company of its model ("" when the host
+// does not know it).
+type Party struct {
+	Binding string `json:"binding"`
+	Vendor  string `json:"vendor,omitempty"`
+}
+
+// ReviewParties says who reviewed whose work. An attempt that was handed off
+// has more than one worker.
+type ReviewParties struct {
+	Reviewer Party   `json:"reviewer"`
+	Workers  []Party `json:"workers"`
+}
+
+// Independent reports whether the reviewer's provider is known to differ
+// from that of every worker. Binding names say nothing about it: they are
+// the owner's, and one provider can have several (F35).
+func (p ReviewParties) Independent() bool {
+	for _, w := range p.Workers {
+		if !plan.DifferentProvider(w.Vendor, p.Reviewer.Vendor) {
+			return false
+		}
+	}
+	return len(p.Workers) > 0
+}
+
+// String names the parties: "worker codex-main (openai), reviewer
+// review-claude (anthropic)".
+func (p ReviewParties) String() string {
+	name := func(x Party) string {
+		if x.Vendor == "" {
+			return x.Binding + " (unknown provider)"
+		}
+		return x.Binding + " (" + x.Vendor + ")"
+	}
+	out := ""
+	for _, w := range p.Workers {
+		out += "worker " + name(w) + ", "
+	}
+	return out + "reviewer " + name(p.Reviewer)
 }
 
 // AdoptionDecidedPayload records the adoption rule outcome.

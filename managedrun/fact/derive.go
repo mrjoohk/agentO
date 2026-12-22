@@ -822,7 +822,10 @@ func (d *deriver) apply(f Fact) {
 			case DecisionRestart:
 				t.State, t.Attempt = stateWaiting, ""
 			default: // retry: continue the attempt when there is one
-				if t.Attempt != "" && t.Workspace != "" {
+				if strings.HasPrefix(heldOn, HoldReviewer) && t.Attempt != "" && t.Snapshot != "" {
+					// The candidate is validated and waits only for its review.
+					t.State = StateReviewing
+				} else if t.Attempt != "" && t.Workspace != "" {
 					t.State, t.RepairPending, t.RepairAction, t.Resuming = StateImplementing, true, ActRepair, true
 					if strings.HasPrefix(heldOn, HoldPushGuard) {
 						// The running session's environment no longer

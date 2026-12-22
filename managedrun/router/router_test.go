@@ -244,6 +244,32 @@ func TestDecideHandoff(t *testing.T) {
 	}
 }
 
+// F35: independence is about the company of the model, not the name of the
+// binding. An unknown company is never "another one".
+func TestDecideHandoffKeepsTheReviewerIndependent(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, reviewer string
+		require                bool
+		want                   string
+	}{
+		{"another name, same company", "anthropic", "anthropic", true, fact.ActHold},
+		{"another company", "openai", "anthropic", true, fact.ActHandoff},
+		{"company of the target unknown", "", "anthropic", true, fact.ActHold},
+		{"company of the reviewer unknown", "openai", "", true, fact.ActHold},
+		{"same company, not asked to differ", "anthropic", "anthropic", false, fact.ActHandoff},
+	} {
+		d := DecideHandoff(HandoffInput{Class: FQuota, Current: "worker-codex", HandoffRemaining: 1,
+			Alternatives: []Binding{{Name: "worker-claude", Ready: true, Vendor: tc.target}},
+			Reviewer:     "review-claude", ReviewerVendor: tc.reviewer, RequireDifferentReviewer: tc.require})
+		if d.Action != tc.want {
+			t.Errorf("%s: %+v", tc.name, d)
+		}
+		if tc.want == fact.ActHold && !strings.Contains(strings.Join(d.Reasons, ";"), "independence") {
+			t.Errorf("%s: the reason is missing: %+v", tc.name, d)
+		}
+	}
+}
+
 func TestDecideQuotaRepeatHolds(t *testing.T) {
 	led := budget.Compute(nil, nil)
 	s := Signal{Kind: KindProvider, TaskID: "T01", Provider: "quota"}

@@ -32,10 +32,12 @@ type Evidence struct {
 
 // TaskEvidence is the per-task input of the risk summary.
 type TaskEvidence struct {
-	TaskID             string
-	ValidationID       string
-	ReviewID           string
-	ReviewIndependence string // independent_session | different_provider
+	TaskID       string
+	ValidationID string
+	ReviewID     string
+	// ReviewIndependence is independent_session or different_provider, then
+	// who worked and who reviewed.
+	ReviewIndependence string
 	ProtectedChanges   []string
 	SkipMarkers        []string
 	ScopeExtensions    []string

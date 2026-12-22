@@ -324,6 +324,36 @@ func TestLintPolicy(t *testing.T) {
 	}
 }
 
+// F35: a task whose review must come from another provider needs a worker
+// known to be of another company than the reviewer.
+func TestLintReviewerFromAnotherProvider(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		review           Review
+		worker, reviewer string
+		bad              bool
+	}{
+		{"same company as policy", Review{Policy: ReviewDifferentProvider}, "anthropic", "anthropic", true},
+		{"same company as flag", Review{ProviderMustDiffer: true}, "anthropic", "anthropic", true},
+		{"another company", Review{ProviderMustDiffer: true}, "openai", "anthropic", false},
+		{"unknown worker", Review{ProviderMustDiffer: true}, "", "anthropic", true},
+		{"unknown reviewer", Review{Policy: ReviewDifferentProvider}, "openai", "", true},
+		{"not asked for", Review{}, "anthropic", "anthropic", false},
+	} {
+		p := basePlan()
+		p.Tasks[0].Review = tc.review
+		b := p.Binding(&p.Tasks[0])
+		opt := LintOptions{ReviewerBinding: "the-reviewer", Vendors: map[string]string{b: tc.worker, "the-reviewer": tc.reviewer}}
+		if r := Lint(p, reqs(), opt); r.Has(CodeReviewPolicy) != tc.bad {
+			t.Errorf("%s: %+v", tc.name, r.Errors)
+		}
+		// Without a host there is no reviewer to compare with.
+		if r := Lint(p, reqs(), LintOptions{}); r.Has(CodeReviewPolicy) {
+			t.Errorf("%s without a reviewer: %+v", tc.name, r.Errors)
+		}
+	}
+}
+
 func TestLintAdvisories(t *testing.T) {
 	p := basePlan()
 	p.Tasks[0].Risk = RiskHigh

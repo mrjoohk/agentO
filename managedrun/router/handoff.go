@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 )
 
 // Binding is a CLI binding that could take over a task.
@@ -14,6 +15,8 @@ type Binding struct {
 	// Paid marks a binding that bills an API; it is never a handoff target
 	// (D09: no automatic switch to a paid API).
 	Paid bool `json:"paid"`
+	// Vendor is the company of the binding's model, "" when it is not known.
+	Vendor string `json:"vendor,omitempty"`
 }
 
 // HandoffInput is what the handoff decision looks at (draft 11.3).
@@ -26,9 +29,11 @@ type HandoffInput struct {
 	RotationRemaining int64         `json:"rotation_remaining"`
 	HandoffRemaining  int64         `json:"handoff_remaining"`
 	Alternatives      []Binding     `json:"alternatives"`
-	// Reviewer is the binding that reviews this task; with
-	// RequireDifferentReviewer the worker must not move onto it.
+	// Reviewer is the binding that reviews this task and ReviewerVendor the
+	// company of its model; with RequireDifferentReviewer the worker must not
+	// move to a binding that is not known to be of another company.
 	Reviewer                 string `json:"reviewer"`
+	ReviewerVendor           string `json:"reviewer_vendor,omitempty"`
 	RequireDifferentReviewer bool   `json:"require_different_reviewer"`
 }
 
@@ -75,8 +80,8 @@ func DecideHandoff(in HandoffInput) HandoffDecision {
 			case b.Paid:
 				d.Reasons = append(d.Reasons, b.Name+" bills a paid API (excluded)")
 				continue
-			case in.RequireDifferentReviewer && b.Name == in.Reviewer:
-				d.Reasons = append(d.Reasons, b.Name+" is the reviewer (independence)")
+			case in.RequireDifferentReviewer && !plan.DifferentProvider(b.Vendor, in.ReviewerVendor):
+				d.Reasons = append(d.Reasons, b.Name+" is not known to be of another provider than the reviewer "+in.Reviewer+" (independence)")
 				continue
 			}
 			d.Action, d.Target = fact.ActHandoff, b.Name

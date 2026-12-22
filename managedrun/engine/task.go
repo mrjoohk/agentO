@@ -619,6 +619,8 @@ type reviewPrep struct {
 	prior []review.Disposition
 	pf    envguard.Preflight
 	req   ReviewRequest
+	// parties are the reviewer and the attempt's workers.
+	parties fact.ReviewParties
 }
 
 func (c *Controller) removeReviewTree(ws string) {
@@ -629,6 +631,11 @@ func (c *Controller) removeReviewTree(ws string) {
 // its brief and its session environment. Without a prep (a host wait, a
 // hold, an error) no work tree is left.
 func (c *Controller) prepareReview(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (*reviewPrep, bool, error) {
+	parties := c.reviewParties(st, tv.Attempt)
+	if pt.NeedsDifferentProvider() && !parties.Independent() {
+		held, err := c.holdReviewer(ctx, st, tv, parties)
+		return nil, held, err
+	}
 	if d := c.admit(ctx, st, HostRequest{TaskID: pt.ID, Kind: WorkReview, Binding: c.d.ReviewerBinding, Run: runCount(st.proj, 0)}); !d.OK {
 		return nil, false, errHostWait
 	}
@@ -675,7 +682,7 @@ func (c *Controller) prepareReview(ctx context.Context, st *runState, pt *plan.T
 		c.removeReviewTree(ws)
 		return nil, held, err
 	}
-	return &reviewPrep{id: id, ws: ws, mode: mode, prior: prior, pf: pf,
+	return &reviewPrep{id: id, ws: ws, mode: mode, prior: prior, pf: pf, parties: parties,
 		req: ReviewRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: ws,
 			Binding: c.d.ReviewerBinding, Brief: brief, Env: env}}, false, nil
 }
@@ -693,7 +700,7 @@ func (c *Controller) finishReview(ctx context.Context, st *runState, pt *plan.Ta
 	if held, err := c.checkAdded(ctx, st, pt.ID, tv.Attempt, ws, guardRecord(prep.pf), after, holdGuardReview); held || err != nil {
 		return held, err
 	}
-	pl := fact.ReviewCompletedPayload{AttemptID: tv.Attempt, Snapshot: tv.Snapshot, ReviewID: id, Mode: mode, Valid: rerr == nil}
+	pl := fact.ReviewCompletedPayload{AttemptID: tv.Attempt, Snapshot: tv.Snapshot, ReviewID: id, Mode: mode, Valid: rerr == nil, Parties: &prep.parties}
 	if rerr != nil {
 		pl.Verdict = "error: " + rerr.Error()
 	} else {
@@ -795,8 +802,8 @@ const DefaultQuotaWaitLimit = 30 * time.Minute
 // handoff decides whether a task that hit its subscription limit moves to
 // another CLI binding (draft 11.3). The candidates are the task's other
 // allowed bindings, in plan order; one whose own account is limited, one
-// that bills an API, and the reviewer's binding (when the review must come
-// from another provider) are not taken. One handoff per task by default
+// that bills an API, and one not known to be of another provider than the
+// reviewer (when the review must come from another one) are not taken. One handoff per task by default
 // (budget). The decision and its reasons go into the route fact.
 func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) router.HandoffDecision {
 	allowed := pt.Role.AllowedBindings
@@ -809,11 +816,11 @@ func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) rou
 			continue
 		}
 		ready := st.proj.Run.Breakers[b] != fact.BreakerLimited && (c.d.BindingReady == nil || c.d.BindingReady(b))
-		alts = append(alts, router.Binding{Name: b, Ready: ready, Paid: c.d.PaidBindings[b]})
+		alts = append(alts, router.Binding{Name: b, Ready: ready, Paid: c.d.PaidBindings[b], Vendor: c.d.Vendors[b]})
 	}
 	in := router.HandoffInput{Class: router.FQuota, Current: tv.Binding, Now: c.now(), WaitLimit: c.d.QuotaWaitLimit,
 		HandoffRemaining: st.led.Remaining(tv.ID, budget.Handoff), Alternatives: alts,
-		Reviewer: c.d.ReviewerBinding, RequireDifferentReviewer: pt.Review.ProviderMustDiffer}
+		Reviewer: c.d.ReviewerBinding, ReviewerVendor: c.d.Vendors[c.d.ReviewerBinding], RequireDifferentReviewer: pt.NeedsDifferentProvider()}
 	if at, ok := st.proj.Run.BreakerResetAt[tv.Binding]; ok {
 		in.ResetAt = &at
 	}

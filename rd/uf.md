@@ -358,7 +358,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 ### UF-28 인계 결정
 - 위치: `router.DecideHandoff(in HandoffInput) HandoffDecision`
 - 연결: IF-15 · REQ-045
-- 규칙: F-CONTEXT → rotation 잔여가 있으면 rotate. F-AUTH → hold. F-QUOTA → 재개 시각이 대기 한도 안이면 wait, 아니면 handoff 잔여와 준비된 다른 binding(유료 API binding 제외, 리뷰어 독립성 유지)이 있으면 handoff, 재개 시각을 알면 wait, 그 밖 hold. 입력과 결정 이유를 결과에 담는다.
+- 규칙: F-CONTEXT → rotation 잔여가 있으면 rotate. F-AUTH → hold. F-QUOTA → 재개 시각이 대기 한도 안이면 wait, 아니면 handoff 잔여와 준비된 다른 binding(유료 API binding 제외, 리뷰어 독립성 유지: 다른 회사의 리뷰를 요구하는 태스크는 모델 회사가 리뷰어와 다르다고 아는 binding만, CL-159)이 있으면 handoff, 재개 시각을 알면 wait, 그 밖 hold. 입력과 결정 이유를 결과에 담는다.
 - 시험: `TestDecideHandoff`
 
 ## 통합

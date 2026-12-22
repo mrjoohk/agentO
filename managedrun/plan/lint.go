@@ -116,6 +116,19 @@ type Requirements struct {
 type LintOptions struct {
 	// IgnoreCase compares paths case-insensitively (core.ignorecase).
 	IgnoreCase bool
+	// ReviewerBinding is the binding the host reviews with and Vendors the
+	// model provider of each binding. With a reviewer, a task whose review
+	// must come from another provider is checked against it. Empty: the check
+	// is left out (a plan looked at without a host).
+	ReviewerBinding string
+	Vendors         map[string]string
+}
+
+func withVendor(binding, vendor string) string {
+	if vendor == "" {
+		vendor = "unknown provider"
+	}
+	return fmt.Sprintf("%q (%s)", binding, vendor)
 }
 
 type linter struct {
@@ -560,6 +573,14 @@ func (l *linter) policy() {
 			}
 		default:
 			l.err(CodeReviewPolicy, "task "+t.ID, "unknown review policy %q", t.Review.Policy)
+		}
+		if r := l.opt.ReviewerBinding; r != "" && t.NeedsDifferentProvider() {
+			// The first binding gets the work; a handoff checks its target.
+			t := t
+			if b := p.Binding(&t); !DifferentProvider(l.opt.Vendors[b], l.opt.Vendors[r]) {
+				l.err(CodeReviewPolicy, "task "+t.ID, "the review must come from another provider, but worker %s and reviewer %s are not known to differ",
+					withVendor(b, l.opt.Vendors[b]), withVendor(r, l.opt.Vendors[r]))
+			}
 		}
 		switch t.Risk {
 		case RiskHigh:

@@ -487,12 +487,14 @@ func (c *Controller) buildPackage(st *runState, finalPID string) (finalpkg.Packa
 				}
 			}
 		}
+		var parties *fact.ReviewParties
 		if f, ok := st.last(fact.ReviewCompleted, func(f fact.Fact) bool {
 			pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
 			return f.TaskID == pt.ID && pl.Snapshot == ad.Snapshot
 		}); ok {
 			pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
 			ev.ReviewID = pl.ReviewID
+			parties = pl.Parties
 			var tri review.Triaged
 			if json.Unmarshal(pl.Triaged, &tri) == nil {
 				for _, d := range tri.Unresolved() {
@@ -523,10 +525,16 @@ func (c *Controller) buildPackage(st *runState, finalPID string) (finalpkg.Packa
 				ev.ManualCriteria = append(ev.ManualCriteria, cr.ID+": "+cr.Text)
 			}
 		}
+		if parties == nil {
+			// A review recorded without its parties (before CL-159).
+			p := c.reviewParties(st, ad.Attempt)
+			parties = &p
+		}
 		ev.ReviewIndependence = plan.ReviewIndependentSession
-		if pt.ReviewPolicy() == plan.ReviewDifferentProvider || (c.d.ReviewerBinding != "" && c.d.ReviewerBinding != tv.Binding) {
+		if parties.Independent() {
 			ev.ReviewIndependence = plan.ReviewDifferentProvider
 		}
+		ev.ReviewIndependence += ": " + parties.String()
 		in.Tasks = append(in.Tasks, ev)
 	}
 	if f, ok := st.last(fact.IntegrationValidated, func(f fact.Fact) bool {
