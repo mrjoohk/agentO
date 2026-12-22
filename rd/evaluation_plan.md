@@ -2204,3 +2204,24 @@ B23의 S2다. 설계는 `b23_account_aware_assignment_design.md` 4.3절과 4.5�
 | 하지 않은 것 | 실제 계획 에이전트(T-AQ26)와 실제 worker(구독 사용), 회귀 스크립트. 전체 엔진 시험 뒤에 지시문의 두 문장을 다듬었고, 지시문 시험과 계획 초안 시험을 다시 돌려 통과했다 |
 
 진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.113 Antigravity를 관리 worker로 연결: 엔진과 AO patch b83 (2026-12-22, 새 PC, CL-164)
+
+B23의 S3이다. 설계는 `b23_account_aware_assignment_design.md` 8절. P0 밖이다. 구독은 쓰지 않았다: 실제 `agy`에서는 빈 세션만 열고 닫았고 프롬프트를 보내지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 새 시험(띄우기, T-AQ8) | `TestServerOfTheAgyCLIIsUsedWhenThereIsNoOther`(따로 설치한 서버가 먼저, 낮은 `agy`는 갱신 안내, 잘못 적은 경로는 오류), `TestLaunchOfTheServerAgyCarries`(`agy acp`, 관리 worker만 `--sandbox`), `TestInitializeAdmitsTheServerAgyCarries`(1.6.1 이상, 로그인을 시키지 않음), `TestManagedWorkerIsToldThatRequestsAreDeclined` |
+| 새 시험(로그인, T-AQ9) | `TestAuthStatusAsksACurrentAgy`(끝 코드 0·1·그 밖·응답 없음, 낮은 버전에는 묻지 않음), `TestAgyVersionIsReadAgainAfterAnUpdateInPlace` |
+| 새 시험(키, T-AQ10) | `TestWorkerEnvBlanksGoogleKeys`(여섯은 비고 `GOOGLE_CLOUD_PROJECT`는 그대로) |
+| 새 시험(권한, T-AQ7) | `TestAntigravityWorkerOnlyEditsWithoutAsking`, `TestACPDriverSendsTheModeNameTheSessionAdvertises`, `TestACPDriverDeclinesPermissionsOfAConfinedSession`(관리 worker만 거절, 거절할 답이 없으면 사람에게), `TestAgyApprovalTierKnowsBothNames` |
+| 새 시험(모델) | `TestACPDriverSetsTheModelThroughThePreferredOption` |
+| 변이 확인 | 19군데를 하나씩 망가뜨림. 19개 모두 시험이 잡음 |
+| 실제 `agy` 1.6.2 | AO의 연결 코드로 관리 worker의 세션을 두 번 열고 닫음(`TestLiveServerOfAgyOpensAManagedSession`, 켜야만 돎). `gemini-4-neon-low`는 모델 `gemini-4-neon`·강도 `low`, `claude-sonnet-5-5-high`는 `claude-sonnet-5-5`·`high`, 둘 다 `accept-edits`(서버의 답으로 확인). Google 키 여섯을 비운 채 열림. 끝낸 뒤 남은 `agy` 프로세스 0. **여기서 결함 둘을 찾아 고침**: 모델 이름을 옛 방식으로 보내 막히던 것, 받아들여진 모드가 AO에 `default`로 남던 것 |
+| 실제 daemon | 따로 만든 데이터 폴더와 포트에서 이 PC의 등록 정보로 후보 44개(Codex 9, Claude 14, Antigravity 21). Antigravity가 `ready`이고, 설명을 적은 `agy.gemini-4-neon-high`가 후보로 나옴. 그 후보를 쓴 계획이 검사를 통과(S2까지는 거부). 승인하지 않았고 시작한 세션 0 |
+| 전체 시험 | 엔진 25개 패키지 통과. engine은 183개를 다섯으로 나눠 동시에 돌렸고 실패 0. AO 서비스 전체 204.0초, 세션 어댑터 59.2초, daemon 5.5초, SQLite 저장소 23.8초, httpd·controllers의 관리 실행 시험 통과 |
+| AO 원본의 시험 | 공용 ACP 코드를 고쳤으므로 Chat 연결 코드 전체, 채팅 서비스, 세션 관리자까지 돌림. 이 PC에서 68개가 실패하는데, 같은 68개를 b82의 파일로 다시 돌려도 모두 실패한다(대부분 `/tmp/ws` 같은 Linux 경로와 심볼릭 링크 권한). 이번 변경만의 실패는 0 |
+| AO patch | `b83_managedrun_antigravity_worker.patch`(19개 파일). patch 작업 트리 HEAD `326d7b727d`(b83), tree `34af7c43c5d44957b8355662efc36095e10f1372`. `package_check.sh e16e6f002 326d7b727d`: patch 73개 적용, 같은 tree, 빌드, 서비스 95.172초·httpd 9.187초 통과, PACKAGE CHECK OK. Linux·macOS용 `go vet` 통과 |
+| 하지 않은 것 | Antigravity worker에게 실제로 일을 시키는 것(구독 사용): 파일 고치기가 작업 트리에 묶이는지, 거절된 뒤에도 일을 끝내는지, 취소 뒤 남는 프로세스가 없는지. 로그인되지 않은 `agy`의 실제 응답(이 PC는 로그인돼 있음) |
+
+진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.

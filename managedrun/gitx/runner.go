@@ -67,7 +67,9 @@ var DefaultEnv = []string{"GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never", "LC_
 // see provider keys or publishing tokens. Same list as
 // envguard.DefaultBlank. An adapter Runner (AO internal/process) must blank
 // them too.
-var SecretVars = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"}
+var SecretVars = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
+	"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE",
+	"GH_TOKEN", "GITHUB_TOKEN"}
 
 // BlockedURLBase is the URL prefix pushes are rewritten to. Git has no
 // transport for it, so the push fails before any network access.

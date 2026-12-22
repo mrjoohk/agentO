@@ -1,0 +1,1314 @@
+diff --git a/backend/internal/adapters/agent/agy/auth.go b/backend/internal/adapters/agent/agy/auth.go
+index d69fc89bdd..5ec634356b 100644
+--- a/backend/internal/adapters/agent/agy/auth.go
++++ b/backend/internal/adapters/agent/agy/auth.go
+@@ -3,6 +3,7 @@ package agy
+ import (
+ 	"context"
+ 
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ )
+ 
+@@ -10,11 +11,34 @@ var _ ports.AgentAuthChecker = (*Plugin)(nil)
+ 
+ // AuthStatus returns the plugin's local authentication status.
+ func (p *Plugin) AuthStatus(ctx context.Context) (ports.AgentAuthStatus, error) {
+-	if _, err := p.ResolveBinary(ctx); err != nil {
++	binary, err := p.ResolveBinary(ctx)
++	if err != nil {
+ 		return ports.AgentAuthStatusUnknown, err
+ 	}
+-	// Agy authenticates through its OS keyring and browser sign-in without a
+-	// documented non-interactive status command. Treat an installed binary as
+-	// sufficient local readiness evidence and let launch remain authoritative.
+-	return ports.AgentAuthStatusAuthorized, nil
++	return authStatus(ctx, binary, installedCLI)
++}
++
++// authStatus asks `agy login --status`, which exits 0 when signed in and 1
++// when not, and neither opens a browser nor asks a model. --no-server keeps
++// it from starting agy's shared background server.
++//
++// An older agy authenticates through its OS keyring and browser sign-in
++// without such a command: there an installed binary is sufficient local
++// readiness evidence and launch remains authoritative.
++func authStatus(ctx context.Context, binary string, cli *cliVersions) (ports.AgentAuthStatus, error) {
++	if !cli.current(ctx, binary) {
++		return ports.AgentAuthStatusAuthorized, nil
++	}
++	_, exit, err := cli.run(ctx, binary, "--no-server", "login", "--status")
++	switch {
++	case err != nil:
++		return ports.AgentAuthStatusUnknown, err
++	case exit == 0:
++		ports.RecordAuthEvidence(ctx, domain.CommandSource(binary, "login", "--status"))
++		return ports.AgentAuthStatusAuthorized, nil
++	case exit == 1:
++		return ports.AgentAuthStatusUnauthorized, nil
++	}
++	// Any other end is no answer about the sign-in.
++	return ports.AgentAuthStatusUnknown, nil
+ }
+diff --git a/backend/internal/adapters/agent/agy/auth_test.go b/backend/internal/adapters/agent/agy/auth_test.go
+index ae9b3ada19..6acb05b0c6 100644
+--- a/backend/internal/adapters/agent/agy/auth_test.go
++++ b/backend/internal/adapters/agent/agy/auth_test.go
+@@ -7,8 +7,9 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ )
+ 
++// A binary that does not answer with a version counts as an older agy.
+ func TestAuthStatusAuthorizedWhenAgyIsInstalled(t *testing.T) {
+-	plugin := &Plugin{resolvedBinary: "agy"}
++	plugin := &Plugin{resolvedBinary: "agy-that-is-not-there"}
+ 
+ 	status, err := plugin.AuthStatus(context.Background())
+ 	if err != nil {
+diff --git a/backend/internal/adapters/agent/agy/cli.go b/backend/internal/adapters/agent/agy/cli.go
+new file mode 100644
+index 0000000000..136ac7cfa5
+--- /dev/null
++++ b/backend/internal/adapters/agent/agy/cli.go
+@@ -0,0 +1,104 @@
++package agy
++
++import (
++	"context"
++	"errors"
++	"os"
++	"os/exec"
++	"regexp"
++	"strconv"
++	"sync"
++	"time"
++
++	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
++)
++
++// currentCLI is the first agy AO uses the newer commands of: `agy acp`, the
++// ACP server Google used to ship apart from the CLI, and `agy login --status`.
++// Both exist in somewhat older versions; this is the one they were tried with.
++// An older agy is never given these words: it could take them for a prompt.
++var currentCLI = [3]int{1, 6, 1}
++
++const cliProbeTimeout = 10 * time.Second
++
++// runCLI runs agy with args and returns its output and exit code. Tests
++// replace it.
++type runCLI func(ctx context.Context, binary string, args ...string) (out []byte, exit int, err error)
++
++func execCLI(ctx context.Context, binary string, args ...string) ([]byte, int, error) {
++	ctx, cancel := context.WithTimeout(ctx, cliProbeTimeout)
++	defer cancel()
++	out, err := aoprocess.CommandContext(ctx, binary, args...).CombinedOutput()
++	if ctx.Err() != nil {
++		return nil, -1, ctx.Err()
++	}
++	var exit *exec.ExitError
++	if errors.As(err, &exit) {
++		return out, exit.ExitCode(), nil
++	}
++	if err != nil {
++		return nil, -1, err
++	}
++	return out, 0, nil
++}
++
++var cliVersionPattern = regexp.MustCompile(`(?m)^\s*(?:agy(?:\.exe)?\s+)?v?(\d+)\.(\d+)\.(\d+)`)
++
++// cliVersions remembers what a binary answered, by its path, size and time:
++// agy updates itself in place.
++type cliVersions struct {
++	run  runCLI
++	mu   sync.Mutex
++	seen map[string]cliVersionEntry
++}
++
++type cliVersionEntry struct {
++	size    int64
++	modTime time.Time
++	current bool
++}
++
++var installedCLI = &cliVersions{run: execCLI, seen: map[string]cliVersionEntry{}}
++
++// HasCurrentCLI reports whether the agy at binary has the newer commands
++// (currentCLI). A binary that does not say its version has not.
++func HasCurrentCLI(ctx context.Context, binary string) bool { return installedCLI.current(ctx, binary) }
++
++func (v *cliVersions) current(ctx context.Context, binary string) bool {
++	info, statErr := os.Stat(binary)
++	if statErr == nil {
++		v.mu.Lock()
++		e, ok := v.seen[binary]
++		v.mu.Unlock()
++		if ok && e.size == info.Size() && e.modTime.Equal(info.ModTime()) {
++			return e.current
++		}
++	}
++	out, exit, err := v.run(ctx, binary, "--version")
++	if err != nil {
++		return false // not remembered: a slow start is not an old version
++	}
++	current := exit == 0 && atLeast(cliVersionPattern.FindStringSubmatch(string(out)), currentCLI)
++	if statErr == nil {
++		v.mu.Lock()
++		v.seen[binary] = cliVersionEntry{size: info.Size(), modTime: info.ModTime(), current: current}
++		v.mu.Unlock()
++	}
++	return current
++}
++
++func atLeast(match []string, minimum [3]int) bool {
++	if len(match) != 4 {
++		return false
++	}
++	for i, want := range minimum {
++		got, err := strconv.Atoi(match[i+1])
++		if err != nil {
++			return false
++		}
++		if got != want {
++			return got > want
++		}
++	}
++	return true
++}
+diff --git a/backend/internal/adapters/agent/agy/cli_test.go b/backend/internal/adapters/agent/agy/cli_test.go
+new file mode 100644
+index 0000000000..8a391c2cf7
+--- /dev/null
++++ b/backend/internal/adapters/agent/agy/cli_test.go
+@@ -0,0 +1,85 @@
++package agy
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// scriptCLI answers `--version` and `login --status`, and counts the calls.
++type scriptCLI struct {
++	version string
++	exit    int
++	err     error
++	calls   []string
++}
++
++func (s *scriptCLI) run(_ context.Context, _ string, args ...string) ([]byte, int, error) {
++	call := strings.Join(args, " ")
++	s.calls = append(s.calls, call)
++	if call == "--version" {
++		return []byte(s.version + "\n"), 0, nil
++	}
++	return nil, s.exit, s.err
++}
++
++func TestAuthStatusAsksACurrentAgy(t *testing.T) {
++	for name, tc := range map[string]struct {
++		cli   scriptCLI
++		want  ports.AgentAuthStatus
++		fails bool
++		asked bool
++	}{
++		"signed in":            {scriptCLI{version: "1.6.2"}, ports.AgentAuthStatusAuthorized, false, true},
++		"signed out":           {scriptCLI{version: "1.6.1", exit: 1}, ports.AgentAuthStatusUnauthorized, false, true},
++		"another end":          {scriptCLI{version: "1.7.0", exit: 2}, ports.AgentAuthStatusUnknown, false, true},
++		"no answer":            {scriptCLI{version: "2.0.0", err: errors.New("timeout")}, ports.AgentAuthStatusUnknown, true, true},
++		"older: installed":     {scriptCLI{version: "1.5.9", exit: 1}, ports.AgentAuthStatusAuthorized, false, false},
++		"no version: the same": {scriptCLI{version: "agy dev"}, ports.AgentAuthStatusAuthorized, false, false},
++	} {
++		t.Run(name, func(t *testing.T) {
++			cli := tc.cli
++			got, err := authStatus(context.Background(), "agy", &cliVersions{run: cli.run, seen: map[string]cliVersionEntry{}})
++			if got != tc.want || (err != nil) != tc.fails {
++				t.Fatalf("status %s, %v", got, err)
++			}
++			// An older agy must not see words it could take for a prompt.
++			if asked := strings.Join(cli.calls, "|") == "--version|--no-server login --status"; asked != tc.asked {
++				t.Fatalf("calls %v", cli.calls)
++			}
++		})
++	}
++}
++
++func TestAgyVersionIsReadAgainAfterAnUpdateInPlace(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "agy")
++	if err := os.WriteFile(path, []byte("one"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	cli := &scriptCLI{version: "1.5.0"}
++	v := &cliVersions{run: cli.run, seen: map[string]cliVersionEntry{}}
++	for range 2 {
++		if v.current(context.Background(), path) {
++			t.Fatal("1.5.0 is current")
++		}
++	}
++	if len(cli.calls) != 1 {
++		t.Fatalf("asked %d times about one binary", len(cli.calls))
++	}
++	cli.version = "1.6.2"
++	if err := os.WriteFile(path, []byte("two!"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chtimes(path, time.Now(), time.Now().Add(time.Minute)); err != nil {
++		t.Fatal(err)
++	}
++	if !v.current(context.Background(), path) || len(cli.calls) != 2 {
++		t.Fatalf("after the update: %d calls", len(cli.calls))
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/acp/confined_test.go b/backend/internal/adapters/chatdriver/acp/confined_test.go
+new file mode 100644
+index 0000000000..f6145a7a6d
+--- /dev/null
++++ b/backend/internal/adapters/chatdriver/acp/confined_test.go
+@@ -0,0 +1,220 @@
++package acp
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"log/slog"
++	"slices"
++	"sync"
++	"testing"
++	"time"
++
++	acpsdk "github.com/coder/acp-go-sdk"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// Two versions of an agent name the same mode differently: the session's own
++// list decides which name is sent, and an unknown list leaves the first.
++func TestACPDriverSendsTheModeNameTheSessionAdvertises(t *testing.T) {
++	for name, tc := range map[string]struct {
++		advertised []string
++		want       string
++	}{
++		"the newer names":   {[]string{"default", "accept-edits", "auto"}, "accept-edits"},
++		"the older names":   {[]string{"default", "auto_edit", "yolo"}, "auto_edit"},
++		"neither":           {[]string{"default"}, "auto_edit"},
++		"nothing announced": {nil, "auto_edit"},
++	} {
++		t.Run(name, func(t *testing.T) {
++			agent := &fakeAgent{}
++			if tc.advertised != nil {
++				agent.newConfig = []acpsdk.SessionConfigOption{selectConfigOption("mode", "Mode", "mode", "default", tc.advertised...)}
++			}
++			driver := New(Config{
++				Harness: domain.HarnessAgy, Capabilities: ports.ChatCapabilities{ports.ChatCapabilityApprovals: true},
++				Probe:              func(context.Context) error { return nil },
++				Launch:             func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
++				SessionMode:        func(ports.PermissionMode) string { return "auto_edit" },
++				SessionModeAliases: map[string]string{"auto_edit": "accept-edits"},
++			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
++			driver.useTestProcess(fakeSpawn(agent))
++			opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir(), Permissions: ports.PermissionModeAcceptEdits})
++			if err != nil {
++				t.Fatalf("Start: %v", err)
++			}
++			defer opened.Close()
++			agent.mu.Lock()
++			got := agent.mode
++			agent.mu.Unlock()
++			if got != tc.want {
++				t.Fatalf("mode %q, want %q", got, tc.want)
++			}
++		})
++	}
++}
++
++// A managed worker's session (NoEscalation) declines what its agent asks for,
++// once and without a person; the same agent in an ordinary session asks, and
++// so does a managed one whose driver does not decline.
++func TestACPDriverDeclinesPermissionsOfAConfinedSession(t *testing.T) {
++	option := func(id string, kind acpsdk.PermissionOptionKind) acpsdk.PermissionOption {
++		return acpsdk.PermissionOption{OptionId: acpsdk.PermissionOptionId(id), Name: id, Kind: kind}
++	}
++	all := []acpsdk.PermissionOption{option("yes", acpsdk.PermissionOptionKindAllowOnce), option("never", acpsdk.PermissionOptionKindRejectAlways), option("no", acpsdk.PermissionOptionKindRejectOnce)}
++	for name, tc := range map[string]struct {
++		confined, declines bool
++		options            []acpsdk.PermissionOption
++		want               string // "" is asked
++	}{
++		"managed worker":             {true, true, all, "no"},
++		"only a lasting refusal":     {true, true, all[:2], "never"},
++		"nothing to refuse with":     {true, true, all[:1], ""},
++		"ordinary session":           {false, true, all, ""},
++		"driver that does not do it": {true, false, all, ""},
++	} {
++		t.Run(name, func(t *testing.T) {
++			var launched LaunchConfig
++			driver := New(Config{
++				Harness: domain.HarnessAgy, Capabilities: ports.ChatCapabilities{ports.ChatCapabilityApprovals: true},
++				Probe: func(context.Context) error { return nil },
++				Launch: func(_ context.Context, cfg LaunchConfig) (Launch, error) {
++					launched = cfg
++					return Launch{Command: "fake"}, nil
++				},
++				DeclineWhenConfined: tc.declines,
++			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
++			driver.useTestProcess(fakeSpawn(&fakeAgent{}))
++			opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir(), Permissions: ports.PermissionModeAcceptEdits, NoEscalation: tc.confined})
++			if err != nil {
++				t.Fatalf("Start: %v", err)
++			}
++			defer opened.Close()
++			if launched.NoEscalation != tc.confined {
++				t.Fatalf("launch was told %v", launched.NoEscalation)
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
++			defer cancel()
++			got, _ := opened.(*conversation).RequestPermission(ctx, acpsdk.RequestPermissionRequest{ToolCall: acpsdk.ToolCallUpdate{ToolCallId: "run-1", Kind: acpsdk.Ptr(acpsdk.ToolKindExecute)}, Options: tc.options})
++			answered := ""
++			if got.Outcome.Selected != nil {
++				answered = string(got.Outcome.Selected.OptionId)
++			}
++			if answered != tc.want || (tc.want == "") != (ctx.Err() != nil) {
++				t.Fatalf("answered %q (waited %v), want %q", answered, ctx.Err() != nil, tc.want)
++			}
++		})
++	}
++}
++
++// modelsTwiceSpawn is an agent like `agy acp`: it lists its models as a config
++// option and the older way too, its option also takes a model and effort in one
++// name, and its set_mode answers with nothing.
++func modelsTwiceSpawn(mu *sync.Mutex, calls *[]string) spawnFunc {
++	return func(Launch, string) (*process, error) {
++		inR, inW := io.Pipe()
++		outR, outW := io.Pipe()
++		go func() {
++			decoder, encoder := json.NewDecoder(inR), json.NewEncoder(outW)
++			model, mode := "gemini-9", "default"
++			choices := func(names ...string) (out []map[string]any) {
++				for _, n := range names {
++					out = append(out, map[string]any{"value": n, "name": n})
++				}
++				return out
++			}
++			options := func() []map[string]any {
++				return []map[string]any{
++					{"type": "select", "id": "model", "name": "Model", "category": "model", "currentValue": model, "options": choices("gemini-9", "gemini-10")},
++					{"type": "select", "id": "mode", "name": "Mode", "category": "mode", "currentValue": mode, "options": choices("default", "accept-edits")},
++				}
++			}
++			for {
++				var request struct {
++					ID     json.RawMessage `json:"id"`
++					Method string          `json:"method"`
++					Params struct{ ModeID, ModelID, ConfigID, Value string }
++				}
++				if decoder.Decode(&request) != nil {
++					return
++				}
++				result, p := map[string]any{}, request.Params
++				call := ""
++				switch request.Method {
++				case "initialize":
++					result = map[string]any{"protocolVersion": acpsdk.ProtocolVersionNumber, "agentCapabilities": map[string]any{}}
++				case "session/new":
++					result = map[string]any{"sessionId": "s", "configOptions": options(),
++						"models": map[string]any{"currentModelId": model, "availableModels": []legacyModelInfo{{ModelID: "gemini-9", Name: "9"}, {ModelID: "gemini-10", Name: "10"}}}}
++				case "session/set_model":
++					model, call = p.ModelID, "set_model "+p.ModelID
++				case "session/set_mode":
++					mode, call = p.ModeID, "set_mode "+p.ModeID
++				case "session/set_config_option":
++					call = p.ConfigID + "=" + p.Value
++					if p.Value == "gemini-10-low" {
++						model = "gemini-10"
++					}
++					result = map[string]any{"configOptions": options()}
++				}
++				if call != "" {
++					mu.Lock()
++					*calls = append(*calls, call)
++					mu.Unlock()
++				}
++				if encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result}) != nil {
++					return
++				}
++			}
++		}()
++		var once sync.Once
++		return &process{stdin: inW, stdout: outR, stop: func() error {
++			once.Do(func() { _, _, _, _ = inW.Close(), inR.Close(), outW.Close(), outR.Close() })
++			return nil
++		}}, nil
++	}
++}
++
++// An agent that lists its models both ways gets the model through its config
++// option when the binding prefers that, though the option's choices do not
++// show the name; the mode it accepted is then on record without a notice.
++func TestACPDriverSetsTheModelThroughThePreferredOption(t *testing.T) {
++	for _, prefer := range []bool{true, false} {
++		var mu sync.Mutex
++		var calls []string
++		driver := New(Config{
++			Harness: domain.HarnessAgy, Capabilities: ports.ChatCapabilities{ports.ChatCapabilityApprovals: true},
++			Probe:       func(context.Context) error { return nil },
++			Launch:      func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
++			SessionMode: func(ports.PermissionMode) string { return "accept-edits" },
++			SessionOptions: func(settings ports.ChatTurnSettings) []SessionOption {
++				return []SessionOption{{ID: "model", Value: settings.Model}}
++			},
++			PreferModelOption: prefer,
++		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
++		driver.useTestProcess(modelsTwiceSpawn(&mu, &calls))
++		opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir(), Model: "gemini-10-low", Permissions: ports.PermissionModeAcceptEdits})
++		if !prefer {
++			// The older way knows only the listed names.
++			if err == nil {
++				t.Fatal("a name outside the list was taken")
++			}
++			continue
++		}
++		if err != nil {
++			t.Fatalf("Start: %v", err)
++		}
++		defer opened.Close()
++		mu.Lock()
++		if !slices.Contains(calls, "model=gemini-10-low") || !slices.Contains(calls, "set_mode accept-edits") || len(calls) != 2 {
++			t.Errorf("calls %v", calls)
++		}
++		mu.Unlock()
++		options, err := opened.(ports.ChatConfigOptionController).ListConfigOptions(context.Background())
++		if err != nil || len(options) != 2 || options[0].Current.Select != "gemini-10" || options[1].Current.Select != "accept-edits" {
++			t.Fatalf("options %+v, %v", options, err)
++		}
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/acp/conversation.go b/backend/internal/adapters/chatdriver/acp/conversation.go
+index 6476b00952..884c0d8bb0 100644
+--- a/backend/internal/adapters/chatdriver/acp/conversation.go
++++ b/backend/internal/adapters/chatdriver/acp/conversation.go
+@@ -126,6 +126,8 @@ type conversation struct {
+ 	requireAdvertised bool
+ 	permissionMode    ports.PermissionMode
+ 	permissionFor     PermissionPolicy
++	modeAliases       map[string]string
++	preferModelOption bool
+ 	initialPermission ports.PermissionMode
+ 	validateSettings  TurnSettingsValidator
+ 	extensionFor      ClientExtensionHandler
+@@ -334,10 +336,10 @@ func (c *conversation) start(
+ 	c.initialPermission = ports.NormalizePermissionMode(initialPermission)
+ 	c.permissionMode = c.initialPermission
+ 	c.validateSettings = validateSettings
+-	c.legacyModel = models != nil
+ 	c.modelConfigOption = slices.ContainsFunc(configOptions, func(option acpsdk.SessionConfigOption) bool {
+ 		return option.Select != nil && option.Select.Id == "model"
+ 	})
++	c.legacyModel = models != nil && (!c.modelConfigOption || !c.preferModelOption)
+ 	c.legacyMode = modes != nil
+ 	c.mu.Unlock()
+ 	c.emit(ports.ChatEvent{Kind: ports.ChatEventControllerState, ControllerState: ports.ChatControllerReady})
+@@ -589,7 +591,7 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
+ 	}
+ 	effectiveApproval := settings.Approval
+ 	if modeFor != nil {
+-		if mode := modeFor(settings.Approval); mode != "" {
++		if mode := c.advertisedMode(modeFor(settings.Approval)); mode != "" {
+ 			// Some ACP agents rebuild their permission modes after a model switch.
+ 			// Claude, for example, removes Auto for Haiku and clamps itself back to
+ 			// Default. Respect that authoritative catalog instead of immediately
+@@ -610,6 +612,11 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
+ 				}
+ 				return fmt.Errorf("set ACP session mode %q: %w", mode, err)
+ 			}
++			// The answer carries no options, and an agent may tell of the change in
++			// a current_mode_update alone.
++			if offered, _ := c.configOptionOffers("mode", mode); offered {
++				c.applyAcceptedConfigOption("mode", ports.ChatConfigOptionValue{Select: mode})
++			}
+ 		}
+ 	}
+ 	for _, option := range options {
+@@ -627,6 +634,24 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
+ 	return nil
+ }
+ 
++// advertisedMode is mode, or its alias when this version of the agent knows
++// the mode by that id (Config.SessionModeAliases).
++func (c *conversation) advertisedMode(mode string) string {
++	c.mu.Lock()
++	alias := c.modeAliases[mode]
++	c.mu.Unlock()
++	if alias == "" {
++		return mode
++	}
++	if offered, known := c.configOptionOffers("mode", mode); !known || offered {
++		return mode
++	}
++	if offered, _ := c.configOptionOffers("mode", alias); offered {
++		return alias
++	}
++	return mode
++}
++
+ // applySessionOptions sets config options that are fixed for the whole session
+ // rather than chosen per turn. See Config.LaunchSessionOptions.
+ func (c *conversation) applySessionOptions(ctx context.Context, options []SessionOption) error {
+diff --git a/backend/internal/adapters/chatdriver/acp/driver.go b/backend/internal/adapters/chatdriver/acp/driver.go
+index a6d37e59ac..22b10e67b8 100644
+--- a/backend/internal/adapters/chatdriver/acp/driver.go
++++ b/backend/internal/adapters/chatdriver/acp/driver.go
+@@ -38,15 +38,18 @@ type Launch struct {
+ // construct its process. It intentionally contains no install mechanism: binary
+ // ownership stays with the existing agent plugin.
+ type LaunchConfig struct {
+-	ReconnectOnly   bool
+-	SessionID       domain.SessionID
+-	DataDir         string
+-	WorkspacePath   string
+-	Env             map[string]string
+-	Model           string
+-	Permissions     ports.PermissionMode
+-	SystemPrompt    string
+-	DisableTools    bool
++	ReconnectOnly bool
++	SessionID     domain.SessionID
++	DataDir       string
++	WorkspacePath string
++	Env           map[string]string
++	Model         string
++	Permissions   ports.PermissionMode
++	SystemPrompt  string
++	DisableTools  bool
++	// NoEscalation is ports.ChatStartConfig.NoEscalation: a managed worker whose
++	// agent may not be given more than it starts with.
++	NoEscalation    bool
+ 	ProviderScopeID string
+ 	// ProviderConversationID carries the stored native conversation on resume so
+ 	// a binding can migrate provider-side history into a fresh process home.
+@@ -95,6 +98,10 @@ type Config struct {
+ 	// SessionMode maps AO's approval vocabulary onto this ACP agent's mode ids.
+ 	// Empty means "leave the provider/user default unchanged".
+ 	SessionMode func(ports.PermissionMode) string
++	// SessionModeAliases names a mode by its id in another version of the same
++	// agent. The alias is used when the session advertises its modes, not the
++	// one SessionMode asked for, but the alias.
++	SessionModeAliases map[string]string
+ 	// SessionOptions maps AO's per-turn choices onto ACP config option ids.
+ 	SessionOptions func(ports.ChatTurnSettings) []SessionOption
+ 	// LaunchSessionOptions returns config options whose value is fixed for the
+@@ -102,6 +109,11 @@ type Config struct {
+ 	// lets AO select by id but not by launch flag. They are set once after
+ 	// session/new or session/load, before the launch's turn settings.
+ 	LaunchSessionOptions func(LaunchConfig) []SessionOption
++	// PreferModelOption sets the model through the session's "model" config option
++	// when the agent also lists its models the older way (session/set_model). Set
++	// it for an agent whose option takes values its choices do not list, such as
++	// a model and effort in one.
++	PreferModelOption bool
+ 	// RequireAdvertisedOptions refuses to send a config option, or a value, the
+ 	// session did not advertise. Set it for agents that acknowledge an unknown
+ 	// option without applying it, so the choice fails visibly instead.
+@@ -115,6 +127,10 @@ type Config struct {
+ 	// have an exact AO policy mapping before the generic client parks them for a
+ 	// human. Returning handled=false preserves the ordinary approval flow.
+ 	PermissionPolicy PermissionPolicy
++	// DeclineWhenConfined declines every permission request of a NoEscalation
++	// session instead of parking it for a person. Set it for an agent whose
++	// launch then keeps to what needs no permission.
++	DeclineWhenConfined bool
+ 	// ClientExtension handles provider-defined agent-to-client JSON-RPC methods.
+ 	ClientExtension ClientExtensionHandler
+ 	// ClientExtensionAliases maps explicitly supported legacy wire methods onto
+@@ -169,6 +185,29 @@ type PermissionPolicy func(
+ 	acpsdk.RequestPermissionRequest,
+ ) (acpsdk.PermissionOptionId, bool)
+ 
++// permissionPolicy is how a session's permission requests are answered without
++// a person.
++func (d *Driver) permissionPolicy(cfg LaunchConfig) PermissionPolicy {
++	if cfg.NoEscalation && d.cfg.DeclineWhenConfined {
++		return declinePermission
++	}
++	return d.cfg.PermissionPolicy
++}
++
++// declinePermission turns a request down: this once when the agent offers it,
++// so that nothing is remembered. A request that cannot be turned down is left
++// to a person: answering it "cancelled" would end the whole turn.
++func declinePermission(_ ports.PermissionMode, req acpsdk.RequestPermissionRequest) (acpsdk.PermissionOptionId, bool) {
++	for _, kind := range []acpsdk.PermissionOptionKind{acpsdk.PermissionOptionKindRejectOnce, acpsdk.PermissionOptionKindRejectAlways} {
++		for _, option := range req.Options {
++			if option.Kind == kind {
++				return option.OptionId, true
++			}
++		}
++	}
++	return "", false
++}
++
+ // SessionOption is one ACP session configuration selection.
+ type SessionOption struct {
+ 	ID    string
+@@ -295,6 +334,7 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
+ 		SessionID: cfg.SessionID, DataDir: cfg.DataDir, WorkspacePath: cfg.WorkspacePath,
+ 		Env:   cfg.Env,
+ 		Model: cfg.Model, Permissions: cfg.Permissions, SystemPrompt: cfg.SystemPrompt,
++		NoEscalation:    cfg.NoEscalation,
+ 		DisableTools:    cfg.DisableTools,
+ 		ProviderScopeID: cfg.ProviderScopeID,
+ 	}
+@@ -368,7 +408,7 @@ func (d *Driver) openNewSession(
+ 	}
+ 	conv.start(
+ 		string(resp.SessionId), conversationCapabilities(d.cfg.Capabilities, init),
+-		d.cfg.SessionMode, d.cfg.SessionOptions, d.cfg.PermissionPolicy,
++		d.cfg.SessionMode, d.cfg.SessionOptions, d.permissionPolicy(launchCfg),
+ 		settings.Approval, d.cfg.ValidateTurnSettings, resp.ConfigOptions,
+ 		conv.legacyWire.modelState(), resp.Modes,
+ 	)
+@@ -460,6 +500,7 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
+ 		SessionID: cfg.SessionID, DataDir: cfg.DataDir, WorkspacePath: cfg.WorkspacePath,
+ 		Env:   cfg.Env,
+ 		Model: cfg.Model, Permissions: cfg.Permissions, SystemPrompt: cfg.SystemPrompt,
++		NoEscalation:    cfg.NoEscalation,
+ 		ProviderScopeID: cfg.ProviderScopeID,
+ 		ReconnectOnly:   cfg.ReconnectOnly,
+ 		// The connect below spawns a fresh process, so a resumed conversation's
+@@ -501,7 +542,7 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
+ 		conv.hasDurableTurns = cfg.HasPriorTurns
+ 		conv.start(
+ 			cfg.ProviderConversationID, conversationCapabilities(d.cfg.Capabilities, init),
+-			d.cfg.SessionMode, d.cfg.SessionOptions, d.cfg.PermissionPolicy,
++			d.cfg.SessionMode, d.cfg.SessionOptions, d.permissionPolicy(launchCfg),
+ 			cfg.Permissions, d.cfg.ValidateTurnSettings, setup.ConfigOptions,
+ 			setup.Models, setup.Modes,
+ 		)
+@@ -594,7 +635,7 @@ func (d *Driver) resumeSession(
+ 	conv.hasDurableTurns = cfg.HasPriorTurns
+ 	conv.start(
+ 		cfg.ProviderConversationID, conversationCapabilities(d.cfg.Capabilities, init),
+-		d.cfg.SessionMode, d.cfg.SessionOptions, d.cfg.PermissionPolicy,
++		d.cfg.SessionMode, d.cfg.SessionOptions, d.permissionPolicy(launchCfg),
+ 		cfg.Permissions, d.cfg.ValidateTurnSettings, configOptions,
+ 		conv.legacyWire.modelState(), modes,
+ 	)
+@@ -738,6 +779,8 @@ func (d *Driver) initialize(
+ 	conv.historyUserChunkIsMessage = d.cfg.HistoryUserChunkIsMessage
+ 	conv.plansSpanTurns = d.cfg.PlansSpanTurns
+ 	conv.requireAdvertised = d.cfg.RequireAdvertisedOptions
++	conv.modeAliases = d.cfg.SessionModeAliases
++	conv.preferModelOption = d.cfg.PreferModelOption
+ 	if proc.reconnected {
+ 		state := proc.acpState
+ 		if state == nil || state.SessionID == "" {
+diff --git a/backend/internal/adapters/chatdriver/agyacp/auth.go b/backend/internal/adapters/chatdriver/agyacp/auth.go
+index 2b051d019b..8d07c3abbc 100644
+--- a/backend/internal/adapters/chatdriver/agyacp/auth.go
++++ b/backend/internal/adapters/chatdriver/agyacp/auth.go
+@@ -55,7 +55,9 @@ func (b authBootstrap) bootstrap(
+ 	env map[string]string,
+ 	authenticate func(context.Context, string) error,
+ ) error {
+-	if !advertises(init, oauthPersonal) {
++	// The server agy carries signs in with the CLI's own login. Asking it to
++	// authenticate could open a browser.
++	if isBuiltIn(init) || !advertises(init, oauthPersonal) {
+ 		return nil
+ 	}
+ 	home, err := b.geminiHome(env)
+diff --git a/backend/internal/adapters/chatdriver/agyacp/builtin_live_test.go b/backend/internal/adapters/chatdriver/agyacp/builtin_live_test.go
+new file mode 100644
+index 0000000000..3cc1affa08
+--- /dev/null
++++ b/backend/internal/adapters/chatdriver/agyacp/builtin_live_test.go
+@@ -0,0 +1,58 @@
++package agyacp
++
++import (
++	"context"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// TestLiveServerOfAgyOpensAManagedSession opens the session of a managed worker
++// on the real `agy acp`, with the operator's sign-in, and closes it. It sends
++// no prompt, so it uses none of the subscription. Run it with
++// AO_LIVE_AGY_SESSION=1; CI never depends on it.
++func TestLiveServerOfAgyOpensAManagedSession(t *testing.T) {
++	if os.Getenv("AO_LIVE_AGY_SESSION") != "1" {
++		t.Skip("set AO_LIVE_AGY_SESSION=1 to open and close a session on the local agy (no prompt is sent)")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
++	defer cancel()
++	driver := New(agy.New(), nil)
++	if _, err := driver.Probe(ctx); err != nil {
++		t.Fatalf("Probe: %v", err)
++	}
++	env := envMap()
++	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"} {
++		env[k] = "" // as a managed worker has them
++	}
++	for _, model := range []struct{ id, base, effort string }{{"gemini-4-neon-low", "gemini-4-neon", "low"}, {"claude-sonnet-5-5-high", "claude-sonnet-5-5", "high"}} {
++		conversation, err := driver.Start(ctx, ports.ChatStartConfig{
++			SessionID: "live-agy-managed", DataDir: t.TempDir(), WorkspacePath: t.TempDir(), Env: env,
++			Model: model.id, Permissions: ports.PermissionModeAcceptEdits, NoEscalation: true, SystemPrompt: "Not sent.",
++		})
++		if err != nil {
++			t.Fatalf("Start with %s: %v", model.id, err)
++		}
++		// Set the effort again: the server's answer lists every option as the
++		// session has it.
++		options, err := conversation.(ports.ChatConfigOptionController).SetConfigOption(ctx, "thought_level", ports.ChatConfigOptionValue{Select: model.effort})
++		if err != nil {
++			t.Fatal(err)
++		}
++		got := map[string]string{}
++		for _, o := range options {
++			got[o.ID] = o.Current.Select
++		}
++		t.Logf("%s: %v", model.id, got)
++		if got["mode"] != "accept-edits" || got["model"] != model.base || got["thought_level"] != model.effort {
++			t.Errorf("session with %s runs as %v", model.id, got)
++		}
++		// The session's process outlives Close, for a daemon that comes back.
++		if err := conversation.(ports.ChatProviderTerminator).Terminate(); err != nil {
++			t.Errorf("Terminate: %v", err)
++		}
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/agyacp/builtin_test.go b/backend/internal/adapters/chatdriver/agyacp/builtin_test.go
+new file mode 100644
+index 0000000000..264543fa77
+--- /dev/null
++++ b/backend/internal/adapters/chatdriver/agyacp/builtin_test.go
+@@ -0,0 +1,109 @@
++package agyacp
++
++import (
++	"context"
++	"errors"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"testing"
++
++	acpsdk "github.com/coder/acp-go-sdk"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/binaryutil"
++	acpdriver "github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/acp"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// noSeparateServer is a machine with agy alone; carries says whether that agy
++// has the server itself.
++func noSeparateServer(t *testing.T, carries bool, env map[string]string) (resolver, string) {
++	t.Helper()
++	cli := writeExecutable(t, filepath.Join(t.TempDir(), "agy"))
++	r := testResolver(t, env)
++	r.agyCLI = func(context.Context) (string, error) { return cli, nil }
++	r.resolveSpec = func(context.Context, binaryutil.BinarySpec) (string, error) { return "", ports.ErrAgentBinaryNotFound }
++	r.builtIn = func(_ context.Context, got string) bool { return carries && got == cli }
++	return r, cli
++}
++
++func TestServerOfTheAgyCLIIsUsedWhenThereIsNoOther(t *testing.T) {
++	ctx := context.Background()
++	r, cli := noSeparateServer(t, true, nil)
++	if got, err := r.server(ctx); err != nil || got != (acpServer{path: cli, builtIn: true}) {
++		t.Fatalf("server %+v, %v", got, err)
++	}
++	// One the user installed apart goes first.
++	server := writeExecutable(t, filepath.Join(filepath.Dir(cli), "agy_acp_server"))
++	if got, err := r.server(ctx); err != nil || got != (acpServer{path: server}) {
++		t.Fatalf("with a separate server %+v, %v", got, err)
++	}
++	// An older agy carries none, and says how to get one.
++	r, _ = noSeparateServer(t, false, nil)
++	if got, err := r.server(ctx); err == nil || !errors.Is(err, ports.ErrAgentBinaryNotFound) || !strings.Contains(err.Error(), "agy acp") {
++		t.Fatalf("older agy %+v, %v", got, err)
++	}
++	// An override that does not exist is an error, not a reason for another.
++	r, _ = noSeparateServer(t, true, map[string]string{serverPathEnvVar: filepath.Join(t.TempDir(), "missing")})
++	if got, err := r.server(ctx); err == nil || !strings.Contains(err.Error(), serverPathEnvVar) {
++		t.Fatalf("missing override %+v, %v", got, err)
++	}
++}
++
++func TestLaunchOfTheServerAgyCarries(t *testing.T) {
++	r, cli := noSeparateServer(t, true, nil)
++	cfg := buildConfig(nil, r, nil)
++	launch, err := cfg.Launch(context.Background(), acpdriver.LaunchConfig{Env: map[string]string{"A": "b"}})
++	if err != nil || launch.Command != cli || !reflect.DeepEqual(launch.Args, []string{"acp"}) || !reflect.DeepEqual(launch.Env, map[string]string{"A": "b"}) {
++		t.Fatalf("launch %+v, %v", launch, err)
++	}
++	// A managed worker's commands, should any run, stay in agy's sandbox.
++	launch, err = cfg.Launch(context.Background(), acpdriver.LaunchConfig{NoEscalation: true})
++	if err != nil || !reflect.DeepEqual(launch.Args, []string{"acp", "--sandbox"}) {
++		t.Fatalf("launch of a managed worker %+v, %v", launch, err)
++	}
++	if !cfg.DeclineWhenConfined || cfg.SessionModeAliases[modeAutoEdit] != "accept-edits" || cfg.SessionModeAliases[modeYolo] != "auto" {
++		t.Fatalf("binding %+v", cfg)
++	}
++	if err := cfg.Probe(context.Background()); err != nil {
++		t.Fatalf("probe %v", err)
++	}
++}
++
++func TestInitializeAdmitsTheServerAgyCarries(t *testing.T) {
++	info := func(name, version string) acpsdk.InitializeResponse {
++		return acpsdk.InitializeResponse{AgentInfo: &acpsdk.Implementation{Name: name, Version: version},
++			AuthMethods: []acpsdk.AuthMethod{{Agent: &acpsdk.AuthMethodAgent{Id: "oauth-personal", Name: "Continue with Google"}}}}
++	}
++	for version, ok := range map[string]bool{"1.6.1": true, "1.6.2": true, "2.0.0": true, "1.6.0": false, "1.3.0": false, "": false} {
++		if err := validateInitialize(info("Antigravity ACP Server", version)); (err == nil) != ok {
++			t.Errorf("version %q: %v", version, err)
++		}
++	}
++	// It signs in with the CLI's own login: AO never asks it to authenticate.
++	home := t.TempDir()
++	writeFile(t, filepath.Join(home, "google_accounts.json"), `{"active":"me@example.com"}`)
++	b := newAuthBootstrap(func(map[string]string) (string, error) { return home, nil })
++	if err := b.bootstrap(context.Background(), info("Antigravity ACP Server", "1.6.2"), nil, func(context.Context, string) error {
++		t.Fatal("authenticate was called")
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestManagedWorkerIsToldThatRequestsAreDeclined(t *testing.T) {
++	text := func(cfg acpdriver.LaunchConfig) string {
++		blocks := sessionPreamble(cfg)
++		if len(blocks) != 1 || blocks[0].Text == nil {
++			t.Fatalf("preamble %#v", blocks)
++		}
++		return blocks[0].Text.Text
++	}
++	if got := text(acpdriver.LaunchConfig{SystemPrompt: "Rules.", NoEscalation: true}); !strings.Contains(got, "Rules.\n\nIn this session every request for permission is declined") {
++		t.Fatalf("preamble %q", got)
++	}
++	if got := text(acpdriver.LaunchConfig{SystemPrompt: "Rules."}); strings.Contains(got, "declined") {
++		t.Fatalf("an ordinary session was told so: %q", got)
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/agyacp/driver.go b/backend/internal/adapters/chatdriver/agyacp/driver.go
+index 43793adabf..7e68f1d008 100644
+--- a/backend/internal/adapters/chatdriver/agyacp/driver.go
++++ b/backend/internal/adapters/chatdriver/agyacp/driver.go
+@@ -1,11 +1,13 @@
+ // Package agyacp binds Google Antigravity to AO's reusable ACP Chat transport.
+ //
+-// The agy CLI has no ACP mode. Google publishes a separate ACP server,
+-// `agy_acp_server`, through the ACP registry (`antigravity-acp`). Like
+-// Autohand's separately distributed `autohand-acp`, AO launches the user's own
+-// installed copy, found beside the agy CLI or on PATH, and never downloads or
+-// bundles it. Login, models, MCP configuration, and conversations stay the
+-// user's own under GEMINI_HOME (default ~/.gemini).
++// Google first published a separate ACP server, `agy_acp_server`, through the
++// ACP registry (`antigravity-acp`). Like Autohand's separately distributed
++// `autohand-acp`, AO launches the user's own installed copy, found beside the
++// agy CLI or on PATH, and never downloads or bundles it. Newer agy versions
++// carry the server themselves (`agy acp`); without the separate one AO starts
++// that. The two name their session modes differently. Login, models, MCP
++// configuration, and conversations stay the user's own under GEMINI_HOME
++// (default ~/.gemini).
+ package agyacp
+ 
+ import (
+@@ -39,6 +41,11 @@ const (
+ 	modeYolo     = "yolo"
+ )
+ 
++// The same modes in the server agy carries (seen with agy 1.6.2, which refuses
++// the older ids). Its auto runs commands in a sandbox and reviews or asks for
++// what would leave it; it has no mode that runs everything.
++var builtInModes = map[string]string{modeAutoEdit: "accept-edits", modeYolo: "auto"}
++
+ // New constructs the Antigravity ACP Chat driver.
+ func New(plugin Plugin, log *slog.Logger) ports.ChatDriver {
+ 	var agyCLI func(context.Context) (string, error)
+@@ -60,7 +67,7 @@ func buildConfig(plugin Plugin, resolve resolver, log *slog.Logger) acpdriver.Co
+ 			ports.ChatCapabilityResume:    true,
+ 		},
+ 		Probe: func(ctx context.Context) error {
+-			if _, err := resolve.serverPath(ctx); err != nil {
++			if _, err := resolve.server(ctx); err != nil {
+ 				return fmt.Errorf("%w: %w", ports.ErrChatDriverUnavailable, err)
+ 			}
+ 			if plugin != nil {
+@@ -76,7 +83,7 @@ func buildConfig(plugin Plugin, resolve resolver, log *slog.Logger) acpdriver.Co
+ 			return nil
+ 		},
+ 		Launch: func(ctx context.Context, cfg acpdriver.LaunchConfig) (acpdriver.Launch, error) {
+-			server, err := resolve.serverPath(ctx)
++			server, err := resolve.server(ctx)
+ 			if err != nil {
+ 				return acpdriver.Launch{}, fmt.Errorf("%w: %w", ports.ErrChatDriverUnavailable, err)
+ 			}
+@@ -84,23 +91,38 @@ func buildConfig(plugin Plugin, resolve resolver, log *slog.Logger) acpdriver.Co
+ 			for key, value := range cfg.Env {
+ 				env[key] = value
+ 			}
++			if server.builtIn {
++				args := []string{"acp"}
++				if cfg.NoEscalation {
++					args = append(args, "--sandbox")
++				}
++				return acpdriver.Launch{Command: server.path, Args: args, Env: env}, nil
++			}
+ 			if env[harnessPathEnvVar] == "" {
+-				if harness := resolve.harnessPath(server); harness != "" {
++				if harness := resolve.harnessPath(server.path); harness != "" {
+ 					env[harnessPathEnvVar] = harness
+ 				}
+ 			}
+ 			if env[disableWorkspaceTrustEnvVar] == "" {
+ 				env[disableWorkspaceTrustEnvVar] = "1"
+ 			}
+-			return acpdriver.Launch{Command: server, Args: launchArgs(runtime.GOOS), Env: env}, nil
++			return acpdriver.Launch{Command: server.path, Args: launchArgs(runtime.GOOS), Env: env}, nil
+ 		},
+ 		ValidateInitialize: validateInitialize,
+ 		AfterInitialize:    newAuthBootstrap(agy.GeminiHome).run,
+ 		SessionMode:        sessionMode,
+-		SessionOptions:     sessionOptions,
+-		SessionPreamble:    sessionPreamble,
+-		// No PermissionPolicy: every request Antigravity raises is answered by
+-		// the user. AO never selects allow_always for them, which would let a
++		SessionModeAliases: builtInModes,
++		// The server agy carries lists "gemini-4-neon" and an effort apart, and
++		// takes the names of `agy models` ("gemini-4-neon-low") in the option.
++		PreferModelOption: true,
++		SessionOptions:    sessionOptions,
++		SessionPreamble:   sessionPreamble,
++		// A managed worker gets nothing beyond what its mode allows without
++		// asking: nobody watches it, and it says in its report what it could
++		// not do (sessionPreamble tells it so).
++		DeclineWhenConfined: true,
++		// No PermissionPolicy: every other request Antigravity raises is answered
++		// by the user. AO never selects allow_always for them, which would let a
+ 		// cached grant survive a later switch to a stricter approval mode.
+ 	}
+ }
+@@ -139,6 +161,11 @@ func sessionOptions(settings ports.ChatTurnSettings) []acpdriver.SessionOption {
+ 	return nil
+ }
+ 
++// confinedInstructions tell a managed worker what to expect of its session.
++const confinedInstructions = "In this session every request for permission is declined, and terminal commands usually need one. " +
++	"Read and edit the files of the workspace with your file tools. Do not retry a declined command or look for a way around it: " +
++	"the run executes the checks itself after your turn. Say in your report which checks you could not run."
++
+ // sessionPreamble delivers AO's standing instructions as a text block ahead of
+ // the first prompt. Antigravity accepts no system-prompt launch flag, and it
+ // treats an embedded resource as something to look up (it web-searched the
+@@ -147,6 +174,9 @@ func sessionOptions(settings ports.ChatTurnSettings) []acpdriver.SessionOption {
+ // switch, so they survive approval changes.
+ func sessionPreamble(cfg acpdriver.LaunchConfig) []acpsdk.ContentBlock {
+ 	standing := strings.TrimSpace(cfg.SystemPrompt)
++	if cfg.NoEscalation {
++		standing = strings.TrimSpace(standing + "\n\n" + confinedInstructions)
++	}
+ 	if standing == "" {
+ 		return nil
+ 	}
+diff --git a/backend/internal/adapters/chatdriver/agyacp/resolve.go b/backend/internal/adapters/chatdriver/agyacp/resolve.go
+index 9e8446d014..d372caae3d 100644
+--- a/backend/internal/adapters/chatdriver/agyacp/resolve.go
++++ b/backend/internal/adapters/chatdriver/agyacp/resolve.go
+@@ -8,6 +8,7 @@ import (
+ 	"runtime"
+ 	"strings"
+ 
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/binaryutil"
+ )
+ 
+@@ -25,9 +26,9 @@ const disableWorkspaceTrustEnvVar = "AGY_ACP_DISABLE_WORKSPACE_TRUST"
+ 
+ const harnessFileName = "localharness_external"
+ 
+-// serverSpec is the user-installed Antigravity ACP server. Google ships it as a
+-// separate download (ACP registry entry "antigravity-acp"), not with the agy
+-// CLI, so AO looks for it the way it looks for any user-installed binary and
++// serverSpec is the user-installed Antigravity ACP server. Google shipped it as a
++// separate download (ACP registry entry "antigravity-acp"), not with older agy
++// CLIs, so AO looks for it the way it looks for any user-installed binary and
+ // never downloads it.
+ var serverSpec = binaryutil.BinarySpec{
+ 	Label:    "agy_acp_server",
+@@ -49,13 +50,39 @@ type resolver struct {
+ 	isFile      func(string) bool
+ 	agyCLI      func(context.Context) (string, error)
+ 	resolveSpec func(context.Context, binaryutil.BinarySpec) (string, error)
++	// builtIn reports whether an agy carries the server itself.
++	builtIn func(ctx context.Context, cli string) bool
++}
++
++// acpServer is what to start: a separate server, or agy with its own.
++type acpServer struct {
++	path    string
++	builtIn bool
+ }
+ 
+ func newResolver(agyCLI func(context.Context) (string, error)) resolver {
+ 	return resolver{
+ 		getenv: os.Getenv, isFile: isExecutableFile,
+-		agyCLI: agyCLI, resolveSpec: binaryutil.ResolveBinary,
++		agyCLI: agyCLI, resolveSpec: binaryutil.ResolveBinary, builtIn: agy.HasCurrentCLI,
++	}
++}
++
++// server resolves, in order: a separately installed server (serverPath), which
++// the user put there, then the one the agy CLI carries.
++func (r resolver) server(ctx context.Context) (acpServer, error) {
++	path, err := r.serverPath(ctx)
++	if err == nil {
++		return acpServer{path: path}, nil
++	}
++	if strings.TrimSpace(r.getenv(serverPathEnvVar)) != "" {
++		return acpServer{}, err
++	}
++	if r.agyCLI != nil && r.builtIn != nil {
++		if cli, cliErr := r.agyCLI(ctx); cliErr == nil && cli != "" && r.builtIn(ctx, cli) {
++			return acpServer{path: cli, builtIn: true}, nil
++		}
+ 	}
++	return acpServer{}, err
+ }
+ 
+ // serverPath resolves, in order: the explicit override, the server installed
+@@ -78,8 +105,8 @@ func (r resolver) serverPath(ctx context.Context) (string, error) {
+ 	}
+ 	path, err := r.resolveSpec(ctx, serverSpec)
+ 	if err != nil {
+-		return "", fmt.Errorf("antigravity ACP server is not installed (install Google's ACP registry entry "+
+-			"\"antigravity-acp\" beside agy or on PATH, or set %s): %w", serverPathEnvVar, err)
++		return "", fmt.Errorf("antigravity ACP server is not installed (update agy to a version with `agy acp`, install "+
++			"Google's ACP registry entry \"antigravity-acp\" beside agy or on PATH, or set %s): %w", serverPathEnvVar, err)
+ 	}
+ 	return path, nil
+ }
+diff --git a/backend/internal/adapters/chatdriver/agyacp/version.go b/backend/internal/adapters/chatdriver/agyacp/version.go
+index b76c875127..8134a81f88 100644
+--- a/backend/internal/adapters/chatdriver/agyacp/version.go
++++ b/backend/internal/adapters/chatdriver/agyacp/version.go
+@@ -16,12 +16,28 @@ const serverAgentName = "antigravity-acp"
+ // session/load, and authenticate reusing an existing Google sign-in.
+ const minimumServerVersion = "1.3.0"
+ 
++// builtInAgentName and minimumBuiltInVersion are the same for the server the
++// agy CLI carries, whose version is agy's. AO opened and closed sessions on
++// 1.6.2; 1.6.1 answered the same handshake.
++const (
++	builtInAgentName      = "Antigravity ACP Server"
++	minimumBuiltInVersion = "1.6.1"
++)
++
++// isBuiltIn reports the server the agy CLI carries.
++func isBuiltIn(init acpsdk.InitializeResponse) bool {
++	return init.AgentInfo != nil && init.AgentInfo.Name == builtInAgentName
++}
++
+ var versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)`)
+ 
+ // validateInitialize admits only Google's Antigravity ACP server at a tested
+ // version. The server has no --version flag, so the handshake is the gate.
+ func validateInitialize(init acpsdk.InitializeResponse) error {
+-	if init.AgentInfo == nil || init.AgentInfo.Name != serverAgentName {
++	least := minimumServerVersion
++	if isBuiltIn(init) {
++		least = minimumBuiltInVersion
++	} else if init.AgentInfo == nil || init.AgentInfo.Name != serverAgentName {
+ 		name := ""
+ 		if init.AgentInfo != nil {
+ 			name = init.AgentInfo.Name
+@@ -31,12 +47,12 @@ func validateInitialize(init acpsdk.InitializeResponse) error {
+ 	installed, ok := parseVersion(init.AgentInfo.Version)
+ 	if !ok {
+ 		return fmt.Errorf("unrecognized %s version %q (AO requires %s or newer)",
+-			serverAgentName, init.AgentInfo.Version, minimumServerVersion)
++			init.AgentInfo.Name, init.AgentInfo.Version, least)
+ 	}
+-	minimum, _ := parseVersion(minimumServerVersion)
++	minimum, _ := parseVersion(least)
+ 	if installed.less(minimum) {
+ 		return fmt.Errorf("%s %s is older than AO's tested minimum %s",
+-			serverAgentName, init.AgentInfo.Version, minimumServerVersion)
++			init.AgentInfo.Name, init.AgentInfo.Version, least)
+ 	}
+ 	return nil
+ }
+diff --git a/backend/internal/adapters/managedrunsession/handoff_test.go b/backend/internal/adapters/managedrunsession/handoff_test.go
+index efd696ad9d..888d2e121c 100644
+--- a/backend/internal/adapters/managedrunsession/handoff_test.go
++++ b/backend/internal/adapters/managedrunsession/handoff_test.go
+@@ -159,3 +159,16 @@ func engineHandsOff(t *testing.T, workers Config, first, second string) *fakeAO
+ 	}
+ 	return f
+ }
++
++// Antigravity works in accept-edits whatever the project's mode is; the others
++// keep that mode.
++func TestAntigravityWorkerOnlyEditsWithoutAsking(t *testing.T) {
++	for _, mode := range []domain.PermissionMode{domain.PermissionModeAuto, domain.PermissionModeAcceptEdits} {
++		if got := (Launch{Harness: domain.HarnessAgy, Model: "gemini-4-neon-high"}).config(mode); got.Permissions != domain.PermissionModeAcceptEdits || got.Model != "gemini-4-neon-high" {
++			t.Errorf("agy at %s: %+v", mode, got)
++		}
++		if got := (Launch{Harness: domain.HarnessCodex}).config(mode); got.Permissions != mode {
++			t.Errorf("codex at %s: %+v", mode, got)
++		}
++	}
++}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 9227c6903f..7109bb9e2e 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -89,8 +89,13 @@ func (a *Adapter) launch(ctx context.Context, binding string) (Launch, error) {
+ 	return l, nil
+ }
+ 
+-// config is the session's agent settings.
++// config is the session's agent settings. Antigravity always gets
++// accept-edits: its auto mode also writes outside the workspace without
++// asking, and lets its own reviewer clear commands that leave the sandbox.
+ func (l Launch) config(permissions domain.PermissionMode) domain.AgentConfig {
++	if l.Harness == domain.HarnessAgy {
++		permissions = domain.PermissionModeAcceptEdits
++	}
+ 	return domain.AgentConfig{Permissions: permissions, Model: l.Model, Effort: l.Effort}
+ }
+ 
+diff --git a/backend/internal/service/chat/agy_modes_test.go b/backend/internal/service/chat/agy_modes_test.go
+new file mode 100644
+index 0000000000..0e59d3e07b
+--- /dev/null
++++ b/backend/internal/service/chat/agy_modes_test.go
+@@ -0,0 +1,22 @@
++package chat
++
++import (
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++)
++
++// Both Antigravity servers name the same tiers, each its own way.
++func TestAgyApprovalTierKnowsBothNames(t *testing.T) {
++	for value, want := range map[string]domain.PermissionMode{
++		"default": domain.PermissionModeDefault, "auto_edit": domain.PermissionModeAcceptEdits, "accept-edits": domain.PermissionModeAcceptEdits,
++		"yolo": domain.PermissionModeAuto, "auto": domain.PermissionModeAuto,
++	} {
++		if mode, label, ok := agyApprovalTier(value); !ok || mode != want || label == "" {
++			t.Errorf("%s is %q %q %v, want %q", value, mode, label, ok, want)
++		}
++	}
++	if mode, _, ok := agyApprovalTier("plan"); ok {
++		t.Errorf("plan is the approval tier %q", mode)
++	}
++}
+diff --git a/backend/internal/service/chat/service.go b/backend/internal/service/chat/service.go
+index 0e9486f46d..9b7e5cb5e7 100644
+--- a/backend/internal/service/chat/service.go
++++ b/backend/internal/service/chat/service.go
+@@ -3042,9 +3042,9 @@ func agyApprovalTier(value string) (domain.PermissionMode, string, bool) {
+ 	switch value {
+ 	case "default":
+ 		return domain.PermissionModeDefault, "Use agent permissions", true
+-	case "auto_edit":
++	case "auto_edit", "accept-edits": // the second name is that of `agy acp`
+ 		return domain.PermissionModeAcceptEdits, "Accept edits", true
+-	case "yolo":
++	case "yolo", "auto":
+ 		return domain.PermissionModeAuto, "Auto-approve", true
+ 	default:
+ 		return "", "", false
+diff --git a/backend/internal/service/managedrun/pool.go b/backend/internal/service/managedrun/pool.go
+index 808dc74892..573d5ecf55 100644
+--- a/backend/internal/service/managedrun/pool.go
++++ b/backend/internal/service/managedrun/pool.go
+@@ -252,10 +252,6 @@ func buildPool(cfg ProjectConfig, reg Registry, states map[string]CLIReadiness)
+ 		if _, ok := pc.Exclude.account(c); !ok {
+ 			state, reason = CLINotReady, "every account of this CLI is excluded"
+ 		}
+-		if name == string(domain.HarnessAgy) && state != CLINotReady {
+-			// B23 S3: AO looks for a separate ACP server this CLI replaced.
+-			state, reason = CLINotReady, "AO cannot start Antigravity as a managed worker yet"
+-		}
+ 		models := append([]RegisteredModel{}, c.Models...)
+ 		sort.SliceStable(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+ 		for _, m := range models {
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+index b8eb055189..a25fcb6913 100644
+--- a/backend/internal/service/managedrun/pool_test.go
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -60,7 +60,7 @@ func TestPoolIsMadeFromWhatAOHasRegistered(t *testing.T) {
+ 	if got := idsOf(p); !slices.Equal(got, want) {
+ 		t.Fatalf("candidates %v, want %v", got, want)
+ 	}
+-	if got := p.offered(); !slices.Equal(got, []string{"codex.gpt-6.3-astra.medium", "codex.gpt-6.3-astra.high", "claude-code.claude-opus-5-5.high"}) {
++	if got := p.offered(); !slices.Equal(got, []string{"codex.gpt-6.3-astra.medium", "codex.gpt-6.3-astra.high", "claude-code.claude-opus-5-5.high", "agy.gemini-4-neon-high"}) {
+ 		t.Fatalf("offered %v", got)
+ 	}
+ 	if len(p.Warnings) != 0 {
+@@ -71,7 +71,7 @@ func TestPoolIsMadeFromWhatAOHasRegistered(t *testing.T) {
+ 		t.Fatalf("opus %+v", opus)
+ 	}
+ 	for id, vendor := range map[string]string{"agy.claude-opus-5-5-high": "anthropic", "agy.gemini-4-neon-high": "google"} {
+-		if c, _ := p.find(id); c.Vendor != vendor || c.State != CLINotReady || c.Offered {
++		if c, _ := p.find(id); c.Vendor != vendor || c.State != CLIReady || c.Offered != (vendor == "google") {
+ 			t.Fatalf("Antigravity candidate %+v", c)
+ 		}
+ 	}
+@@ -86,7 +86,7 @@ func TestPoolIsMadeFromWhatAOHasRegistered(t *testing.T) {
+ 		}
+ 	}
+ 	cfg.Pool.Offer = OfferAll
+-	if got := buildPool(cfg, registered(), states).offered(); len(got) != 5 {
++	if got := buildPool(cfg, registered(), states).offered(); len(got) != 7 {
+ 		t.Fatalf("offer all: %v", got)
+ 	}
+ }
+@@ -202,14 +202,17 @@ func TestPoolRulesOnThePlansWorkers(t *testing.T) {
+ 	cfg := poolConfig(PoolConfig{Models: map[string]PoolModel{"gpt-6-luna": {MaxRisk: "low"}}, Exclude: PoolExclude{Models: []string{"claude-haiku*"}}})
+ 	cfg.WorkerBindings = map[string]string{"named": "codex"}
+ 	reads := 0
+-	s := &Service{d: Deps{Registry: func(context.Context) (Registry, error) { reads++; return registered(), nil }}}
++	s := &Service{d: Deps{Registry: func(context.Context) (Registry, error) { reads++; return registered(), nil },
++		CLIReady: func(context.Context) map[string]CLIReadiness {
++			return map[string]CLIReadiness{"agy": {State: CLINotReady, Reason: "signed out"}}
++		}}}
+ 	rules := s.workerRules(cfg)()
+ 	refuse := rules.Refuse
+ 	for _, tc := range []struct{ binding, risk, want string }{
+ 		{"named", "high", ""}, {"codex.gpt-6.3-astra.medium", "high", ""}, {"codex.gpt-6-luna.medium", "low", ""},
+ 		{"codex.gpt-6-luna.medium", "medium", "up to low risk"},
+ 		{"codex.gpt-6.3-astra.low", "low", "not in the candidate list"}, {"codex.gpt-9.high", "low", "not in the candidate list"},
+-		{"claude-code.claude-haiku-4-5-20251001", "low", "excluded"}, {"agy.gemini-4-neon-high", "low", "not ready"}, {"worker-x", "low", "not a worker"},
++		{"claude-code.claude-haiku-4-5-20251001", "low", "excluded"}, {"agy.gemini-4-neon-high", "low", "not ready: signed out"}, {"worker-x", "low", "not a worker"},
+ 	} {
+ 		if got := refuse(tc.binding, tc.risk); (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+ 			t.Errorf("%s at %s: %q, want %q", tc.binding, tc.risk, got, tc.want)
+@@ -234,7 +237,7 @@ func TestPoolRulesOnThePlansWorkers(t *testing.T) {
+ 
+ func TestPlannerIsOfferedThePool(t *testing.T) {
+ 	cfg := poolConfig(PoolConfig{Models: map[string]PoolModel{"claude-opus-5-5": {Note: "n"}, "gpt-6.3-astra": {Note: "n"}}})
+-	list := func() Pool { return buildPool(cfg, registered(), nil) }
++	list := func() Pool { return buildPool(cfg, registered(), map[string]CLIReadiness{"agy": {State: CLINotReady}}) }
+ 	d := planDefaults("mer", cfg, list())
+ 	if !slices.Equal(d.WorkerBindings, []string{"codex.gpt-6.3-astra.medium", "claude-code.claude-opus-5-5.high"}) || d.WorkerBinding != "codex.gpt-6.3-astra.medium" {
+ 		t.Fatalf("defaults %+v", d)

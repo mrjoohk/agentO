@@ -396,3 +396,28 @@ func TestPreflightWatchesPrograms(t *testing.T) {
 		}
 	}
 }
+
+// A worker of Google's CLI runs on its subscription sign-in: nothing in the
+// environment may send it to a key or a cloud account that bills (B23 S3).
+func TestWorkerEnvBlanksGoogleKeys(t *testing.T) {
+	names := []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"}
+	base := []string{"PATH=/bin", "GOOGLE_CLOUD_PROJECT=mine"}
+	for _, n := range names {
+		base = append(base, n+"=set")
+	}
+	env := envguard.WorkerEnv(base, envguard.Options{})
+	got := map[string]string{}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		got[k] = v
+	}
+	for _, n := range names {
+		if v, ok := got[n]; !ok || v != "" {
+			t.Errorf("%s is %q (present %v)", n, v, ok)
+		}
+	}
+	// The project alone bills nothing, and some sign-ins need it.
+	if got["GOOGLE_CLOUD_PROJECT"] != "mine" {
+		t.Errorf("GOOGLE_CLOUD_PROJECT is %q", got["GOOGLE_CLOUD_PROJECT"])
+	}
+}

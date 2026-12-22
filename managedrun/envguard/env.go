@@ -36,8 +36,11 @@ import (
 )
 
 // DefaultBlank are the variables that would let a CLI bill a paid API or
-// publish with a token. They are set to the empty string.
-var DefaultBlank = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"}
+// publish with a token, or send it to a paid cloud account instead of the
+// subscription it is signed in with. They are set to the empty string.
+var DefaultBlank = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
+	"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE",
+	"GH_TOKEN", "GITHUB_TOKEN"}
 
 // BlockedURLBase is the URL prefix pushes are rewritten to (gitx).
 const BlockedURLBase = gitx.BlockedURLBase

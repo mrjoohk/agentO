@@ -1263,6 +1263,23 @@ AO 기반, 자동 분해·배정, 공식 CLI·구독 우선, 유료 API 자동 �
 - 확인: `evaluation_plan.md` 6.112. AO patch `b82_managedrun_agent_assigns_models.patch`.
 - 남긴 것: 실제 계획 에이전트가 얼마나 잘 고르는지(구독 사용), 사용량으로 고르는 것(S4·S5).
 
+### CL-164 Antigravity를 관리 worker로 연결 (B23의 S3, 2026-12-22)
+
+사용자 결정: B23의 S3을 구현하기로 했다("S3 구현"). 구현과 시험에는 구독을 쓰지 않고, 실제 worker를 띄우는 것은 따로 묻는다. 정한 것은 설계 문서 8절에 있다. 요점:
+
+1. 따로 설치한 ACP 서버가 없으면 `agy`에 들어 있는 것(`agy acp`)을 띄운다. 1.6.1 이상만 쓴다. AO가 내려받거나 설치하는 것은 없다.
+2. 로그인은 `agy --no-server login --status`로 확인한다. 낮은 버전에는 이 명령을 주지 않는다.
+3. 관리 worker는 프로젝트의 권한 모드와 관계없이 `accept-edits`와 `--sandbox`로 돈다. 설계안의 "`auto`면 `not_ready`"를 바꿨다: 모드를 하나로 고정하면 후보를 뺄 이유가 없다.
+4. 관리 worker가 내는 권한 요청은 자동으로 거절한다. Codex의 관리 worker가 승인을 구하지 않는 것(F14)과 같은 뜻이다. 사용자가 직접 여는 세션은 전처럼 묻는다.
+5. 모드 이름은 세션이 알리는 것에 맞춘다. 새 서버는 옛 이름을 거부한다.
+6. Google 키와 유료 전환 변수 여섯을 모든 관리 worker와 관리 실행의 git에서 비운다(D09).
+7. "sandbox 있음"으로 적는 것은 여전히 Codex뿐이다. 재지 않은 것을 있다고 하지 않는다.
+
+실제 `agy`로 열어 보며 찾아 고친 것 둘: 서버가 모델 목록을 두 방식으로 알려서 AO가 옛 방식으로 보내다가 `gemini-4-neon-low` 같은 이름을 "없는 모델"로 막던 것, 서버가 받아들인 모드가 AO의 기록에는 `default`로 남던 것.
+
+- 확인: `evaluation_plan.md` 6.113. AO patch `b83_managedrun_antigravity_worker.patch`.
+- 남긴 것: 실제 Antigravity worker(구독 사용)와 무인 사용에 관한 약관, 사용량 읽기(S4), 리뷰어·계획 에이전트로 쓰기(S6).
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.
