@@ -1,0 +1,39 @@
+{
+  "packageId": "b12-calc-mixed",
+  "title": "곱셈, 나눗셈, 정확한 반올림과 사용 설명서",
+  "requirements": [
+    {
+      "id": "REQ-01",
+      "text": "calc/mul.py에 mul(a, b)를 만든다. a * b를 돌려준다.",
+      "acceptance": [
+        "tests/test_mul.py의 시험이 pytest로 통과한다"
+      ],
+      "risk": "low"
+    },
+    {
+      "id": "REQ-02",
+      "text": "calc/div.py에 div(a, b)를 만든다. a / b를 돌려주고, b가 0이면 ValueError를 낸다.",
+      "acceptance": [
+        "tests/test_div.py의 시험이 0으로 나누는 경우를 포함해 pytest로 통과한다"
+      ],
+      "risk": "low"
+    },
+    {
+      "id": "REQ-03",
+      "text": "calc/rounding.py에 round_half_up(value, digits)를 만든다. value는 십진수 문자열이나 int이고, digits자리에서 5는 늘 0에서 먼 쪽으로 올린 decimal.Decimal을 돌려준다. float와 bool은 받지 않고 TypeError를 낸다. 숫자가 아닌 문자열, NaN, 무한대는 ValueError를 낸다. digits는 음수일 수 있다. 호출한 쪽의 decimal 문맥(정밀도와 반올림 방식)이 결과를 바꾸면 안 되고, 그 문맥을 바꾸지도 않는다.",
+      "acceptance": [
+        "tests/test_rounding.py의 시험이 음수, 음수 digits, 긴 숫자, 호출한 쪽의 낮은 정밀도, 거부하는 입력을 포함해 pytest로 통과한다"
+      ],
+      "risk": "high"
+    },
+    {
+      "id": "REQ-04",
+      "text": "docs/usage.md에 처음 쓰는 사람을 위한 한국어 사용 설명서를 쓴다. add, mul, div, round_half_up마다 언제 쓰는지, 예, 흔한 실수를 적는다. 다른 요구가 끝난 뒤의 실제 동작과 맞아야 한다.",
+      "acceptance": [
+        "설명서의 예는 >>> 형식이고, tests/test_usage_doc.py가 doctest로 그 예를 실제로 돌려 pytest로 통과한다"
+      ],
+      "risk": "medium"
+    }
+  ],
+  "notes": "기존 calc/add.py와 같은 형식으로 쓴다. calc/__init__.py는 바꾸지 않는다. 요구마다 태스크 하나로 나눈다."
+}
