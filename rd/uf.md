@@ -170,7 +170,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 - 시험: `TestDerivePhases`, `TestDeriveAllowedActions`, `TestDeriveBreaker`
 
 ### UF-12 선택과 기준 SHA
-- 위치: `sched.Select(p *plan.Plan, proj fact.Projection, led budget.Ledger) Result` (`Result{Selected []Selection{TaskID, BaseSHA, Binding, Reason}, Skipped []Skip}`)
+- 위치: `sched.Select(p *plan.Plan, proj fact.Projection, led budget.Ledger, pick Pick) Result` (`Result{Selected []Selection{TaskID, BaseSHA, Binding, Reason}, Skipped []Skip}`)
 - 연결: IF-05, IF-12, IF-15 · REQ-010, REQ-011, REQ-035
 - 규칙:
   1. 용량 = max_parallel_workers − 활성(reserved·implementing·validating·reviewing·routing) 수.
@@ -179,8 +179,9 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
   4. 같은 라운드에서 배타 자원이 겹치는 두 번째 태스크는 고르지 않는다.
   5. Run의 agent 시간 잔여가 없으면 고르지 않는다.
   6. 기준 SHA = 투영의 현재 매니페스트 tip(없으면 계획의 expected_target_sha).
+  7. `pick`이 있으면(`quota_pace`, CL-168) 2 대신 나머지 한도를 모두 지난 태스크마다 `pick`이 binding을 주거나 기다릴 이유를 준다. 없으면 전과 같다.
 - 결정성: 같은 입력 → 같은 선택과 이유 문자열
-- 시험: `TestSelectPriority`, `TestSelectCapacity`, `TestSelectAccountLimit`, `TestSelectResourceConflict`, `TestSelectBaseIsTip`
+- 시험: `TestSelectPriority`, `TestSelectCapacity`, `TestSelectAccountLimit`, `TestSelectResourceConflict`, `TestSelectBaseIsTip`, `TestSelectPick`
 
 ### UF-13 예산 계산
 - 위치: `budget.Compute(facts []fact.Fact, p *plan.Plan) Ledger`, `Ledger.Remaining(task, bucket)`, `Ledger.RunRemaining(bucket)`
@@ -358,8 +359,8 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 ### UF-28 인계 결정
 - 위치: `router.DecideHandoff(in HandoffInput) HandoffDecision`
 - 연결: IF-15 · REQ-045
-- 규칙: F-CONTEXT → rotation 잔여가 있으면 rotate. F-AUTH → hold. F-QUOTA → 재개 시각이 대기 한도 안이면 wait, 아니면 handoff 잔여와 준비된 다른 binding(유료 API binding 제외, 리뷰어 독립성 유지: 다른 회사의 리뷰를 요구하는 태스크는 모델 회사가 리뷰어와 다르다고 아는 binding만, CL-159)이 있으면 handoff, 재개 시각을 알면 wait, 그 밖 hold. 입력과 결정 이유를 결과에 담는다.
-- 시험: `TestDecideHandoff`
+- 규칙: F-CONTEXT → rotation 잔여가 있으면 rotate. F-AUTH → hold. F-QUOTA → 재개 시각이 대기 한도 안이면 wait, 아니면 handoff 잔여와 준비된 다른 binding(유료 API binding 제외, 리뷰어 독립성 유지: 다른 회사의 리뷰를 요구하는 태스크는 모델 회사가 리뷰어와 다르다고 아는 binding만, CL-159)이 있으면 handoff, 재개 시각을 알면 wait, 그 밖 hold. 입력과 결정 이유를 결과에 담는다. 후보에 계정이 있으면(`quota_pace`, CL-168) 준 순서대로 보고, 같은 binding의 다른 계정도 후보이며, 빠진 후보의 이유를 함께 적는다.
+- 시험: `TestDecideHandoff`, `TestDecideHandoffAcrossAccounts`
 
 ## 통합
 

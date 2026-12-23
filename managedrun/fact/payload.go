@@ -193,16 +193,33 @@ type DispatchReservedPayload struct {
 	Branch    string `json:"branch"`
 	Binding   string `json:"binding"`
 	Reason    string `json:"reason"`
+	// Account is the host's ID of the account the attempt runs on and
+	// QuotaKey the subscription limit it uses, when the rule chose them
+	// (AssignQuotaPace). Empty: the binding alone was chosen, its account is
+	// the host's default and its limit is known by the binding's name.
+	Account  string `json:"account,omitempty"`
+	QuotaKey string `json:"quota_key,omitempty"`
 	// Choice is how the workers of the task compared when it was reserved
 	// (B23), nil when the host did not compare them. It is read back, never
 	// worked out again.
 	Choice *DispatchChoice `json:"choice,omitempty"`
 }
 
+// How the workers of a task are assigned when the host compares them
+// (DispatchChoice.Mode).
+const (
+	// AssignShadow: the plan's order assigns the work and the rule's answer
+	// is recorded beside it (AQ-11).
+	AssignShadow = "shadow"
+	// AssignQuotaPace: the rule's answer is where the work goes.
+	AssignQuotaPace = "quota_pace"
+)
+
 // DispatchChoice is the rule's answer on where a task should go, by what was
 // left of the subscriptions.
 type DispatchChoice struct {
-	// Mode says what the answer was for: "shadow", a record only.
+	// Mode says what the answer was for: AssignShadow, a record only, or
+	// AssignQuotaPace, the assignment.
 	Mode string `json:"mode"`
 	quota.Ranking
 }
@@ -211,7 +228,24 @@ type DispatchChoice struct {
 type ReservationReleasedPayload struct {
 	AttemptID string `json:"attempt_id"`
 	Reason    string `json:"reason"`
+	// Unusable is set when the attempt could not start because of its model:
+	// the run gives no task to that worker on that account again until the
+	// owner retries a task held for it (HoldNoWorker).
+	Unusable *UnusableWorker `json:"unusable,omitempty"`
 }
+
+// UnusableWorker is a worker whose model an account cannot use.
+type UnusableWorker struct {
+	Binding string `json:"binding"`
+	Account string `json:"account,omitempty"`
+	// Detail is what the provider or the host said.
+	Detail string `json:"detail,omitempty"`
+}
+
+// HoldNoWorker starts the reason of a hold of a task none of whose workers
+// can take it, at least one because its model could not be used. A retry
+// tries them again.
+const HoldNoWorker = "no worker can take the task"
 
 // AttemptStartedPayload confirms the workspace and worker session.
 type AttemptStartedPayload struct {
@@ -410,6 +444,11 @@ type RouteDecidedPayload struct {
 	Producer  string        `json:"producer,omitempty"` // for reopen_producer
 	// Target is the CLI binding a handoff moves the attempt to.
 	Target string `json:"target,omitempty"`
+	// TargetAccount, TargetQuotaKey and Choice are, for a handoff the rule
+	// ranked, what Account, QuotaKey and Choice are in DispatchReserved.
+	TargetAccount  string          `json:"target_account,omitempty"`
+	TargetQuotaKey string          `json:"target_quota_key,omitempty"`
+	Choice         *DispatchChoice `json:"choice,omitempty"`
 }
 
 // Route actions (draft 10.5).
@@ -628,6 +667,7 @@ const (
 
 // ProviderLimitedPayload records an account circuit state.
 type ProviderLimitedPayload struct {
+	// Account is the limit's name (TaskView.LimitKey).
 	Account string     `json:"account"`
 	State   string     `json:"state"`
 	ResetAt *time.Time `json:"reset_at,omitempty"`

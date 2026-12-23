@@ -28,20 +28,32 @@ const (
 )
 
 // Why an option is left out. The host gives the first five; the engine gives
-// the run's own (a limited subscription, the reviewer, the plan's limit on
-// one worker); the reserves are the rule's.
+// the run's own (a model that could not be used, a limited subscription, the
+// reviewer, the plan's limit on one account); the reserves are the rule's.
 const (
 	ExcludedNotReady     = "not_ready"
 	ExcludedByOwner      = "excluded"
 	ExcludedGone         = "gone"
 	ExcludedRisk         = "risk"
 	ExcludedPaid         = "paid"
+	ExcludedStartFailed  = "start_failed"
 	ExcludedQuota        = "quota"
 	ExcludedReviewer     = "reviewer"
 	ExcludedCapacity     = "account_capacity"
 	ExcludedShortReserve = "short_reserve"
 	ExcludedLongReserve  = "long_reserve"
 )
+
+// Passes reports whether what leaves an option out ends by itself: a limit
+// starts over, a worker of the account gets done. The others end when
+// somebody changes something.
+func Passes(excluded string) bool {
+	switch excluded {
+	case ExcludedQuota, ExcludedCapacity, ExcludedShortReserve, ExcludedLongReserve:
+		return true
+	}
+	return false
+}
 
 // Window is one limit of a subscription.
 type Window struct {
@@ -112,6 +124,8 @@ type Option struct {
 	backAt *time.Time
 	order  int
 	rank   int
+	// known is true when a reading that is not too old was compared.
+	known bool
 }
 
 // Ranking is the rule's answer.
@@ -206,6 +220,7 @@ func judge(p Pair, set Settings, now time.Time) Option {
 	if set.StaleAfter > 0 && now.Sub(p.State.ReadAt) > set.StaleAfter {
 		return o
 	}
+	o.known = true
 	show := func(w Window, left float64) {
 		left = math.Round(left*1e4) / 1e4
 		o.Window, o.Minutes, o.Remaining, o.ResetsAt = w.ID, w.Minutes, &left, nil
@@ -274,4 +289,42 @@ func judge(p Pair, set Settings, now time.Time) Option {
 		o.backAt = blockedUntil
 	}
 	return o
+}
+
+// How much is left for a worker, in one word (Supply).
+const (
+	SupplyPlenty  = "plenty"
+	SupplyNormal  = "normal"
+	SupplyLow     = "low"
+	SupplyUnknown = "unknown"
+)
+
+// Supply says in one word how much is left for one worker over the accounts
+// it can run on: plenty when some of it would be lost at the reset, low when
+// no account can take work now, unknown when nothing recent was read. readAt
+// is when that was read, nil when it was not. It is for a reader that must
+// not go by the numbers (the planning agent).
+func Supply(pairs []Pair, set Settings, now time.Time) (word string, readAt *time.Time) {
+	word = SupplyUnknown
+	rank := map[string]int{SupplyLow: 1, SupplyUnknown: 2, SupplyNormal: 3, SupplyPlenty: 4}
+	best := 0
+	for _, p := range pairs {
+		o := judge(p, set, now)
+		w := SupplyUnknown
+		switch {
+		case o.Excluded != "":
+			w = SupplyLow
+		case o.Score != nil && o.score >= 1:
+			w = SupplyPlenty
+		case o.known:
+			w = SupplyNormal
+		}
+		if rank[w] > best {
+			best, word, readAt = rank[w], w, nil
+			if o.known {
+				readAt = o.ReadAt
+			}
+		}
+	}
+	return word, readAt
 }

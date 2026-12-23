@@ -1,0 +1,1734 @@
+diff --git a/backend/internal/adapters/managedrunsession/handoff_test.go b/backend/internal/adapters/managedrunsession/handoff_test.go
+index 888d2e121c..665103f2fb 100644
+--- a/backend/internal/adapters/managedrunsession/handoff_test.go
++++ b/backend/internal/adapters/managedrunsession/handoff_test.go
+@@ -39,7 +39,7 @@ func TestEngineHandsOffToAnotherHarness(t *testing.T) {
+ // the handoff each start with their binding's model, effort and account.
+ func TestEngineStartsCandidatesWithTheirModel(t *testing.T) {
+ 	const first, second = "codex.gpt-6.3-astra.high", "claude-code.claude-haiku-4-5"
+-	pool := Config{Launch: func(_ context.Context, binding string) (Launch, error) {
++	pool := Config{Launch: func(_ context.Context, binding, _ string) (Launch, error) {
+ 		switch binding {
+ 		case first:
+ 			return Launch{Harness: domain.HarnessCodex, Model: "gpt-6.3-astra", Effort: "high", AccountID: "acc-1"}, nil
+diff --git a/backend/internal/adapters/managedrunsession/model.go b/backend/internal/adapters/managedrunsession/model.go
+new file mode 100644
+index 0000000000..41ed839d0e
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/model.go
+@@ -0,0 +1,38 @@
++package managedrunsession
++
++import (
++	"errors"
++	"regexp"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// A worker's model may be in AO's list and still not be usable: on this
++// account, or any more. Nothing but a start says so (B23, T-AQ25).
++
++// sessionModel are AO's refusals to open an ACP session with the model, or
++// the effort, asked for. The error they wrap also covers other options.
++var sessionModel = regexp.MustCompile(`ACP session model does not offer |ACP session does not advertise a model option|` +
++	`ACP session (?:config )?option "(?:model|effort|reasoning_effort)" does not offer |ACP session does not advertise option "(?:model|effort|reasoning_effort)"`)
++
++// modelRefused reports whether a session was not created because of its model
++// or effort. A model list that could not be read is no such answer.
++func (a *Adapter) modelRefused(err error) bool {
++	for _, e := range a.cfg.ModelErrors {
++		if errors.Is(err, e) {
++			return true
++		}
++	}
++	return errors.Is(err, ports.ErrUnsupportedEffort) || errors.Is(err, ports.ErrChatConfigOptionInvalid) && sessionModel.MatchString(err.Error())
++}
++
++// refusals are what Codex and Claude Code say when the account may not use
++// the model, as the error of a failed turn. Only wordings known from the
++// programs themselves: a failure that is not recognized is handled as any
++// other turn without a report. (Antigravity refuses at the session's start.)
++var refusals = regexp.MustCompile(`(?i)\bThe '[^'\n]{1,120}' model is not supported when using Codex\b|` +
++	`\bThere's an issue with the selected model \([^)\n]{1,120}\)`)
++
++// modelRefusal reports whether the error of a failed turn is the provider's
++// refusal of the model.
++func modelRefusal(message string) bool { return refusals.MatchString(message) }
+diff --git a/backend/internal/adapters/managedrunsession/model_test.go b/backend/internal/adapters/managedrunsession/model_test.go
+new file mode 100644
+index 0000000000..c98dd100e7
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/model_test.go
+@@ -0,0 +1,210 @@
++package managedrunsession
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/managedrun/effect"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/quota"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++func TestModelRefusals(t *testing.T) {
++	sm := errors.New("session: model is not supported by the selected harness")
++	a := &Adapter{cfg: Config{ModelErrors: []error{sm}}}
++	option := func(text string) error {
++		return fmt.Errorf("spawn mer-1: %w: %s", ports.ErrChatConfigOptionInvalid, text)
++	}
++	for text, tc := range map[string]struct {
++		err  error
++		want bool
++	}{
++		"AO's catalog":         {fmt.Errorf("spawn: %w: model %q is not in the active provider catalog", sm, "m"), true},
++		"the effort":           {fmt.Errorf("%w %q for model %q", ports.ErrUnsupportedEffort, "max", "m"), true},
++		"the session's list":   {option(`ACP session model does not offer "m"`), true},
++		"no list at all":       {option("ACP session does not advertise a model option"), true},
++		"as an option":         {option(`ACP session option "model" does not offer "m"`), true},
++		"the effort's option":  {option(`ACP session option "effort" does not offer "max"`), true},
++		"another option":       {option(`ACP session option "mode" does not offer "auto"`), false},
++		"the list is not read": {fmt.Errorf("%w for model %q: catalog is stale", ports.ErrModelCapabilitiesUnavailable, "m"), false},
++		"the same words only":  {errors.New(`ACP session model does not offer "m"`), false},
++		"signed out":           {ports.ErrAgentAuthRequired, false},
++	} {
++		if got := a.modelRefused(tc.err); got != tc.want {
++			t.Errorf("%s: %v", text, got)
++		}
++	}
++	for message, want := range map[string]bool{
++		"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.":                                                 true,
++		`unexpected status 400 Bad Request: {"detail":"The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."}`: true,
++		"There's an issue with the selected model (claude-opus-5-5). It may not exist or you may not have access to it.":                      true,
++		"You've hit your usage limit.":                                  false,
++		"the model is not supported when using Codex":                   false,
++		"The model of the car is not supported":                         false,
++		"there is an issue with the selected model of the data in mind": false,
++		"": false,
++	} {
++		if modelRefusal(message) != want {
++			t.Errorf("%q: %v", message, !want)
++		}
++	}
++}
++
++// refusingAO refuses sessions with a model, or answers their first turn with
++// the provider's refusal.
++type refusingAO struct {
++	*fakeAO
++	model string
++	err   error
++	said  string
++}
++
++func (r refusingAO) Spawn(ctx context.Context, cfg ports.SpawnConfig) (domain.SessionRecord, error) {
++	if r.err != nil && cfg.AgentConfig.Model == r.model {
++		return domain.SessionRecord{}, r.err
++	}
++	return r.fakeAO.Spawn(ctx, cfg)
++}
++
++// Turn gives the turns of a session with the model the state and the error
++// AO records when the provider refuses it: no reply of the agent.
++func (r refusingAO) Turn(ctx context.Context, id string) (domain.ConversationTurn, error) {
++	turn, err := r.fakeAO.Turn(ctx, id)
++	if r.said != "" && id == "turn-1" {
++		turn.State, turn.ErrorMessage = domain.TurnStateFailed, r.said
++	}
++	return turn, err
++}
++
++func (r refusingAO) TurnMessages(ctx context.Context, id domain.SessionID, turn string) ([]domain.ConversationMessage, error) {
++	if r.said != "" && turn == "turn-1" {
++		return nil, nil
++	}
++	return r.fakeAO.TurnMessages(ctx, id, turn)
++}
++
++// T-AQ25 through the adapter: a model the account cannot use is found out at
++// the start, by AO or by the provider, and the task goes on with its other
++// worker, on the account the rule chose for it, with no repair and no hold.
++func TestEngineGoesOnPastARefusedModel(t *testing.T) {
++	const first, second = "codex.gpt-6.3-astra.high", "claude-code.claude-haiku-4-5"
++	refused := errors.New("session: model is not supported by the selected harness")
++	for name, set := range map[string]func(*refusingAO){
++		"by AO": func(r *refusingAO) { r.err = fmt.Errorf("spawn: %w: not in the catalog", refused) },
++		"by the provider": func(r *refusingAO) {
++			r.said = "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			ctx := context.Background()
++			g := testGit(t)
++			repo, base := newRepo(t, g)
++			f := refusingAO{fakeAO: newFakeAO(t, g, repo), model: "gpt-6.3-astra"}
++			set(&f)
++			f.agent = func(rec domain.SessionRecord, msg string) (string, *domain.ConversationUsageLimit) {
++				if rec.Harness == domain.HarnessCodex {
++					return "", nil
++				}
++				return writesAndReports(rec, msg)
++			}
++			a, err := New(Config{Sessions: f, Conversations: f, Git: g, ProjectID: "mer", Repo: repo, PollInterval: time.Millisecond, ModelErrors: []error{refused},
++				Launch: func(_ context.Context, binding, account string) (Launch, error) {
++					if binding == first {
++						return Launch{Harness: domain.HarnessCodex, Model: "gpt-6.3-astra", Effort: "high", AccountID: account}, nil
++					}
++					return Launch{Harness: domain.HarnessClaudeCode, Model: "claude-haiku-4-5", AccountID: account}, nil
++				}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			ids := 0
++			c, err := engine.New(engine.Deps{
++				Facts: fact.NewMemStore(nil), Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
++				Git: g, Repo: repo, DataDir: t.TempDir(), Workspaces: a, Worker: a, Reviewer: approve{},
++				Profiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
++					{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
++				RulesDigest: testRules, ReviewerBinding: "review-cli",
++				NewID: func(prefix string) string { ids++; return fmt.Sprintf("%s-%03d", prefix, ids) },
++				Assignment: func() *engine.Assignment {
++					return &engine.Assignment{Mode: engine.AssignQuotaPace, Pairs: func(b, _ string) []quota.Pair {
++						return []quota.Pair{{Binding: b, Account: "acc-" + b[:2], Key: b[:2] + "/key"}}
++					}}
++				},
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			raw, _ := json.Marshal(plan.Plan{
++				SchemaVersion: plan.SchemaVersion, ProjectID: "mer", Request: plan.Request{PackageID: "rp", Revision: 1},
++				Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
++				Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: base},
++				Providers:   plan.Providers{AllowedBindings: []string{first, second, "review-cli"}},
++				Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
++				Tasks: []plan.Task{{ID: "T01", Goal: "add the 2+2 case", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"src/t01.txt"},
++					ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{first, second}},
++					CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
++			})
++			run, rep, err := c.CreateRun(ctx, "owner", engine.CreateRunInput{ProjectID: "mer", Plan: raw,
++				Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++			if err != nil || !rep.Approvable() {
++				t.Fatalf("create: %v %+v", err, rep.Errors)
++			}
++			pr, _ := c.Projection(ctx, run)
++			if _, err := c.ApprovePlan(ctx, "owner", engine.ApprovePlanCmd{ID: "a1", RunID: run, PlanDigest: pr.Run.PlanDigest,
++				RequestRevision: pr.Run.RequestRevision, OwnerPolicyVersion: pr.Run.OwnerPolicyVersion}); err != nil {
++				t.Fatal(err)
++			}
++			pr, err = c.RunUntilQuiescent(ctx, run, 400)
++			if err != nil || pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
++				t.Fatalf("phase %s (%s) err %v tasks %+v", pr.Run.Phase, pr.Run.WaitReason, err, pr.Tasks)
++			}
++			tv := pr.Task("T01")
++			if tv.Binding != second || tv.Account != "acc-cl" || len(tv.Routes) != 0 || len(pr.Run.Unusable) != 1 || pr.Run.Unusable[0].Account != "acc-co" {
++				t.Fatalf("task %+v, unusable %+v", tv, pr.Run.Unusable)
++			}
++			last := f.spawns[len(f.spawns)-1]
++			if last.AgentAccountID != "acc-cl" || last.AgentConfig.Model != "claude-haiku-4-5" {
++				t.Fatalf("session %+v", last)
++			}
++			if f.said != "" && (len(f.spawns) != 2 || f.spawns[0].AgentAccountID != "acc-co" || len(f.exits) != 1 || f.exits[0] != "mer-1") {
++				t.Fatalf("spawns %d, stopped %v", len(f.spawns), f.exits)
++			}
++			if u := pr.Run.Unusable[0].Detail; f.said != "" && u != f.said {
++				t.Fatalf("detail %q", u)
++			}
++		})
++	}
++}
++
++// The account of a session is the one the rule chose, for a named binding
++// too; Antigravity has none in AO.
++func TestLaunchOnTheChosenAccount(t *testing.T) {
++	var asked []string
++	a := &Adapter{cfg: Config{Harnesses: map[string]domain.AgentHarness{"mine": domain.HarnessCodex, "my-agy": domain.HarnessAgy},
++		Launch: func(_ context.Context, b, account string) (Launch, error) {
++			asked = append(asked, b+"@"+account)
++			if b == "agy.x" {
++				return Launch{Harness: domain.HarnessAgy, Model: "x", AccountID: account}, nil
++			}
++			return Launch{Harness: domain.HarnessClaudeCode, Model: b, AccountID: account}, nil
++		}}}
++	for _, tc := range [][3]string{{"mine", "acc-1", "acc-1"}, {"mine", "", ""}, {"my-agy", "device-agy", ""}, {"agy.x", "device-agy", ""}, {"claude-code.y", "acc-2", "acc-2"}} {
++		l, err := a.launch(context.Background(), tc[0], tc[1])
++		if err != nil || l.AccountID != tc[2] {
++			t.Errorf("%s on %q: %+v, %v", tc[0], tc[1], l, err)
++		}
++	}
++	if got := strings.Join(asked, " "); got != "agy.x@device-agy claude-code.y@acc-2" {
++		t.Errorf("asked %s", got)
++	}
++}
+diff --git a/backend/internal/adapters/managedrunsession/rotate.go b/backend/internal/adapters/managedrunsession/rotate.go
+index fe0c91bc36..e29206e9f5 100644
+--- a/backend/internal/adapters/managedrunsession/rotate.go
++++ b/backend/internal/adapters/managedrunsession/rotate.go
+@@ -87,7 +87,7 @@ func (a *Adapter) Rotate(ctx context.Context, req engine.WorkerRequest) (engine.
+ 	if err != nil {
+ 		return engine.WorkspaceInfo{}, err
+ 	}
+-	worker, err := a.launch(ctx, req.Binding)
++	worker, err := a.launch(ctx, req.Binding, req.Account)
+ 	if err != nil {
+ 		return engine.WorkspaceInfo{}, err
+ 	}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 2d01e4f92a..87a2a6ebc3 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -77,17 +77,24 @@ type Launch struct {
+ 	AccountID string
+ }
+ 
+-// launch resolves a worker binding of a plan.
+-func (a *Adapter) launch(ctx context.Context, binding string) (Launch, error) {
++// launch resolves a worker binding of a plan on the account the run's rule
++// chose for it, if it chose one.
++func (a *Adapter) launch(ctx context.Context, binding, account string) (Launch, error) {
++	l := Launch{AccountID: account}
+ 	if h, ok := a.cfg.Harnesses[binding]; ok {
+-		return Launch{Harness: h}, nil
+-	}
+-	if a.cfg.Launch == nil {
++		l.Harness = h
++	} else if a.cfg.Launch == nil {
+ 		return Launch{}, fmt.Errorf("managedrunsession: no AO harness for binding %q", binding)
++	} else {
++		var err error
++		if l, err = a.cfg.Launch(ctx, binding, account); err != nil {
++			return Launch{}, fmt.Errorf("managedrunsession: binding %q: %w", binding, err)
++		}
+ 	}
+-	l, err := a.cfg.Launch(ctx, binding)
+-	if err != nil {
+-		return Launch{}, fmt.Errorf("managedrunsession: binding %q: %w", binding, err)
++	if l.Harness == domain.HarnessAgy {
++		// AO keeps no account of Antigravity: it runs on the one login of the
++		// computer, whatever name the rule knows that by.
++		l.AccountID = ""
+ 	}
+ 	return l, nil
+ }
+@@ -125,8 +132,12 @@ type Config struct {
+ 	// Harnesses maps the plan's worker bindings to AO harnesses.
+ 	Harnesses map[string]domain.AgentHarness
+ 	// Launch says what a worker binding that is not in Harnesses starts (a
+-	// candidate of the project's pool, B23). Nil: only Harnesses.
+-	Launch func(ctx context.Context, binding string) (Launch, error)
++	// candidate of the project's pool, B23), on the account given ("": the
++	// default). Nil: only Harnesses.
++	Launch func(ctx context.Context, binding, account string) (Launch, error)
++	// ModelErrors are the errors of Sessions.Spawn that say the model cannot
++	// be used, beside those of the ports package.
++	ModelErrors []error
+ 	// Permissions is the permission mode of the worker sessions (empty:
+ 	// auto — the provider's own sandbox and reviewer, no prompt for routine
+ 	// actions; it does not inherit a project preference such as bypass).
+@@ -221,7 +232,7 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 	} else if ok && rec.Metadata.WorkspacePath != "" {
+ 		return engine.WorkspaceInfo{Path: rec.Metadata.WorkspacePath}, nil
+ 	}
+-	worker, err := a.launch(ctx, spec.Binding)
++	worker, err := a.launch(ctx, spec.Binding, spec.Account)
+ 	if err != nil {
+ 		return engine.WorkspaceInfo{}, err
+ 	}
+@@ -252,6 +263,9 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 	})
+ 	release()
+ 	if err != nil {
++		if a.modelRefused(err) {
++			err = fmt.Errorf("%w: %w", engine.ErrModelUnusable, err)
++		}
+ 		return engine.WorkspaceInfo{}, fmt.Errorf("managedrunsession: spawn session for %s: %w", spec.AttemptID, err)
+ 	}
+ 	path := rec.Metadata.WorkspacePath
+@@ -568,6 +582,8 @@ func (a *Adapter) outcome(ctx context.Context, id domain.SessionID, turn domain.
+ 	if turn.UsageLimit != nil {
+ 		out.Signal = "quota"
+ 		out.ResetAt = turn.UsageLimit.ResetsAt
++	} else if !ok && turn.State == domain.TurnStateFailed && modelRefusal(turn.ErrorMessage) {
++		out.Signal = engine.SignalModel
+ 	}
+ 	return out, nil
+ }
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 077436d482..eabfe33bd1 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18901,6 +18901,13 @@ components:
+           type: string
+         taskId:
+           type: string
++        until:
++          description: 'When what the wait waits for is back, if that is known: the
++            reset of a subscription limit when no worker of the task can take it.'
++          format: date-time
++          type:
++          - "null"
++          - string
+       required:
+       - kind
+       - scope
+@@ -19363,9 +19370,11 @@ components:
+           type: array
+         mode:
+           description: 'How usage takes part in the assignment. shadow: a task goes
+-            to its first worker, and where usage would have sent it is recorded.'
++            to its first worker, and where usage would have sent it is recorded. quota_pace:
++            a task starts, and is handed off, where usage sends it.'
+           enum:
+           - shadow
++          - quota_pace
+           type: string
+       required:
+       - mode
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index ed968314e2..ecfc23a661 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4138,7 +4138,7 @@ type ManagedRunPoolAccount struct {
+ // ManagedRunUsage is what was last read of the subscriptions a project's
+ // workers use.
+ type ManagedRunUsage struct {
+-	Mode     string                   `json:"mode" enum:"shadow" description:"How usage takes part in the assignment. shadow: a task goes to its first worker, and where usage would have sent it is recorded."`
++	Mode     string                   `json:"mode" enum:"shadow,quota_pace" description:"How usage takes part in the assignment. shadow: a task goes to its first worker, and where usage would have sent it is recorded. quota_pace: a task starts, and is handed off, where usage sends it."`
+ 	Accounts []ManagedRunUsageAccount `json:"accounts"`
+ }
+ 
+@@ -4177,14 +4177,15 @@ type ManagedRunRemoteResponse struct {
+ // ManagedRunHostWait is a task (or the run, without taskId) that waits for
+ // capacity: the host gate (scope host) or a limit of its own run (scope run).
+ type ManagedRunHostWait struct {
+-	TaskID   string    `json:"taskId,omitempty"`
+-	Kind     string    `json:"kind" enum:"worker_start,worker_resume,validation,review"`
+-	Scope    string    `json:"scope" enum:"host,run"`
+-	Reason   string    `json:"reason"`
+-	Detail   string    `json:"detail,omitempty"`
+-	Resource string    `json:"resource,omitempty" enum:"worker_slots,validation_slots,memory" description:"What the wait waits for, as the host gate said it; a wait behind the run's integration validation waits for what that validation waits for. Absent for a limit of the run's own and when the gate does not say."`
+-	Since    time.Time `json:"since"`
+-	Seen     time.Time `json:"seen"`
++	TaskID   string     `json:"taskId,omitempty"`
++	Kind     string     `json:"kind" enum:"worker_start,worker_resume,validation,review"`
++	Scope    string     `json:"scope" enum:"host,run"`
++	Reason   string     `json:"reason"`
++	Detail   string     `json:"detail,omitempty"`
++	Resource string     `json:"resource,omitempty" enum:"worker_slots,validation_slots,memory" description:"What the wait waits for, as the host gate said it; a wait behind the run's integration validation waits for what that validation waits for. Absent for a limit of the run's own and when the gate does not say."`
++	Until    *time.Time `json:"until,omitempty" description:"When what the wait waits for is back, if that is known: the reset of a subscription limit when no worker of the task can take it."`
++	Since    time.Time  `json:"since"`
++	Seen     time.Time  `json:"seen"`
+ }
+ 
+ // ManagedRunWorkerWait is a worker of a managed run to look at: a request
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index d6864cae81..6293f9872b 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -143,7 +143,7 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 	waits := make([]ManagedRunHostWait, 0, len(d.HostWaits))
+ 	for _, x := range d.HostWaits {
+ 		waits = append(waits, ManagedRunHostWait{TaskID: x.TaskID, Kind: string(x.Kind), Scope: x.Scope, Reason: x.Reason,
+-			Detail: x.Detail, Resource: x.Resource, Since: x.Since, Seen: x.Seen})
++			Detail: x.Detail, Resource: x.Resource, Until: x.Until, Since: x.Since, Seen: x.Seen})
+ 	}
+ 	acts := make([]ManagedRunActivity, 0, len(d.Activities))
+ 	for _, x := range d.Activities {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index e40493e7fa..e1762bfcc0 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -433,8 +433,9 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ // B12 F38: a capacity wait says what it waits for (b70); the field was in the
+ // API's form but never filled.
+ func TestRunResponseSaysWhatAWaitWaitsFor(t *testing.T) {
+-	out := runResponse(managedrunsvc.RunDetail{HostWaits: []engine.HostWait{{TaskID: "T01", Kind: engine.WorkStart, Scope: engine.WaitScopeHost, Reason: "host_workers", Resource: "worker_slots"}}})
+-	if len(out.HostWaits) != 1 || out.HostWaits[0].Resource != "worker_slots" {
++	back := time.Date(2030, 1, 8, 12, 0, 0, 0, time.UTC)
++	out := runResponse(managedrunsvc.RunDetail{HostWaits: []engine.HostWait{{TaskID: "T01", Kind: engine.WorkStart, Scope: engine.WaitScopeHost, Reason: "host_workers", Resource: "worker_slots", Until: &back}}})
++	if len(out.HostWaits) != 1 || out.HostWaits[0].Resource != "worker_slots" || out.HostWaits[0].Until == nil || !out.HostWaits[0].Until.Equal(back) {
+ 		t.Fatalf("waits %+v", out.HostWaits)
+ 	}
+ }
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 60d6f45796..b37274eada 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -204,7 +204,8 @@ type ProjectConfig struct {
+ 	// reset before it moves to another of its allowed bindings (default 30).
+ 	QuotaWaitMinutes int `json:"quota_wait_minutes,omitempty"`
+ 	// Assignment compares the workers of a task by what is left of their
+-	// subscriptions (B23 S4). Empty: they are not compared.
++	// subscriptions, and may assign the work by it (B23 S4, S5). Empty: they
++	// are not compared.
+ 	Assignment AssignmentConfig `json:"assignment,omitempty"`
+ }
+ 
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 3a8f800ccd..6cb1172571 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -347,6 +347,7 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 	cfg := s.d.Config.Projects[in.ProjectID]
+ 	di := engine.DraftInput{ID: fmt.Sprintf("%s.r%d", id, in.Request.Revision), Request: in.Request, Defaults: planDefaults(in.ProjectID, cfg, s.pool(ctx, cfg)),
+ 		Feedback: in.feedback}
++	s.supply(ctx, cfg, &di.Defaults)
+ 	if in.migrate {
+ 		// Answers do not raise the revision of a new plan version: each draft
+ 		// is named by its round, and so is the proposal it sends.
+diff --git a/backend/internal/service/managedrun/pool.go b/backend/internal/service/managedrun/pool.go
+index 573d5ecf55..ada7338448 100644
+--- a/backend/internal/service/managedrun/pool.go
++++ b/backend/internal/service/managedrun/pool.go
+@@ -482,13 +482,14 @@ func workerCLI(cfg ProjectConfig, binding string) string {
+ }
+ 
+ // launchOf is what the session adapter starts for a candidate: its CLI,
+-// model and effort, on the account AO picks or, when the owner excluded
+-// some, on a named one (PoolExclude.account).
+-func launchOf(cfg ProjectConfig, registry func(context.Context) (Registry, error)) func(context.Context, string) (managedrunsession.Launch, error) {
++// model and effort, on the account the run's rule chose (quota_pace), else on
++// the one AO picks or, when the owner excluded some, on a named one
++// (PoolExclude.account).
++func launchOf(cfg ProjectConfig, registry func(context.Context) (Registry, error)) func(context.Context, string, string) (managedrunsession.Launch, error) {
+ 	if cfg.Pool == nil {
+ 		return nil
+ 	}
+-	return func(ctx context.Context, binding string) (managedrunsession.Launch, error) {
++	return func(ctx context.Context, binding, account string) (managedrunsession.Launch, error) {
+ 		c, ok := parseCandidate(binding)
+ 		if !ok {
+ 			return managedrunsession.Launch{}, errors.New("it is not a worker of this project")
+@@ -496,7 +497,14 @@ func launchOf(cfg ProjectConfig, registry func(context.Context) (Registry, error
+ 		if cfg.Pool.Exclude.cli(c.CLI) || cfg.Pool.Exclude.model(c.Model) {
+ 			return managedrunsession.Launch{}, errors.New("the owner excluded it")
+ 		}
+-		l := managedrunsession.Launch{Harness: domain.AgentHarness(c.CLI), Model: c.Model, Effort: c.Effort}
++		l := managedrunsession.Launch{Harness: domain.AgentHarness(c.CLI), Model: c.Model, Effort: c.Effort, AccountID: account}
++		if account != "" {
++			// The owner may have excluded it since it was chosen.
++			if slices.Contains(cfg.Pool.Exclude.Accounts, account) {
++				return managedrunsession.Launch{}, errors.New("the owner excluded the account it was assigned")
++			}
++			return l, nil
++		}
+ 		if len(cfg.Pool.Exclude.Accounts) == 0 || registry == nil {
+ 			return l, nil
+ 		}
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+index a25fcb6913..fba3f9bbae 100644
+--- a/backend/internal/service/managedrun/pool_test.go
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -281,16 +281,16 @@ func TestCandidateStartsWithItsModelAndAllowedAccount(t *testing.T) {
+ 	reg := registered()
+ 	read := func(context.Context) (Registry, error) { return reg, nil }
+ 	launch := launchOf(poolConfig(PoolConfig{}), read)
+-	l, err := launch(context.Background(), "codex.gpt-6.3-astra.high")
++	l, err := launch(context.Background(), "codex.gpt-6.3-astra.high", "")
+ 	if err != nil || l.Harness != domain.HarnessCodex || l.Model != "gpt-6.3-astra" || l.Effort != "high" || l.AccountID != "" {
+ 		t.Fatalf("launch %+v, %v", l, err)
+ 	}
+ 	// A model that has left the list still starts: the run was approved with it.
+-	if l, err = launch(context.Background(), "claude-code.claude-old"); err != nil || l.Model != "claude-old" || l.Effort != "" {
++	if l, err = launch(context.Background(), "claude-code.claude-old", ""); err != nil || l.Model != "claude-old" || l.Effort != "" {
+ 		t.Fatalf("launch %+v, %v", l, err)
+ 	}
+ 	for exclude, want := range map[string]string{"device-claude": "acc-2", "acc-2": "device-claude"} {
+-		l, err := launchOf(poolConfig(PoolConfig{Exclude: PoolExclude{Accounts: []string{exclude}}}), read)(context.Background(), "claude-code.claude-opus-5-5.high")
++		l, err := launchOf(poolConfig(PoolConfig{Exclude: PoolExclude{Accounts: []string{exclude}}}), read)(context.Background(), "claude-code.claude-opus-5-5.high", "")
+ 		if err != nil || l.AccountID != want {
+ 			t.Errorf("without %s: %+v, %v", exclude, l, err)
+ 		}
+@@ -304,14 +304,22 @@ func TestCandidateStartsWithItsModelAndAllowedAccount(t *testing.T) {
+ 		"excluded model":  {PoolExclude{Models: []string{"gpt-*"}}, "codex.gpt-6.3-astra.high"},
+ 		"not a worker":    {PoolExclude{}, "worker-x"},
+ 	} {
+-		if l, err := launchOf(poolConfig(PoolConfig{Exclude: tc.ex}), read)(context.Background(), tc.id); err == nil {
++		if l, err := launchOf(poolConfig(PoolConfig{Exclude: tc.ex}), read)(context.Background(), tc.id, ""); err == nil {
+ 			t.Errorf("%s: started %+v", name, l)
+ 		}
+ 	}
+ 	broken := launchOf(poolConfig(PoolConfig{Exclude: PoolExclude{Accounts: []string{"x"}}}), func(context.Context) (Registry, error) { return Registry{}, errors.New("disk") })
+-	if _, err := broken(context.Background(), "codex.gpt-6.3-astra.high"); err == nil {
++	if _, err := broken(context.Background(), "codex.gpt-6.3-astra.high", ""); err == nil {
+ 		t.Error("started although the excluded account could not be told")
+ 	}
++	// The account the rule chose is taken as it is, without AO's list, unless
++	// the owner has excluded it since.
++	if l, err := broken(context.Background(), "codex.gpt-6.3-astra.high", "acc-9"); err != nil || l.AccountID != "acc-9" || l.Model != "gpt-6.3-astra" {
++		t.Errorf("on the chosen account: %+v, %v", l, err)
++	}
++	if l, err := broken(context.Background(), "codex.gpt-6.3-astra.high", "x"); err == nil {
++		t.Errorf("started on an excluded account: %+v", l)
++	}
+ 	if launchOf(ProjectConfig{}, read) != nil {
+ 		t.Error("a launcher without a pool")
+ 	}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index b07f1c93c2..c6b1729dd9 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -13,6 +13,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/clireview"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/effect"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+@@ -213,6 +214,7 @@ func AOAgents(sessions managedrunsession.Sessions, conversations managedrunsessi
+ 		}
+ 		a, err := managedrunsession.New(managedrunsession.Config{Sessions: sessions, Conversations: conversations, Git: git,
+ 			ProjectID: domain.ProjectID(projectID), Repo: repo, Harnesses: harnesses, Launch: launchOf(cfg, registry),
++			ModelErrors: []error{sessionmanager.ErrUnsupportedModel},
+ 			Permissions: domain.PermissionMode(cfg.WorkerPermissionMode)})
+ 		if err != nil {
+ 			return nil, nil, nil, err
+diff --git a/backend/internal/service/managedrun/usage.go b/backend/internal/service/managedrun/usage.go
+index 5bda17052d..9b472e731c 100644
+--- a/backend/internal/service/managedrun/usage.go
++++ b/backend/internal/service/managedrun/usage.go
+@@ -2,8 +2,8 @@ package managedrun
+ 
+ import (
+ 	"context"
+-	"errors"
+ 	"fmt"
++	"maps"
+ 	"regexp"
+ 	"slices"
+ 	"strconv"
+@@ -15,12 +15,15 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++	"github.com/aoagents/agent-orchestrator/managedrun/planner"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/quota"
+ )
+ 
+ // What is left of the subscriptions (B23 S4, CL-165): it is read beside the
+ // runs, never inside a Step, and the engine's rule compares a task's workers
+-// by the last reading. With "shadow" the answer is only recorded.
++// by the last reading. With "shadow" the answer is only recorded; with
++// "quota_pace" the work goes where it says (S5, CL-168).
+ 
+ // Values of AssignmentConfig.Mode.
+ const (
+@@ -28,12 +31,15 @@ const (
+ 	AssignFixed = "fixed"
+ 	// AssignShadow does the same and records where the rule would have sent it.
+ 	AssignShadow = engine.AssignShadow
++	// AssignQuotaPace sends a task, and a handoff, to the worker and the
++	// account the rule picks.
++	AssignQuotaPace = engine.AssignQuotaPace
+ )
+ 
+ // AssignmentConfig says how the workers of a task are compared. It is not
+ // owner policy: another number does not hold a run (AQ-16).
+ type AssignmentConfig struct {
+-	// Mode is fixed (default) or shadow.
++	// Mode is fixed (default), shadow or quota_pace.
+ 	Mode string `json:"mode,omitempty"`
+ 	// WeeklyReservePercent and ShortReservePercent are what the owner keeps
+ 	// of a window longer than a day (default 10) and of a shorter one
+@@ -61,11 +67,9 @@ const (
+ 
+ func (a AssignmentConfig) check() error {
+ 	switch a.Mode {
+-	case "", AssignFixed, AssignShadow:
+-	case "quota_pace":
+-		return errors.New("assignment.mode quota_pace is not built yet: fixed or shadow")
++	case "", AssignFixed, AssignShadow, AssignQuotaPace:
+ 	default:
+-		return fmt.Errorf("assignment.mode %q: fixed or shadow", a.Mode)
++		return fmt.Errorf("assignment.mode %q: fixed, shadow or quota_pace", a.Mode)
+ 	}
+ 	for _, p := range []struct {
+ 		name string
+@@ -81,7 +85,10 @@ func (a AssignmentConfig) check() error {
+ 	return nil
+ }
+ 
+-func (a AssignmentConfig) on() bool { return a.Mode == AssignShadow }
++// on is true when the workers of a task are compared; assigns, when the
++// comparison decides.
++func (a AssignmentConfig) on() bool      { return a.Mode == AssignShadow || a.assigns() }
++func (a AssignmentConfig) assigns() bool { return a.Mode == AssignQuotaPace }
+ 
+ func (a AssignmentConfig) settings() quota.Settings {
+ 	or := func(v *int, d int) int {
+@@ -203,10 +210,28 @@ type usageCache struct {
+ 	asked map[string]time.Time
+ 	busy  map[string]bool
+ 	read  map[string][]AccountUsage
++	// answered are the CLIs a reading of which ended, with or without an
++	// answer.
++	answered map[string]bool
+ }
+ 
+ func newUsageCache() *usageCache {
+-	return &usageCache{asked: map[string]time.Time{}, busy: map[string]bool{}, read: map[string][]AccountUsage{}}
++	return &usageCache{asked: map[string]time.Time{}, busy: map[string]bool{}, read: map[string][]AccountUsage{}, answered: map[string]bool{}}
++}
++
++// first is true while the first reading of one of the CLIs is still to come:
++// not asked for yet, which the loop does right after this step, or not
++// answered within the time a reading gets. The daemon keeps no reading over a
++// restart, so this is also the moment after one.
++func (u *usageCache) first(clis []string, now time.Time) bool {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	for _, c := range clis {
++		if at, asked := u.asked[c]; !u.answered[c] && (!asked || now.Sub(at) <= usageTimeout) {
++			return true
++		}
++	}
++	return false
+ }
+ 
+ // take returns the CLIs whose reading is due, and marks them as asked.
+@@ -230,7 +255,7 @@ func (u *usageCache) put(clis []string, got []AccountUsage) {
+ 	u.mu.Lock()
+ 	defer u.mu.Unlock()
+ 	for _, c := range clis {
+-		u.busy[c] = false
++		u.busy[c], u.answered[c] = false, true
+ 		before := u.read[c]
+ 		var now []AccountUsage
+ 		for _, a := range got {
+@@ -274,44 +299,85 @@ func usageCLIs(cfg ProjectConfig) []string {
+ 	return out
+ }
+ 
++// askedCLIs are the CLIs of a project whose usage is asked for: not one AO
++// knows to be not ready.
++func askedCLIs(cfg ProjectConfig, states map[string]CLIReadiness) []string {
++	return slices.DeleteFunc(usageCLIs(cfg), func(c string) bool {
++		state, _ := stateOf(states, c)
++		return state == CLINotReady
++	})
++}
++
+ // readUsage reads the usage of the project's CLIs, in the background, when
+-// the run has work to assign and the last reading is due. A CLI AO knows to
+-// be not ready is not asked.
++// the last reading is due and the run has work to assign, or, when the rule
++// also ranks handoffs, work that may have to move.
+ func (s *Service) readUsage(ctx context.Context, pr fact.Projection) {
+ 	cfg := s.d.Config.Projects[pr.Run.ProjectID]
+-	if s.d.Usage == nil || !cfg.Assignment.on() || !engine.HasUnstarted(pr) {
++	if s.d.Usage == nil || !cfg.Assignment.on() || !engine.HasUnstarted(pr) && !(cfg.Assignment.assigns() && engine.HasWorking(pr)) {
+ 		return
+ 	}
+-	states := s.cliStates(ctx)
+-	clis := slices.DeleteFunc(usageCLIs(cfg), func(c string) bool {
+-		state, _ := stateOf(states, c)
+-		return state == CLINotReady
+-	})
+-	due := s.usage.take(clis, s.d.Now())
++	due := s.usage.take(askedCLIs(cfg, s.cliStates(ctx)), s.d.Now())
+ 	if len(due) == 0 {
+ 		return
+ 	}
+ 	s.wg.Add(1)
+ 	go func() {
+ 		defer s.wg.Done()
+-		rctx, cancel := context.WithTimeout(ctx, usageTimeout)
+-		defer cancel()
+-		s.usage.put(due, s.d.Usage(rctx, due))
++		s.askUsage(ctx, due)
+ 		// The screen shows where waiting tasks would go now.
+ 		s.changes.publish(runChange(pr.Run.ID, pr.Run.ProjectID))
+ 	}()
+ }
+ 
++// askUsage reads the CLIs that take gave, and always gives them back.
++func (s *Service) askUsage(ctx context.Context, due []string) {
++	ctx, cancel := context.WithTimeout(ctx, usageTimeout)
++	defer cancel()
++	s.usage.put(due, s.d.Usage(ctx, due))
++}
++
++// pairInput reads what the workers of a project are judged by now.
++func (s *Service) pairInput(ctx context.Context, cfg ProjectConfig) pairInput {
++	reg, err := s.registry(ctx)
++	return pairInput{cfg: cfg, reg: reg, regKnown: err == nil, states: s.cliStates(ctx), usage: s.usage.snapshot()}
++}
++
+ // assignment is engine.Deps.Assignment: nil in the fixed mode.
+ func (s *Service) assignment(cfg ProjectConfig) func() *engine.Assignment {
+ 	if !cfg.Assignment.on() {
+ 		return nil
+ 	}
+ 	return func() *engine.Assignment {
+-		ctx := context.Background()
+-		reg, err := s.registry(ctx)
+-		in := pairInput{cfg: cfg, reg: reg, regKnown: err == nil, states: s.cliStates(ctx), usage: s.usage.snapshot()}
+-		return &engine.Assignment{Mode: cfg.Assignment.Mode, Settings: cfg.Assignment.settings(), Pairs: in.pairs}
++		in := s.pairInput(context.Background(), cfg)
++		return &engine.Assignment{Mode: cfg.Assignment.Mode, Settings: cfg.Assignment.settings(), Pairs: in.pairs,
++			Reading: s.d.Usage != nil && s.usage.first(askedCLIs(cfg, in.states), s.d.Now())}
++	}
++}
++
++// supply tells the planning agent, in a word per worker, how much is left of
++// the subscriptions (quota.Supply), and when that was read: the oldest
++// reading of those it went by. Only when the rule assigns the work: else the
++// plan's order does, and a plan must not follow a number that changes. The
++// planning agent takes minutes, so a reading that is due is waited for.
++func (s *Service) supply(ctx context.Context, cfg ProjectConfig, d *planner.Defaults) {
++	if !cfg.Assignment.assigns() || len(d.Workers) == 0 {
++		return
++	}
++	if s.d.Usage != nil {
++		if due := s.usage.take(askedCLIs(cfg, s.cliStates(ctx)), s.d.Now()); len(due) > 0 {
++			s.askUsage(ctx, due)
++		}
++	}
++	in := s.pairInput(ctx, cfg)
++	for i := range d.Workers {
++		w := &d.Workers[i]
++		var at *time.Time
++		// The risk of the tasks is not known yet: what a worker may take is
++		// said beside it.
++		w.Supply, at = quota.Supply(in.pairs(w.ID, plan.RiskLow), cfg.Assignment.settings(), s.d.Now())
++		if at != nil && (d.SupplyReadAt == nil || at.Before(*d.SupplyReadAt)) {
++			d.SupplyReadAt = at
++		}
+ 	}
+ }
+ 
+@@ -340,7 +406,7 @@ func (in pairInput) pairs(binding, risk string) []quota.Pair {
+ 		case why != "":
+ 		case in.cfg.Pool.Exclude.cli(cli) || in.cfg.Pool.Exclude.model(model):
+ 			why = quota.ExcludedByOwner
+-		case in.regKnown && !slices.ContainsFunc(in.reg.cli(cli).Models, func(m RegisteredModel) bool { return m.ID == model }):
++		case in.gone(cli, model):
+ 			why = quota.ExcludedGone
+ 		case riskRank(risk) > riskRank(in.cfg.Pool.Models[model].MaxRisk):
+ 			why = quota.ExcludedRisk
+@@ -378,6 +444,14 @@ func (in pairInput) pairs(binding, risk string) []quota.Pair {
+ 	return out
+ }
+ 
++// gone reports whether AO's list of the CLI's models no longer has the model.
++// A list that is empty says nothing: AO has not read it yet, or could not (a
++// saved login that has to be renewed by the CLI).
++func (in pairInput) gone(cli, model string) bool {
++	models := in.reg.cli(cli).Models
++	return in.regKnown && len(models) > 0 && !slices.ContainsFunc(models, func(m RegisteredModel) bool { return m.ID == model })
++}
++
+ // accounts are the account IDs of a CLI, AO's default first; one nameless
+ // account for a CLI AO has none of.
+ func (in pairInput) accounts(cli string) []string {
+@@ -441,7 +515,7 @@ func modelMatches(model, limit string) bool {
+ // UsageReadiness is what was last read of the subscriptions a project's
+ // workers use.
+ type UsageReadiness struct {
+-	// Mode is how work is assigned: shadow.
++	// Mode is how work is assigned: shadow or quota_pace.
+ 	Mode     string         `json:"mode"`
+ 	Accounts []UsageAccount `json:"accounts"`
+ }
+@@ -522,17 +596,38 @@ func (s *Service) usageReadiness(ctx context.Context, cfg ProjectConfig, remote
+ 	return out
+ }
+ 
+-// hideAccounts takes the owner's account IDs out of the recorded choices of
+-// a projection that goes to a remote caller. The projection is the caller's
+-// own; the choices it points to are shared, so they are copied.
++// hideAccounts takes the owner's account IDs out of a projection that goes to
++// a remote caller: out of the tasks, their recorded choices, and the names of
++// the run's limits, which stay apart as "<cli>/<n>/<group>". The projection
++// is the caller's own; what it points to is shared, so it is copied.
+ func hideAccounts(pr fact.Projection) fact.Projection {
+ 	pr.Tasks = slices.Clone(pr.Tasks)
+ 	for i := range pr.Tasks {
+-		if c := pr.Tasks[i].Choice; c != nil {
+-			h := hideChoice(*c)
+-			pr.Tasks[i].Choice = &h
++		t := &pr.Tasks[i]
++		t.Account, t.QuotaKey = "", ""
++		if t.Choice != nil {
++			h := hideChoice(*t.Choice)
++			t.Choice = &h
+ 		}
+ 	}
++	r := &pr.Run
++	limits, resets := map[string]string{}, map[string]time.Time{}
++	for i, k := range slices.Sorted(maps.Keys(r.Breakers)) {
++		name := k
++		// "<cli>/<account>/<group>"; a binding's name has no "/".
++		if cli, rest, ok := strings.Cut(k, "/"); ok {
++			name = fmt.Sprintf("%s/%d%s", cli, i+1, rest[max(strings.LastIndex(rest, "/"), 0):])
++		}
++		limits[name] = r.Breakers[k]
++		if at, ok := r.BreakerResetAt[k]; ok {
++			resets[name] = at
++		}
++	}
++	r.Breakers, r.BreakerResetAt = limits, resets
++	r.Unusable = slices.Clone(r.Unusable)
++	for i := range r.Unusable {
++		r.Unusable[i].Account = ""
++	}
+ 	return pr
+ }
+ 
+diff --git a/backend/internal/service/managedrun/usage_test.go b/backend/internal/service/managedrun/usage_test.go
+index 29e0c487f8..fe226ff14a 100644
+--- a/backend/internal/service/managedrun/usage_test.go
++++ b/backend/internal/service/managedrun/usage_test.go
+@@ -14,7 +14,9 @@ import (
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/quota"
+ )
+ 
+@@ -88,13 +90,15 @@ func TestAssignmentSettings(t *testing.T) {
+ 		``:                               {WeeklyReserve: .1, ShortReserve: .2, SwitchMargin: .2, StaleAfter: 15 * time.Minute},
+ 		`,"assignment":{"mode":"fixed"}`: {WeeklyReserve: .1, ShortReserve: .2, SwitchMargin: .2, StaleAfter: 15 * time.Minute},
+ 		`,"assignment":{"mode":"shadow","weekly_reserve_percent":0,"short_reserve_percent":35,"switch_margin_percent":5,"stale_after_minutes":60}`: {ShortReserve: .35, SwitchMargin: .05, StaleAfter: time.Hour},
++		`,"assignment":{"mode":"quota_pace"}`: {WeeklyReserve: .1, ShortReserve: .2, SwitchMargin: .2, StaleAfter: 15 * time.Minute},
+ 	} {
+ 		c, err := load(text)
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		p := c.Projects["mer"]
+-		if got := p.Assignment.settings(); got != want || p.Assignment.on() != strings.Contains(text, "shadow") {
++		if got := p.Assignment.settings(); got != want || p.Assignment.on() != (strings.Contains(text, "shadow") || strings.Contains(text, "quota_pace")) ||
++			p.Assignment.assigns() != strings.Contains(text, "quota_pace") {
+ 			t.Errorf("%s: %+v", text, got)
+ 		}
+ 		digests[string(policyRef(p).Digest)] = true
+@@ -104,7 +108,7 @@ func TestAssignmentSettings(t *testing.T) {
+ 		t.Errorf("the settings change the policy digest: %v", digests)
+ 	}
+ 	for text, want := range map[string]string{
+-		`"mode":"quota_pace"`: "not built yet", `"mode":"auto"`: `mode "auto"`, `"weekly_reserve_percent":-1`: "weekly_reserve_percent -1",
++		`"mode":"auto"`: `mode "auto"`, `"weekly_reserve_percent":-1`: "weekly_reserve_percent -1",
+ 		`"short_reserve_percent":101`: "short_reserve_percent 101", `"switch_margin_percent":200`: "switch_margin_percent 200", `"stale_after_minutes":4`: "at least 5",
+ 	} {
+ 		if _, err := load(`,"assignment":{` + text + `}`); err == nil || !strings.Contains(err.Error(), want) {
+@@ -181,6 +185,16 @@ func TestUsagePairsOfAWorker(t *testing.T) {
+ 	if got := show(in, "codex.gpt-6-luna.medium", "high"); got != "codex/device-codex/codex!not_ready weekly=0.4" {
+ 		t.Errorf("CLI not ready: %s", got)
+ 	}
++	// The list of the CLI is still empty: nothing says the model is gone.
++	in.states = nil
++	for i := range in.reg.CLIs {
++		if in.reg.CLIs[i].CLI == "codex" {
++			in.reg.CLIs[i].Models, in.reg.CLIs[i].Error = nil, "the login token expired"
++		}
++	}
++	if got := show(in, "codex.gpt-6-luna.medium", "low"); got != "codex/device-codex/codex weekly=0.4" {
++		t.Errorf("list not read: %s", got)
++	}
+ 	// AO's lists could not be read: nothing says the model is gone.
+ 	in.reg, in.regKnown, in.states = Registry{}, false, nil
+ 	if got := show(in, "codex.gpt-9.high", "low"); got != "" {
+@@ -404,3 +418,188 @@ func TestUsageIsReadOnlyForWorkToAssign(t *testing.T) {
+ 		t.Errorf("not asked again after %s", usageEvery)
+ 	}
+ }
++
++// quotaPace is a fixture whose rule assigns the work: a task may go to a
++// Codex or a Claude model, or to Antigravity, by what is left.
++func quotaPace(t *testing.T, f fixture, read func(context.Context, []string) []AccountUsage) {
++	t.Helper()
++	cfg := f.svc.d.Config.Projects["mer"]
++	cfg.WorkerBindings = nil
++	cfg.Pool = &PoolConfig{Offer: OfferAll, Models: map[string]PoolModel{"gpt-6.3-astra": {Efforts: []string{"high"}}, "claude-opus-5-5": {Efforts: []string{"high"}}}}
++	cfg.Assignment.Mode = AssignQuotaPace
++	f.svc.d.Config.Projects["mer"] = cfg
++	f.svc.d.Usage = read
++	f.svc.d.Registry = func(context.Context) (Registry, error) { return registered(), nil }
++}
++
++func leftOf(cli, account string, left float64) AccountUsage {
++	reset := time.Now().Add(24 * time.Hour)
++	return AccountUsage{CLI: cli, Account: account, ReadAt: time.Now(), Windows: []UsageWindow{{ID: "weekly", Minutes: week, Remaining: left, ResetsAt: &reset}}}
++}
++
++// B23 S5 through the service (T-AQ13, T-AQ15, T-AQ24): with quota_pace the
++// task waits for the first reading, goes to the worker and the account with
++// the most to lose, and the run and a remote caller are told where it went,
++// the latter without the account.
++func TestServiceSendsTheTaskWhereTheQuotaIs(t *testing.T) {
++	f, grant := remoteFixture(t)
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++	release := make(chan struct{})
++	quotaPace(t, f, func(_ context.Context, clis []string) []AccountUsage {
++		<-release
++		return []AccountUsage{leftOf("codex", "device-codex", .3), leftOf("claude-code", "device-claude", .5), leftOf("claude-code", "acc-2", .9)}
++	})
++	f.start(t)
++	ctx, remote := context.Background(), WithRemoteCaller(context.Background())
++	var p plan.Plan
++	if err := json.Unmarshal(f.plan(t), &p); err != nil {
++		t.Fatal(err)
++	}
++	const codex, claude, agy = "codex.gpt-6.3-astra.high", "claude-code.claude-opus-5-5.high", "agy.claude-opus-5-5-high"
++	p.Providers.AllowedBindings = []string{codex, claude, agy, "review-cli"}
++	p.Tasks[0].Role = plan.Role{AllowedBindings: []string{codex, claude, agy}, Fit: plan.FitAny}
++	// The reviewer is of Anthropic: one of the workers fits, which is enough
++	// for the plan, and here the review need not be of another company.
++	created, err := f.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: mustJSON(t, p), Requirements: plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	run := created.RunID
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("c1", f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval), t)); err != nil {
++		t.Fatal(err)
++	}
++	for deadline := time.Now().Add(time.Minute); ; time.Sleep(10 * time.Millisecond) {
++		d, err := f.svc.Get(ctx, run)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(d.HostWaits) == 1 && d.HostWaits[0].Reason == engine.WaitUsage {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("no wait for the reading: %+v %s", d.HostWaits, d.Projection)
++		}
++	}
++	close(release)
++	pr := f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	tv := pr.Task("T01")
++	if tv.Binding != claude || tv.Account != "acc-2" || tv.QuotaKey != "claude-code/acc-2/all" || tv.Choice == nil || tv.Choice.Mode != AssignQuotaPace || len(tv.Choice.Options) != 4 {
++		t.Fatalf("T01 on %s, %s: %+v", tv.Binding, tv.Account, tv.Choice)
++	}
++	rd, err := f.svc.Readiness(ctx, "mer")
++	if err != nil || rd.Usage == nil || rd.Usage.Mode != AssignQuotaPace {
++		t.Fatalf("readiness %+v, %v", rd.Usage, err)
++	}
++	d, err := f.svc.Get(remote, run)
++	if err != nil || strings.Contains(string(d.Projection), "acc-2") || strings.Contains(string(d.Projection), "device-") || !strings.Contains(string(d.Projection), claude) {
++		t.Fatalf("remote caller sees %s, %v", d.Projection, err)
++	}
++}
++
++func TestHideAccounts(t *testing.T) {
++	at := usageNow
++	pr := fact.Projection{Run: fact.RunView{
++		Breakers:       map[string]string{"codex/acc-1/codex": "limited", "codex/acc-2/codex": "normal", "worker-x": "limited"},
++		BreakerResetAt: map[string]time.Time{"codex/acc-1/codex": at},
++		Unusable:       []fact.UnusableWorker{{Binding: "codex.m", Account: "acc-1", Detail: "no"}},
++	}, Tasks: []fact.TaskView{{ID: "T01", Binding: "codex.m", Account: "acc-1", QuotaKey: "codex/acc-1/codex",
++		Choice: &fact.DispatchChoice{Mode: AssignQuotaPace, Ranking: quota.Ranking{Options: []quota.Option{{Binding: "codex.m", Account: "acc-1", Key: "codex/acc-1/codex"}}}}}}}
++	raw, _ := json.Marshal(hideAccounts(pr))
++	if strings.Contains(string(raw), "acc-") || !strings.Contains(string(raw), "codex.m") {
++		t.Fatalf("hidden %s", raw)
++	}
++	got := hideAccounts(pr).Run
++	if !reflect.DeepEqual(got.Breakers, map[string]string{"codex/1/codex": "limited", "codex/2/codex": "normal", "worker-x": "limited"}) ||
++		!reflect.DeepEqual(got.BreakerResetAt, map[string]time.Time{"codex/1/codex": at}) {
++		t.Fatalf("limits %v %v", got.Breakers, got.BreakerResetAt)
++	}
++	if pr.Tasks[0].Account != "acc-1" || pr.Run.Unusable[0].Account != "acc-1" || len(pr.Run.Breakers) != 3 || pr.Tasks[0].Choice.Options[0].Account != "acc-1" {
++		t.Fatalf("hiding changed the owner's own %+v", pr)
++	}
++}
++
++// The first reading is waited for, but not longer than a reading may take,
++// and not again when a later one is under way or failed.
++func TestUsageCacheFirstReading(t *testing.T) {
++	u, now := newUsageCache(), usageNow
++	clis := []string{"codex", "agy"}
++	if !u.first(clis, now) || u.first(nil, now) {
++		t.Fatal("before anything was asked")
++	}
++	u.take(clis, now)
++	if !u.first(clis, now.Add(usageTimeout)) || u.first(clis, now.Add(usageTimeout+time.Second)) {
++		t.Fatal("while the first reading runs")
++	}
++	u.put([]string{"codex"}, nil)
++	if !u.first(clis, now) || u.first([]string{"codex"}, now) {
++		t.Fatal("one of two answered")
++	}
++	u.put([]string{"agy"}, nil)
++	u.take(clis, now.Add(usageEvery))
++	if u.first(clis, now.Add(usageEvery)) {
++		t.Fatal("a later reading was waited for")
++	}
++}
++
++// With quota_pace the usage is also read while a worker works, since a
++// handoff goes by it; with "shadow" it is not.
++func TestUsageIsReadWhileAWorkerWorks(t *testing.T) {
++	for mode, want := range map[string]int{AssignShadow: 0, AssignQuotaPace: 1} {
++		f := newFixture(t)
++		src := &usageSource{}
++		cfg := f.svc.d.Config.Projects["mer"]
++		cfg.Assignment.Mode = mode
++		f.svc.d.Config.Projects["mer"] = cfg
++		f.svc.d.Usage = src.read
++		f.svc.readUsage(context.Background(), fact.Projection{Run: fact.RunView{ID: "r", ProjectID: "mer", Phase: fact.PhaseRunning},
++			Tasks: []fact.TaskView{{ID: "T01", State: fact.StateImplementing, TurnOpen: true}}})
++		f.svc.wg.Wait()
++		if got := len(src.calls()); got != want {
++			t.Errorf("%s: asked %d times", mode, got)
++		}
++	}
++}
++
++// The planning agent hears in a word how much is left of each worker's
++// subscription, after a fresh reading; never a number, an account or, unless
++// the rule assigns the work, anything of it.
++func TestPlanningAgentHearsTheSupply(t *testing.T) {
++	for _, mode := range []string{AssignQuotaPace, AssignShadow} {
++		f := newFixture(t)
++		var asked []string
++		quotaPace(t, f, func(_ context.Context, clis []string) []AccountUsage {
++			asked = append(asked, clis...)
++			return []AccountUsage{leftOf("codex", "device-codex", .777), leftOf("claude-code", "device-claude", .001), leftOf("claude-code", "acc-2", .002)}
++		})
++		cfg := f.svc.d.Config.Projects["mer"]
++		cfg.Assignment.Mode = mode
++		f.svc.d.Config.Projects["mer"] = cfg
++		f.planner.set(`{"questions": ["which one?"]}`)
++		if _, err := f.svc.StartPlan(context.Background(), PlanInput{ProjectID: "mer", RequestID: "supply", Request: planRequest()}); err != nil {
++			t.Fatal(err)
++		}
++		f.waitPlan(t, "supply", PlanNeedsInput)
++		brief := f.planner.brief(0)
++		if mode == AssignShadow {
++			if len(asked) != 0 || strings.Contains(brief, "plenty") {
++				t.Errorf("shadow: asked %v, brief %s", asked, brief)
++			}
++			continue
++		}
++		if !slices.Equal(asked, []string{"codex", "claude-code", "agy"}) {
++			t.Errorf("asked %v", asked)
++		}
++		for _, want := range []string{"- codex.gpt-6.3-astra.high | openai | up to high risk | sandbox | (no note) | plenty\n",
++			"- claude-code.claude-opus-5-5.high | anthropic | up to high risk | no sandbox | (no note) | low\n",
++			"- agy.gemini-4-neon-high | google | up to high risk | ", " | unknown\n", "(read at 20"} {
++			if !strings.Contains(brief, want) {
++				t.Errorf("brief lacks %q", want)
++			}
++		}
++		for _, not := range []string{"777", "acc-2", "device-"} {
++			if strings.Contains(brief, not) {
++				t.Errorf("brief shows %q", not)
++			}
++		}
++	}
++}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 46e5c9da6f..e5d89b1332 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6550,6 +6550,11 @@ export interface components {
+             /** Format: date-time */
+             since: string;
+             taskId?: string;
++            /**
++             * Format: date-time
++             * @description When what the wait waits for is back, if that is known: the reset of a subscription limit when no worker of the task can take it.
++             */
++            until?: null | string;
+         };
+         ManagedRunHostWaiting: {
+             detail?: string;
+@@ -6726,10 +6731,10 @@ export interface components {
+         ManagedRunUsage: {
+             accounts: components["schemas"]["ManagedRunUsageAccount"][];
+             /**
+-             * @description How usage takes part in the assignment. shadow: a task goes to its first worker, and where usage would have sent it is recorded.
++             * @description How usage takes part in the assignment. shadow: a task goes to its first worker, and where usage would have sent it is recorded. quota_pace: a task starts, and is handed off, where usage sends it.
+              * @enum {string}
+              */
+-            mode: "shadow";
++            mode: "shadow" | "quota_pace";
+         };
+         ManagedRunUsageAccount: {
+             /** @description AO's ID of the account; left out for a remote caller. */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 428a84447b..4715675194 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1265,6 +1265,36 @@ describe("ManagedRunsView", () => {
+ 		expect(within(tasks).getAllByText(/^Worker:/)).toHaveLength(1);
+ 	});
+ 
++	it("says that usage picks the worker at the start, where a task went, and until when one waits, when usage assigns the work (B23 S5)", async () => {
++		const user = userEvent.setup();
++		const paced = (...options: Array<Record<string, unknown>>) => ({ ...ranked(...options), mode: "quota_pace" });
++		mocks.runs = [summary("run-a", "running")];
++		const run = detail("run-a", "running", ["cancel_run"], { plan_approved: true }, {
++			choices: [{ taskId: "T02", choice: paced({ binding: "codex.a", excluded: "start_failed" }, { binding: "claude-code.b", excluded: "long_reserve" }) }],
++			hostWaits: [
++				{ taskId: "T02", kind: "worker_start", scope: "run", reason: "workers_left_out", until: "2026-12-24T00:00:00Z", since: "2026-12-22T00:00:00Z", seen: "2026-12-22T00:00:03Z" },
++				{ taskId: "T03", kind: "worker_start", scope: "run", reason: "usage_reading", since: "2026-12-22T00:00:00Z", seen: "2026-12-22T00:00:03Z" },
++			],
++		});
++		Object.assign(run.projection.tasks[0], { binding: "claude-code.b", choice: paced({ binding: "claude-code.b", ...weekly(0.5, 5) }, { binding: "codex.a", excluded: "quota" }) });
++		mocks.details["run-a"] = run;
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:plan", plan: { tasks: [
++			{ id: "T01", goal: "one", role: { allowed_bindings: ["codex.a"] } }, { id: "T02", goal: "two", role: { allowed_bindings: ["codex.a"] } },
++		] } };
++		mocks.usage = { mode: "quota_pace", accounts: [] };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const tasks = await screen.findByRole("region", { name: "Tasks" });
++		expect(within(tasks).getByText("Picked by the usage left: claude-code.b (Weekly 50% left, resets in 5 days), not codex.a (at its limit)")).toBeInTheDocument();
++		const [left, reading] = within(screen.getByRole("region", { name: "Capacity waits" })).getAllByRole("listitem");
++		expect(left).toHaveTextContent(/^T02 ?no worker can take it now · until .+/);
++		expect(reading).toHaveTextContent(/^T03 ?reading what is left of the subscriptions$/);
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(plan).findByText("No worker can take it now: not codex.a (its model could not be used), not claude-code.b (kept for you)")).toBeInTheDocument();
++		expect(within(plan).getByText(/^The worker and its account are picked when a task starts/)).toBeInTheDocument();
++		expect(within(plan).queryByText(/A task starts on the first worker named/)).toBeNull();
++	});
++
+ 	it("says what to do when no model is offered, and shows nothing without a candidate list", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 7289df60d2..1b6f2c5837 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -7,7 +7,7 @@ import { Button } from "./ui/button";
+ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+ import { ConfirmDialog } from "./ConfirmDialog";
+ import { ManagedRunPlanGraph } from "./ManagedRunPlanGraph";
+-import { choiceNowText, choiceRecordedText, usageWindowName } from "./managedRunChoice";
++import { choiceNowText, choiceRecordedText, usageAssigns, usageWindowName } from "./managedRunChoice";
+ import { taskWorkers, taskWorkersText } from "./managedRunTaskWorkers";
+ import { PLAN_GRAPH_MAX_TASKS } from "./managedRunPlanLayout";
+ import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
+@@ -100,6 +100,12 @@ function planHasEdges(plan: ManagedRunPlanDocument | undefined): boolean {
+ 	return (plan?.tasks ?? []).some((task) => (task.depends_on?.length ?? 0) > 0);
+ }
+ 
++// Why a task whose worker the usage picks does not start yet (B23 S5).
++const workerWaitKeys = {
++	workers_left_out: "managedRuns.capacity.noWorker",
++	usage_reading: "managedRuns.capacity.readingUsage",
++} as const;
++
+ // What a capacity wait waits for, as the host gate said it (CL-144).
+ const capacityResourceKeys = {
+ 	worker_slots: "managedRuns.capacity.resource.worker_slots",
+@@ -252,7 +258,7 @@ function runningKey(kinds: readonly string[]): "validation" | "review" | "both"
+ }
+ 
+ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId: string }) {
+-	const { t } = useTranslation();
++	const { t, i18n } = useTranslation();
+ 	const detail = useManagedRun(runId);
+ 	const command = useManagedRunCommand();
+ 	const [pending, setPending] = useState<ManagedRunAction | null>(null);
+@@ -411,7 +417,11 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 					<ul className="list-none space-y-1 p-0 text-muted-foreground">
+ 						{hostWaits.map((wait) => (
+ 							<li key={`${wait.taskId ?? ""}-${wait.kind}-${wait.reason}`}>
+-								<span className="font-mono text-foreground">{wait.taskId ?? run.id}</span> <span className="font-mono">{wait.reason}</span>
++								<span className="font-mono text-foreground">{wait.taskId ?? run.id}</span>{" "}
++								{wait.reason in workerWaitKeys
++									? <span>{t(workerWaitKeys[wait.reason as keyof typeof workerWaitKeys])}</span>
++									: <span className="font-mono">{wait.reason}</span>}
++								{wait.until ? <span>{` · ${t("managedRuns.capacity.until", { time: formatResetTime(wait.until, i18n.language)?.visible ?? "" })}`}</span> : null}
+ 								{wait.resource ? <span>{` · ${t("managedRuns.capacity.waitsFor", { resource: t(capacityResourceKeys[wait.resource]) })}`}</span> : null}
+ 								{wait.detail ? ` — ${wait.detail}` : ""}
+ 							</li>
+@@ -835,6 +845,9 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration,
+ 	const { t } = useTranslation();
+ 	const plan = useManagedRunPlan(runId, planDigest);
+ 	const tasks = plan.data?.plan.tasks ?? [];
++	// Whether usage decides which worker a task starts on (B23 S5): the
++	// comparisons of the tasks that wait, and of those that started, say so.
++	const byUsage = [...(choices?.values() ?? []), ...(runTasks ?? []).map((task) => task.choice)].some((choice) => choice && usageAssigns(choice));
+ 	// The plan as a graph or as the list (B22). A plan with a dependency opens
+ 	// as the graph, one without as the list; the choice is not remembered. A
+ 	// plan with more tasks than the graph draws is the list only.
+@@ -909,7 +922,7 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration,
+ 					) : null}
+ 				</>
+ 			)}
+-			{tasks.some((task) => taskWorkers(task).length > 1) ? <p className="mt-2 text-[11px] text-muted-foreground">{t("managedRuns.plan.workers.starts")}</p> : null}
++			{byUsage || tasks.some((task) => taskWorkers(task).length > 1) ? <p className="mt-2 text-[11px] text-muted-foreground">{t(byUsage ? "managedRuns.plan.workers.startsByUsage" : "managedRuns.plan.workers.starts")}</p> : null}
+ 			{(awaitingApproval || working) && job && noRounds ? (
+ 				<p role="status" className="mt-3 text-muted-foreground">{t(`managedRuns.plan.${texts}.noRounds`)}</p>
+ 			) : null}
+@@ -970,7 +983,7 @@ function SubscriptionUsage({ usage }: { usage: ManagedRunUsage }) {
+ 	return (
+ 		<section aria-label={t("managedRuns.usage.title")} className="mt-3">
+ 			<h4 className="mb-1 text-xs font-medium">{t("managedRuns.usage.title")}</h4>
+-			<p className="mb-2 text-muted-foreground">{t("managedRuns.usage.shadow")}</p>
++			<p className="mb-2 text-muted-foreground">{t(usage.mode === "quota_pace" ? "managedRuns.usage.quotaPace" : "managedRuns.usage.shadow")}</p>
+ 			<ul className="max-w-2xl list-none space-y-3 p-0">
+ 				{usage.accounts.map((account, index) => {
+ 					const notes = [
+diff --git a/frontend/src/renderer/components/managedRunChoice.test.ts b/frontend/src/renderer/components/managedRunChoice.test.ts
+index c83494828b..27e2318d76 100644
+--- a/frontend/src/renderer/components/managedRunChoice.test.ts
++++ b/frontend/src/renderer/components/managedRunChoice.test.ts
+@@ -42,6 +42,16 @@ describe("managedRunChoice", () => {
+ 		expect(choiceRecordedText(t, choice(option({ excluded: "quota" })), "codex.a", "en")).toBe("Worker: codex.a. By usage no worker could have taken it: not codex.a (at its limit)");
+ 	});
+ 
++	it("says where a task goes, not where it would, when usage assigns the work", () => {
++		const paced = (...options: ManagedRunChoiceOption[]): ManagedRunChoice => ({ ...choice(...options), mode: "quota_pace" });
++		const refused = option({ binding: "codex.a", excluded: "start_failed" });
++		expect(choiceNowText(t, paced(option({ binding: "claude-code.b", ...limit(0.7, 24) }), refused), "en"))
++			.toBe("Would start now on: claude-code.b (Weekly 70% left, resets in 24 hours), not codex.a (its model could not be used)");
++		expect(choiceNowText(t, { ...paced(refused), picked: false }, "en")).toBe("No worker can take it now: not codex.a (its model could not be used)");
++		expect(choiceRecordedText(t, paced(option({ binding: "claude-code.b", account: "acc-1", ...limit(0.7, 24) }), option({ binding: "claude-code.b", account: "acc-2" })), "claude-code.b", "en"))
++			.toBe("Picked by the usage left: claude-code.b · acc-1 (Weekly 70% left, resets in 24 hours), then claude-code.b · acc-2 (usage not known)");
++	});
++
+ 	it("leaves the reset out when the limit has none, and never counts below zero", () => {
+ 		expect(choiceNowText(t, choice(option({ window_minutes: week, remaining: 1, read_at: "2026-12-22T00:00:00Z" })), "en")).toBe("If usage decided now: codex.a (Weekly 100% left)");
+ 		expect(formatSpan(-5_000, "en")).toBe("0 minutes");
+@@ -55,6 +65,11 @@ describe("managedRunChoice", () => {
+ 			const text = choiceRecordedText(local, choice(option({ ...limit(0.7, 72) }), option({ binding: "z", excluded: "risk" })), "z", locale);
+ 			expect(text, locale).toMatch(/codex\.a.*70.*3.*z/);
+ 			expect(text, locale).not.toMatch(/\{\{|managedRuns\./);
++			const paced = { ...choice(option({ ...limit(0.7, 72) }), option({ binding: "z", excluded: "start_failed" })), mode: "quota_pace" };
++			for (const sentence of [choiceNowText(local, paced, locale), choiceNowText(local, { ...paced, picked: false }, locale), choiceRecordedText(local, paced, "codex.a", locale)]) {
++				expect(sentence, locale).toMatch(/codex\.a.*70.*3.*z/);
++				expect(sentence, locale).not.toMatch(/\{\{|managedRuns\./);
++			}
+ 		}
+ 	});
+ });
+diff --git a/frontend/src/renderer/components/managedRunChoice.ts b/frontend/src/renderer/components/managedRunChoice.ts
+index 965089e173..05304a58da 100644
+--- a/frontend/src/renderer/components/managedRunChoice.ts
++++ b/frontend/src/renderer/components/managedRunChoice.ts
+@@ -8,6 +8,7 @@ const OUT = {
+ 	excluded: "managedRuns.choice.out.excluded",
+ 	paid: "managedRuns.choice.out.paid",
+ 	gone: "managedRuns.choice.out.gone",
++	start_failed: "managedRuns.choice.out.startFailed",
+ 	risk: "managedRuns.choice.out.risk",
+ 	quota: "managedRuns.choice.out.quota",
+ 	reviewer: "managedRuns.choice.out.reviewer",
+@@ -56,15 +57,20 @@ function comparedWorkers(t: TFunction, choice: ManagedRunChoice, locale: string)
+ 	}).join(", ");
+ }
+ 
+-/** Where a task that waits to start would go now if usage decided. */
++/** True when the comparison decides where a task goes; otherwise it is only recorded. */
++export const usageAssigns = (choice: ManagedRunChoice) => choice.mode === "quota_pace";
++
++/** Where a task that waits to start would go now by usage. */
+ export function choiceNowText(t: TFunction, choice: ManagedRunChoice, locale: string): string {
+ 	const workers = comparedWorkers(t, choice, locale);
++	if (usageAssigns(choice)) return choice.picked ? t("managedRuns.choice.paceNow", { workers }) : t("managedRuns.choice.paceNowNone", { workers });
+ 	return choice.picked ? t("managedRuns.choice.now", { workers }) : t("managedRuns.choice.nowNone", { workers });
+ }
+ 
+-/** Which worker a started task went to, and where usage would have sent it. */
++/** Which worker a started task went to, and why there or where usage would have sent it. */
+ export function choiceRecordedText(t: TFunction, choice: ManagedRunChoice, binding: string, locale: string): string {
+ 	const workers = comparedWorkers(t, choice, locale);
++	if (usageAssigns(choice)) return t("managedRuns.choice.paceWent", { workers });
+ 	if (!choice.picked) return t("managedRuns.choice.recordedNone", { binding, workers });
+ 	return choice.options[0]?.binding === binding ? t("managedRuns.choice.recordedSame", { binding, workers }) : t("managedRuns.choice.recordedOther", { binding, workers });
+ }
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 943757dd30..0b7414e521 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3643,6 +3643,9 @@
+ 	"managedRuns.taskDecisions.hint": "Diese Entscheidungen sind auf diesem Bildschirm noch nicht möglich. Nutze die Befehlszeile oder die API.",
+ 	"managedRuns.capacity.title": "Warten auf Kapazität",
+ 	"managedRuns.capacity.waitsFor": "wartet auf {{resource}}",
++	"managedRuns.capacity.noWorker": "kein Worker kann sie jetzt übernehmen",
++	"managedRuns.capacity.readingUsage": "verbleibende Nutzung der Abos wird gelesen",
++	"managedRuns.capacity.until": "bis {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "einen Worker-Platz",
+ 	"managedRuns.capacity.resource.validation_slots": "einen Validierungsplatz",
+ 	"managedRuns.capacity.resource.memory": "Arbeitsspeicher",
+@@ -3707,6 +3710,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}, sonst {{others}}",
+ 	"managedRuns.plan.workers.reason": "Grund: {{reason}}",
+ 	"managedRuns.plan.workers.starts": "Eine Aufgabe beginnt mit dem ersten genannten Worker. Ein anderer übernimmt nur, wenn der erste sein Abolimit erreicht.",
++	"managedRuns.plan.workers.startsByUsage": "Worker und Konto werden beim Start einer Aufgabe nach der verbleibenden Nutzung der Abos gewählt. Bei einem Abolimit übernimmt ein anderer.",
+ 	"managedRuns.plan.dependsOn": "Nach: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Fertig, wenn – für {{task}}",
+ 	"managedRuns.plan.view.label": "Plananzeige",
+@@ -3831,6 +3835,7 @@
+ 	"managedRuns.pool.warnings": "Bitte prüfen",
+ 	"managedRuns.usage.title": "Rest der Abonnements",
+ 	"managedRuns.usage.shadow": "Nur zur Aufzeichnung: Eine Aufgabe beginnt weiterhin mit ihrem ersten Worker.",
++	"managedRuns.usage.quotaPace": "Eine Aufgabe startet auf dem Worker und dem Konto, die danach am günstigsten sind. Beide werden beim Start gewählt.",
+ 	"managedRuns.usage.readAt": "gelesen {{time}}",
+ 	"managedRuns.usage.state.unread": "noch nicht gelesen",
+ 	"managedRuns.usage.state.stale": "zu alt für den Vergleich",
+@@ -3846,6 +3851,9 @@
+ 	"managedRuns.choice.recordedSame": "Worker: {{binding}}. Die Nutzung hätte ihn auch gewählt: {{workers}}",
+ 	"managedRuns.choice.recordedOther": "Worker: {{binding}}. Hätte die Nutzung entschieden: {{workers}}",
+ 	"managedRuns.choice.recordedNone": "Worker: {{binding}}. Nach der Nutzung hätte kein Worker übernehmen können: {{workers}}",
++	"managedRuns.choice.paceNow": "Würde jetzt starten auf: {{workers}}",
++	"managedRuns.choice.paceNowNone": "Kein Worker kann sie jetzt übernehmen: {{workers}}",
++	"managedRuns.choice.paceWent": "Nach verbleibender Nutzung gewählt: {{workers}}",
+ 	"managedRuns.choice.then": "dann {{worker}}",
+ 	"managedRuns.choice.not": "nicht {{worker}}",
+ 	"managedRuns.choice.left": "{{window}} {{percent}} übrig",
+@@ -3855,6 +3863,7 @@
+ 	"managedRuns.choice.out.excluded": "in den Einstellungen ausgeschlossen",
+ 	"managedRuns.choice.out.paid": "rechnet über eine API ab",
+ 	"managedRuns.choice.out.gone": "nicht mehr registriert",
++	"managedRuns.choice.out.startFailed": "sein Modell war nicht nutzbar",
+ 	"managedRuns.choice.out.risk": "für dieses Risiko nicht freigegeben",
+ 	"managedRuns.choice.out.quota": "am Limit",
+ 	"managedRuns.choice.out.reviewer": "die Prüfung braucht ein anderes Unternehmen",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 5f05b7b664..9f10d603b6 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3624,6 +3624,9 @@
+ 	"managedRuns.taskDecisions.hint": "These decisions cannot be made on this screen yet. Use the command line or the API.",
+ 	"managedRuns.capacity.title": "Capacity waits",
+ 	"managedRuns.capacity.waitsFor": "waits for {{resource}}",
++	"managedRuns.capacity.noWorker": "no worker can take it now",
++	"managedRuns.capacity.readingUsage": "reading what is left of the subscriptions",
++	"managedRuns.capacity.until": "until {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "a worker slot",
+ 	"managedRuns.capacity.resource.validation_slots": "a validation slot",
+ 	"managedRuns.capacity.resource.memory": "memory",
+@@ -3688,6 +3691,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}, otherwise {{others}}",
+ 	"managedRuns.plan.workers.reason": "Why: {{reason}}",
+ 	"managedRuns.plan.workers.starts": "A task starts on the first worker named. Another one takes over only when the first reaches its subscription limit.",
++	"managedRuns.plan.workers.startsByUsage": "The worker and its account are picked when a task starts, by what is left of the subscriptions. Another one takes over when a subscription limit is reached.",
+ 	"managedRuns.plan.dependsOn": "After: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Done when, for {{task}}",
+ 	"managedRuns.plan.view.label": "Plan view",
+@@ -3812,6 +3816,7 @@
+ 	"managedRuns.pool.warnings": "To check",
+ 	"managedRuns.usage.title": "Subscription usage left",
+ 	"managedRuns.usage.shadow": "Compared for the record only: a task still starts on its first worker.",
++	"managedRuns.usage.quotaPace": "A task starts on the worker and the account this favors. Both are picked when it starts.",
+ 	"managedRuns.usage.readAt": "read {{time}}",
+ 	"managedRuns.usage.state.unread": "not read yet",
+ 	"managedRuns.usage.state.stale": "too old to compare",
+@@ -3827,6 +3832,9 @@
+ 	"managedRuns.choice.recordedSame": "Worker: {{binding}}. Usage would have picked it too: {{workers}}",
+ 	"managedRuns.choice.recordedOther": "Worker: {{binding}}. If usage had decided: {{workers}}",
+ 	"managedRuns.choice.recordedNone": "Worker: {{binding}}. By usage no worker could have taken it: {{workers}}",
++	"managedRuns.choice.paceNow": "Would start now on: {{workers}}",
++	"managedRuns.choice.paceNowNone": "No worker can take it now: {{workers}}",
++	"managedRuns.choice.paceWent": "Picked by the usage left: {{workers}}",
+ 	"managedRuns.choice.then": "then {{worker}}",
+ 	"managedRuns.choice.not": "not {{worker}}",
+ 	"managedRuns.choice.left": "{{window}} {{percent}} left",
+@@ -3836,6 +3844,7 @@
+ 	"managedRuns.choice.out.excluded": "excluded in the settings",
+ 	"managedRuns.choice.out.paid": "bills an API",
+ 	"managedRuns.choice.out.gone": "no longer registered",
++	"managedRuns.choice.out.startFailed": "its model could not be used",
+ 	"managedRuns.choice.out.risk": "not trusted with this risk",
+ 	"managedRuns.choice.out.quota": "at its limit",
+ 	"managedRuns.choice.out.reviewer": "the review needs another company",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 9169bc0d60..c39216f14e 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3712,6 +3712,9 @@
+ 	"managedRuns.taskDecisions.hint": "Estas decisiones aún no se pueden tomar en esta pantalla. Usa la línea de comandos o la API.",
+ 	"managedRuns.capacity.title": "Esperas de capacidad",
+ 	"managedRuns.capacity.waitsFor": "espera {{resource}}",
++	"managedRuns.capacity.noWorker": "ningún worker puede tomarla ahora",
++	"managedRuns.capacity.readingUsage": "leyendo lo que queda de las suscripciones",
++	"managedRuns.capacity.until": "hasta {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "un hueco de worker",
+ 	"managedRuns.capacity.resource.validation_slots": "un hueco de validación",
+ 	"managedRuns.capacity.resource.memory": "memoria",
+@@ -3776,6 +3779,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}, si no {{others}}",
+ 	"managedRuns.plan.workers.reason": "Motivo: {{reason}}",
+ 	"managedRuns.plan.workers.starts": "Una tarea empieza con el primer worker indicado. Otro la toma solo cuando el primero alcanza el límite de su suscripción.",
++	"managedRuns.plan.workers.startsByUsage": "El worker y su cuenta se eligen cuando empieza la tarea, según lo que queda de las suscripciones. Otro la toma cuando se alcanza un límite.",
+ 	"managedRuns.plan.dependsOn": "Después de: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Completada cuando, para {{task}}",
+ 	"managedRuns.plan.view.label": "Vista del plan",
+@@ -3900,6 +3904,7 @@
+ 	"managedRuns.pool.warnings": "Para revisar",
+ 	"managedRuns.usage.title": "Lo que queda de las suscripciones",
+ 	"managedRuns.usage.shadow": "Solo como registro: la tarea sigue empezando con su primer agente.",
++	"managedRuns.usage.quotaPace": "Una tarea empieza en el worker y la cuenta que esto favorece. Ambos se eligen al empezar.",
+ 	"managedRuns.usage.readAt": "leído a las {{time}}",
+ 	"managedRuns.usage.state.unread": "aún no leído",
+ 	"managedRuns.usage.state.stale": "demasiado antiguo para comparar",
+@@ -3915,6 +3920,9 @@
+ 	"managedRuns.choice.recordedSame": "Agente: {{binding}}. El uso también lo habría elegido: {{workers}}",
+ 	"managedRuns.choice.recordedOther": "Agente: {{binding}}. Si hubiera decidido el uso: {{workers}}",
+ 	"managedRuns.choice.recordedNone": "Agente: {{binding}}. Según el uso, ningún agente podría haberla tomado: {{workers}}",
++	"managedRuns.choice.paceNow": "Empezaría ahora en: {{workers}}",
++	"managedRuns.choice.paceNowNone": "Ningún worker puede tomarla ahora: {{workers}}",
++	"managedRuns.choice.paceWent": "Elegido por el uso restante: {{workers}}",
+ 	"managedRuns.choice.then": "luego {{worker}}",
+ 	"managedRuns.choice.not": "no {{worker}}",
+ 	"managedRuns.choice.left": "{{window}}: queda {{percent}}",
+@@ -3924,6 +3932,7 @@
+ 	"managedRuns.choice.out.excluded": "excluido en los ajustes",
+ 	"managedRuns.choice.out.paid": "se cobra por API",
+ 	"managedRuns.choice.out.gone": "ya no está registrado",
++	"managedRuns.choice.out.startFailed": "no se pudo usar su modelo",
+ 	"managedRuns.choice.out.risk": "no autorizado para este riesgo",
+ 	"managedRuns.choice.out.quota": "en su límite",
+ 	"managedRuns.choice.out.reviewer": "la revisión necesita otra empresa",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 14d4a46e0f..5c5c07f156 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3712,6 +3712,9 @@
+ 	"managedRuns.taskDecisions.hint": "Ces décisions ne sont pas encore possibles sur cet écran. Utilisez la ligne de commande ou l'API.",
+ 	"managedRuns.capacity.title": "Attentes de capacité",
+ 	"managedRuns.capacity.waitsFor": "attend {{resource}}",
++	"managedRuns.capacity.noWorker": "aucun worker ne peut la prendre maintenant",
++	"managedRuns.capacity.readingUsage": "lecture de l'usage restant des abonnements",
++	"managedRuns.capacity.until": "jusqu'à {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "une place de worker",
+ 	"managedRuns.capacity.resource.validation_slots": "une place de validation",
+ 	"managedRuns.capacity.resource.memory": "de la mémoire",
+@@ -3776,6 +3779,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}, sinon {{others}}",
+ 	"managedRuns.plan.workers.reason": "Raison : {{reason}}",
+ 	"managedRuns.plan.workers.starts": "Une tâche commence avec le premier worker indiqué. Un autre ne prend le relais que lorsque le premier atteint la limite de son abonnement.",
++	"managedRuns.plan.workers.startsByUsage": "Le worker et son compte sont choisis au démarrage de la tâche, selon l'usage restant des abonnements. Un autre prend le relais lorsqu'une limite est atteinte.",
+ 	"managedRuns.plan.dependsOn": "Après : {{tasks}}",
+ 	"managedRuns.plan.criteria": "Terminée quand, pour {{task}}",
+ 	"managedRuns.plan.view.label": "Vue du plan",
+@@ -3900,6 +3904,7 @@
+ 	"managedRuns.pool.warnings": "À vérifier",
+ 	"managedRuns.usage.title": "Reste des abonnements",
+ 	"managedRuns.usage.shadow": "Pour mémoire seulement : une tâche commence toujours avec son premier agent.",
++	"managedRuns.usage.quotaPace": "Une tâche démarre sur le worker et le compte que cela favorise. Les deux sont choisis au démarrage.",
+ 	"managedRuns.usage.readAt": "lu à {{time}}",
+ 	"managedRuns.usage.state.unread": "pas encore lu",
+ 	"managedRuns.usage.state.stale": "trop ancien pour comparer",
+@@ -3915,6 +3920,9 @@
+ 	"managedRuns.choice.recordedSame": "Agent : {{binding}}. L’usage l’aurait aussi choisi : {{workers}}",
+ 	"managedRuns.choice.recordedOther": "Agent : {{binding}}. Si l’usage avait décidé : {{workers}}",
+ 	"managedRuns.choice.recordedNone": "Agent : {{binding}}. D’après l’usage, aucun agent n’aurait pu la prendre : {{workers}}",
++	"managedRuns.choice.paceNow": "Démarrerait maintenant sur : {{workers}}",
++	"managedRuns.choice.paceNowNone": "Aucun worker ne peut la prendre maintenant : {{workers}}",
++	"managedRuns.choice.paceWent": "Choisi selon l'usage restant : {{workers}}",
+ 	"managedRuns.choice.then": "puis {{worker}}",
+ 	"managedRuns.choice.not": "pas {{worker}}",
+ 	"managedRuns.choice.left": "{{window}} : {{percent}} restants",
+@@ -3924,6 +3932,7 @@
+ 	"managedRuns.choice.out.excluded": "exclu dans les réglages",
+ 	"managedRuns.choice.out.paid": "facturé par API",
+ 	"managedRuns.choice.out.gone": "n’est plus enregistré",
++	"managedRuns.choice.out.startFailed": "son modèle n'a pas pu être utilisé",
+ 	"managedRuns.choice.out.risk": "pas autorisé pour ce risque",
+ 	"managedRuns.choice.out.quota": "à sa limite",
+ 	"managedRuns.choice.out.reviewer": "la revue demande une autre entreprise",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index bc49740db0..200105a41a 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3643,6 +3643,9 @@
+ 	"managedRuns.taskDecisions.hint": "これらの決定はまだこの画面ではできません。コマンドラインまたは API を使ってください。",
+ 	"managedRuns.capacity.title": "容量待ち",
+ 	"managedRuns.capacity.waitsFor": "待つもの: {{resource}}",
++	"managedRuns.capacity.noWorker": "今引き受けられるワーカーがいません",
++	"managedRuns.capacity.readingUsage": "サブスクリプションの残量を読み取り中",
++	"managedRuns.capacity.until": "{{time}}まで",
+ 	"managedRuns.capacity.resource.worker_slots": "ワーカー枠",
+ 	"managedRuns.capacity.resource.validation_slots": "検証枠",
+ 	"managedRuns.capacity.resource.memory": "メモリ",
+@@ -3707,6 +3710,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}、できなければ {{others}}",
+ 	"managedRuns.plan.workers.reason": "理由: {{reason}}",
+ 	"managedRuns.plan.workers.starts": "タスクは最初に書かれたワーカーで始まります。ほかのワーカーは、そのワーカーがサブスクリプションの上限に達したときだけ引き継ぎます。",
++	"managedRuns.plan.workers.startsByUsage": "ワーカーとアカウントは、タスクの開始時にサブスクリプションの残量で決まります。上限に達すると、ほかのワーカーが引き継ぎます。",
+ 	"managedRuns.plan.dependsOn": "先行タスク: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}} の完了条件",
+ 	"managedRuns.plan.view.label": "計画の表示",
+@@ -3831,6 +3835,7 @@
+ 	"managedRuns.pool.warnings": "確認してください",
+ 	"managedRuns.usage.title": "サブスクリプションの残り",
+ 	"managedRuns.usage.shadow": "記録のみです。タスクはこれまでどおり最初のワーカーで始まります。",
++	"managedRuns.usage.quotaPace": "タスクは残りの使用量で選ばれたワーカーとアカウントで開始します。どちらも開始時に決まります。",
+ 	"managedRuns.usage.readAt": "{{time}} に取得",
+ 	"managedRuns.usage.state.unread": "まだ取得していません",
+ 	"managedRuns.usage.state.stale": "古いため比較しません",
+@@ -3846,6 +3851,9 @@
+ 	"managedRuns.choice.recordedSame": "ワーカー: {{binding}}。使用量で選んでも同じ: {{workers}}",
+ 	"managedRuns.choice.recordedOther": "ワーカー: {{binding}}。使用量で選んでいたら: {{workers}}",
+ 	"managedRuns.choice.recordedNone": "ワーカー: {{binding}}。使用量では引き受けられるワーカーがありませんでした: {{workers}}",
++	"managedRuns.choice.paceNow": "今開始する場合: {{workers}}",
++	"managedRuns.choice.paceNowNone": "今引き受けられるワーカーがいません: {{workers}}",
++	"managedRuns.choice.paceWent": "残りの使用量で選択: {{workers}}",
+ 	"managedRuns.choice.then": "次は {{worker}}",
+ 	"managedRuns.choice.not": "対象外 {{worker}}",
+ 	"managedRuns.choice.left": "{{window}} 残り {{percent}}",
+@@ -3855,6 +3863,7 @@
+ 	"managedRuns.choice.out.excluded": "設定で除外",
+ 	"managedRuns.choice.out.paid": "API 課金",
+ 	"managedRuns.choice.out.gone": "登録から消えました",
++	"managedRuns.choice.out.startFailed": "モデルを使用できませんでした",
+ 	"managedRuns.choice.out.risk": "このリスクは任せない設定",
+ 	"managedRuns.choice.out.quota": "上限に到達",
+ 	"managedRuns.choice.out.reviewer": "レビューは別の会社が必要",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 5ba0e54d4b..405672fa83 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3643,6 +3643,9 @@
+ 	"managedRuns.taskDecisions.hint": "이 결정들은 아직 이 화면에서 할 수 없습니다. 명령줄이나 API를 쓰세요.",
+ 	"managedRuns.capacity.title": "용량 대기",
+ 	"managedRuns.capacity.waitsFor": "기다리는 자원: {{resource}}",
++	"managedRuns.capacity.noWorker": "지금 맡을 수 있는 작업자가 없음",
++	"managedRuns.capacity.readingUsage": "구독에 남은 사용량을 읽는 중",
++	"managedRuns.capacity.until": "{{time}}까지",
+ 	"managedRuns.capacity.resource.worker_slots": "worker 슬롯",
+ 	"managedRuns.capacity.resource.validation_slots": "검증 슬롯",
+ 	"managedRuns.capacity.resource.memory": "메모리",
+@@ -3707,6 +3710,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}, 안 되면 {{others}}",
+ 	"managedRuns.plan.workers.reason": "이유: {{reason}}",
+ 	"managedRuns.plan.workers.starts": "태스크는 처음 적힌 작업자로 시작합니다. 다른 작업자는 그 작업자가 구독 한도에 걸렸을 때만 이어받습니다.",
++	"managedRuns.plan.workers.startsByUsage": "작업자와 계정은 태스크가 시작할 때 구독에 남은 사용량으로 정합니다. 구독 한도에 걸리면 다른 작업자가 이어받습니다.",
+ 	"managedRuns.plan.dependsOn": "선행 태스크: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}}의 완료 조건",
+ 	"managedRuns.plan.view.label": "계획 보기",
+@@ -3831,6 +3835,7 @@
+ 	"managedRuns.pool.warnings": "확인할 것",
+ 	"managedRuns.usage.title": "구독에 남은 사용량",
+ 	"managedRuns.usage.shadow": "기록만 합니다. 태스크는 그대로 처음 적힌 작업자로 시작합니다.",
++	"managedRuns.usage.quotaPace": "태스크는 남은 사용량으로 고른 작업자와 계정에서 시작합니다. 둘 다 시작할 때 정합니다.",
+ 	"managedRuns.usage.readAt": "{{time}}에 읽음",
+ 	"managedRuns.usage.state.unread": "아직 읽지 않음",
+ 	"managedRuns.usage.state.stale": "오래되어 견주지 않음",
+@@ -3846,6 +3851,9 @@
+ 	"managedRuns.choice.recordedSame": "작업자: {{binding}}. 사용량으로 골라도 같음: {{workers}}",
+ 	"managedRuns.choice.recordedOther": "작업자: {{binding}}. 사용량으로 골랐다면: {{workers}}",
+ 	"managedRuns.choice.recordedNone": "작업자: {{binding}}. 사용량으로는 맡을 작업자가 없었음: {{workers}}",
++	"managedRuns.choice.paceNow": "지금 시작한다면: {{workers}}",
++	"managedRuns.choice.paceNowNone": "지금 맡을 수 있는 작업자가 없음: {{workers}}",
++	"managedRuns.choice.paceWent": "남은 사용량으로 고름: {{workers}}",
+ 	"managedRuns.choice.then": "다음 {{worker}}",
+ 	"managedRuns.choice.not": "제외 {{worker}}",
+ 	"managedRuns.choice.left": "{{window}} {{percent}} 남음",
+@@ -3855,6 +3863,7 @@
+ 	"managedRuns.choice.out.excluded": "설정에서 제외함",
+ 	"managedRuns.choice.out.paid": "API 과금",
+ 	"managedRuns.choice.out.gone": "등록에서 없어짐",
++	"managedRuns.choice.out.startFailed": "모델을 쓸 수 없었음",
+ 	"managedRuns.choice.out.risk": "이 위험도는 맡기지 않음",
+ 	"managedRuns.choice.out.quota": "한도에 걸림",
+ 	"managedRuns.choice.out.reviewer": "리뷰어와 다른 회사여야 함",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index e0e1982c08..9084aff07c 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3712,6 +3712,9 @@
+ 	"managedRuns.taskDecisions.hint": "Estas decisões ainda não podem ser tomadas nesta tela. Use a linha de comando ou a API.",
+ 	"managedRuns.capacity.title": "Esperas por capacidade",
+ 	"managedRuns.capacity.waitsFor": "aguarda {{resource}}",
++	"managedRuns.capacity.noWorker": "nenhum worker pode assumi-la agora",
++	"managedRuns.capacity.readingUsage": "lendo o que resta das assinaturas",
++	"managedRuns.capacity.until": "até {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "uma vaga de worker",
+ 	"managedRuns.capacity.resource.validation_slots": "uma vaga de validação",
+ 	"managedRuns.capacity.resource.memory": "memória",
+@@ -3776,6 +3779,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}, senão {{others}}",
+ 	"managedRuns.plan.workers.reason": "Motivo: {{reason}}",
+ 	"managedRuns.plan.workers.starts": "Uma tarefa começa no primeiro worker indicado. Outro só assume quando o primeiro atinge o limite da assinatura.",
++	"managedRuns.plan.workers.startsByUsage": "O worker e a conta são escolhidos quando a tarefa começa, pelo que resta das assinaturas. Outro assume quando um limite é atingido.",
+ 	"managedRuns.plan.dependsOn": "Depois de: {{tasks}}",
+ 	"managedRuns.plan.criteria": "Concluída quando, para {{task}}",
+ 	"managedRuns.plan.view.label": "Visualização do plano",
+@@ -3900,6 +3904,7 @@
+ 	"managedRuns.pool.warnings": "Para verificar",
+ 	"managedRuns.usage.title": "O que resta das assinaturas",
+ 	"managedRuns.usage.shadow": "Apenas para registro: a tarefa continua começando com o primeiro agente.",
++	"managedRuns.usage.quotaPace": "Uma tarefa começa no worker e na conta que isto favorece. Ambos são escolhidos no início.",
+ 	"managedRuns.usage.readAt": "lido às {{time}}",
+ 	"managedRuns.usage.state.unread": "ainda não lido",
+ 	"managedRuns.usage.state.stale": "antigo demais para comparar",
+@@ -3915,6 +3920,9 @@
+ 	"managedRuns.choice.recordedSame": "Agente: {{binding}}. O uso também o teria escolhido: {{workers}}",
+ 	"managedRuns.choice.recordedOther": "Agente: {{binding}}. Se o uso tivesse decidido: {{workers}}",
+ 	"managedRuns.choice.recordedNone": "Agente: {{binding}}. Pelo uso, nenhum agente poderia ter assumido: {{workers}}",
++	"managedRuns.choice.paceNow": "Começaria agora em: {{workers}}",
++	"managedRuns.choice.paceNowNone": "Nenhum worker pode assumi-la agora: {{workers}}",
++	"managedRuns.choice.paceWent": "Escolhido pelo uso restante: {{workers}}",
+ 	"managedRuns.choice.then": "depois {{worker}}",
+ 	"managedRuns.choice.not": "não {{worker}}",
+ 	"managedRuns.choice.left": "{{window}}: restam {{percent}}",
+@@ -3924,6 +3932,7 @@
+ 	"managedRuns.choice.out.excluded": "excluído nas configurações",
+ 	"managedRuns.choice.out.paid": "cobrado por API",
+ 	"managedRuns.choice.out.gone": "não está mais registrado",
++	"managedRuns.choice.out.startFailed": "não foi possível usar o modelo",
+ 	"managedRuns.choice.out.risk": "não autorizado para este risco",
+ 	"managedRuns.choice.out.quota": "no limite",
+ 	"managedRuns.choice.out.reviewer": "a revisão precisa de outra empresa",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 20fb883213..d22d27fe0d 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3625,6 +3625,9 @@
+ 	"managedRuns.taskDecisions.hint": "这些决定暂时无法在此界面完成。请使用命令行或 API。",
+ 	"managedRuns.capacity.title": "容量等待",
+ 	"managedRuns.capacity.waitsFor": "等待：{{resource}}",
++	"managedRuns.capacity.noWorker": "现在没有可接手的执行者",
++	"managedRuns.capacity.readingUsage": "正在读取订阅的剩余用量",
++	"managedRuns.capacity.until": "直到 {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "工作进程槽位",
+ 	"managedRuns.capacity.resource.validation_slots": "验证槽位",
+ 	"managedRuns.capacity.resource.memory": "内存",
+@@ -3689,6 +3692,7 @@
+ 	"managedRuns.plan.workers.ordered": "{{worker}}，否则 {{others}}",
+ 	"managedRuns.plan.workers.reason": "理由：{{reason}}",
+ 	"managedRuns.plan.workers.starts": "任务从列出的第一个执行者开始。只有当它达到订阅限额时，其他执行者才会接手。",
++	"managedRuns.plan.workers.startsByUsage": "执行者和账户在任务开始时按订阅的剩余用量确定。达到订阅限额时，由其他执行者接手。",
+ 	"managedRuns.plan.dependsOn": "前置任务: {{tasks}}",
+ 	"managedRuns.plan.criteria": "{{task}} 的完成条件",
+ 	"managedRuns.plan.view.label": "计划视图",
+@@ -3813,6 +3817,7 @@
+ 	"managedRuns.pool.warnings": "请检查",
+ 	"managedRuns.usage.title": "订阅剩余用量",
+ 	"managedRuns.usage.shadow": "仅作记录：任务仍由列出的第一个执行者开始。",
++	"managedRuns.usage.quotaPace": "任务会在按剩余用量选出的执行者和账户上开始，两者都在开始时确定。",
+ 	"managedRuns.usage.readAt": "读取于 {{time}}",
+ 	"managedRuns.usage.state.unread": "尚未读取",
+ 	"managedRuns.usage.state.stale": "数据过旧，不参与比较",
+@@ -3828,6 +3833,9 @@
+ 	"managedRuns.choice.recordedSame": "执行者：{{binding}}。按用量选择也相同：{{workers}}",
+ 	"managedRuns.choice.recordedOther": "执行者：{{binding}}。若按用量选择：{{workers}}",
+ 	"managedRuns.choice.recordedNone": "执行者：{{binding}}。按用量当时没有可用的执行者：{{workers}}",
++	"managedRuns.choice.paceNow": "现在开始的话：{{workers}}",
++	"managedRuns.choice.paceNowNone": "现在没有可接手的执行者：{{workers}}",
++	"managedRuns.choice.paceWent": "按剩余用量选择：{{workers}}",
+ 	"managedRuns.choice.then": "其次 {{worker}}",
+ 	"managedRuns.choice.not": "排除 {{worker}}",
+ 	"managedRuns.choice.left": "{{window}}剩余 {{percent}}",
+@@ -3837,6 +3845,7 @@
+ 	"managedRuns.choice.out.excluded": "已在设置中排除",
+ 	"managedRuns.choice.out.paid": "按 API 计费",
+ 	"managedRuns.choice.out.gone": "已不在注册列表中",
++	"managedRuns.choice.out.startFailed": "其模型无法使用",
+ 	"managedRuns.choice.out.risk": "不承担此风险等级",
+ 	"managedRuns.choice.out.quota": "已达上限",
+ 	"managedRuns.choice.out.reviewer": "审查需要另一家公司",

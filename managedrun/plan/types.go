@@ -307,6 +307,14 @@ func (p *Plan) Binding(t *Task) string {
 	return ""
 }
 
+// Workers are the bindings that may do a task, best first.
+func (p *Plan) Workers(t *Task) []string {
+	if len(t.Role.AllowedBindings) > 0 {
+		return t.Role.AllowedBindings
+	}
+	return p.Providers.AllowedBindings
+}
+
 // Task returns the task with the given ID.
 func (p *Plan) Task(id string) (*Task, bool) {
 	for i := range p.Tasks {

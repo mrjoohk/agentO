@@ -51,11 +51,11 @@ flowchart TD
     manifest --> gitx & digest & pathglob
     validate --> gitx & testresult & digest & pathglob
     review --> gitx & digest
-    router --> budget & digest & fact
+    router --> budget & digest & fact & plan
     sched --> fact & plan & budget
     budget --> fact & plan
     fact --> plan & guidance & quota & digest
-    planner --> plan & digest
+    planner --> plan & digest & quota
     guidance --> digest
     gate --> pathglob
     effect --> gitx
@@ -68,11 +68,11 @@ flowchart TD
 | `digest`, `pathglob`, `gitx`, `testresult`, `hostcap`, `quota` | 없음 |
 | `guidance` | `digest` |
 | `plan` | `digest`, `pathglob` |
-| `planner` | `digest`, `plan` |
+| `planner` | `digest`, `plan`, `quota` |
 | `fact` | `digest`, `guidance`, `plan`, `quota` |
 | `budget` | `fact`, `plan` |
 | `sched` | `budget`, `fact`, `plan` |
-| `router` | `budget`, `digest`, `fact` |
+| `router` | `budget`, `digest`, `fact`, `plan` |
 | `gate` | `pathglob` |
 | `effect`, `apply` | `gitx` |
 | `review`, `envguard` | `digest`, `gitx` |
@@ -125,7 +125,7 @@ AO backend의 adapter가 `engine`의 port(`Workspace`, `Worker`(`TurnPoller` 포
 6. 열린 turn 점검(`guardOpenTurns`, CL-57): `TurnPoller` worker의 도는 turn마다 그 작업 트리의 감시 대상 git 설정을 세션 기준과 비교해, 더해진 줄이 있으면 이 Step의 git 명령 전에 Run을 보류한다.
 7. 기준선: 계획에 쓰인 검증 프로파일마다 기준 SHA에서 기준선 검증을 한다(재구성 뒤에는 대상이 옮겨 간 commit에서도). 기록은 하나씩, 백그라운드면 다음 프로파일의 것도 함께 돈다(CL-134).
 8. 계획 이행(`migrate`): 승인된 이행이 있으면 안전 지점 절차를 한다: 새 일 없이 영향받는 태스크의 열린 turn이 끝나기를 기다리고, 영향받는 항목을 매니페스트에서 빼고, `PlanMigrated`(CL-100). 제안만 된 이행은 영향받는 태스크를 멈춘다(`paused`, CL-103).
-9. 계정 회로 재개: 알린 재개 시각이 지난 계정 회로를 닫고, `wait_quota`로 보류된 태스크를 같은 Attempt로 이어 간다.
+9. 계정 회로 재개: 알린 재개 시각이 지난 계정 회로를 닫고, `wait_quota`로 보류된 태스크를 같은 Attempt로 이어 간다. 회로의 이름은 태스크의 `LimitKey`(규칙이 고른 묶음, 없으면 binding)다(CL-168).
 10. 적용: `applying` 단계면 ref 무결성 확인 → 적용 효과(A1·A2·A3) → `ApplyCompleted`/`ApplyFailed`.
 11. 대상 이동 뒤 재구성(`rebaseOnMovedTarget`): `awaiting_apply_approval`에서 적용이 대상 이동으로 거부됐으면 대상이 있는 commit 위에 항목을 차례로 다시 쌓는다. 그 결과는 기준선·통합·최종 검증을 다시 지나 새 최종 패키지가 된다(6.42).
 12. 통합 검증: 매니페스트 버전이 검증된 버전보다 크면 통합 검증을 한다. 비교 기준은 Run 기준선(B0)이고, 새 실패는 그 버전이 바꾼 태스크(`changedTask`: 덧붙이거나 Replace한 항목)에 귀속해 `IntegrationValidated.attributed_to`에 남긴다. 이 단계는 검증 사실 하나만 기록한다. 검증이 백그라운드로 돌거나(CL-135) host 용량을 기다리면(CL-139) 이 Step은 아래 18의 태스크 진행만 한다. host를 기다리는 동안 그 Run의 태스크는 host에 다른 것을 묻지 않는다(run 범위 대기 `integration_first`).
@@ -133,7 +133,7 @@ AO backend의 adapter가 `engine`의 port(`Workspace`, `Worker`(`TurnPoller` 포
 14. 통합: 채택된 항목이 있으면 채택 순서대로 하나를 통합한다(ref 무결성 확인 → Append 또는 Replace → 계약 소비자 stale 표시 → CAS 갱신 효과 → 사실). stale 표시를 ref 이동보다 먼저 해서, 그 사이 장애가 나도 표시가 사라지지 않는다. 처음 덧붙일 때 충돌하면 그 태스크의 새 attempt가 tip 위에서 푼다(CL-104).
 15. 라우팅: `routing` 상태 태스크의 경로를 결정한다(구독 한도면 대기 또는 인계, CL-84). 이어서 계약 결함 후속(`reopenWaitedProducers`): `waiting_producer:<P>`로 보류된 소비자의 경로 뒤에 P의 `TaskReopened`가 없으면(두 사실 사이 장애) P를 다시 연다.
 16. stale 후속: `stale` 태스크를 `TaskReopened`로 다시 연다.
-17. 예약: `sched.Select`가 고른 태스크를 host 게이트가 worker 시작을 받으면 `DispatchReserved`로 예약한다(B17).
+17. 예약: `sched.Select`가 고른 태스크를 host 게이트가 worker 시작을 받으면 `DispatchReserved`로 예약한다(B17). `quota_pace`면 다른 한도를 모두 지난 태스크마다 규칙(`quota.Rank`)이 worker와 계정을 고르고, 맡을 수 없으면 이유와 시각을 대기로 남긴다. 쓸 수 있는 모델이 하나도 없으면 태스크를 보류한다(CL-168).
 18. 진행: 태스크별로 다음 전이를 하나 수행한다(작업 공간 → 세션 환경·push 차단 확인·기준 기록 → worker 시작 → 보고 대기(`TurnPoller`면 한 번 보고 다음 태스크로) → 수리 전송(회전·인계는 새 세션이라 환경·확인·기준을 다시) → 감시 대상 설정 비교·push 차단 재확인 → 고정 → 검증 → 리뷰(리뷰어 세션 환경, 리뷰 뒤 비교) → 채택). 재개·검증·리뷰는 host 게이트를 거친다. 수리 전송 전에 agent_minutes, 검증 전에 validation_minutes 잔여를 본다. push guard 보류의 retry는 회전으로 이어진다.
 19. 최종: 모든 태스크가 통합 또는 포기이고 통합된 태스크가 하나 이상이며 마지막 매니페스트 버전이 통합 검증을 통과하면 최종 검증과 최종 패키지를 만든다.
 
@@ -145,7 +145,7 @@ ref 무결성 확인(`checkRefs`)은 통합과 적용 직전에 한다. 사실�
 |---|---|---|---|
 | 병렬 실행 | 독립 태스크 동시 실행 | `TurnPoller` worker(AO 세션)면 독립 태스크의 turn이 함께 돈다(B16, CL-57). 검증과 리뷰어 호출도 Step 밖에서 돌고(CL-128, CL-130), 한 Run의 검증은 여러 개가 함께 돈다(CL-134). 실제 daemon·Codex worker로 두 turn이 겹침(B12 2차) | 한 Run 안의 리뷰 병렬, 통합 검증이 host를 기다리는 이유에 따라 덜 막기 |
 | F-MERGE | 충돌 해결 worker | 처음 통합(append)의 충돌은 그 태스크의 새 attempt가 tip 위에서 푼다(CL-104). 재작업 항목의 교체 충돌과 대상 이동 뒤 재구성 충돌은 보류 | 교체·재구성 충돌의 해결 worker(설계가 먼저) |
-| F-QUOTA 인계 | `DecideHandoff`로 인계 | 재개 시각이 30분 안이면 대기, 아니면 태스크의 다른 허용 binding으로 인계(태스크당 1회, CL-84) | 실제 한도에서의 인계 실측 |
+| F-QUOTA 인계 | `DecideHandoff`로 인계 | 재개 시각이 30분 안이면 대기, 아니면 태스크의 다른 허용 binding으로 인계(태스크당 1회, CL-84). `quota_pace`면 규칙의 순서로, 같은 binding의 다른 계정으로도(CL-168) | 실제 한도에서의 인계 실측 |
 | 코드 의존 소비자 | 생산자 재채택 때 stale | 통합 검증으로만 확인 | stale 규칙 추가 |
 | 리뷰 이의·재리뷰 | `Dispute`, `Rereview`, `SettleDisputes` | engine 연결(2026-11-16, B12 F10): worker 보고의 이의 → F-DISPUTE → dispute 모드 재리뷰 1회 | 뒤 리뷰에서 같은 지적 재발 억제 |
 | 취소 정리 | 작업 공간 정리 | 취소는 정리하지 않는다(증거 ref는 남김). 끝난 Run의 `cleanup_run`이 attempt 작업 트리·브랜치·검증 작업 트리를 지운다(B19, CL-119·CL-126) | 검증 로그의 보존 기간, 오래된 Run의 자동 정리 |

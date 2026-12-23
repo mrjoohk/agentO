@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/planner"
@@ -280,5 +281,42 @@ func TestCheckWorkersSaysWhatTheAgentOwes(t *testing.T) {
 		if len(planner.CheckWorkers(p, assigning(), map[string]bool{"T01": true})) != 0 || len(planner.CheckWorkers(p, defaults(), nil)) != 0 {
 			t.Errorf("%s: asked about a settled task or without workers to assign", name)
 		}
+	}
+}
+
+// When the host picks among the workers at the start, the agent learns how
+// much is left of each in a word, and that one fitting worker is enough for
+// a review by another company. Otherwise it hears neither.
+func TestBriefTellsTheSupply(t *testing.T) {
+	r, _ := request().Normalize()
+	brief := func(set func(*planner.Defaults)) string {
+		d := assigning()
+		set(&d)
+		d, err := d.Normalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return planner.RenderBrief(planner.Brief{Request: r, Defaults: d})
+	}
+	at := time.Date(2030, 1, 7, 12, 34, 0, 0, time.UTC)
+	text := brief(func(d *planner.Defaults) {
+		d.AnyWorker, d.SupplyReadAt = true, &at
+		d.Workers[0].Supply, d.Workers[1].Supply = "plenty", "low"
+	})
+	for _, want := range []string{"| sandbox | hard changes | plenty\n", "| careful edits | low\n", "| (no note) | unknown\n",
+		"(read at 2030-01-07 12:34 UTC)", "at least one of its workers must be of"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("brief lacks %q", want)
+		}
+	}
+	if strings.Contains(text, "its first worker must be of another") {
+		t.Error("the brief still asks for the first worker")
+	}
+	if text := brief(func(d *planner.Defaults) { d.AnyWorker = true }); !strings.Contains(text, "(never read yet)") {
+		t.Error("the brief does not say that nothing was read")
+	}
+	text = brief(func(d *planner.Defaults) { d.Workers[0].Supply = "plenty" })
+	if strings.Contains(text, "plenty") || !strings.Contains(text, "its first worker must be of another") {
+		t.Error("without the rule the brief speaks of what is left")
 	}
 }

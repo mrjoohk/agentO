@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -21,6 +22,9 @@ type WorkspaceSpec struct {
 	// Binding is the worker CLI binding of the attempt. A session adapter
 	// that starts the agent together with the work tree (AO) needs it.
 	Binding string
+	// Account is the host's ID of the account it runs on, "" for the host's
+	// default.
+	Account string
 }
 
 // WorkspaceInfo is a created work tree.
@@ -90,9 +94,11 @@ type WorkerRequest struct {
 	AttemptID string
 	Workspace string
 	Binding   string
-	Env       []string
-	Kind      string
-	Round     int
+	// Account is as in WorkspaceSpec: a new session of the attempt runs there.
+	Account string
+	Env     []string
+	Kind    string
+	Round   int
 	// RequestID is unique per instruction and stable when the same
 	// instruction is sent again after a crash; the session adapter uses it
 	// (AO clientRequestId) to drop duplicates.
@@ -107,7 +113,8 @@ type WorkerOutcome struct {
 	ScopeExtension []string
 	RulesDigest    string
 	DurationMS     int64
-	// Signal is a provider limit seen during the turn: quota, context, auth.
+	// Signal is a provider limit seen during the turn: quota, context, auth,
+	// or SignalModel.
 	Signal  string
 	ResetAt *time.Time
 	Report  json.RawMessage
@@ -115,6 +122,15 @@ type WorkerOutcome struct {
 
 // SessionState is a worker session state.
 type SessionState string
+
+// SignalModel is a WorkerOutcome.Signal: the provider does not let the
+// account use the worker's model, so the turn did nothing.
+const SignalModel = "model"
+
+// ErrModelUnusable is wrapped by a Workspace or Worker whose session cannot
+// be started with the worker's model (or its effort): the host or the
+// provider refuses it. Not for a sign-in, network or usage-limit failure.
+var ErrModelUnusable = errors.New("engine: the worker's model cannot be used")
 
 // Session states.
 const (

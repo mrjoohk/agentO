@@ -126,8 +126,11 @@ type Deps struct {
 	WorkerRules func() *plan.WorkerRules
 	// Assignment compares the workers a task may go to by what is left of
 	// their subscriptions (B23). It is asked once per round of reservations,
-	// inside the Step: it answers from what the host last read. Nil, or a nil
-	// answer: a task goes to its first worker and nothing is compared.
+	// per handoff and per plan check, inside the Step or the command: it
+	// answers from what the host last read. With AssignQuotaPace its rule
+	// decides which worker, on which account, gets a task and a handoff. Nil,
+	// or a nil answer: a task goes to its first worker, a handoff to the next
+	// one, and nothing is compared.
 	Assignment func() *Assignment
 	// PaidBindings are CLI bindings that bill an API. A task is never handed
 	// off to one (D09: no automatic switch to a paid API).

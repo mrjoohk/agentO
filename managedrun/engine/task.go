@@ -67,7 +67,7 @@ func (c *Controller) advance(ctx context.Context, st *runState, task string) (bo
 
 // start creates the attempt work tree and starts the worker (IF-05).
 func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
-	spec := WorkspaceSpec{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, BaseSHA: tv.BaseSHA, Branch: tv.Branch, Binding: tv.Binding}
+	spec := WorkspaceSpec{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, BaseSHA: tv.BaseSHA, Branch: tv.Branch, Binding: tv.Binding, Account: tv.Account}
 	// A session adapter (AO) learns the path only when it creates the work
 	// tree: Path is then "" before Create, and the path Create returns (or,
 	// after a crash, a later Path lookup) is used.
@@ -96,6 +96,11 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 		}
 		if unk, uerr := c.effectUnknown(ctx, st, rec, err); unk || uerr != nil {
 			return true, uerr
+		}
+		if errors.Is(err, ErrModelUnusable) {
+			if released, rerr := c.unusableModel(ctx, st, tv, err.Error()); released || rerr != nil {
+				return true, rerr
+			}
 		}
 		_, herr := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
 			Reason: "work tree could not be created", Detail: err.Error(), Class: string(router.FInfra)})
@@ -130,7 +135,7 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 	rec, err = c.runEffect(ctx, effect.Record{Kind: effect.KindWorkerStart, IdemKey: "start:" + tv.Attempt, RunID: st.runID,
 		TaskID: pt.ID, Target: tv.Attempt, Meta: map[string]string{"push_guard": string(mustJSON(guard))}}, func() error {
 		return c.d.Worker.Send(ctx, WorkerRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: path,
-			Binding: tv.Binding, Env: env, Kind: SendStart, Round: 0, RequestID: "start:" + tv.Attempt, Instruction: instr})
+			Binding: tv.Binding, Account: tv.Account, Env: env, Kind: SendStart, Round: 0, RequestID: "start:" + tv.Attempt, Instruction: instr})
 	})
 	if err != nil {
 		if stopping(ctx) {
@@ -138,6 +143,11 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 		}
 		if unk, uerr := c.effectUnknown(ctx, st, rec, err); unk || uerr != nil {
 			return true, uerr
+		}
+		if errors.Is(err, ErrModelUnusable) {
+			if released, rerr := c.unusableModel(ctx, st, tv, err.Error()); released || rerr != nil {
+				return true, rerr
+			}
 		}
 		_, herr := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
 			Reason: "worker could not be started", Detail: err.Error(), Class: string(router.FInfra)})
@@ -230,6 +240,13 @@ func (c *Controller) waitTurn(ctx context.Context, st *runState, tv *fact.TaskVi
 // stopped it (fact.StoppedTurn, fact.StoppedAgent), empty when it ended by
 // itself: a stopped turn used at least the time the engine saw it run.
 func (c *Controller) reportTurn(ctx context.Context, st *runState, tv *fact.TaskView, out WorkerOutcome, stopped string) (bool, error) {
+	if out.Signal == SignalModel {
+		if released, err := c.refusedFirstTurn(ctx, st, tv, out); released || err != nil {
+			return released, err
+		}
+		// Not an attempt the rule can send elsewhere: a turn without a report.
+		out.Signal = ""
+	}
 	if stopped != "" {
 		worked := c.turnClock(tv).worked
 		out.DurationMS = max(out.DurationMS, worked.Milliseconds())
@@ -286,7 +303,7 @@ func (c *Controller) sendRepair(ctx context.Context, st *runState, pt *plan.Task
 	}
 	brief := c.repairBrief(st, pt, tv)
 	req := WorkerRequest{RunID: st.runID, TaskID: tv.ID, AttemptID: tv.Attempt, Workspace: tv.Workspace,
-		Binding: tv.Binding, Kind: kind, Round: repairRounds(tv), RequestID: fmt.Sprintf("%s:%d", tv.Attempt, tv.LastSeq),
+		Binding: tv.Binding, Account: tv.Account, Kind: kind, Round: repairRounds(tv), RequestID: fmt.Sprintf("%s:%d", tv.Attempt, tv.LastSeq),
 		Instruction: brief.Text}
 	pl := fact.RepairSentPayload{AttemptID: tv.Attempt, BriefDigest: brief.Digest, Round: repairRounds(tv), RequestID: req.RequestID}
 	if startsSession[kind] {
@@ -816,30 +833,37 @@ const DefaultQuotaWaitLimit = 30 * time.Minute
 
 // handoff decides whether a task that hit its subscription limit moves to
 // another CLI binding (draft 11.3). The candidates are the task's other
-// allowed bindings, in plan order; one whose own account is limited, one
+// allowed bindings, in plan order, or, when the rule assigns the work, its
+// workers in the rule's order, each on each of its accounts (choice, B23);
+// one whose own account is limited, one
 // that bills an API, and one not known to be of another provider than the
 // reviewer (when the review must come from another one) are not taken. One handoff per task by default
 // (budget). The decision and its reasons go into the route fact.
-func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) router.HandoffDecision {
-	allowed := pt.Role.AllowedBindings
-	if len(allowed) == 0 {
-		allowed = st.plan.Providers.AllowedBindings
-	}
+func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) (router.HandoffDecision, *fact.DispatchChoice) {
 	var alts []router.Binding
-	for _, b := range allowed {
-		if b == tv.Binding {
-			continue
+	var choice *fact.DispatchChoice
+	if a := c.assignment(); a.assigns() {
+		choice = c.choose(a, st.plan, st.proj.Run, pt, busyLimits(st.proj))
+		for _, o := range choice.Options {
+			alts = append(alts, router.Binding{Name: o.Binding, Account: o.Account, QuotaKey: o.Key, Ready: o.Excluded == "", Why: o.Excluded,
+				Paid: c.d.PaidBindings[o.Binding], Vendor: c.vendor(o.Binding)})
 		}
-		ready := st.proj.Run.Breakers[b] != fact.BreakerLimited && (c.d.BindingReady == nil || c.d.BindingReady(b))
-		alts = append(alts, router.Binding{Name: b, Ready: ready, Paid: c.d.PaidBindings[b], Vendor: c.vendor(b)})
+	} else {
+		for _, b := range st.plan.Workers(pt) {
+			if b == tv.Binding {
+				continue
+			}
+			ready := st.proj.Run.Breakers[b] != fact.BreakerLimited && (c.d.BindingReady == nil || c.d.BindingReady(b))
+			alts = append(alts, router.Binding{Name: b, Ready: ready, Paid: c.d.PaidBindings[b], Vendor: c.vendor(b)})
+		}
 	}
-	in := router.HandoffInput{Class: router.FQuota, Current: tv.Binding, Now: c.now(), WaitLimit: c.d.QuotaWaitLimit,
+	in := router.HandoffInput{Class: router.FQuota, Current: tv.Binding, CurrentAccount: tv.Account, Now: c.now(), WaitLimit: c.d.QuotaWaitLimit,
 		HandoffRemaining: st.led.Remaining(tv.ID, budget.Handoff), Alternatives: alts,
 		Reviewer: c.d.ReviewerBinding, ReviewerVendor: c.vendor(c.d.ReviewerBinding), RequireDifferentReviewer: pt.NeedsDifferentProvider()}
-	if at, ok := st.proj.Run.BreakerResetAt[tv.Binding]; ok {
+	if at, ok := st.proj.Run.BreakerResetAt[tv.LimitKey()]; ok {
 		in.ResetAt = &at
 	}
-	return router.DecideHandoff(in)
+	return router.DecideHandoff(in), choice
 }
 
 // route asks the failure router what to do with a task in routing.
@@ -852,17 +876,19 @@ func (c *Controller) route(ctx context.Context, st *runState, task string) (bool
 	sig := c.signal(st, pt, tv, cause)
 	cls := router.Classify(sig)
 	dec := router.Decide(sig, cls, st.led, tv.Routes)
-	target := ""
+	pl := fact.RouteDecidedPayload{}
 	if dec.Action == fact.ActWaitQuota {
 		// The task would wait for its subscription: hand it to another
 		// allowed binding instead when the wait is long or unknown.
-		if h := c.handoff(st, pt, tv); h.Action == fact.ActHandoff {
-			dec.Action, dec.Bucket, target = fact.ActHandoff, budget.Handoff, h.Target
+		if h, choice := c.handoff(st, pt, tv); h.Action == fact.ActHandoff {
+			dec.Action, dec.Bucket = fact.ActHandoff, budget.Handoff
 			dec.Reason = "subscription limit reached on " + tv.Binding + ": " + strings.Join(h.Reasons, "; ")
+			pl.Target, pl.TargetAccount, pl.TargetQuotaKey, pl.Choice = h.Target, h.TargetAccount, h.TargetQuotaKey, choice
 		}
 	}
-	f, err := fact.New(st.runID, fact.RouteDecided, fact.RouteDecidedPayload{AttemptID: tv.Attempt, Class: string(dec.Class),
-		Action: dec.Action, Bucket: dec.Bucket, Signature: dec.Signature, Escalate: dec.Escalate, Reason: dec.Reason, Producer: dec.Producer, Target: target})
+	pl.AttemptID, pl.Class, pl.Action, pl.Bucket = tv.Attempt, string(dec.Class), dec.Action, dec.Bucket
+	pl.Signature, pl.Escalate, pl.Reason, pl.Producer = dec.Signature, dec.Escalate, dec.Reason, dec.Producer
+	f, err := fact.New(st.runID, fact.RouteDecided, pl)
 	if err != nil {
 		return false, err
 	}

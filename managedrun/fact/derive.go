@@ -108,8 +108,12 @@ type TaskView struct {
 	Branch    string `json:"branch,omitempty"`
 	Binding   string `json:"binding,omitempty"`
 	Workspace string `json:"workspace,omitempty"`
-	// Choice is how the task's workers compared when Binding was reserved;
-	// nil when they were not compared, or the task was handed off since.
+	// Account and QuotaKey are where the rule sent the attempt
+	// (DispatchReservedPayload); empty when the binding alone was chosen.
+	Account  string `json:"account,omitempty"`
+	QuotaKey string `json:"quota_key,omitempty"`
+	// Choice is how the task's workers compared when Binding was reserved, or
+	// when the task was handed off to it; nil when they were not compared.
 	Choice *DispatchChoice `json:"choice,omitempty"`
 
 	// TurnOpen is true while a worker turn is in flight (instruction sent,
@@ -163,6 +167,16 @@ type TaskView struct {
 	Adopted           *Adoption `json:"adopted,omitempty"`
 	IntegratedVersion int       `json:"integrated_version,omitempty"`
 	LastSeq           int64     `json:"last_seq"`
+}
+
+// LimitKey names the subscription limit the attempt uses: the one the rule
+// chose it by, else its binding. The run's breakers and its count of workers
+// per account go by it.
+func (t *TaskView) LimitKey() string {
+	if t.QuotaKey != "" {
+		return t.QuotaKey
+	}
+	return t.Binding
 }
 
 // ManifestView is the run's integration manifest as seen in the facts.
@@ -250,8 +264,10 @@ type RunView struct {
 	Breakers     map[string]string `json:"breakers"`
 	// BreakerResetAt is the announced reset time of a limited account.
 	BreakerResetAt map[string]time.Time `json:"breaker_reset_at"`
-	UnknownEffects []string             `json:"unknown_effects"`
-	LastSeq        int64                `json:"last_seq"`
+	// Unusable are the workers whose model could not be used in this run.
+	Unusable       []UnusableWorker `json:"unusable,omitempty"`
+	UnknownEffects []string         `json:"unknown_effects"`
+	LastSeq        int64            `json:"last_seq"`
 }
 
 // States of a plan migration.
@@ -816,6 +832,9 @@ func (d *deriver) apply(f Fact) {
 		if t := d.task(f); t != nil && (t.State == StateHeld || t.State == StateWaitingInput) {
 			heldOn := t.HoldReason
 			t.HoldReason, t.HoldClass = "", ""
+			if strings.HasPrefix(heldOn, HoldNoWorker) && pl.Decision != DecisionAbandon {
+				d.tryWorkersAgain(t.ID)
+			}
 			switch pl.Decision {
 			case DecisionAbandon:
 				t.Attempt, t.RepairPending, t.TurnOpen, t.DeferredRepair = "", false, false, false
@@ -868,10 +887,16 @@ func (d *deriver) applyTask(f Fact) {
 		pl := decode[DispatchReservedPayload](f)
 		*t = TaskView{ID: t.ID, State: StateReserved, Routes: t.Routes, Reopens: t.Reopens, ApprovedScope: t.ApprovedScope,
 			Adopted: t.Adopted, IntegratedVersion: t.IntegratedVersion, LastSeq: f.Seq,
-			Attempt: firstNonEmpty(f.AttemptID, pl.AttemptID), AttemptN: pl.N, BaseSHA: pl.BaseSHA, Branch: pl.Branch, Binding: pl.Binding, Choice: pl.Choice}
+			Attempt: firstNonEmpty(f.AttemptID, pl.AttemptID), AttemptN: pl.N, BaseSHA: pl.BaseSHA, Branch: pl.Branch, Binding: pl.Binding,
+			Account: pl.Account, QuotaKey: pl.QuotaKey, Choice: pl.Choice}
 	case ReservationReleased:
+		pl := decode[ReservationReleasedPayload](f)
+		if u := pl.Unusable; u != nil && !d.p.Run.CannotUse(u.Binding, u.Account) {
+			d.p.Run.Unusable = append(d.p.Run.Unusable, *u)
+		}
 		if current(t, f.AttemptID) {
-			t.State, t.Attempt = stateWaiting, ""
+			// The attempt may have had a session and a first turn (Unusable).
+			t.State, t.Attempt, t.TurnOpen, t.TurnRequest = stateWaiting, "", false, ""
 		}
 	case AttemptStarted:
 		pl := decode[AttemptStartedPayload](f)
@@ -898,11 +923,11 @@ func (d *deriver) applyTask(f Fact) {
 		}
 		t.TurnOpen, t.LastReport, t.ScopeExtension = false, pl.Status, pl.ScopeExtension
 		t.AgentStopped = pl.Stopped == StoppedAgent
-		if pl.Signal == "quota" && t.Binding != "" {
-			d.p.Run.Breakers[t.Binding] = BreakerLimited
-			delete(d.p.Run.BreakerResetAt, t.Binding)
+		if limit := t.LimitKey(); pl.Signal == "quota" && limit != "" {
+			d.p.Run.Breakers[limit] = BreakerLimited
+			delete(d.p.Run.BreakerResetAt, limit)
 			if pl.ResetAt != nil {
-				d.p.Run.BreakerResetAt[t.Binding] = pl.ResetAt.UTC()
+				d.p.Run.BreakerResetAt[limit] = pl.ResetAt.UTC()
 			}
 		}
 		if pl.Status == ReportDone && pl.Signal == "" {
@@ -969,7 +994,7 @@ func (d *deriver) applyTask(f Fact) {
 				// The attempt continues on another CLI binding (draft 11.3):
 				// its next session, its account limit and its breaker are
 				// that binding's from here on.
-				t.Binding, t.Choice = pl.Target, nil
+				t.Binding, t.Account, t.QuotaKey, t.Choice = pl.Target, pl.TargetAccount, pl.TargetQuotaKey, pl.Choice
 			}
 		case ActRetryValidation:
 			t.State = StateValidating
@@ -1182,14 +1207,14 @@ func (d *deriver) resumeCapacity() {
 		return
 	}
 	lim := d.pl.Limits.WithDefaults()
-	running, perBinding := 0, map[string]int{}
+	running, perLimit := 0, map[string]int{}
 	resuming := func(t *TaskView) bool {
 		return t.State == StateImplementing && t.RepairPending && t.Resuming
 	}
 	for _, id := range d.order {
 		if t := d.tasks[id]; workerActive(t.State) && !resuming(t) {
 			running++
-			perBinding[t.Binding]++
+			perLimit[t.LimitKey()]++
 		}
 	}
 	for _, id := range d.order {
@@ -1198,13 +1223,43 @@ func (d *deriver) resumeCapacity() {
 			continue
 		}
 		accountCap := d.pl.Providers.MaxConcurrentPerAccount[t.Binding]
-		if running >= lim.MaxParallelWorkers || (accountCap > 0 && perBinding[t.Binding] >= accountCap) {
+		if running >= lim.MaxParallelWorkers || (accountCap > 0 && perLimit[t.LimitKey()] >= accountCap) {
 			t.WaitCapacity = true
 			continue
 		}
 		running++
-		perBinding[t.Binding]++
+		perLimit[t.LimitKey()]++
 	}
+}
+
+// CannotUse reports whether the run found that the worker's model cannot be
+// used on the account.
+func (r *RunView) CannotUse(binding, account string) bool {
+	for _, u := range r.Unusable {
+		if u.Binding == binding && u.Account == account {
+			return true
+		}
+	}
+	return false
+}
+
+// tryWorkersAgain forgets that the models of the task's workers could not be
+// used: the owner retried the task held for it.
+func (d *deriver) tryWorkersAgain(task string) {
+	if d.pl == nil {
+		return
+	}
+	pt, ok := d.pl.Task(task)
+	if !ok {
+		return
+	}
+	var left []UnusableWorker
+	for _, u := range d.p.Run.Unusable {
+		if !containsString(d.pl.Workers(pt), u.Binding) {
+			left = append(left, u)
+		}
+	}
+	d.p.Run.Unusable = left
 }
 
 func (d *deriver) depSatisfied(dep plan.Dependency) bool {

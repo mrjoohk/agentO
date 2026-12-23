@@ -341,3 +341,20 @@ func TestDecideMergeConflictMarkers(t *testing.T) {
 		t.Fatalf("budget spent: %+v", d)
 	}
 }
+
+// With accounts the same binding on another account may take over, the
+// account that is limited may not, and one that is left out says why.
+func TestDecideHandoffAcrossAccounts(t *testing.T) {
+	in := HandoffInput{Class: FQuota, Current: "worker", CurrentAccount: "one", HandoffRemaining: 1, Alternatives: []Binding{
+		{Name: "worker", Account: "one", QuotaKey: "k/one", Ready: true}, {Name: "other", Account: "x", Why: "long_reserve"},
+		{Name: "worker", Account: "two", QuotaKey: "k/two", Ready: true}}}
+	d := DecideHandoff(in)
+	if d.Action != fact.ActHandoff || d.Target != "worker" || d.TargetAccount != "two" || d.TargetQuotaKey != "k/two" ||
+		!strings.Contains(strings.Join(d.Reasons, "; "), "other is left out (long_reserve)") {
+		t.Fatalf("%+v", d)
+	}
+	in.Alternatives = in.Alternatives[:2]
+	if d := DecideHandoff(in); d.Action == fact.ActHandoff || d.TargetAccount != "" {
+		t.Fatalf("%+v", d)
+	}
+}

@@ -11,6 +11,12 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 )
 
+// Pick says which worker a task goes to when the host chooses among its
+// workers: a binding, or why the task cannot start now (skip). It is asked
+// for a task every other limit lets through, in the order tasks are taken,
+// and a task it gives a binding is selected.
+type Pick func(pt *plan.Task) (binding, skip string)
+
 // Selection is a task to reserve now.
 type Selection struct {
 	TaskID  string `json:"task_id"`
@@ -46,7 +52,10 @@ func Active(s fact.TaskState) bool {
 // tasks that declare the same exclusive resource are never taken in the
 // same round. Every selection starts from the current manifest tip (the
 // plan base before anything is integrated).
-func Select(p *plan.Plan, proj fact.Projection, led budget.Ledger) Result {
+//
+// With pick nil a task goes to its first worker, and waits while that one's
+// account is limited or at its cap; else pick decides both.
+func Select(p *plan.Plan, proj fact.Projection, led budget.Ledger, pick Pick) Result {
 	res := Result{Selected: []Selection{}, Skipped: []Skip{}}
 	if p == nil {
 		return res
@@ -106,10 +115,10 @@ func Select(p *plan.Plan, proj fact.Projection, led budget.Ledger) Result {
 		case running >= lim.MaxParallelWorkers:
 			res.Skipped = append(res.Skipped, Skip{TaskID: c.id, Reason: "worker_capacity"})
 			continue
-		case proj.Run.Breakers[binding] == fact.BreakerLimited:
+		case pick == nil && proj.Run.Breakers[binding] == fact.BreakerLimited:
 			res.Skipped = append(res.Skipped, Skip{TaskID: c.id, Reason: "quota:" + binding})
 			continue
-		case p.Providers.MaxConcurrentPerAccount[binding] > 0 && perBinding[binding] >= p.Providers.MaxConcurrentPerAccount[binding]:
+		case pick == nil && p.Providers.MaxConcurrentPerAccount[binding] > 0 && perBinding[binding] >= p.Providers.MaxConcurrentPerAccount[binding]:
 			res.Skipped = append(res.Skipped, Skip{TaskID: c.id, Reason: "account_capacity:" + binding})
 			continue
 		case led.Remaining(c.id, budget.AgentMinutes) <= 0:
@@ -126,6 +135,13 @@ func Select(p *plan.Plan, proj fact.Projection, led budget.Ledger) Result {
 		if conflict != "" {
 			res.Skipped = append(res.Skipped, Skip{TaskID: c.id, Reason: conflict})
 			continue
+		}
+		if pick != nil {
+			var skip string
+			if binding, skip = pick(pt); skip != "" {
+				res.Skipped = append(res.Skipped, Skip{TaskID: c.id, Reason: skip})
+				continue
+			}
 		}
 		for _, r := range pt.ExclusiveResources {
 			taken[r] = c.id

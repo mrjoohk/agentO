@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+	"github.com/aoagents/agent-orchestrator/managedrun/quota"
 )
 
 // ErrRequest is the sentinel for an invalid request package.
@@ -124,6 +126,9 @@ type WorkerInfo struct {
 	Sandboxed bool
 	// Note is the owner's line on what it is good for.
 	Note string
+	// Supply says in one word how much of its subscription was left when it
+	// was last read (quota.Supply), "" when the host does not say.
+	Supply string
 }
 
 // MaxWorkersPerTask bounds how many workers the agent names for one task.
@@ -148,6 +153,11 @@ type Defaults struct {
 	// and why. WorkerBinding is what it takes when nothing speaks for another.
 	// Empty: tasks get WorkerBinding, as the owner set it.
 	Workers []WorkerInfo
+	// AnyWorker is true when the host picks among a task's workers at its
+	// start, by what is left of their subscriptions.
+	AnyWorker bool
+	// SupplyReadAt is when the Supply of the workers was read.
+	SupplyReadAt *time.Time
 	// Profiles are the registered validation profiles; ValidationProfile is
 	// the one a task gets when it names none, IntegrationProfile and
 	// FinalProfile check the integrated result.
@@ -329,6 +339,14 @@ func RenderBrief(b Brief) string {
 		p("## Workers")
 		p("You decide which of these does each task. One line each: the worker id, the company of its model, the highest")
 		p("task risk it may take, whether what it runs stays in a sandbox, and what the owner says it is good for.")
+		if d.AnyWorker {
+			at := "never read yet"
+			if d.SupplyReadAt != nil {
+				at = "read at " + d.SupplyReadAt.UTC().Format("2006-01-02 15:04 UTC")
+			}
+			p("Last comes how much of its subscription is left (%s): plenty, normal, low or unknown. The host picks among the", at)
+			p("workers a task names when the task starts, by what is left then: name every worker that is good enough for it.")
+		}
 		for _, w := range d.Workers {
 			risk, box, note := w.MaxRisk, "no sandbox", oneLine(w.Note)
 			if risk == "" {
@@ -340,7 +358,15 @@ func RenderBrief(b Brief) string {
 			if note == "" {
 				note = "(no note)"
 			}
-			p("- %s | %s | up to %s risk | %s | %s", w.ID, orUnknown(w.Vendor), risk, box, note)
+			line := fmt.Sprintf("- %s | %s | up to %s risk | %s | %s", w.ID, orUnknown(w.Vendor), risk, box, note)
+			if d.AnyWorker {
+				supply := w.Supply
+				if supply == "" {
+					supply = quota.SupplyUnknown
+				}
+				line += " | " + supply
+			}
+			p("%s", line)
 		}
 	}
 	if b.Guidance != "" {
@@ -423,8 +449,13 @@ func RenderBrief(b Brief) string {
 		p("  itself. How much is left of a subscription is not a reason: it changes before the task starts.")
 		p("- Choose by the notes; a worker's name says nothing about what it can do. When no note speaks for another, take")
 		p("  %s. Set a task's risk by the task, not by the worker you want: a worker takes no task", d.WorkerBinding)
-		p("  above its risk. When a task's review.policy is \"different_provider\", its first worker must be of another")
-		p("  company than the reviewer.")
+		if d.AnyWorker {
+			p("  above its risk. When a task's review.policy is \"different_provider\", at least one of its workers must be of")
+			p("  another company than the reviewer: only those get the task.")
+		} else {
+			p("  above its risk. When a task's review.policy is \"different_provider\", its first worker must be of another")
+			p("  company than the reviewer.")
+		}
 		p("- Leave validation_profile_id out to get the default. Do not write any other plan field than the ones in the")
 		p("  format below: the owner's settings fill the rest.")
 	}

@@ -92,9 +92,12 @@ type HostWait struct {
 	// wait behind the run's integration validation waits for what that
 	// validation waits for. Empty for a limit of the run's own and when the
 	// gate does not say.
-	Resource string    `json:"resource,omitempty"`
-	Since    time.Time `json:"since"`
-	Seen     time.Time `json:"seen"`
+	Resource string `json:"resource,omitempty"`
+	// Until is when what it waits for is back, if that is known: the reset of
+	// a subscription limit (WaitWorkers).
+	Until *time.Time `json:"until,omitempty"`
+	Since time.Time  `json:"since"`
+	Seen  time.Time  `json:"seen"`
 }
 
 // ReasonIntegrationFirst is the run-scope wait of a task's resume,
@@ -231,7 +234,7 @@ func (b *waitBook) replaceStarts(run string, ws []HostWait) bool {
 		k := waitKey(w.TaskID, w.Kind, w.Scope)
 		if o, ok := old[k]; ok {
 			w.Since = o.Since
-			changed = changed || o.Reason != w.Reason || o.Resource != w.Resource
+			changed = changed || o.Reason != w.Reason || o.Resource != w.Resource || !sameTime(o.Until, w.Until)
 			delete(old, k)
 		} else if prev, ok := m[k]; ok {
 			w.Since = prev.Since
@@ -242,6 +245,13 @@ func (b *waitBook) replaceStarts(run string, ws []HostWait) bool {
 		m[k] = w
 	}
 	return changed || len(old) > 0
+}
+
+func sameTime(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
 }
 
 // waitsChanged tells the host that run's waits changed (Deps.WaitsChanged).

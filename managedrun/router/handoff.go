@@ -10,8 +10,14 @@ import (
 
 // Binding is a CLI binding that could take over a task.
 type Binding struct {
-	Name  string `json:"name"`
-	Ready bool   `json:"ready"`
+	Name string `json:"name"`
+	// Account and QuotaKey are the account it would run on and the limit it
+	// would use there, when the host chooses them; empty: its default ones.
+	Account  string `json:"account,omitempty"`
+	QuotaKey string `json:"quota_key,omitempty"`
+	Ready    bool   `json:"ready"`
+	// Why is why it is not ready, when the host says.
+	Why string `json:"why,omitempty"`
 	// Paid marks a binding that bills an API; it is never a handoff target
 	// (D09: no automatic switch to a paid API).
 	Paid bool `json:"paid"`
@@ -23,6 +29,7 @@ type Binding struct {
 type HandoffInput struct {
 	Class             Class         `json:"class"`
 	Current           string        `json:"current"`
+	CurrentAccount    string        `json:"current_account,omitempty"`
 	ResetAt           *time.Time    `json:"reset_at,omitempty"`
 	Now               time.Time     `json:"now"`
 	WaitLimit         time.Duration `json:"wait_limit"`
@@ -39,12 +46,16 @@ type HandoffInput struct {
 
 // HandoffDecision is wait, handoff, rotate or hold, with reasons.
 type HandoffDecision struct {
-	Action  string   `json:"action"`
-	Target  string   `json:"target,omitempty"`
-	Reasons []string `json:"reasons"`
+	Action string `json:"action"`
+	Target string `json:"target,omitempty"`
+	// TargetAccount and TargetQuotaKey are the target's Account and QuotaKey.
+	TargetAccount  string   `json:"target_account,omitempty"`
+	TargetQuotaKey string   `json:"target_quota_key,omitempty"`
+	Reasons        []string `json:"reasons"`
 }
 
-// DecideHandoff decides what to do when a provider limit is hit.
+// DecideHandoff decides what to do when a provider limit is hit. The
+// alternatives are tried in their order: the plan's, or the host's rule's.
 func DecideHandoff(in HandoffInput) HandoffDecision {
 	d := HandoffDecision{Reasons: []string{}}
 	switch in.Class {
@@ -75,7 +86,12 @@ func DecideHandoff(in HandoffInput) HandoffDecision {
 	if in.HandoffRemaining > 0 {
 		for _, b := range in.Alternatives {
 			switch {
-			case b.Name == in.Current || !b.Ready:
+			case b.Name == in.Current && b.Account == in.CurrentAccount:
+				continue
+			case !b.Ready:
+				if b.Why != "" {
+					d.Reasons = append(d.Reasons, b.Name+" is left out ("+b.Why+")")
+				}
 				continue
 			case b.Paid:
 				d.Reasons = append(d.Reasons, b.Name+" bills a paid API (excluded)")
@@ -84,7 +100,7 @@ func DecideHandoff(in HandoffInput) HandoffDecision {
 				d.Reasons = append(d.Reasons, b.Name+" is not known to be of another provider than the reviewer "+in.Reviewer+" (independence)")
 				continue
 			}
-			d.Action, d.Target = fact.ActHandoff, b.Name
+			d.Action, d.Target, d.TargetAccount, d.TargetQuotaKey = fact.ActHandoff, b.Name, b.Account, b.QuotaKey
 			d.Reasons = append(d.Reasons, "hand off to "+b.Name)
 			return d
 		}

@@ -94,7 +94,7 @@ func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requir
 			return nil, plan.Report{}, "", fmt.Errorf("%w: %s is at %s, plan expects %s", ErrBadBase, p.Base.TargetRef, cur, p.Base.ExpectedTargetSHA)
 		}
 	}
-	opt := plan.LintOptions{IgnoreCase: c.d.IgnoreCase, ReviewerBinding: c.d.ReviewerBinding, Vendor: c.d.Vendor}
+	opt := plan.LintOptions{IgnoreCase: c.d.IgnoreCase, ReviewerBinding: c.d.ReviewerBinding, Vendor: c.d.Vendor, AnyWorker: c.assignment().assigns()}
 	if c.d.WorkerRules != nil {
 		opt.Workers, opt.Settled = c.d.WorkerRules(), settledTasks(inForce, p)
 	}
@@ -733,11 +733,11 @@ func checkResolveHold(st *runState, cmd ResolveHoldCmd) error {
 // resolveHold records the decision (after checkResolveHold).
 func (c *Controller) resolveHold(ctx context.Context, st *runState, cmdID, principal string, cmd ResolveHoldCmd) (fact.Fact, error) {
 	if tv := st.proj.Task(cmd.TaskID); tv != nil && cmd.Decision == fact.DecisionRetry &&
-		tv.HoldReason == fact.ActWaitQuota && st.proj.Run.Breakers[tv.Binding] == fact.BreakerLimited {
+		tv.HoldReason == fact.ActWaitQuota && st.proj.Run.Breakers[tv.LimitKey()] == fact.BreakerLimited {
 		// Retrying a task that waited for a subscription limit means the
 		// owner says the account is usable again: close its breaker.
 		if _, err := c.recordCmd(ctx, st, cmdID, fact.ProviderLimited, "", principal, fact.ProviderLimitedPayload{
-			Account: tv.Binding, State: fact.BreakerNormal, Cause: "owner resumed " + cmd.TaskID}); err != nil {
+			Account: tv.LimitKey(), State: fact.BreakerNormal, Cause: "owner resumed " + cmd.TaskID}); err != nil {
 			return fact.Fact{}, err
 		}
 	}

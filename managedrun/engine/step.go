@@ -272,7 +272,7 @@ func (c *Controller) resumeAfterQuota(ctx context.Context, st *runState) (bool, 
 		}
 	}
 	for _, tv := range st.proj.Tasks {
-		if tv.State == fact.StateHeld && tv.HoldReason == fact.ActWaitQuota && r.Breakers[tv.Binding] != fact.BreakerLimited {
+		if tv.State == fact.StateHeld && tv.HoldReason == fact.ActWaitQuota && r.Breakers[tv.LimitKey()] != fact.BreakerLimited {
 			_, err := c.record(ctx, st.runID, fact.HoldResolved, tv.ID, "", "", fact.HoldResolvedPayload{
 				Decision: fact.DecisionRetry, Note: "구독 한도가 풀렸다. 하던 작업을 이어서 하라"})
 			return true, err
@@ -526,19 +526,31 @@ func validationPayload(res validate.Result, profileID string, version int, final
 // Ready tasks that wait, for the run's own limits or the host's, are kept as
 // worker_start waits.
 func (c *Controller) reserve(ctx context.Context, st *runState) (bool, error) {
-	sel := sched.Select(st.plan, st.proj, st.led)
+	var assign *Assignment
+	if hasReady(st.proj) {
+		assign = c.assignment()
+	}
+	busy := busyLimits(st.proj)
+	k := &pick{c: c, st: st, a: assign, busy: busy, choices: map[string]*fact.DispatchChoice{}}
+	var ask sched.Pick
+	if assign.assigns() {
+		ask = k.task
+	}
+	sel := sched.Select(st.plan, st.proj, st.led, ask)
+	if len(k.stuck) > 0 {
+		return c.holdStuck(ctx, st, k)
+	}
 	now := c.d.Clock()
 	var waits []HostWait
 	for _, s := range sel.Skipped {
-		waits = append(waits, HostWait{TaskID: s.TaskID, Kind: WorkStart, Scope: WaitScopeRun, Reason: s.Reason, Seen: now})
+		w := HostWait{TaskID: s.TaskID, Kind: WorkStart, Scope: WaitScopeRun, Reason: s.Reason, Seen: now}
+		if ch := k.choices[s.TaskID]; ch != nil && s.Reason == WaitWorkers {
+			w.Until = ch.BackAt
+		}
+		waits = append(waits, w)
 	}
 	admitted := 0
 	var refused *HostDecision
-	var assign *Assignment
-	if len(sel.Selected) > 0 {
-		assign = c.assignment()
-	}
-	busy := busyBindings(st.proj)
 	for _, s := range sel.Selected {
 		if refused != nil {
 			waits = append(waits, HostWait{TaskID: s.TaskID, Kind: WorkStart, Scope: WaitScopeHost, Reason: refused.Reason,
@@ -557,17 +569,33 @@ func (c *Controller) reserve(ctx context.Context, st *runState) (bool, error) {
 		admitted++
 		tv := st.proj.Task(s.TaskID)
 		attempt := c.d.NewID("att")
-		pt, _ := st.plan.Task(s.TaskID)
-		if _, err := c.record(ctx, st.runID, fact.DispatchReserved, s.TaskID, attempt, "", fact.DispatchReservedPayload{
-			AttemptID: attempt, N: tv.AttemptN + 1, BaseSHA: s.BaseSHA, Branch: "ao/mr/" + attempt, Binding: s.Binding, Reason: s.Reason,
-			Choice: c.choose(assign, st.plan, st.proj.Run, pt, busy)}); err != nil {
+		pl := fact.DispatchReservedPayload{AttemptID: attempt, N: tv.AttemptN + 1, BaseSHA: s.BaseSHA, Branch: "ao/mr/" + attempt,
+			Binding: s.Binding, Reason: s.Reason}
+		if ask != nil {
+			pl.Choice = k.choices[s.TaskID]
+			pl.Account, pl.QuotaKey = pl.Choice.Options[0].Account, pl.Choice.Options[0].Key
+		} else {
+			pt, _ := st.plan.Task(s.TaskID)
+			pl.Choice = c.choose(assign, st.plan, st.proj.Run, pt, busy)
+			busy[s.Binding]++
+		}
+		if _, err := c.record(ctx, st.runID, fact.DispatchReserved, s.TaskID, attempt, "", pl); err != nil {
 			c.waitsChanged(st.runID, c.waits.replaceStarts(st.runID, waits))
 			return true, err
 		}
-		busy[s.Binding]++
 	}
 	c.waitsChanged(st.runID, c.waits.replaceStarts(st.runID, waits))
 	return admitted > 0, nil
+}
+
+// hasReady is true when a task of the run could be reserved now.
+func hasReady(proj fact.Projection) bool {
+	for i := range proj.Tasks {
+		if proj.Tasks[i].State == fact.StateReady {
+			return true
+		}
+	}
+	return false
 }
 
 // nextAdopted returns the adopted task to integrate next: adoption order.

@@ -3,6 +3,7 @@ package plan
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -350,6 +351,32 @@ func TestLintReviewerFromAnotherProvider(t *testing.T) {
 		// Without a host there is no reviewer to compare with.
 		if r := Lint(p, reqs(), LintOptions{}); r.Has(CodeReviewPolicy) {
 			t.Errorf("%s without a reviewer: %+v", tc.name, r.Errors)
+		}
+	}
+}
+
+// When the host chooses among the workers at the start, one that fits is
+// enough; else the first gets the work and has to fit itself.
+func TestLintReviewerFitsOneOfTheWorkers(t *testing.T) {
+	vendor := func(b string) string { return map[string]string{"a": "anthropic", "o": "openai", "r": "anthropic"}[b] }
+	for _, tc := range []struct {
+		workers []string
+		any     bool
+		bad     bool
+	}{
+		{[]string{"a", "o"}, false, true}, {[]string{"a", "o"}, true, false}, {[]string{"o", "a"}, false, false},
+		{[]string{"a", "unknown"}, true, true}, {nil, true, false},
+	} {
+		p := basePlan()
+		p.Providers.AllowedBindings = append([]string{"a", "o", "r"}, p.Providers.AllowedBindings...)
+		p.Tasks[0].Review = Review{ProviderMustDiffer: true}
+		p.Tasks[0].Role.AllowedBindings = tc.workers
+		r := Lint(p, reqs(), LintOptions{ReviewerBinding: "r", Vendor: vendor, AnyWorker: tc.any})
+		if r.Has(CodeReviewPolicy) != tc.bad {
+			t.Errorf("%v, any %v: %+v", tc.workers, tc.any, r.Errors)
+		}
+		if tc.any && tc.bad && !strings.Contains(fmt.Sprint(r.Errors), `worker "a" (anthropic), "unknown" (unknown provider)`) {
+			t.Errorf("the refusal does not name the workers: %+v", r.Errors)
 		}
 	}
 }

@@ -2,24 +2,43 @@ package engine
 
 import (
 	"context"
+	"strings"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/quota"
+	"github.com/aoagents/agent-orchestrator/managedrun/review"
+	"github.com/aoagents/agent-orchestrator/managedrun/router"
 	"github.com/aoagents/agent-orchestrator/managedrun/sched"
 )
 
-// AssignShadow is the mode in which the plan's order assigns the work, as
-// without the rule, and the rule's answer is recorded beside it (B23, AQ-11).
-const AssignShadow = "shadow"
+// Modes of an Assignment.
+const (
+	AssignShadow    = fact.AssignShadow
+	AssignQuotaPace = fact.AssignQuotaPace
+)
+
+// Reasons a task that is ready does not start when the rule assigns the work
+// (WaitScopeRun).
+const (
+	// WaitWorkers: every worker of the task is left out for now; Until is
+	// when the first of them can be back, if that is known.
+	WaitWorkers = "workers_left_out"
+	// WaitUsage: the subscriptions are being read for the first time.
+	WaitUsage = "usage_reading"
+)
 
 // Assignment is how the host compares the workers a task may go to, with
 // what it last read of their subscriptions. It is made for one round: its
 // answers are of one moment and ask nobody.
 type Assignment struct {
-	// Mode is AssignShadow.
+	// Mode is AssignShadow or AssignQuotaPace.
 	Mode     string
 	Settings quota.Settings
+	// Reading is true while the host's first reading is still under way: with
+	// AssignQuotaPace a task waits for it rather than go by the plan's order
+	// alone. The host bounds how long that lasts.
+	Reading bool
 	// Pairs are the accounts a worker binding can run on for a task of a
 	// risk, in the host's order, each with why the host leaves it out and
 	// what was last read. The run's own reasons (a limited subscription, the
@@ -35,16 +54,11 @@ func (c *Controller) assignment() *Assignment {
 	return c.d.Assignment()
 }
 
-// workersOf are the bindings that may do a task, best first.
-func workersOf(p *plan.Plan, pt *plan.Task) []string {
-	if len(pt.Role.AllowedBindings) > 0 {
-		return pt.Role.AllowedBindings
-	}
-	return p.Providers.AllowedBindings
-}
+// assigns is true when the rule's answer is where the work goes.
+func (a *Assignment) assigns() bool { return a != nil && a.Mode == AssignQuotaPace }
 
-// choose ranks the workers of a task. busy counts the tasks each binding
-// works on.
+// choose ranks the workers of a task. busy counts the tasks that work on
+// each limit (fact.TaskView.LimitKey).
 func (c *Controller) choose(a *Assignment, p *plan.Plan, run fact.RunView, pt *plan.Task, busy map[string]int) *fact.DispatchChoice {
 	if a == nil {
 		return nil
@@ -54,27 +68,34 @@ func (c *Controller) choose(a *Assignment, p *plan.Plan, run fact.RunView, pt *p
 		risk = plan.RiskMedium
 	}
 	var pairs []quota.Pair
-	for _, b := range workersOf(p, pt) {
+	for _, b := range p.Workers(pt) {
 		ps := a.Pairs(b, risk)
 		if len(ps) == 0 {
 			ps = []quota.Pair{{Binding: b}} // nothing is known of it
 		}
-		why := ""
 		most := p.Providers.MaxConcurrentPerAccount[b]
-		switch {
-		case run.Breakers[b] == fact.BreakerLimited:
-			why = quota.ExcludedQuota
-		case pt.NeedsDifferentProvider() && !plan.DifferentProvider(c.vendor(b), c.vendor(c.d.ReviewerBinding)):
-			why = quota.ExcludedReviewer
-		case most > 0 && busy[b] >= most:
-			why = quota.ExcludedCapacity
-		}
+		sameReviewer := pt.NeedsDifferentProvider() && !plan.DifferentProvider(c.vendor(b), c.vendor(c.d.ReviewerBinding))
 		for _, q := range ps {
-			if q.Excluded == "" && why != "" {
-				q.Excluded = why
-				if at, ok := run.BreakerResetAt[b]; ok && why == quota.ExcludedQuota {
+			// A limit is known by its key, or, for an attempt that was given
+			// no account, by the binding's name.
+			working := busy[b]
+			if q.Key != "" {
+				working += busy[q.Key]
+			}
+			limit, limited := limitOf(run, q.Key, b)
+			switch {
+			case q.Excluded != "":
+			case run.CannotUse(b, q.Account):
+				q.Excluded = quota.ExcludedStartFailed
+			case limited:
+				q.Excluded = quota.ExcludedQuota
+				if at, ok := run.BreakerResetAt[limit]; ok {
 					q.BackAt = &at
 				}
+			case sameReviewer:
+				q.Excluded = quota.ExcludedReviewer
+			case most > 0 && working >= most:
+				q.Excluded = quota.ExcludedCapacity
 			}
 			pairs = append(pairs, q)
 		}
@@ -82,15 +103,138 @@ func (c *Controller) choose(a *Assignment, p *plan.Plan, run fact.RunView, pt *p
 	return &fact.DispatchChoice{Mode: a.Mode, Ranking: quota.Rank(pairs, pt.Role.Fit, a.Settings, c.now())}
 }
 
-// busyBindings counts the tasks each binding works on.
-func busyBindings(proj fact.Projection) map[string]int {
+// limitOf is the name under which one of keys is limited in the run.
+func limitOf(run fact.RunView, keys ...string) (string, bool) {
+	for _, k := range keys {
+		if k != "" && run.Breakers[k] == fact.BreakerLimited {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+// busyLimits counts the tasks that work on each limit.
+func busyLimits(proj fact.Projection) map[string]int {
 	busy := map[string]int{}
-	for _, t := range proj.Tasks {
-		if sched.Active(t.State) {
-			busy[t.Binding]++
+	for i := range proj.Tasks {
+		if t := &proj.Tasks[i]; sched.Active(t.State) {
+			busy[t.LimitKey()]++
 		}
 	}
 	return busy
+}
+
+// pick assigns the tasks of one round of reservations by the rule.
+type pick struct {
+	c       *Controller
+	st      *runState
+	a       *Assignment
+	busy    map[string]int
+	choices map[string]*fact.DispatchChoice
+	// stuck are the tasks no worker can take until the owner does something.
+	stuck []string
+}
+
+// task is the scheduler's sched.Pick.
+func (k *pick) task(pt *plan.Task) (binding, skip string) {
+	if k.a.Reading {
+		return "", WaitUsage
+	}
+	ch := k.c.choose(k.a, k.st.plan, k.st.proj.Run, pt, k.busy)
+	k.choices[pt.ID] = ch
+	if !ch.Picked {
+		if needsOwner(ch.Ranking) {
+			k.stuck = append(k.stuck, pt.ID)
+		}
+		return "", WaitWorkers
+	}
+	o := ch.Options[0]
+	key := o.Key
+	if key == "" {
+		key = o.Binding
+	}
+	k.busy[key]++
+	return o.Binding, ""
+}
+
+// needsOwner is true for a task whose model failed to start somewhere while
+// nothing that leaves its other workers out ends by itself: waiting does not
+// help, and the owner has to know.
+func needsOwner(r quota.Ranking) bool {
+	failed := false
+	for _, o := range r.Options {
+		if quota.Passes(o.Excluded) {
+			return false
+		}
+		failed = failed || o.Excluded == quota.ExcludedStartFailed
+	}
+	return failed
+}
+
+// leftOut lists the options and why each is left out, for a person. The
+// accounts are not named: a remote caller reads the hold too, and
+// RunView.Unusable has them.
+func leftOut(r quota.Ranking, unusable []fact.UnusableWorker) string {
+	var out []string
+	for _, o := range r.Options {
+		s := o.Binding + ": " + o.Excluded
+		for _, u := range unusable {
+			if o.Excluded == quota.ExcludedStartFailed && u.Binding == o.Binding && u.Account == o.Account && u.Detail != "" {
+				s += " (" + u.Detail + ")"
+			}
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, "; ")
+}
+
+// holdStuck holds the first task of a round that no worker can take
+// (needsOwner). A task without an attempt that is held starts nothing; its
+// retry tries the workers again.
+func (c *Controller) holdStuck(ctx context.Context, st *runState, k *pick) (bool, error) {
+	id := k.stuck[0]
+	_, err := c.record(ctx, st.runID, fact.HoldRaised, id, "", "", fact.HoldRaisedPayload{
+		Reason: fact.HoldNoWorker + ": a model could not be used", Detail: leftOut(k.choices[id].Ranking, st.proj.Run.Unusable), Class: string(router.FInfra)})
+	return true, err
+}
+
+// unusableModel releases the reservation of an attempt that could not start
+// because of its model, so the task goes to its next worker (B23): the
+// attempt did nothing, and no repair is charged for it. ok is false when the
+// rule did not assign the attempt: then the failure is handled as without it.
+func (c *Controller) unusableModel(ctx context.Context, st *runState, tv *fact.TaskView, detail string) (ok bool, err error) {
+	if tv.Choice == nil || tv.Choice.Mode != AssignQuotaPace {
+		return false, nil
+	}
+	const most = 500
+	if r := []rune(strings.TrimSpace(detail)); len(r) > most {
+		detail = string(r[:most]) + "…"
+	}
+	_, err = c.record(ctx, st.runID, fact.ReservationReleased, tv.ID, tv.Attempt, "", fact.ReservationReleasedPayload{
+		AttemptID: tv.Attempt, Reason: "the model of " + tv.Binding + " cannot be used",
+		Unusable: &fact.UnusableWorker{Binding: tv.Binding, Account: tv.Account, Detail: strings.TrimSpace(detail)}})
+	return true, err
+}
+
+// refusedFirstTurn handles a first turn that ended because the provider does
+// not let the account use the model. It counts only when the work tree is as
+// the attempt got it: work that was done is never dropped.
+func (c *Controller) refusedFirstTurn(ctx context.Context, st *runState, tv *fact.TaskView, out WorkerOutcome) (bool, error) {
+	if tv.TurnRequest != "start:"+tv.Attempt || review.CheckIntegrity(ctx, c.d.Git, tv.Workspace, tv.BaseSHA) != nil {
+		return false, ctx.Err()
+	}
+	ok, err := c.unusableModel(ctx, st, tv, out.Summary)
+	if !ok || err != nil {
+		return ok, err
+	}
+	delete(c.turns, tv.Attempt)
+	if as, can := c.d.Worker.(AgentStopper); can {
+		// Its session is not used again. The cleanup of the run removes it;
+		// until then no idle agent of it needs to run. Not stopping it
+		// changes nothing for the task.
+		_ = within(ctx, turnStopWait, func(ctx context.Context) error { _, err := as.StopAgent(ctx, tv.Attempt); return err })
+	}
+	return true, nil
 }
 
 // TaskChoice is where the rule would send a task that has not started.
@@ -121,7 +265,7 @@ func (c *Controller) Choices(ctx context.Context, runID string) ([]TaskChoice, e
 	if p == nil || startsNothing(st.proj.Run.Phase) {
 		return out, nil
 	}
-	busy := busyBindings(st.proj)
+	busy := busyLimits(st.proj)
 	for i := range p.Tasks {
 		pt := &p.Tasks[i]
 		if tv := st.proj.Task(pt.ID); tv != nil && !waitsToStart(tv) {
@@ -150,6 +294,17 @@ func waitsToStart(tv *fact.TaskView) bool {
 	switch tv.State {
 	case fact.StatePending, fact.StateReady, fact.StateBlocked, fact.StateStale:
 		return true
+	}
+	return false
+}
+
+// HasWorking is true when a worker of the run works, whose task may have to
+// go to another one.
+func HasWorking(pr fact.Projection) bool {
+	for i := range pr.Tasks {
+		if t := &pr.Tasks[i]; t.TurnOpen && sched.Active(t.State) {
+			return true
+		}
 	}
 	return false
 }

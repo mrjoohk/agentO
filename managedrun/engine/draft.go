@@ -153,7 +153,7 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 		d.ReviewerBinding = c.d.ReviewerBinding
 	}
 	d.ReviewerVendor = c.vendor(d.ReviewerBinding)
-	d.IgnoreCase = c.d.IgnoreCase
+	d.IgnoreCase, d.AnyWorker = c.d.IgnoreCase, c.assignment().assigns()
 	if d, err = d.Normalize(); err != nil {
 		return DraftOutcome{}, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
 	}

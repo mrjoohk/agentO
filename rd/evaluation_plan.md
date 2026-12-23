@@ -2269,3 +2269,25 @@ B23의 S4다. 설계는 `b23_account_aware_assignment_design.md` 5절, 6절, 6.1
 막지 못하는 것: 같은 OS 사용자로 도는 프로그램이 키 파일이나 DB를 일부러 읽고 고치는 것(CL-167).
 
 진척: 값 그대로. Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.116 남은 사용량으로 worker와 계정을 실제로 배정: 엔진과 AO patch b86 (2026-12-23, 새 PC, CL-168)
+
+B23의 S5다. 설계는 `b23_account_aware_assignment_design.md` 6절, 6.2절, 9절. P0 밖이다. 구독은 쓰지 않았다: 배정은 시험의 가짜 worker로 봤고, 실제 daemon에서는 계획을 승인하지 않았다. 이 문서와 견본의 사용량 숫자는 모두 지어낸 것이다.
+
+| 항목 | 결과 |
+|---|---|
+| 새 시험(배정, T-AQ13·15·16·24) | 엔진 `TestE2EPaceSendsTheTaskWhereTheRuleSays`(규칙이 고른 worker와 계정으로 가고, 모든 turn이 그 계정을 받고, 다시 띄운 뒤 읽은 값이 달라져도 다시 고르지 않음), `TestE2EPaceWaitsUntilTheReset`(보류도 attempt도 없이 기다리고 이유와 시각을 말하고, 리셋 뒤 저절로 시작), `TestE2EPaceWithoutAReading`(읽지 못하면 계획의 순서, 첫 읽기 중이면 그 태스크만 기다리고 Step은 멈추지 않음), `TestE2EPaceKeepsTheReviewIndependent`, `TestE2EShadowNamesNoAccount`(`shadow`의 사실은 전과 같음). `quota`의 `TestPasses`, `TestSupply`, `sched`의 `TestSelectPick`. 6절의 두 예시 표는 S4의 시험이 그대로 재현한다 |
+| 새 시험(구독의 한도, T-AQ14) | 엔진 `TestE2EPaceLimitIsTheSubscriptions`(같은 구독의 두 모델은 함께 막히고, 같은 회사라도 묶음이 다르면 감), `TestE2EPaceCountsPerSubscription`, `TestE2EPaceLimitEnds`, `TestE2EPaceHandsOffToAnotherAccount`, `router`의 `TestDecideHandoffAcrossAccounts` |
+| 새 시험(쓸 수 없는 모델, T-AQ25) | 엔진 `TestE2EPaceGoesOnPastAModelThatCannotStart`(세션 만들기·첫 지시·첫 turn 셋 다. 고침 예산 그대로, 그 Run의 다른 태스크도 그 짝을 쓰지 않음), `TestE2EAModelRefusalElsewhereIsAnOrdinaryTurn`(한 일이 있거나 첫 turn이 아니거나 규칙이 배정하지 않았으면 전처럼), `TestE2EPaceTellsTheOwnerWhenNoModelIsLeft`(보류의 이유, 재시도, 하나라도 저절로 풀리면 기다림). 어댑터 `TestModelRefusals`, `TestEngineGoesOnPastARefusedModel` |
+| 새 시험(AO와 계획 에이전트) | `TestServiceSendsTheTaskWhereTheQuotaIs`(설정 → 읽기 → 승인 → 고른 계정으로 세션), `TestLaunchOnTheChosenAccount`, `TestUsageCacheFirstReading`, `TestUsageIsReadWhileAWorkerWorks`, `TestPlanningAgentHearsTheSupply`와 `TestBriefTellsTheSupply`(낱말만, 숫자 없음, `fixed`·`shadow`에서는 지시문이 전과 같음), `TestHideAccounts`(원격 호출자), `TestLintReviewerFitsOneOfTheWorkers` |
+| 화면 시험 | 문장 9개를 8개 언어로 더함(모두 값이 채워지는지 확인). 배정 방식에 따라 "지금 시작한다면"·"남은 사용량으로 고름", 대기 줄의 이유와 시각, 계획 아래의 안내. 관련 파일 5개의 시험 116개 통과, 형 검사 통과 |
+| 프런트 전체 | 571개 파일, 시험 9,699건: 통과 9,482, 건너뜀 13, 실패 204(30개 파일). 실패의 수와 파일이 6.114·6.115의 기록과 같고(macOS·설치·main 프로세스, 한국어 로캘·KST), 이번에 바꾼 파일은 없다 |
+| 변이 확인 | 47군데(엔진 24, 나머지 23)를 하나씩 망가뜨림. 마지막에는 모두 잡힌다. 첫 회에 못 잡은 둘(거부된 세션의 agent를 멈추지 않음, 놓아준 attempt의 turn이 열린 채 남음)은 시험을 더했고, 하나는 변이가 컴파일되지 않아 고쳤고, 둘은 확인이 고른 시험이 틀려 있었다. 배정을 끝없이 되풀이하게 만드는 변이는 첫 회에 시간 초과로만 끝나, 첫 실패에서 멈추고 실패한 시험의 이름을 남기게 바꿔 다시 봄 |
+| 실제 daemon | 따로 만든 데이터 폴더와 포트 3927, 새로 빌드한 `ao.exe`. `quota_pace`로 만든 승인 대기 Run(태스크 셋): 6초 뒤 세 CLI가 `read`이고 태스크마다 고를 곳이나 고를 수 없는 이유가 나옴. 다른 회사의 리뷰가 필요한 태스크는 첫 후보가 리뷰어와 같은 회사여도 계획 검사를 통과하고 그 후보는 `reviewer`로 빠짐. 같은 계획을 `shadow`로 만들면 전처럼 `E-REVIEW-POLICY`로 초안에 머묾. 틀린 방식 이름이면 관리 실행을 켜지 않고 daemon 기록에 이유가 남음. 시작한 세션 0, 응답과 기록에 이메일 없음. 계획은 승인하지 않았다 |
+| 실제 daemon에서 찾은 것 | AO가 Claude의 모델 목록을 읽지 못한 때(저장된 로그인의 token 만료) 목록이 비어 있는데도 규칙이 그 모델을 "없어진 모델"로 뺐다. 빈 목록은 "모름"으로 보게 고치고 시험을 더했다. S4의 `shadow` 비교에도 있던 잘못이다 |
+| 화면 확인 | 개발 서버에 견본 Run 둘과 지어낸 사용량을 넣어 봄(daemon 없음). 영어와 한국어에서 대기 줄의 이유와 시각, "지금 시작한다면", "남은 사용량으로 고름", 계획 아래의 안내가 보이고 가로 넘침 없음 |
+| 전체 시험 | 엔진 209개를 다섯으로 나눠 동시에 돌려 실패 0, 나머지 패키지 통과. AO: 서비스 152.2초, 세션 어댑터 52.9초, daemon 8.4초, apispec 통과. `httpd/controllers` 4개와 `agent/agy` 2개는 전부터 이 PC에서 실패하는 시험이다. 찾은 것을 고친 뒤 서비스 전체를 다시 돌려 통과(152.6초). Windows·Linux·macOS용 `go vet` 통과 |
+| AO patch | `b86_managedrun_quota_pace.patch`(29개 파일). patch 작업 트리 HEAD `450e5b1656`(b86), tree `f05d59c124d9164856b69b703ec78f77b41b1f0e`. `package_check.sh e16e6f002 450e5b1656`: patch 76개 적용, 같은 tree, 빌드, 서비스(128.2초)와 httpd 시험 통과 |
+| 하지 않은 것 | 규칙대로 배정된 실제 worker(구독을 씀, T-AQ18), 실제로 거부된 turn의 글(설치된 프로그램과 AO의 시험에서만 확인), 계정이 여럿인 실제 AO(이 PC는 회사마다 하나), 낱말로 받은 사용량을 본 실제 계획 에이전트, Claude Code의 모델을 후보로 둔 실제 daemon 확인(확인할 때 저장된 로그인이 만료돼 목록을 읽지 못함. Codex와 Antigravity로만 봄) |
+
+진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.

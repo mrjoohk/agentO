@@ -122,6 +122,10 @@ type LintOptions struct {
 	// is left out (a plan looked at without a host).
 	ReviewerBinding string
 	Vendor          func(binding string) string
+	// AnyWorker is true when the host chooses among a task's workers at its
+	// start: one of them that the reviewer may review is then enough, and the
+	// host leaves the others out. Otherwise the first gets the work.
+	AnyWorker bool
 	// Workers are the owner's rules on workers. Nil: every binding the plan
 	// allows may take every task.
 	Workers *WorkerRules
@@ -616,15 +620,25 @@ func (l *linter) policy() {
 			l.err(CodeReviewPolicy, "task "+t.ID, "unknown review policy %q", t.Review.Policy)
 		}
 		if r := l.opt.ReviewerBinding; r != "" && t.NeedsDifferentProvider() {
-			// The first binding gets the work; a handoff checks its target.
+			// A handoff checks its target itself.
 			t := t
 			vendor := l.opt.Vendor
 			if vendor == nil {
 				vendor = func(string) string { return "" }
 			}
-			if b := p.Binding(&t); !DifferentProvider(vendor(b), vendor(r)) {
+			workers := []string{p.Binding(&t)}
+			if l.opt.AnyWorker {
+				workers = p.Workers(&t)
+			}
+			fits := false
+			names := make([]string, len(workers))
+			for i, b := range workers {
+				fits = fits || DifferentProvider(vendor(b), vendor(r))
+				names[i] = withVendor(b, vendor(b))
+			}
+			if !fits {
 				l.err(CodeReviewPolicy, "task "+t.ID, "the review must come from another provider, but worker %s and reviewer %s are not known to differ",
-					withVendor(b, vendor(b)), withVendor(r, vendor(r)))
+					strings.Join(names, ", "), withVendor(r, vendor(r)))
 			}
 		}
 		switch t.Risk {

@@ -193,3 +193,45 @@ func TestRankingIsARecord(t *testing.T) {
 		t.Fatalf("read back %s", b2)
 	}
 }
+
+// Supply is the best over the accounts of a worker: nothing old counts as a
+// reading, and only a worker no account of which can take work is low.
+func TestSupply(t *testing.T) {
+	read := now.Add(-time.Minute)
+	old := pair("b", weekly(.9, in(48)))
+	old.State.ReadAt = now.Add(-time.Hour)
+	out := pair("b", weekly(.9, in(48)))
+	out.Excluded = ExcludedNotReady
+	for name, tc := range map[string]struct {
+		pairs []Pair
+		want  string
+		read  bool
+	}{
+		"nothing known of it":            {nil, SupplyUnknown, false},
+		"never read":                     {[]Pair{{Binding: "b"}}, SupplyUnknown, false},
+		"read too long ago":              {[]Pair{old}, SupplyUnknown, false},
+		"ahead of its reset":             {[]Pair{pair("b", weekly(.9, in(48)))}, SupplyPlenty, true},
+		"behind it":                      {[]Pair{pair("b", weekly(.5, in(160)))}, SupplyNormal, true},
+		"read without a weekly limit":    {[]Pair{pair("b", fiveHour(.9, in(2)))}, SupplyNormal, true},
+		"the reserve is reached":         {[]Pair{pair("b", weekly(.05, in(160)))}, SupplyLow, true},
+		"left out by the host":           {[]Pair{out}, SupplyLow, true},
+		"one of two accounts has some":   {[]Pair{pair("b", weekly(.05, in(160))), pair("b", weekly(.5, in(160)))}, SupplyNormal, true},
+		"one account is not known":       {[]Pair{pair("b", weekly(.05, in(160))), old}, SupplyUnknown, false},
+		"one is not known, one is known": {[]Pair{old, pair("b", weekly(.5, in(160)))}, SupplyNormal, true},
+	} {
+		got, at := Supply(tc.pairs, set, now)
+		if got != tc.want || (at != nil) != tc.read || (at != nil && !at.Equal(read)) {
+			t.Errorf("%s: %s read at %v, want %s", name, got, at, tc.want)
+		}
+	}
+}
+
+func TestPasses(t *testing.T) {
+	for why, want := range map[string]bool{ExcludedQuota: true, ExcludedCapacity: true, ExcludedShortReserve: true, ExcludedLongReserve: true,
+		ExcludedNotReady: false, ExcludedByOwner: false, ExcludedGone: false, ExcludedRisk: false, ExcludedPaid: false, ExcludedStartFailed: false,
+		ExcludedReviewer: false, "": false} {
+		if Passes(why) != want {
+			t.Errorf("%q passes: %v", why, !want)
+		}
+	}
+}
