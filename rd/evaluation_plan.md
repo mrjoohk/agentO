@@ -2485,3 +2485,19 @@ B23의 S5다. 설계는 `b23_account_aware_assignment_design.md` 6절, 6.2절, 9
 | 하지 않은 것 | 실제 Claude worker에서 보는 것(구독을 씀, 목록을 모르는 세션이 드물다). `b12/bin/ao.exe`는 다시 빌드하지 않았다(b88 그대로) |
 
 진척: 값 그대로.
+
+### 6.133 Antigravity의 실제 리뷰 한 번: 지시문은 들어갔고, 결과는 없음 (2026-12-23, 새 PC, F65)
+
+사용자 허락 "실제 리뷰 한 번". Antigravity 구독으로 모델을 한 번 불렀다. 코드는 바꾸지 않았다. daemon과 Run은 쓰지 않았고, 엔진의 부품을 그대로 부르는 작은 실행기로 했다: 관리 환경(`envguard`), `clireview.Agy`와 `clireview.Exec`, 지시문(`review.RenderBrief`), 결과 읽기와 인용 대조, 스냅숏 검사.
+
+| 항목 | 결과 |
+|---|---|
+| 시킨 것 | 버리는 저장소의 작은 Python 변경(파일 3개, 시험 4개 통과). 일부러 넣은 결함 둘: `clamp`가 `low > high`에서 오류를 내지 않음(README는 낸다고 함), `mean`이 `//`로 나눠 소수를 버림 |
+| 명령 | `agy --model gemini-4-neon-high --mode plan --sandbox --no-server --output-format text`(agy 1.6.3), 지시문 2,397바이트는 표준 입력. 가짜 프로그램으로 먼저 돌려 실행기가 결과를 읽는 것을 확인함 |
+| 지시문 | **읽혔다.** agy의 대화 기록에 지시문이 사용자의 말로 들어 있다. `--mode plan` 때문에 맨 앞에 `/plan `이 붙는다. 모델은 청한 것이 쓰였다 |
+| 결과 | **없다.** 14.6초 만에 종료 코드 0, 출력 0바이트. 엔진은 "ended without a result object"로 읽어 이 리뷰를 쓸 수 없는 것으로 다룬다: 승인으로 읽히지 않는다 |
+| 원인(F65) | 모델이 지시문대로 `git diff …; git log …`를 부르자, 물어볼 사람이 없는 print 방식이 그 요청을 거절하고 곧바로 턴 전체를 취소했다(agy의 기록: `Print mode: soft-denying tool confirmation "Bash"`, 이어서 `CancelCascadeInvocation requested`). 함께 부른 파일 읽기 셋도 취소됐다. worker에서 본 F51과 같은 꼴이다. 리뷰 지시문은 `git diff`, `git show`, `git log`를 쓰라고 하므로 지금대로면 다시 해도 같을 것으로 본다 |
+| 남긴 것과 바뀐 것 | 작업 트리와 git 설정은 그대로(엔진의 검사 통과). agy의 설정 파일도 그대로. 남은 프로세스 없음. agy의 대화 기록 하나가 사용자 폴더에 남아 있다 |
+| 보지 못한 것 | 리뷰의 질(결함 둘을 찾는지), 이 방식에서 파일 읽기가 허용되는지, 결과 객체의 모양, 계획 에이전트(같은 명령을 쓰므로 명령을 부르면 같은 일이 생길 것으로 보지만 해 보지 않음) |
+
+진척: 값 그대로(P0 밖 B23).
