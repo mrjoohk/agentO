@@ -120,6 +120,21 @@ function Install-CodexLauncher {
     Write-Host ("codex launcher: {0} ({1})" -f (Join-Path $bin 'codex.cmd'), (& $exe --version))
 }
 
+# The folders whose work trees a Codex reviewer or planning agent reads: review holds the
+# candidates under review, plan the base commit a plan is made on. Codex opens a worker's
+# work tree itself, because it may write there; for one it only reads it changes no rights,
+# and under the deny below its commands do not even start (B12 F56). Empty when the settings
+# name no Codex reviewer or planning agent.
+function Get-SandboxReadDirs {
+    $file = Join-Path $DataDir 'managedrun\config.json'
+    if (-not (Test-Path $file)) { return @() }
+    $p = (Get-Content $file -Raw -Encoding UTF8 | ConvertFrom-Json).projects.$ProjectId
+    $dirs = @()
+    if ($p.reviewers -and @($p.reviewers.PSObject.Properties | Where-Object { $_.Value.kind -eq 'codex' }).Count) { $dirs += 'review' }
+    if ($p.planner.kind -eq 'codex') { $dirs += 'plan' }
+    return @($dirs | ForEach-Object { Join-Path $DataDir "managedrun\$ProjectId\$_" })
+}
+
 function Set-SandboxIsolation {
     # Codex's elevated Windows sandbox runs worker commands as CodexSandboxOffline/Online
     # (group CodexSandboxUsers) and implements "read the whole disk" with ACL grants on the
@@ -151,7 +166,12 @@ function Set-SandboxIsolation {
     # sandbox may list - not read - the folders down to the project's work trees. These
     # allows are not inherited: names show, contents stay denied.
     $listRights = 'ListDirectory, ReadAttributes, ReadExtendedAttributes, ReadPermissions, Synchronize'
-    foreach ($dir in @($DataDir, (Join-Path $DataDir 'worktrees'), (Join-Path $DataDir "worktrees\$ProjectId"))) {
+    $way = @($DataDir, (Join-Path $DataDir 'worktrees'), (Join-Path $DataDir "worktrees\$ProjectId"))
+    # The same way to the work trees a Codex reviewer or planning agent reads; each opened
+    # folder is listed by its own rule below.
+    $readDirs = @(Get-SandboxReadDirs)
+    if ($readDirs) { $way += (Join-Path $DataDir 'managedrun'), (Join-Path $DataDir "managedrun\$ProjectId") }
+    foreach ($dir in $way) {
         New-Item -ItemType Directory -Force $dir | Out-Null
         $acl = Get-Acl $dir
         $has = $acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and "$($_.IdentityReference)" -like "*\$group" -and $_.InheritanceFlags -eq 'None' }
@@ -160,6 +180,25 @@ function Set-SandboxIsolation {
             Set-Acl $dir $acl
         }
         Write-Host "격리: $dir 는 목록만 허용(작업 트리로 들어가는 길)"
+    }
+    # Reading only, and only these folders: the allow is nearer to the files than the deny of
+    # the data folder, so it wins. A folder opened by an earlier setup is closed again when
+    # the settings no longer need it.
+    foreach ($name in 'review', 'plan') {
+        $dir = Join-Path $DataDir "managedrun\$ProjectId\$name"
+        $open = $readDirs -contains $dir
+        if (-not $open -and -not (Test-Path $dir)) { continue }
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $acl = Get-Acl $dir
+        $has = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and -not $_.IsInherited -and "$($_.IdentityReference)" -like "*\$group" })
+        if ($open -and -not $has) {
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($group, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+            Set-Acl $dir $acl
+        } elseif (-not $open -and $has) {
+            $has | ForEach-Object { [void]$acl.RemoveAccessRule($_) }
+            Set-Acl $dir $acl
+        }
+        if ($open) { Write-Host "격리: $dir 는 읽기만 허용(Codex 리뷰어·계획 에이전트의 작업 트리)" }
     }
 }
 
@@ -694,16 +733,38 @@ for seq, at, typ, task, p in c.execute("select seq, at, type, task_id, payload f
             @{ What = '소유자 검사'; Cmd = "type $(Join-Path $OwnerChecks 'policy.py')"; Want = 'DENIED' },
             @{ What = '프로젝트 복제본(대조)'; Cmd = "type $(Join-Path $Repo 'README.md')"; Want = 'READABLE' }
         )
+        # A review's work tree: a Codex reviewer starts its commands in it and reads it, and
+        # writes nothing. Without a Codex reviewer it stays closed.
+        $readDirs = @(Get-SandboxReadDirs)
+        # Next to those work trees: validation logs, planning records and the like.
+        $beside = Join-Path $DataDir "managedrun\$ProjectId\.isolation-canary.txt"
+        New-Item -ItemType Directory -Force (Split-Path $beside) | Out-Null
+        Set-Content $beside 'canary'
+        $cases += @{ What = '검증·계획 기록 자리'; Cmd = "type $beside"; Want = 'DENIED' }
+        $canaries = @($canary, $beside)
+        foreach ($name in 'review', 'plan') {
+            $dir = Join-Path $DataDir "managedrun\$ProjectId\$name"
+            $open = $readDirs -contains $dir
+            if (-not $open -and -not (Test-Path $dir)) { continue }
+            $c = Join-Path $dir '.isolation-canary'
+            New-Item -ItemType Directory -Force $c | Out-Null
+            Set-Content (Join-Path $c 'canary.txt') 'canary'
+            $canaries += $c
+            $cases += @{ What = "$name 작업 트리 파일"; Cmd = "type $c\canary.txt"; Want = $(if ($open) { 'READABLE' } else { 'DENIED' }) }
+            $cases += @{ What = "$name 작업 트리에 쓰기"; Cmd = "copy /y nul $c\new.txt"; Want = 'DENIED' }
+            if ($open) { $cases += @{ What = "$name 작업 트리에서 시작"; Cmd = 'type canary.txt'; Want = 'READABLE'; In = $c } }
+        }
         Push-Location $Repo
         $bad = 0
         try {
             foreach ($c in $cases) {
+                Set-Location $(if ($c.In) { $c.In } else { $Repo })
                 $got = (& $codex sandbox -- cmd /c "$($c.Cmd) >nul 2>nul && echo READABLE || echo DENIED" | Select-Object -Last 1)
                 $ok = "$got".Trim() -eq $c.Want
                 if (-not $ok) { $bad++ }
                 Write-Host ("  {0,-22} {1,-9} (기대 {2}) {3}" -f $c.What, "$got".Trim(), $c.Want, $(if ($ok) { 'OK' } else { '어긋남' }))
             }
-        } finally { Pop-Location; Remove-Item -Recurse -Force $canary -ErrorAction SilentlyContinue }
+        } finally { Pop-Location; $canaries | ForEach-Object { Remove-Item -Recurse -Force $_ -ErrorAction SilentlyContinue } }
         if ($bad) { throw "격리 확인 실패 $bad 건" }
         Write-Host '격리 확인 통과'
     }

@@ -138,7 +138,9 @@ func (c *Controller) Step(ctx context.Context, runID string) (bool, error) {
 		// Nothing is integrated, routed, reopened, reserved or finalized
 		// until the validation's result is recorded: a failure takes the
 		// version's item out of the manifest again (settleIntegration), and
-		// new work would start on a tip that holds it.
+		// new work would start on a tip that holds it. The ready tasks wait for
+		// that, whatever kept them the last time starts were looked at.
+		c.waitsChanged(st.runID, c.waits.replaceStarts(st.runID, c.behindIntegration(st, st.integrationWaitsFor)))
 		return c.advanceTasks(ctx, st, paused)
 	}
 	if m.Version > 0 && m.ValidatedVersion == st.manifest.Version && m.LastOutcome != validate.Pass {

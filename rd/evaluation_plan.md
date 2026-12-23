@@ -2486,6 +2486,26 @@ B23의 S5다. 설계는 `b23_account_aware_assignment_design.md` 6절, 6.2절, 9
 
 진척: 값 그대로.
 
+### 6.132 F55~F59 고침: 21차 실측에서 찾은 결함 다섯. 엔진과 AO patch b93, `b12.ps1` (2026-12-23, 새 PC, CL-182)
+
+사용자 결정 "F55~F59 고치기". 구독은 쓰지 않았다: 모델을 한 번도 부르지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 새 시험 | F55: `TestAModelListAOHasYetToReadIsNotAnUnknownModel`, `TestPlansWaitForTheModelLists`, `TestAPlanRequestStopsWaitingForAModelList`와 daemon의 등록 시험에 한 줄. F57: `TestAReadyTaskIsShownWaitingForTheIntegration`(두 경우: host를 기다림, 뒤에서 도는 중). F58: 기준선 예시를 실제 값(`regression`, 비지 않은 `newFailures`)으로 바꿈, 새 대기 사유 두 줄. F59: `leftovers_test.go` 2개 |
+| F55, 실제 daemon | 빈 데이터 폴더로 띄우고 등록 직후 같은 계획을 되풀이해 넣음. 0.8초와 2.5초: 409 `MANAGED_RUN_MODELS_NOT_READ`. 4.1초: 받아들여짐. 원장의 Run은 하나뿐이다(거절된 둘은 남지 않음). 승인하지 않았다 |
+| F56, 실제 Codex sandbox(모델 없음) | Codex 리뷰어가 있는 설정: `review` 작업 트리에서 명령이 시작되고 `git log`와 PowerShell 읽기가 되며 쓰기는 거부. 소유자 설정·원장·검증 기록·소유자 검사는 모두 거부 그대로. Codex가 없는 설정으로 `setup`을 다시 하면 닫히고, 고치기 전과 같은 `CreateProcessWithLogonW failed: 267`이 나온다. `isolation-check`는 두 설정에서 모두 통과 |
+| F58, 실제 daemon과 화면 | 원래 실패하는 시험 하나를 둔 샘플의 기준선(`fail`, `regression`, 새 실패 1)을 개발 서버 화면에서 봄: "What fails here already is not counted against a task." 아래에 "Already failing: tests.test_legacy::test_old", `regression`은 보이지 않음 |
+| F59, 실제 Codex sandbox(모델 없음) | 미리 만든 `.pytest_cache`로 `pytest --lf`가 돌고(폴더 안의 파일은 sandbox 계정이 만듦), 끝난 뒤 사용자 계정의 `git clean -x`가 모두 지움 |
+| 변이 확인 | 17군데를 하나씩 망가뜨려 모두 시험이 잡음(F55 7, F57 2, F58 3, F59 5) |
+| 엔진 | 시험 함수 225개를 둘로 나눠 모두 통과(뒷절반 156초, 앞절반 948.8초: 다른 시험들과 함께 돌아 느렸다). `MANAGEDRUN_ASYNC_CHECKS=1`로 대기·host·통합 시험 통과(253.9초). 나머지 패키지 모두 통과, `go vet` 통과. 커밋 직전(12-24) F65의 고침(6.134)과 합친 엔진으로 225개를 다섯으로 나눠 다시 돌려 모두 통과 |
+| AO Go 시험 | 관리 실행 서비스 154.3초, 세션 어댑터 65.5초, `httpd` 9.5초 통과. `service/agent`·`daemon`·`httpd/controllers`에서 실패하는 93건은 고치기 전 코드(b88)에서도 이름까지 같다(이 PC의 폴더 권한과 심볼릭 링크 권한) |
+| 화면 | 관리 실행 화면·훅·번역의 시험 142건 통과, 형 검사 오류 0 |
+| AO patch | `b93_managedrun_wait_evidence_models_leftovers.patch`(20개 파일, +514 −16). patch 작업 트리 HEAD `e75597ee7b`(b93), tree `dc286a095661de85196b998a07a112f784a14afa`. `package_check.sh e16e6f002 e75597ee7b`: patch 81개 적용, 같은 tree, 빌드, 서비스 108.814초·httpd 14.980초 통과, PACKAGE CHECK OK. `b12/bin/ao.exe`를 b93과 지금 엔진으로 다시 빌드함 |
+| 하지 않은 것 | 구독을 쓰는 확인: Codex의 실제 리뷰, 실제 worker가 pytest를 돌린 작업 트리의 정리, 실제 Run의 `integration_pending`. 21차에서 남은 작업 트리 하나는 그대로다(관리자만 지울 수 있다) |
+
+진척: 값 그대로(찾은 공백을 메운 것). Σ 3091, 96.59%. 수용 시험 87% 그대로.
+
 ### 6.133 Antigravity의 실제 리뷰 한 번: 지시문은 들어갔고, 결과는 없음 (2026-12-23, 새 PC, F65)
 
 사용자 허락 "실제 리뷰 한 번". Antigravity 구독으로 모델을 한 번 불렀다. 코드는 바꾸지 않았다. daemon과 Run은 쓰지 않았고, 엔진의 부품을 그대로 부르는 작은 실행기로 했다: 관리 환경(`envguard`), `clireview.Agy`와 `clireview.Exec`, 지시문(`review.RenderBrief`), 결과 읽기와 인용 대조, 스냅숏 검사.

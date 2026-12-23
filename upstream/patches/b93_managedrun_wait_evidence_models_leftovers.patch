@@ -1,0 +1,946 @@
+diff --git a/backend/internal/adapters/managedrunsession/leftovers.go b/backend/internal/adapters/managedrunsession/leftovers.go
+new file mode 100644
+index 0000000000..5f621cc326
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/leftovers.go
+@@ -0,0 +1,82 @@
++package managedrunsession
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// An agent's sandbox can run its commands as another Windows account (Codex
++// does). What they write takes over the rights of the folder it is in, so the
++// user's own account can remove it, except folders a program makes private to
++// the account that runs it: Python's tempfile.mkdtemp does so on Windows, and
++// pytest makes its cache folder with it. Such a folder only that account or an
++// administrator can open, and the work tree stays when the run is cleaned up
++// (B12 F59).
++
++// pytestCache is where pytest keeps the results of its last run.
++const pytestCache = ".pytest_cache"
++
++// readyPytestCache makes the cache folder pytest would make at the top of a
++// new work tree of a Python project, as an ordinary folder that git ignores:
++// pytest uses one that is there as it is. Turning the cache off instead would
++// break a project or a worker that uses it (pytest --lf). It is a convenience
++// for the clean-up, so a failure is not an error: Remove then says what it
++// could not remove.
++func readyPytestCache(ctx context.Context, g gitx.Runner, dir string) {
++	if runtime.GOOS != "windows" {
++		return
++	}
++	if py, err := gitx.Out(ctx, g, dir, "ls-files", "--", "*.py"); err != nil || strings.TrimSpace(py) == "" {
++		return
++	}
++	cache := filepath.Join(dir, pytestCache)
++	if err := os.Mkdir(cache, 0o755); err != nil {
++		return // there already: the project's, or pytest's
++	}
++	if err := os.WriteFile(filepath.Join(cache, ".gitignore"), []byte("# Made by AO before the worker started.\n*\n"), 0o644); err != nil {
++		_ = os.RemoveAll(cache) // without it git would see the folder as the worker's
++	}
++}
++
++// closedFolders are the folders in dir this account may not open, relative to
++// dir, at most limit of them.
++func closedFolders(dir string, limit int) []string {
++	var out []string
++	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
++		if err == nil {
++			return nil
++		}
++		if errors.Is(err, fs.ErrPermission) {
++			if rel, rerr := filepath.Rel(dir, path); rerr == nil {
++				out = append(out, filepath.ToSlash(rel))
++			}
++		}
++		if len(out) >= limit {
++			return fs.SkipAll
++		}
++		if d != nil && d.IsDir() {
++			return fs.SkipDir
++		}
++		return nil
++	})
++	return out
++}
++
++// notRemoved is why a work tree could not be emptied or removed: the folders
++// that stand in the way, when they are another account's, before what git said.
++func notRemoved(dir string, err error) error {
++	closed := closedFolders(dir, 3)
++	if len(closed) == 0 {
++		return err
++	}
++	return fmt.Errorf("managedrunsession: work tree %s holds what another account made and closed to this one (%s): the commands of a sandboxed agent run as one; "+
++		"an administrator can delete the folder: %w", dir, strings.Join(closed, ", "), err)
++}
+diff --git a/backend/internal/adapters/managedrunsession/leftovers_test.go b/backend/internal/adapters/managedrunsession/leftovers_test.go
+new file mode 100644
+index 0000000000..9e03b339fd
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/leftovers_test.go
+@@ -0,0 +1,143 @@
++package managedrunsession
++
++import (
++	"context"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
++)
++
++// addFile commits a file to the project checkout and returns the commit.
++func addFile(t *testing.T, g gitx.Runner, repo, rel, content string) string {
++	t.Helper()
++	full := filepath.Join(repo, filepath.FromSlash(rel))
++	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	gitRun(t, g, repo, "add", "--", rel)
++	gitRun(t, g, repo, "commit", "-q", "-m", "add "+rel)
++	return gitRun(t, g, repo, "rev-parse", "HEAD")
++}
++
++// A new work tree of a Python project has pytest's cache folder already, as
++// one git does not see, and a new session of the attempt gets it again. A
++// project without Python, or with its own such folder, is left as it is
++// (B12 F59).
++func TestTheWorkTreeOfAPythonProjectHasItsPytestCacheFolder(t *testing.T) {
++	if runtime.GOOS != "windows" {
++		t.Skip("the folder is made on Windows only")
++	}
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	create := func(attempt, base string) engine.WorkspaceInfo {
++		t.Helper()
++		info, err := a.Create(ctx, engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: attempt, BaseSHA: base, Branch: "ao/mr/" + attempt, Binding: "worker-cli"})
++		if err != nil {
++			t.Fatal(err)
++		}
++		info.AttemptID = attempt
++		return info
++	}
++	if info := create("T01-a1", base); exists(filepath.Join(info.Path, pytestCache)) {
++		t.Fatal("a project without Python got pytest's cache folder")
++	}
++
++	python := addFile(t, g, repo, "tools/run.py", "print(1)\n")
++	info := create("T01-a2", python)
++	if !exists(filepath.Join(info.Path, pytestCache, ".gitignore")) {
++		t.Fatal("no cache folder in the work tree of a Python project")
++	}
++	if st := gitRun(t, g, info.Path, "status", "--porcelain", "--untracked-files=all"); st != "" {
++		t.Fatalf("the folder shows as a change: %q", st)
++	}
++	next, err := a.Rotate(ctx, engine.WorkerRequest{RunID: "r", TaskID: "T01", AttemptID: "T01-a2", RequestID: "T01-a2:1", Binding: "worker-cli", Kind: engine.SendRotate, Workspace: info.Path})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !exists(filepath.Join(next.Path, pytestCache, ".gitignore")) {
++		t.Fatal("no cache folder in the work tree of the attempt's next session")
++	}
++	next.AttemptID = "T01-a2"
++	if err := a.Remove(ctx, next); err != nil || exists(next.Path) {
++		t.Fatalf("removal: %v, still there %v", err, exists(next.Path))
++	}
++
++	own := addFile(t, g, repo, pytestCache+"/README.md", "the project's own\n")
++	info = create("T01-a3", own)
++	if exists(filepath.Join(info.Path, pytestCache, ".gitignore")) {
++		t.Fatal("AO wrote into a folder the project has")
++	}
++}
++
++// A work tree that holds a folder another account closed stays, and the
++// reason names the folder and who can delete it (B12 F59).
++func TestRemoveNamesAFolderAnotherAccountClosed(t *testing.T) {
++	if runtime.GOOS != "windows" {
++		t.Skip("closes a folder with icacls")
++	}
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	info, err := a.Create(ctx, engine.WorkspaceSpec{RunID: "r", TaskID: "T01", AttemptID: "T01-a1", BaseSHA: base, Branch: "ao/mr/T01-a1", Binding: "worker-cli"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	info.AttemptID = "T01-a1"
++	private := filepath.Join(info.Path, "out", "private")
++	if err := os.MkdirAll(private, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(private, "x.txt"), nil, 0o644); err != nil {
++		t.Fatal(err)
++	}
++	icacls := func(args ...string) {
++		t.Helper()
++		if out, err := exec.CommandContext(ctx, "icacls", append([]string{private}, args...)...).CombinedOutput(); err != nil {
++			t.Fatalf("icacls %v: %v\n%s", args, err, out)
++		}
++	}
++	icacls("/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F") // the system account only
++	opened := false
++	t.Cleanup(func() {
++		if !opened {
++			icacls("/reset")
++		}
++	})
++	if _, err := os.ReadDir(private); err == nil {
++		t.Skip("this account opens every folder")
++	}
++	err = a.Remove(ctx, info)
++	if err == nil || !exists(info.Path) {
++		t.Fatalf("removed a work tree with a closed folder: %v", err)
++	}
++	for _, want := range []string{"(out/private)", "another account", "an administrator can delete the folder"} {
++		if !strings.Contains(err.Error(), want) {
++			t.Errorf("the reason lacks %q: %v", want, err)
++		}
++	}
++	icacls("/reset")
++	opened = true
++	if err := a.Remove(ctx, info); err != nil || exists(info.Path) {
++		t.Fatalf("removal once it is open: %v", err)
++	}
++	// An error of a work tree without such a folder is passed on as it is.
++	if got := notRemoved(repo, os.ErrInvalid); got != os.ErrInvalid {
++		t.Fatalf("reason %v", got)
++	}
++}
+diff --git a/backend/internal/adapters/managedrunsession/rotate.go b/backend/internal/adapters/managedrunsession/rotate.go
+index e29206e9f5..2de1c1b8d3 100644
+--- a/backend/internal/adapters/managedrunsession/rotate.go
++++ b/backend/internal/adapters/managedrunsession/rotate.go
+@@ -141,7 +141,7 @@ func (a *Adapter) Rotate(ctx context.Context, req engine.WorkerRequest) (engine.
+ 				return engine.WorkspaceInfo{}, err
+ 			}
+ 			if _, err := gitx.Out(ctx, a.cfg.Git, dir, "clean", "-q", "-f", "-d"); err != nil {
+-				return engine.WorkspaceInfo{}, err
++				return engine.WorkspaceInfo{}, notRemoved(dir, err)
+ 			}
+ 		}
+ 		if err := a.cfg.Sessions.Kill(ctx, old.ID); err != nil {
+@@ -186,6 +186,7 @@ func (a *Adapter) Rotate(ctx context.Context, req engine.WorkerRequest) (engine.
+ 	if err := a.restore(ctx, rec.ID, path, base, capture); err != nil {
+ 		return engine.WorkspaceInfo{}, err
+ 	}
++	readyPytestCache(ctx, a.cfg.Git, path)
+ 	return engine.WorkspaceInfo{Path: path}, nil
+ }
+ 
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 87a2a6ebc3..2398a30723 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -289,6 +289,7 @@ func (a *Adapter) Create(ctx context.Context, spec engine.WorkspaceSpec) (engine
+ 			return engine.WorkspaceInfo{}, residueError(residue)
+ 		}
+ 	}
++	readyPytestCache(ctx, a.cfg.Git, path)
+ 	return engine.WorkspaceInfo{Path: path}, nil
+ }
+ 
+@@ -341,11 +342,11 @@ func (a *Adapter) Remove(ctx context.Context, info engine.WorkspaceInfo) error {
+ 		}
+ 		if exists(info.Path) {
+ 			if _, err := gitx.Out(ctx, a.cfg.Git, info.Path, "reset", "-q", "--hard", "HEAD"); err != nil {
+-				return err
++				return notRemoved(info.Path, err)
+ 			}
+ 			// -x: ignored files (build output) go too, or the directory stays.
+ 			if _, err := gitx.Out(ctx, a.cfg.Git, info.Path, "clean", "-q", "-f", "-d", "-x"); err != nil {
+-				return err
++				return notRemoved(info.Path, err)
+ 			}
+ 		}
+ 		// AO removes a clean work tree of a session it ends (see Create).
+@@ -362,10 +363,10 @@ func (a *Adapter) Remove(ctx context.Context, info engine.WorkspaceInfo) error {
+ 	// AO kept the directory (it could not confirm the work tree clean), or the
+ 	// session ended earlier and left it.
+ 	if err := gitx.WorktreeRemove(ctx, a.cfg.Git, a.cfg.Repo, info.Path); err != nil {
+-		return fmt.Errorf("managedrunsession: remove work tree %s: %w", info.Path, err)
++		return notRemoved(info.Path, fmt.Errorf("managedrunsession: remove work tree %s: %w", info.Path, err))
+ 	}
+ 	if exists(info.Path) {
+-		return fmt.Errorf("managedrunsession: work tree %s is still there", info.Path)
++		return notRemoved(info.Path, fmt.Errorf("managedrunsession: work tree %s is still there", info.Path))
+ 	}
+ 	return nil
+ }
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 7691786936..0e2e2f0369 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -158,7 +158,7 @@ func managedRunRegistry(store managedRunRegistryStore) func(context.Context) (ma
+ 			if err := json.Unmarshal([]byte(row.CatalogJSON), &catalog); err != nil {
+ 				return managedrunsvc.Registry{}, fmt.Errorf("model list of %s: %w", row.AgentID, err)
+ 			}
+-			c := managedrunsvc.RegisteredCLI{CLI: row.AgentID, Error: row.RefreshError}
++			c := managedrunsvc.RegisteredCLI{CLI: row.AgentID, Listed: true, Error: row.RefreshError}
+ 			for _, m := range catalog.Models {
+ 				c.Models = append(c.Models, managedrunsvc.RegisteredModel{ID: m.ID, Label: m.Label, Efforts: m.Efforts, DefaultEffort: m.DefaultEffort})
+ 			}
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index 6a7cabfdee..1cd83f166a 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -375,9 +375,9 @@ func TestManagedRunRegistryReadsModelsAndAccountsFromTheStore(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	want := managedrunsvc.Registry{CLIs: []managedrunsvc.RegisteredCLI{
+-		{CLI: "agy", Models: []managedrunsvc.RegisteredModel{{ID: "gemini-4-neon-high", Label: "Gemini Neon (High)"}}},
++		{CLI: "agy", Listed: true, Models: []managedrunsvc.RegisteredModel{{ID: "gemini-4-neon-high", Label: "Gemini Neon (High)"}}},
+ 		{CLI: "claude-code", Accounts: []managedrunsvc.RegisteredAccount{{ID: "device-claude", Default: true}, {ID: "acc-2"}}},
+-		{CLI: "codex", Models: []managedrunsvc.RegisteredModel{{ID: "gpt-6.3-astra", Label: "GPT-6.3-Astra", Efforts: []string{"low", "high"}, DefaultEffort: "low"}},
++		{CLI: "codex", Listed: true, Models: []managedrunsvc.RegisteredModel{{ID: "gpt-6.3-astra", Label: "GPT-6.3-Astra", Efforts: []string{"low", "high"}, DefaultEffort: "low"}},
+ 			Accounts: []managedrunsvc.RegisteredAccount{{ID: "device-codex"}, {ID: "acc-1", Default: true}}},
+ 	}}
+ 	if !reflect.DeepEqual(reg, want) {
+@@ -387,7 +387,7 @@ func TestManagedRunRegistryReadsModelsAndAccountsFromTheStore(t *testing.T) {
+ 		RefreshState: "error", RefreshError: "login token expired", Generation: 1}); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if reg, err = read(ctx); err != nil || reg.CLIs[1].Error != "login token expired" || reg.CLIs[2].Error != "" {
++	if reg, err = read(ctx); err != nil || reg.CLIs[1].Error != "login token expired" || !reg.CLIs[1].Listed || reg.CLIs[2].Error != "" {
+ 		t.Fatalf("a list that could not be read: %+v, %v", reg.CLIs, err)
+ 	}
+ 	save("codex", "", `[{"id":`)
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 89bcb16bdc..2c59edc650 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -419,6 +419,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
+ 	if err != nil {
+ 		return CreateResult{}, err
+ 	}
++	if err := s.modelsKnown(ctx, s.d.Config.Projects[in.ProjectID], in.Plan); err != nil {
++		return CreateResult{}, err
++	}
+ 	run, rep, err := pc.c.CreateRun(ctx, acc.principal(), engine.CreateRunInput{RunID: in.RunID, ProjectID: in.ProjectID,
+ 		Plan: in.Plan, Requirements: in.Requirements, Queue: in.Queue})
+ 	if err != nil {
+@@ -454,6 +457,15 @@ func (s *Service) Command(ctx context.Context, runID string, cmd Command) (Comma
+ 		s.d.Logger.Warn("managedrun: command refused", "run", runID, "command", cmd.Type, "remote", acc.remote, "error", err)
+ 		return CommandResult{}, err
+ 	}
++	if cmd.Type == CmdProposePlan {
++		// A payload that cannot be read is dispatch's to refuse.
++		var v engine.ProposePlanCmd
++		if json.Unmarshal(cmd.Payload, &v) == nil {
++			if err := s.modelsKnown(ctx, s.d.Config.Projects[rv.ProjectID], v.Plan); err != nil {
++				return CommandResult{}, err
++			}
++		}
++	}
+ 	res, err := s.dispatch(ctx, pc.c, acc.principal(), runID, cmd)
+ 	if err != nil {
+ 		return CommandResult{}, engineError(err)
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 890d67be65..0925b9a171 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -345,6 +345,7 @@ func (s *Service) draft(ctx context.Context, id string) {
+ 		return
+ 	}
+ 	cfg := s.d.Config.Projects[in.ProjectID]
++	s.waitForModelLists(ctx, cfg)
+ 	di := engine.DraftInput{ID: fmt.Sprintf("%s.r%d", id, in.Request.Revision), Request: in.Request, Defaults: planDefaults(in.ProjectID, cfg, s.pool(ctx, cfg)),
+ 		Feedback: in.feedback}
+ 	s.supply(ctx, cfg, &di.Defaults)
+diff --git a/backend/internal/service/managedrun/pool.go b/backend/internal/service/managedrun/pool.go
+index ada7338448..72fc0ddcc8 100644
+--- a/backend/internal/service/managedrun/pool.go
++++ b/backend/internal/service/managedrun/pool.go
+@@ -9,9 +9,11 @@ import (
+ 	"slices"
+ 	"sort"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+ )
+ 
+@@ -82,6 +84,10 @@ type Registry struct {
+ // RegisteredCLI is one CLI with the models it reported and AO's accounts.
+ type RegisteredCLI struct {
+ 	CLI string
++	// Listed is true once AO has an answer of the CLI about its models: a
++	// list, even an empty one, or why there is none. AO asks after it starts,
++	// so on a new data folder it is false for a while (B12 F55).
++	Listed bool
+ 	// Error is why AO's last try to read the model list failed; the models
+ 	// are then those of the try before it, or none.
+ 	Error    string
+@@ -112,6 +118,20 @@ func (r Registry) cli(name string) RegisteredCLI {
+ 	return RegisteredCLI{CLI: name}
+ }
+ 
++// awaited reports whether AO has yet to read the model list of a CLI the
++// project uses: it never has, and does not know the CLI to be not ready (one
++// that is not installed is not asked).
++func (r Registry) awaited(cfg ProjectConfig, name string, states map[string]CLIReadiness) bool {
++	if cfg.Pool == nil || cfg.Pool.Exclude.cli(name) {
++		return false
++	}
++	if c := r.cli(name); c.Listed || c.Error != "" || len(c.Models) > 0 {
++		return false
++	}
++	state, _ := stateOf(states, name)
++	return state != CLINotReady
++}
++
+ // Candidate is one worker a plan can name.
+ type Candidate struct {
+ 	ID, CLI, Model, Effort string
+@@ -132,6 +152,9 @@ type Pool struct {
+ 	// Warnings name settings that match nothing AO has registered, and model
+ 	// lists AO could not read.
+ 	Warnings []string
++	// Awaited are the CLIs whose model list AO has yet to read for the first
++	// time: their models are missing here, not unknown to AO.
++	Awaited []string
+ }
+ 
+ func (p Pool) find(id string) (Candidate, bool) {
+@@ -248,6 +271,10 @@ func buildPool(cfg ProjectConfig, reg Registry, states map[string]CLIReadiness)
+ 			// Said before the names that then match nothing.
+ 			warn("%s: AO could not read the model list: %s", name, c.Error)
+ 		}
++		if reg.awaited(cfg, name, states) {
++			out.Awaited = append(out.Awaited, name)
++			warn("%s: %s", name, awaitedReason)
++		}
+ 		state, reason := stateOf(states, name)
+ 		if _, ok := pc.Exclude.account(c); !ok {
+ 			state, reason = CLINotReady, "every account of this CLI is excluded"
+@@ -419,6 +446,14 @@ func (s *Service) pool(ctx context.Context, cfg ProjectConfig) Pool {
+ 		return buildPool(cfg, Registry{}, nil)
+ 	}
+ 	reg, err := s.registry(ctx)
++	if err != nil {
++		// What failed is this read, not AO's first look at the CLIs: nothing
++		// waits for it.
++		reg = Registry{}
++		for _, name := range poolCLIs {
++			reg.CLIs = append(reg.CLIs, RegisteredCLI{CLI: name, Listed: true})
++		}
++	}
+ 	p := buildPool(cfg, reg, s.cliStates(ctx))
+ 	if err != nil {
+ 		p.Warnings = append(p.Warnings, "AO's accounts and models could not be read: "+err.Error())
+@@ -426,6 +461,67 @@ func (s *Service) pool(ctx context.Context, cfg ProjectConfig) Pool {
+ 	return p
+ }
+ 
++// awaitedReason is said of a CLI whose model list AO has yet to read.
++const awaitedReason = "AO has not read its model list yet, which it does after it starts; try again in a moment"
++
++// How long a plan request waits for the model lists AO has yet to read, and
++// how often it looks. AO gives one CLI half a minute to answer and asks two
++// at a time.
++var (
++	modelListWait = time.Minute
++	modelListPoll = 500 * time.Millisecond
++)
++
++// waitForModelLists waits until AO has read the model list of every CLI the
++// project uses, so that the planning agent, whose call costs usage, chooses
++// from all of them. It ends after modelListWait whatever is missing then.
++func (s *Service) waitForModelLists(ctx context.Context, cfg ProjectConfig) {
++	if cfg.Pool == nil {
++		return
++	}
++	end := time.NewTimer(modelListWait)
++	defer end.Stop()
++	for len(s.pool(ctx, cfg).Awaited) > 0 {
++		select {
++		case <-ctx.Done():
++			return
++		case <-end.C:
++			s.d.Logger.Warn("managedrun: the planning agent is asked before AO has read every model list", "missing", s.pool(ctx, cfg).Awaited)
++			return
++		case <-time.After(modelListPoll):
++		}
++	}
++}
++
++// modelsKnown refuses a plan that names a model of a CLI whose list AO has
++// yet to read. The plan check would call the model unknown and leave a run
++// that cannot be approved; the same plan is fine a moment later (B12 F55). A
++// plan that cannot be read is left to the engine.
++func (s *Service) modelsKnown(ctx context.Context, cfg ProjectConfig, raw []byte) error {
++	if cfg.Pool == nil {
++		return nil
++	}
++	awaited := s.pool(ctx, cfg).Awaited
++	if len(awaited) == 0 {
++		return nil
++	}
++	p, err := plan.Parse(raw)
++	if err != nil {
++		return nil
++	}
++	for i := range p.Tasks {
++		for _, b := range p.Workers(&p.Tasks[i]) {
++			if _, named := cfg.WorkerBindings[b]; named {
++				continue
++			}
++			if c, ok := parseCandidate(b); ok && slices.Contains(awaited, c.CLI) {
++				return apierr.Conflict("MANAGED_RUN_MODELS_NOT_READ", fmt.Sprintf("task %s names %q: %s", p.Tasks[i].ID, b, awaitedReason), map[string]any{"clis": awaited})
++			}
++		}
++	}
++	return nil
++}
++
+ func (s *Service) registry(ctx context.Context) (Registry, error) {
+ 	if s.d.Registry == nil {
+ 		return Registry{}, errors.New("this host does not read them")
+@@ -456,6 +552,8 @@ func (s *Service) workerRules(cfg ProjectConfig) func() *plan.WorkerRules {
+ 			}
+ 			c, ok := p.find(binding)
+ 			switch {
++			case !ok && slices.Contains(p.Awaited, parsed.CLI):
++				return awaitedReason
+ 			case !ok:
+ 				return "it is not in the candidate list"
+ 			case c.State == CLINotReady:
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+index fba3f9bbae..cb5962594c 100644
+--- a/backend/internal/service/managedrun/pool_test.go
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -4,10 +4,13 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"log/slog"
+ 	"reflect"
+ 	"slices"
+ 	"strings"
++	"sync"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+@@ -117,14 +120,14 @@ func TestPoolLeavesOutAndWarns(t *testing.T) {
+ 	}
+ 	// A list AO could not read is said first: the names after it match nothing
+ 	// for that reason (found on a real daemon: Claude's saved login expired).
+-	unread := Registry{CLIs: []RegisteredCLI{{CLI: "claude-code", Error: "the saved login token expired"}}}
++	unread := Registry{CLIs: []RegisteredCLI{{CLI: "agy", Listed: true}, {CLI: "claude-code", Error: "the saved login token expired"}, {CLI: "codex", Listed: true}}}
+ 	if p := buildPool(poolConfig(PoolConfig{Models: map[string]PoolModel{"claude-opus-5-5": {Note: "n"}}}), unread, nil); len(p.Warnings) != 2 ||
+ 		p.Warnings[0] != "claude-code: AO could not read the model list: the saved login token expired" {
+ 		t.Fatalf("unread list: %v", p.Warnings)
+ 	}
+ 	// A model whose name cannot be told from an effort, or named at all, is
+ 	// left out rather than run as something else.
+-	odd := Registry{CLIs: []RegisteredCLI{{CLI: "codex", Models: []RegisteredModel{{ID: "gpt-7.high"}, {ID: "org/gpt"}, {ID: "gpt-7" + strings.Repeat("x", 60)}}}}}
++	odd := Registry{CLIs: []RegisteredCLI{{CLI: "agy", Listed: true}, {CLI: "claude-code", Listed: true}, {CLI: "codex", Models: []RegisteredModel{{ID: "gpt-7.high"}, {ID: "org/gpt"}, {ID: "gpt-7" + strings.Repeat("x", 60)}}}}}
+ 	if p := buildPool(poolConfig(PoolConfig{}), odd, nil); len(p.Candidates) != 0 || len(p.Warnings) != 3 {
+ 		t.Fatalf("odd names: %+v", p)
+ 	}
+@@ -441,3 +444,128 @@ func TestPlanningAgentAssignsModelsToTasks(t *testing.T) {
+ 		t.Fatalf("package %s", pkg)
+ 	}
+ }
++
++// On a new data folder AO asks its CLIs for their models only after it has
++// started. Until it has an answer, a plan that names one of their models is
++// refused with that reason and leaves no run behind, and a plan request waits
++// for the lists before the planning agent is asked (B12 F55).
++func TestAModelListAOHasYetToReadIsNotAnUnknownModel(t *testing.T) {
++	cfg := poolConfig(PoolConfig{Exclude: PoolExclude{CLIs: []string{"agy"}}, Default: []string{"codex.gpt-6.3-astra.high"}})
++	ready := map[string]CLIReadiness{"codex": {State: CLIReady}, "claude-code": {State: CLINotReady, Reason: "not installed"}}
++	accounts := Registry{CLIs: []RegisteredCLI{{CLI: "claude-code"}, {CLI: "codex", Accounts: []RegisteredAccount{{ID: "device-codex", Default: true}}}}}
++	refusal := func(reg Registry, states map[string]CLIReadiness, worker string) string {
++		s := &Service{d: Deps{Registry: func(context.Context) (Registry, error) { return reg, nil }, CLIReady: func(context.Context) map[string]CLIReadiness { return states }}}
++		return s.workerRules(cfg)().Refuse(worker, "low")
++	}
++	// Codex has yet to be asked. Claude is not installed and never will be;
++	// Antigravity is excluded.
++	if p := buildPool(cfg, accounts, ready); !slices.Equal(p.Awaited, []string{"codex"}) || !strings.HasPrefix(p.Warnings[0], "codex: AO has not read its model list yet") {
++		t.Fatalf("pool %+v", p)
++	}
++	if got := refusal(accounts, ready, "codex.gpt-6.3-astra.high"); got != awaitedReason {
++		t.Fatalf("a model of a list not read yet: %q", got)
++	}
++	if got := refusal(accounts, ready, "claude-code.claude-opus-5-5.high"); got != "it is not in the candidate list" {
++		t.Fatalf("a model of a CLI that is not installed: %q", got)
++	}
++	// Before AO has looked at the CLIs at all, it waits for both.
++	if p := buildPool(cfg, accounts, nil); !slices.Equal(p.Awaited, []string{"codex", "claude-code"}) {
++		t.Fatalf("awaited %v", p.Awaited)
++	}
++	// An answer without models, or a failure, is an answer.
++	for _, c := range []RegisteredCLI{{CLI: "codex", Listed: true}, {CLI: "codex", Error: "timed out"}} {
++		reg := Registry{CLIs: []RegisteredCLI{c}}
++		if p := buildPool(cfg, reg, ready); len(p.Awaited) != 0 {
++			t.Fatalf("%+v is awaited", c)
++		}
++		if got := refusal(reg, ready, "codex.gpt-6.3-astra.high"); got != "it is not in the candidate list" {
++			t.Fatalf("%+v: %q", c, got)
++		}
++	}
++}
++
++func TestPlansWaitForTheModelLists(t *testing.T) {
++	f := newFixture(t)
++	cfg := f.svc.d.Config.Projects["mer"]
++	cfg.Pool = &PoolConfig{Models: map[string]PoolModel{"gpt-6.3-astra": {Note: "hard changes", Efforts: []string{"high"}}}}
++	cfg.WorkerBindings = nil
++	f.svc.d.Config.Projects["mer"] = cfg
++	var mu sync.Mutex
++	reg := Registry{}
++	f.svc.d.Registry = func(context.Context) (Registry, error) { mu.Lock(); defer mu.Unlock(); return reg, nil }
++	wait, poll := modelListWait, modelListPoll
++	modelListPoll = 5 * time.Millisecond
++	t.Cleanup(func() { modelListWait, modelListPoll = wait, poll })
++	ctx, stop := context.WithCancel(context.Background())
++	done := f.svc.Start(ctx)
++	t.Cleanup(func() { stop(); <-done })
++
++	var p plan.Plan
++	if err := json.Unmarshal(f.plan(t), &p); err != nil {
++		t.Fatal(err)
++	}
++	worker := []string{"codex.gpt-6.3-astra.high"}
++	p.Providers.AllowedBindings, p.Tasks[0].Role.AllowedBindings = append(worker, "review-cli"), worker
++	reqs := plan.Requirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}
++	in := CreateInput{ProjectID: "mer", RunID: "run-early", Plan: mustJSON(t, p), Requirements: reqs}
++	if _, err := f.svc.Create(ctx, in); apiCode(err) != "MANAGED_RUN_MODELS_NOT_READ" || !strings.Contains(err.Error(), "try again in a moment") {
++		t.Fatalf("a plan before the lists: %v", err)
++	}
++	if runs, err := f.svc.List(ctx, "mer"); err != nil || len(runs) != 0 {
++		t.Fatalf("a refused plan left runs %+v, %v", runs, err)
++	}
++
++	// The planning agent is not asked while a list is missing.
++	asked := func() int { f.planner.mu.Lock(); defer f.planner.mu.Unlock(); return len(f.planner.briefs) }
++	f.planner.set(`{"plan": {"tasks": [{"id": "T01", "requirement_ids": ["REQ-01"], "goal": "g", "write_scope": ["src/t01.txt"],
++ "role": {"allowed_bindings": ["codex.gpt-6.3-astra.high"], "reason": "r"},
++ "completion_criteria": [{"id": "T01-C1", "text": "checks pass", "verify": {"kind": "auto", "check": "unit"}}]}]}}`)
++	if _, err := f.svc.StartPlan(ctx, PlanInput{ProjectID: "mer", RequestID: "early", Request: planRequest()}); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(20 * modelListPoll)
++	if job, err := f.svc.GetPlan(ctx, "early"); err != nil || job.State != PlanPlanning || asked() != 0 {
++		t.Fatalf("job %+v, %v; the agent was asked %d times", job, err, asked())
++	}
++	mu.Lock()
++	reg = registered()
++	mu.Unlock()
++	job := f.waitPlan(t, "early", PlanCreated, PlanFailed, PlanNeedsInput)
++	if job.State != PlanCreated || job.Attempts != 1 {
++		t.Fatalf("job %+v", job)
++	}
++	pr := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval)
++
++	// A plan that replaces one is refused the same way, and the run keeps the
++	// one it has.
++	mu.Lock()
++	reg = Registry{}
++	mu.Unlock()
++	replace := Command{CommandID: "p-2", Type: CmdProposePlan, Payload: mustJSON(t, map[string]any{"plan": p, "requirements": reqs})}
++	if _, err := f.svc.Command(ctx, job.RunID, replace); apiCode(err) != "MANAGED_RUN_MODELS_NOT_READ" {
++		t.Fatalf("a new plan before the lists: %v", err)
++	}
++	if now := f.waitPhase(t, job.RunID, fact.PhaseAwaitingPlanApproval); now.Run.PlanDigest != pr.Run.PlanDigest {
++		t.Fatalf("the refused plan replaced %s with %s", pr.Run.PlanDigest, now.Run.PlanDigest)
++	}
++}
++
++// A list that never comes does not keep a plan request waiting for good.
++func TestAPlanRequestStopsWaitingForAModelList(t *testing.T) {
++	wait, poll := modelListWait, modelListPoll
++	modelListWait, modelListPoll = 30*time.Millisecond, 5*time.Millisecond
++	t.Cleanup(func() { modelListWait, modelListPoll = wait, poll })
++	reads := 0
++	s := &Service{d: Deps{Logger: slog.New(slog.DiscardHandler), Registry: func(context.Context) (Registry, error) { reads++; return Registry{}, nil }}}
++	start := time.Now()
++	s.waitForModelLists(context.Background(), poolConfig(PoolConfig{}))
++	if d := time.Since(start); d < 30*time.Millisecond || d > 5*time.Second || reads < 2 {
++		t.Fatalf("waited %s, %d reads", d, reads)
++	}
++	s.waitForModelLists(context.Background(), ProjectConfig{}) // no candidate list: nothing to wait for
++	// A registry that cannot be read is said as such and not waited for.
++	s.d.Registry = func(context.Context) (Registry, error) { return Registry{}, errors.New("disk") }
++	if p := s.pool(context.Background(), poolConfig(PoolConfig{})); len(p.Awaited) != 0 || len(p.Warnings) != 1 || !strings.Contains(p.Warnings[0], "disk") {
++		t.Fatalf("a registry that cannot be read: %+v", p)
++	}
++}
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 4e31d81fa2..2ec90007d4 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -500,6 +500,8 @@ describe("ManagedRunsView", () => {
+ 				{ taskId: "T03", kind: "worker_start", scope: "host", reason: "host_workers", detail: "2 of 2 worker slots in use", resource: "worker_slots", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
+ 				{ taskId: "T04", kind: "review", scope: "run", reason: "integration_first", detail: "the run's integration validation waits for memory", resource: "memory", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
+ 				{ taskId: "T05", kind: "worker_start", scope: "run", reason: "worker_capacity", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
++				{ taskId: "T06", kind: "worker_start", scope: "run", reason: "integration_pending", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
++				{ taskId: "T07", kind: "worker_start", scope: "run", reason: "integration_pending", resource: "memory", since: "2026-11-19T00:00:00Z", seen: "2026-11-19T00:00:03Z" },
+ 			],
+ 		});
+ 		renderView();
+@@ -516,6 +518,8 @@ describe("ManagedRunsView", () => {
+ 			"T03 host_workers · waits for a worker slot — 2 of 2 worker slots in use",
+ 			"T04 integration_first · waits for memory — the run's integration validation waits for memory",
+ 			"T05 worker_capacity",
++			"T06 the last integration is still being validated",
++			"T07 the last integration is still being validated · waits for memory",
+ 		]);
+ 		expect(screen.getByText("approve_apply: final package not ready")).toBeInTheDocument();
+ 	});
+@@ -1537,7 +1541,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 })];
+ 		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan", "cancel_run"]);
+ 		mocks.evidence["run-a"] = { runId: "run-a", lastSeq: 4, reviews: [],
+-			validations: [{ id: "val-base", kind: "baseline", commit: "aaa", outcome: "fail", durationMs: 900, testCount: 3, newFailures: [], warnings: [], seq: 4, at: "2026-11-19T00:00:00Z",
++			validations: [{ id: "val-base", kind: "baseline", commit: "aaa", outcome: "fail", reason: "regression", durationMs: 900, testCount: 3, newFailures: ["tests/test_legacy.py::test_old"], warnings: [], seq: 4, at: "2026-11-19T00:00:00Z",
+ 				checks: [{ id: "unit", required: true, status: "FAIL", exitCode: 1, durationMs: 900, tests: 3, failed: ["tests/test_legacy.py::test_old"], failedCount: 1, flaky: false, notes: [] }] }] };
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
+@@ -1545,6 +1549,10 @@ describe("ManagedRunsView", () => {
+ 		expect(section).toHaveTextContent("Baseline");
+ 		expect(section).toHaveTextContent("tests/test_legacy.py::test_old");
+ 		expect(section).toHaveTextContent("What fails here already is not counted against a task.");
++		// The engine compares a baseline with nothing: what it calls new failed before the run (B12 F58).
++		expect(section).toHaveTextContent("Already failing: tests/test_legacy.py::test_old");
++		expect(section).not.toHaveTextContent("New failures");
++		expect(section).not.toHaveTextContent("regression");
+ 		// The decision is still the owner's.
+ 		expect(screen.getByRole("button", { name: "Approve plan" })).toBeEnabled();
+ 	});
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 50d2bff674..c4807f1576 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -101,8 +101,11 @@ function planHasEdges(plan: ManagedRunPlanDocument | undefined): boolean {
+ 	return (plan?.tasks ?? []).some((task) => (task.depends_on?.length ?? 0) > 0);
+ }
+ 
+-// Why a task whose worker the usage picks does not start yet (B23 S5).
++// Why a ready task does not start yet, for the reasons told in words: those of
++// a task whose worker the usage picks (B23 S5), and the run's latest
++// integration, which is validated before anything starts on it (B12 F57).
+ const workerWaitKeys = {
++	integration_pending: "managedRuns.capacity.integrationPending",
+ 	workers_left_out: "managedRuns.capacity.noWorker",
+ 	usage_reading: "managedRuns.capacity.readingUsage",
+ } as const;
+@@ -1214,6 +1217,11 @@ function ValidationRow({ validation }: { validation: ManagedRunEvidenceValidatio
+ 		? t("managedRuns.evidence.task", { task: validation.taskId })
+ 		: t(`managedRuns.evidence.kind.${validation.kind}`, { defaultValue: validation.kind });
+ 	const passed = validation.outcome === "pass";
++	// A baseline is compared with nothing before it: all that fails is new to
++	// the engine ("regression"), and to the owner it is what failed already
++	// (B12 F58).
++	const baseline = validation.kind === "baseline";
++	const reason = baseline && validation.reason === "regression" ? undefined : validation.reason;
+ 	// A check that passed says nothing more than the outcome; the others are
+ 	// why the validation did not pass.
+ 	const notPassed = validation.checks.filter((check) => check.status !== "PASS");
+@@ -1228,9 +1236,9 @@ function ValidationRow({ validation }: { validation: ManagedRunEvidenceValidatio
+ 				{validation.reusedFrom ? <span className="text-muted-foreground">{t("managedRuns.evidence.reused", { id: validation.reusedFrom })}</span> : null}
+ 				<span className="font-mono text-[11px] text-muted-foreground">{validation.id}</span>
+ 			</div>
+-			{validation.reason ? <p className="text-muted-foreground">{validation.reason}</p> : null}
+-			{validation.kind === "baseline" && notPassed.length > 0 ? <p className="text-muted-foreground">{t("managedRuns.evidence.baselineFailures")}</p> : null}
+-			{validation.newFailures.length > 0 ? <p><span className="text-muted-foreground">{t("managedRuns.evidence.newFailures")}: </span><span className="font-mono">{validation.newFailures.join(", ")}</span></p> : null}
++			{reason ? <p className="text-muted-foreground">{reason}</p> : null}
++			{baseline && notPassed.length > 0 ? <p className="text-muted-foreground">{t("managedRuns.evidence.baselineFailures")}</p> : null}
++			{validation.newFailures.length > 0 ? <p><span className="text-muted-foreground">{t(baseline ? "managedRuns.evidence.alreadyFailing" : "managedRuns.evidence.newFailures")}: </span><span className="font-mono">{validation.newFailures.join(", ")}</span></p> : null}
+ 			{validation.warnings.length > 0 ? <p className="text-muted-foreground">{validation.warnings.join(" · ")}</p> : null}
+ 			{notPassed.length > 0 ? (
+ 				<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index c9095172e6..e8d6b02735 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3645,6 +3645,7 @@
+ 	"managedRuns.capacity.waitsFor": "wartet auf {{resource}}",
+ 	"managedRuns.capacity.noWorker": "kein Worker kann sie jetzt übernehmen",
+ 	"managedRuns.capacity.readingUsage": "verbleibende Nutzung der Abos wird gelesen",
++	"managedRuns.capacity.integrationPending": "die letzte Integration wird noch validiert",
+ 	"managedRuns.capacity.until": "bis {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "einen Worker-Platz",
+ 	"managedRuns.capacity.resource.validation_slots": "einen Validierungsplatz",
+@@ -3895,6 +3896,7 @@
+ 	"managedRuns.evidence.tests": "Tests: {{n}}",
+ 	"managedRuns.evidence.reused": "übernommen von {{id}}",
+ 	"managedRuns.evidence.newFailures": "Neue Fehlschläge",
++	"managedRuns.evidence.alreadyFailing": "Bereits fehlschlagend",
+ 	"managedRuns.evidence.failedTests": "Fehlgeschlagene Tests ({{n}})",
+ 	"managedRuns.evidence.optional": "optional",
+ 	"managedRuns.evidence.exit": "Exit {{code}}",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 5e91abdbc5..f1c331c874 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3626,6 +3626,7 @@
+ 	"managedRuns.capacity.waitsFor": "waits for {{resource}}",
+ 	"managedRuns.capacity.noWorker": "no worker can take it now",
+ 	"managedRuns.capacity.readingUsage": "reading what is left of the subscriptions",
++	"managedRuns.capacity.integrationPending": "the last integration is still being validated",
+ 	"managedRuns.capacity.until": "until {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "a worker slot",
+ 	"managedRuns.capacity.resource.validation_slots": "a validation slot",
+@@ -3876,6 +3877,7 @@
+ 	"managedRuns.evidence.tests": "Tests: {{n}}",
+ 	"managedRuns.evidence.reused": "reused from {{id}}",
+ 	"managedRuns.evidence.newFailures": "New failures",
++	"managedRuns.evidence.alreadyFailing": "Already failing",
+ 	"managedRuns.evidence.failedTests": "Failing tests ({{n}})",
+ 	"managedRuns.evidence.optional": "optional",
+ 	"managedRuns.evidence.exit": "exit {{code}}",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 1d4e005862..cf7a314263 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3714,6 +3714,7 @@
+ 	"managedRuns.capacity.waitsFor": "espera {{resource}}",
+ 	"managedRuns.capacity.noWorker": "ningún worker puede tomarla ahora",
+ 	"managedRuns.capacity.readingUsage": "leyendo lo que queda de las suscripciones",
++	"managedRuns.capacity.integrationPending": "la última integración aún se está validando",
+ 	"managedRuns.capacity.until": "hasta {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "un hueco de worker",
+ 	"managedRuns.capacity.resource.validation_slots": "un hueco de validación",
+@@ -3964,6 +3965,7 @@
+ 	"managedRuns.evidence.tests": "Pruebas: {{n}}",
+ 	"managedRuns.evidence.reused": "reutilizada de {{id}}",
+ 	"managedRuns.evidence.newFailures": "Fallos nuevos",
++	"managedRuns.evidence.alreadyFailing": "Ya fallaban",
+ 	"managedRuns.evidence.failedTests": "Pruebas fallidas ({{n}})",
+ 	"managedRuns.evidence.optional": "opcional",
+ 	"managedRuns.evidence.exit": "salida {{code}}",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 399854338f..38a8ef4716 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3714,6 +3714,7 @@
+ 	"managedRuns.capacity.waitsFor": "attend {{resource}}",
+ 	"managedRuns.capacity.noWorker": "aucun worker ne peut la prendre maintenant",
+ 	"managedRuns.capacity.readingUsage": "lecture de l'usage restant des abonnements",
++	"managedRuns.capacity.integrationPending": "la dernière intégration est encore en cours de validation",
+ 	"managedRuns.capacity.until": "jusqu'à {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "une place de worker",
+ 	"managedRuns.capacity.resource.validation_slots": "une place de validation",
+@@ -3964,6 +3965,7 @@
+ 	"managedRuns.evidence.tests": "Tests : {{n}}",
+ 	"managedRuns.evidence.reused": "reprise de {{id}}",
+ 	"managedRuns.evidence.newFailures": "Nouveaux échecs",
++	"managedRuns.evidence.alreadyFailing": "Échecs déjà présents",
+ 	"managedRuns.evidence.failedTests": "Tests en échec ({{n}})",
+ 	"managedRuns.evidence.optional": "facultatif",
+ 	"managedRuns.evidence.exit": "code {{code}}",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index bafb36d9d4..9b6d36b279 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3645,6 +3645,7 @@
+ 	"managedRuns.capacity.waitsFor": "待つもの: {{resource}}",
+ 	"managedRuns.capacity.noWorker": "今引き受けられるワーカーがいません",
+ 	"managedRuns.capacity.readingUsage": "サブスクリプションの残量を読み取り中",
++	"managedRuns.capacity.integrationPending": "直前の統合の検証がまだ終わっていません",
+ 	"managedRuns.capacity.until": "{{time}}まで",
+ 	"managedRuns.capacity.resource.worker_slots": "ワーカー枠",
+ 	"managedRuns.capacity.resource.validation_slots": "検証枠",
+@@ -3895,6 +3896,7 @@
+ 	"managedRuns.evidence.tests": "テスト: {{n}}",
+ 	"managedRuns.evidence.reused": "{{id}} の結果を再利用",
+ 	"managedRuns.evidence.newFailures": "新しい失敗",
++	"managedRuns.evidence.alreadyFailing": "既にあった失敗",
+ 	"managedRuns.evidence.failedTests": "失敗したテスト ({{n}})",
+ 	"managedRuns.evidence.optional": "任意",
+ 	"managedRuns.evidence.exit": "終了コード {{code}}",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 1d7739aa01..b5f765ce9c 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3645,6 +3645,7 @@
+ 	"managedRuns.capacity.waitsFor": "기다리는 자원: {{resource}}",
+ 	"managedRuns.capacity.noWorker": "지금 맡을 수 있는 작업자가 없음",
+ 	"managedRuns.capacity.readingUsage": "구독에 남은 사용량을 읽는 중",
++	"managedRuns.capacity.integrationPending": "앞선 통합의 검증이 아직 끝나지 않음",
+ 	"managedRuns.capacity.until": "{{time}}까지",
+ 	"managedRuns.capacity.resource.worker_slots": "worker 슬롯",
+ 	"managedRuns.capacity.resource.validation_slots": "검증 슬롯",
+@@ -3895,6 +3896,7 @@
+ 	"managedRuns.evidence.tests": "시험: {{n}}",
+ 	"managedRuns.evidence.reused": "{{id}}의 결과 재사용",
+ 	"managedRuns.evidence.newFailures": "새 실패",
++	"managedRuns.evidence.alreadyFailing": "이미 있던 실패",
+ 	"managedRuns.evidence.failedTests": "실패한 시험 ({{n}})",
+ 	"managedRuns.evidence.optional": "선택",
+ 	"managedRuns.evidence.exit": "종료 코드 {{code}}",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 96de1db182..a2a3da3a1b 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3714,6 +3714,7 @@
+ 	"managedRuns.capacity.waitsFor": "aguarda {{resource}}",
+ 	"managedRuns.capacity.noWorker": "nenhum worker pode assumi-la agora",
+ 	"managedRuns.capacity.readingUsage": "lendo o que resta das assinaturas",
++	"managedRuns.capacity.integrationPending": "a última integração ainda está sendo validada",
+ 	"managedRuns.capacity.until": "até {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "uma vaga de worker",
+ 	"managedRuns.capacity.resource.validation_slots": "uma vaga de validação",
+@@ -3964,6 +3965,7 @@
+ 	"managedRuns.evidence.tests": "Testes: {{n}}",
+ 	"managedRuns.evidence.reused": "reutilizada de {{id}}",
+ 	"managedRuns.evidence.newFailures": "Novas falhas",
++	"managedRuns.evidence.alreadyFailing": "Já falhavam",
+ 	"managedRuns.evidence.failedTests": "Testes com falha ({{n}})",
+ 	"managedRuns.evidence.optional": "opcional",
+ 	"managedRuns.evidence.exit": "saída {{code}}",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 2ec7d21e81..1253380382 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3627,6 +3627,7 @@
+ 	"managedRuns.capacity.waitsFor": "等待：{{resource}}",
+ 	"managedRuns.capacity.noWorker": "现在没有可接手的执行者",
+ 	"managedRuns.capacity.readingUsage": "正在读取订阅的剩余用量",
++	"managedRuns.capacity.integrationPending": "上一次集成仍在验证",
+ 	"managedRuns.capacity.until": "直到 {{time}}",
+ 	"managedRuns.capacity.resource.worker_slots": "工作进程槽位",
+ 	"managedRuns.capacity.resource.validation_slots": "验证槽位",
+@@ -3877,6 +3878,7 @@
+ 	"managedRuns.evidence.tests": "测试:{{n}}",
+ 	"managedRuns.evidence.reused": "复用自 {{id}}",
+ 	"managedRuns.evidence.newFailures": "新增失败",
++	"managedRuns.evidence.alreadyFailing": "已有的失败",
+ 	"managedRuns.evidence.failedTests": "失败的测试({{n}})",
+ 	"managedRuns.evidence.optional": "可选",
+ 	"managedRuns.evidence.exit": "退出码 {{code}}",

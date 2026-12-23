@@ -109,6 +109,14 @@ type HostWait struct {
 // host themselves (CL-144).
 const ReasonIntegrationFirst = "integration_first"
 
+// ReasonIntegrationPending is the run-scope wait of a ready task's start
+// while the run's latest integration is not validated yet: nothing is
+// reserved until its result is recorded (Step), whether the validation runs,
+// waits for another validation of the run or waits for the host. In the last
+// case Resource is what the validation waits for. It takes the place of the
+// reason the task had when starts were last looked at (B12 F57).
+const ReasonIntegrationPending = "integration_pending"
+
 // errHostWait ends a transition that the host gate did not admit: no
 // progress, no hold. The run is stepped again on its next cycle.
 var errHostWait = errors.New("engine: waiting for host capacity")
@@ -245,6 +253,20 @@ func (b *waitBook) replaceStarts(run string, ws []HostWait) bool {
 		m[k] = w
 	}
 	return changed || len(old) > 0
+}
+
+// behindIntegration are the waits of the run's ready tasks while its latest
+// integration is not validated; resource is what that validation waits for
+// at the host, "" when the host does not keep it.
+func (c *Controller) behindIntegration(st *runState, resource string) []HostWait {
+	now := c.d.Clock()
+	var ws []HostWait
+	for _, tv := range st.proj.Tasks {
+		if tv.State == fact.StateReady {
+			ws = append(ws, HostWait{TaskID: tv.ID, Kind: WorkStart, Scope: WaitScopeRun, Reason: ReasonIntegrationPending, Resource: resource, Seen: now})
+		}
+	}
+	return ws
 }
 
 func sameTime(a, b *time.Time) bool {

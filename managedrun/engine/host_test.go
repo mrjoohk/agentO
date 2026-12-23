@@ -863,3 +863,108 @@ func TestReviewsGoOnWhileTheIntegrationWaitsForAValidationSlot(t *testing.T) {
 		}
 	}
 }
+
+// A ready task starts only once the run's latest integration is validated.
+// Until then it is shown waiting for that (run scope, integration_pending),
+// not for what kept it when starts were last looked at: here the run's one
+// worker, which is free again by then (B12 F57). The same holds while the
+// integration's validation waits for the host; the wait then says for what.
+func TestAReadyTaskIsShownWaitingForTheIntegration(t *testing.T) {
+	for _, atHost := range []bool{false, true} {
+		name := "the validation runs"
+		if atHost {
+			name = "the validation waits for the host"
+		}
+		t.Run(name, func(t *testing.T) {
+			// The integration has its own profile: a candidate's result would
+			// be reused for it, and nothing would wait (F34).
+			chk := newGate(t)
+			chk.open()
+			wide := chk.profile
+			wide.ID = "wide"
+			w := newWorld(t, 0, nil)
+			w.async = true
+			told := 0
+			var mu sync.Mutex
+			w.waitsChanged = func(string) { mu.Lock(); told++; mu.Unlock() }
+			g := &runLevelGate{resource: engine.ResourceMemory, free: 2}
+			if atHost {
+				g.reason = "host_memory" // after the two baselines
+			}
+			w.host = g
+			pw := newPollingWorker(w.worker, map[string]int{"T01": 1 << 30})
+			w.workerPort = pw
+			w.c = w.controllerWith(w.repo.Runner, nil, map[string]validate.Profile{"wide": wide})
+			for _, id := range []string{"T01", "T02"} {
+				w.worker.scripts[id] = done(writes(map[string]string{"src/" + id + ".txt": "3+3=6\n"}))
+			}
+			p := w.plan(task("T01", "add", "src/T01.txt"), task("T02", "add", "src/T02.txt"))
+			p.Integration.IntegrationProfileID, p.Integration.FinalProfileID = "wide", "wide"
+			p.Limits.MaxParallelWorkers = 1
+			run := w.start(p)
+
+			var pr fact.Projection
+			t02 := func() []engine.HostWait {
+				var out []engine.HostWait
+				for _, x := range w.c.HostWaits(run, pr) {
+					if x.TaskID == "T02" {
+						out = append(out, x)
+					}
+				}
+				return out
+			}
+			eventually(t, "T02 waits for the run's one worker", func() bool {
+				pr = w.steps(run)
+				ws := t02()
+				return len(ws) == 1 && ws[0].Reason == "worker_capacity"
+			})
+			since := t02()[0].Since
+			mu.Lock()
+			before := told
+			mu.Unlock()
+
+			// T01's turn ends; its integration's checks are held, or not
+			// admitted.
+			if !atHost {
+				chk.shut()
+			}
+			pw.pmu.Lock()
+			pw.polls["T01"] = 0
+			for k := range pw.left {
+				pw.left[k] = 0
+			}
+			pw.pmu.Unlock()
+			eventually(t, "T01 is integrated and not validated", func() bool {
+				pr = w.steps(run)
+				return pr.Task("T01").State == fact.StateIntegrated && pr.Run.Manifest.ValidatedVersion == 0
+			})
+			for i := 0; i < 3; i++ {
+				pr = w.steps(run)
+			}
+			want := ""
+			if atHost {
+				want = engine.ResourceMemory
+			}
+			ws := t02()
+			if pr.Task("T02").State != fact.StateReady || len(ws) != 1 || ws[0].Kind != engine.WorkStart || ws[0].Scope != engine.WaitScopeRun ||
+				ws[0].Reason != engine.ReasonIntegrationPending || ws[0].Resource != want || !ws[0].Since.Equal(since) {
+				t.Fatalf("T02 is %s and waits %+v (waiting since %s)", pr.Task("T02").State, ws, since)
+			}
+			mu.Lock()
+			after := told
+			mu.Unlock()
+			if after == before {
+				t.Fatal("the host was not told that the wait changed")
+			}
+
+			// The integration is validated: T02 starts and no wait is left.
+			g.shut("")
+			if !atHost {
+				chk.open()
+			}
+			if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval || pr.Run.Manifest.ValidatedVersion != 2 || len(w.c.HostWaits(run, pr)) != 0 {
+				t.Fatalf("run %s %s, manifest %+v, waits %+v", pr.Run.Phase, pr.Run.WaitReason, pr.Run.Manifest, w.c.HostWaits(run, pr))
+			}
+		})
+	}
+}
