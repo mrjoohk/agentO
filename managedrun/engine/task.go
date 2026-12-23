@@ -663,12 +663,12 @@ func (c *Controller) removeReviewTree(ws string) {
 // its brief and its session environment. Without a prep (a host wait, a
 // hold, an error) no work tree is left.
 func (c *Controller) prepareReview(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (*reviewPrep, bool, error) {
-	parties := c.reviewParties(st, tv.Attempt)
+	parties := c.pickReviewer(st, pt, tv)
 	if pt.NeedsDifferentProvider() && !parties.Independent() {
 		held, err := c.holdReviewer(ctx, st, tv, parties)
 		return nil, held, err
 	}
-	if d := c.admit(ctx, st, HostRequest{TaskID: pt.ID, Kind: WorkReview, Binding: c.d.ReviewerBinding, Run: runCount(st.proj, 0)}); !d.OK {
+	if d := c.admit(ctx, st, HostRequest{TaskID: pt.ID, Kind: WorkReview, Binding: parties.Reviewer.Binding, Run: runCount(st.proj, 0)}); !d.OK {
 		return nil, false, errHostWait
 	}
 	id := c.d.NewID("rev")
@@ -716,7 +716,7 @@ func (c *Controller) prepareReview(ctx context.Context, st *runState, pt *plan.T
 	}
 	return &reviewPrep{id: id, ws: ws, mode: mode, prior: prior, pf: pf, parties: parties,
 		req: ReviewRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: ws,
-			Binding: c.d.ReviewerBinding, Brief: brief, Env: env}}, false, nil
+			Binding: parties.Reviewer.Binding, Brief: brief, Env: env}}, false, nil
 }
 
 // finishReview checks what the reviewer returned in the review's work tree
@@ -842,8 +842,9 @@ const DefaultQuotaWaitLimit = 30 * time.Minute
 func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) (router.HandoffDecision, *fact.DispatchChoice) {
 	var alts []router.Binding
 	var choice *fact.DispatchChoice
+	before := c.workersOf(st, tv.Attempt)
 	if a := c.assignment(); a.assigns() {
-		choice = c.choose(a, st.plan, st.proj.Run, pt, busyLimits(st.proj))
+		choice = c.choose(a, st.plan, st.proj.Run, pt, busyLimits(st.proj), before...)
 		for _, o := range choice.Options {
 			alts = append(alts, router.Binding{Name: o.Binding, Account: o.Account, QuotaKey: o.Key, Ready: o.Excluded == "", Why: o.Excluded,
 				Paid: c.d.PaidBindings[o.Binding], Vendor: c.vendor(o.Binding)})
@@ -859,7 +860,8 @@ func (c *Controller) handoff(st *runState, pt *plan.Task, tv *fact.TaskView) (ro
 	}
 	in := router.HandoffInput{Class: router.FQuota, Current: tv.Binding, CurrentAccount: tv.Account, Now: c.now(), WaitLimit: c.d.QuotaWaitLimit,
 		HandoffRemaining: st.led.Remaining(tv.ID, budget.Handoff), Alternatives: alts,
-		Reviewer: c.d.ReviewerBinding, ReviewerVendor: c.vendor(c.d.ReviewerBinding), RequireDifferentReviewer: pt.NeedsDifferentProvider()}
+		Reviewer: strings.Join(c.d.ReviewerOrder, ", "), ReviewerVendors: c.reviewerVendors(), WorkerVendors: vendorsOf(before),
+		RequireDifferentReviewer: pt.NeedsDifferentProvider()}
 	if at, ok := st.proj.Run.BreakerResetAt[tv.LimitKey()]; ok {
 		in.ResetAt = &at
 	}

@@ -1,0 +1,1225 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index eabfe33bd1..3381133951 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18400,6 +18400,9 @@ components:
+           description: The validation profile; absent for a review. A run may run
+             validations of several profiles at once (host max_validations).
+           type: string
++        reviewer:
++          description: The reviewer binding that makes the review; absent for a validation.
++          type: string
+         started:
+           format: date-time
+           type: string
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index ecfc23a661..90fe86ec09 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4223,6 +4223,7 @@ type ManagedRunActivity struct {
+ 	Kind      string    `json:"kind" enum:"baseline,candidate,integration,final,review"`
+ 	TaskID    string    `json:"taskId,omitempty" description:"The task validated or reviewed; absent for a validation of the whole run (baseline, integration, final)."`
+ 	ProfileID string    `json:"profileId,omitempty" description:"The validation profile; absent for a review. A run may run validations of several profiles at once (host max_validations)."`
++	Reviewer  string    `json:"reviewer,omitempty" description:"The reviewer binding that makes the review; absent for a validation."`
+ 	Started   time.Time `json:"started"`
+ }
+ 
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 6293f9872b..e75d9c8fa8 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -147,7 +147,7 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 	}
+ 	acts := make([]ManagedRunActivity, 0, len(d.Activities))
+ 	for _, x := range d.Activities {
+-		acts = append(acts, ManagedRunActivity{Kind: x.Kind, TaskID: x.TaskID, ProfileID: x.Profile, Started: x.Started})
++		acts = append(acts, ManagedRunActivity{Kind: x.Kind, TaskID: x.TaskID, ProfileID: x.Profile, Reviewer: x.Reviewer, Started: x.Started})
+ 	}
+ 	workers := make([]ManagedRunWorkerWait, 0, len(d.WorkerWaits))
+ 	for _, x := range d.WorkerWaits {
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index e1762bfcc0..80a3bf3243 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -467,16 +467,16 @@ func TestReadinessAndRunTellTheUsage(t *testing.T) {
+ 	}
+ }
+ 
+-// A running validation names its profile, a review its task only: the
++// A running validation names its profile, a review its task and who makes it: the
+ // baselines of two profiles may run at once (b61).
+ func TestRunResponseActivitiesNameTheProfile(t *testing.T) {
+ 	at := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+ 	out := runResponse(managedrunsvc.RunDetail{Activities: []engine.Activity{
+ 		{Kind: "baseline", Profile: "native", Started: at},
+ 		{Kind: "baseline", Profile: "wide", Started: at},
+-		{Kind: "review", TaskID: "T01", Started: at}}})
++		{Kind: "review", TaskID: "T01", Reviewer: "review-agy", Started: at}}})
+ 	want := []ManagedRunActivity{{Kind: "baseline", ProfileID: "native", Started: at}, {Kind: "baseline", ProfileID: "wide", Started: at},
+-		{Kind: "review", TaskID: "T01", Started: at}}
++		{Kind: "review", TaskID: "T01", Reviewer: "review-agy", Started: at}}
+ 	if len(out.Activities) != len(want) {
+ 		t.Fatalf("activities %+v", out.Activities)
+ 	}
+@@ -489,7 +489,7 @@ func TestRunResponseActivitiesNameTheProfile(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if s := string(raw); !strings.Contains(s, `"profileId":"wide"`) || strings.Count(s, "profileId") != 2 {
++	if s := string(raw); !strings.Contains(s, `"profileId":"wide"`) || strings.Count(s, "profileId") != 2 || strings.Count(s, `"reviewer":"review-agy"`) != 1 || strings.Count(s, "reviewer") != 1 {
+ 		t.Fatalf("activities in JSON: %s", s)
+ 	}
+ }
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index b37274eada..d7a7dffd5d 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -169,8 +169,14 @@ type ProjectConfig struct {
+ 	Pool *PoolConfig `json:"pool,omitempty"`
+ 	// ReviewerBinding is the binding the engine reviews with; Reviewers
+ 	// says how each reviewer binding runs.
+-	ReviewerBinding string                    `json:"reviewer_binding"`
+-	Reviewers       map[string]ReviewerConfig `json:"reviewers"`
++	ReviewerBinding string `json:"reviewer_binding"`
++	// ReviewerOrder names, instead of ReviewerBinding, several reviewers in
++	// the owner's order (B23 S6). When a review starts the engine's rule picks
++	// one: of another company than the task's workers when it can, then, with
++	// assignment.mode quota_pace, by what is left of the subscriptions, else
++	// by this order.
++	ReviewerOrder []string                  `json:"reviewer_order,omitempty"`
++	Reviewers     map[string]ReviewerConfig `json:"reviewers"`
+ 	// ValidationProfiles are the checks plans refer to, by ID.
+ 	ValidationProfiles map[string]validate.Profile `json:"validation_profiles"`
+ 	// RulesDigest is a fixed guidance digest workers must echo (empty: not
+@@ -229,11 +235,15 @@ type PlanDefaults struct {
+ 	Limits               plan.Limits `json:"limits,omitempty"`
+ }
+ 
+-// ReviewerConfig is one reviewer binding: a known CLI (kind "claude" or
+-// "codex", with an optional program path) or an explicit argv.
++// ReviewerConfig is one reviewer binding: a known CLI (kind "claude", "codex"
++// or "agy", with an optional program path) or an explicit argv.
+ type ReviewerConfig struct {
+-	Kind       string   `json:"kind,omitempty"`
+-	Bin        string   `json:"bin,omitempty"`
++	Kind string `json:"kind,omitempty"`
++	Bin  string `json:"bin,omitempty"`
++	// Model is the model kind agy runs, as "agy models" lists it: Antigravity
++	// has models of several companies, and which one it is decides whether
++	// the review is independent. The other kinds run their CLI's default.
++	Model      string   `json:"model,omitempty"`
+ 	Argv       []string `json:"argv,omitempty"`
+ 	TimeoutSec int      `json:"timeout_sec,omitempty"`
+ 	// Vendor is the company of the model an argv runs ("openai",
+@@ -274,6 +284,35 @@ func LoadConfig(dataDir string) (Config, error) {
+ 	return c, nil
+ }
+ 
++// reviewers are the project's reviewer bindings, in the owner's order.
++func (p ProjectConfig) reviewers() []string {
++	if len(p.ReviewerOrder) > 0 {
++		return p.ReviewerOrder
++	}
++	return []string{p.ReviewerBinding}
++}
++
++// check says what is missing of a headless CLI: a kind it knows, or an argv.
++func (r ReviewerConfig) check() error {
++	switch {
++	case len(r.Argv) > 0:
++		if r.Model != "" {
++			return errors.New("model is for kind agy; an argv says itself what it runs")
++		}
++	case r.Kind == "claude", r.Kind == "codex":
++		if r.Model != "" {
++			return fmt.Errorf("model is for kind agy; kind %s runs its CLI's default", r.Kind)
++		}
++	case r.Kind == "agy":
++		if r.Model == "" || r.Model != strings.TrimSpace(r.Model) || strings.HasPrefix(r.Model, "-") {
++			return errors.New("kind agy needs model, a name that \"agy models\" lists")
++		}
++	default:
++		return errors.New("needs kind claude, codex or agy, or an argv")
++	}
++	return nil
++}
++
+ func (p ProjectConfig) check() error {
+ 	if len(p.WorkerBindings) == 0 && p.Pool == nil {
+ 		return errors.New("worker_bindings is empty")
+@@ -285,24 +324,29 @@ func (p ProjectConfig) check() error {
+ 	}
+ 	// A worker is a binding of worker_bindings or, with a pool, a candidate.
+ 	worker := func(b string) bool { return workerCLI(p, b) != "" }
+-	if p.ReviewerBinding == "" {
++	switch {
++	case p.ReviewerBinding == "" && len(p.ReviewerOrder) == 0:
+ 		return errors.New("reviewer_binding is empty")
++	case p.ReviewerBinding != "" && len(p.ReviewerOrder) > 0:
++		return errors.New("reviewer_binding and reviewer_order are both set: keep one of them")
+ 	}
+-	r, ok := p.Reviewers[p.ReviewerBinding]
+-	if !ok {
+-		return fmt.Errorf("reviewer %q is not in reviewers", p.ReviewerBinding)
+-	}
+-	switch {
+-	case len(r.Argv) > 0:
+-	case r.Kind == "claude", r.Kind == "codex":
+-	default:
+-		return fmt.Errorf("reviewer %q needs kind claude or codex, or an argv", p.ReviewerBinding)
++	for i, b := range p.reviewers() {
++		if slices.Contains(p.reviewers()[:i], b) {
++			return fmt.Errorf("reviewer_order names %q twice", b)
++		}
++		r, ok := p.Reviewers[b]
++		if !ok {
++			return fmt.Errorf("reviewer %q is not in reviewers", b)
++		}
++		if err := r.check(); err != nil {
++			return fmt.Errorf("reviewer %q: %w", b, err)
++		}
+ 	}
+ 	for b, r := range p.Reviewers {
+ 		if r.Vendor != strings.ToLower(strings.TrimSpace(r.Vendor)) {
+ 			return fmt.Errorf("reviewer %q: vendor %q must be lower case without spaces around it", b, r.Vendor)
+ 		}
+-		if len(r.Argv) == 0 && r.Vendor != "" && r.Vendor != kindVendors[r.Kind] {
++		if len(r.Argv) == 0 && r.Vendor != "" && r.Vendor != reviewerVendor(r) {
+ 			return fmt.Errorf("reviewer %q: vendor %q is not the one of kind %s; vendor is for an argv", b, r.Vendor, r.Kind)
+ 		}
+ 	}
+@@ -351,11 +395,8 @@ func (p ProjectConfig) check() error {
+ 		return errors.New("memory.reviewer_mb must not be negative")
+ 	}
+ 	if pl := p.Planner; pl != nil {
+-		switch {
+-		case len(pl.Argv) > 0:
+-		case pl.Kind == "claude", pl.Kind == "codex":
+-		default:
+-			return errors.New("planner needs kind claude or codex, or an argv")
++		if err := pl.ReviewerConfig.check(); err != nil {
++			return fmt.Errorf("planner: %w", err)
+ 		}
+ 		if pl.MaxAttempts < 0 || pl.TimeoutSec < 0 {
+ 			return errors.New("planner.max_attempts and planner.timeout_sec must not be negative")
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 6cb1172571..890d67be65 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -462,7 +462,8 @@ func (s *Service) findPlan(ctx context.Context, runID string, d digest.Digest) (
+ }
+ 
+ // planDefaults are the owner's values of an agent-made plan (CL-72). The
+-// engine resolves the target's commit and lists the validation profiles.
++// engine resolves the target's commit and lists the validation profiles and the
++// reviewers.
+ //
+ // With a pool the agent assigns the workers itself (B23 S2): the offered
+ // candidates, those of pool.default that can start, and the named bindings.
+@@ -473,7 +474,7 @@ func (s *Service) findPlan(ctx context.Context, runID string, d digest.Digest) (
+ func planDefaults(projectID string, cfg ProjectConfig, pool Pool) planner.Defaults {
+ 	d := cfg.PlanDefaults
+ 	out := planner.Defaults{ProjectID: projectID, TargetRef: d.TargetRef, OwnerPolicyVersion: d.OwnerPolicyVersion,
+-		WorkerBinding: d.WorkerBinding, ReviewerBinding: cfg.ReviewerBinding, ValidationProfile: d.ValidationProfileID,
++		WorkerBinding: d.WorkerBinding, ValidationProfile: d.ValidationProfileID,
+ 		IntegrationProfile: d.IntegrationProfileID, FinalProfile: d.FinalProfileID, Limits: d.Limits}
+ 	if out.TargetRef == "" {
+ 		out.TargetRef = "refs/heads/main"
+diff --git a/backend/internal/service/managedrun/planning_test.go b/backend/internal/service/managedrun/planning_test.go
+index 5d4eb008e9..145f5b36b6 100644
+--- a/backend/internal/service/managedrun/planning_test.go
++++ b/backend/internal/service/managedrun/planning_test.go
+@@ -384,7 +384,7 @@ func TestPlanSettings(t *testing.T) {
+ 	}
+ 	d := planDefaults("mer", ok, Pool{})
+ 	if d.ProjectID != "mer" || d.TargetRef != "refs/heads/dev" || d.WorkerBinding != "worker-b" || len(d.WorkerBindings) != 2 ||
+-		d.ReviewerBinding != "review-cli" || d.OwnerPolicyVersion != "op-7" {
++		d.OwnerPolicyVersion != "op-7" {
+ 		t.Fatalf("defaults %+v", d)
+ 	}
+ 	if d := planDefaults("mer", base(), Pool{}); d.TargetRef != "refs/heads/main" {
+diff --git a/backend/internal/service/managedrun/policy.go b/backend/internal/service/managedrun/policy.go
+index 727630a8f6..d8aa841527 100644
+--- a/backend/internal/service/managedrun/policy.go
++++ b/backend/internal/service/managedrun/policy.go
+@@ -36,5 +36,8 @@ func policyRef(cfg ProjectConfig) engine.PolicyRef {
+ 		// Left out without a pool: such a project's digest is what it was.
+ 		p["pool"] = cfg.Pool.policy()
+ 	}
++	if len(cfg.ReviewerOrder) > 0 {
++		p["reviewer_order"] = cfg.ReviewerOrder
++	}
+ 	return engine.PolicyRef{Version: cfg.PlanDefaults.OwnerPolicyVersion, Digest: digest.MustOf(p)}
+ }
+diff --git a/backend/internal/service/managedrun/readiness.go b/backend/internal/service/managedrun/readiness.go
+index 72184799ba..3049807702 100644
+--- a/backend/internal/service/managedrun/readiness.go
++++ b/backend/internal/service/managedrun/readiness.go
+@@ -45,7 +45,7 @@ type BindingReadiness struct {
+ }
+ 
+ // ProjectReadiness lists the bindings of a project: workers by name, then
+-// the reviewer, then the planner.
++// the reviewers in the owner's order, then the planner.
+ type ProjectReadiness struct {
+ 	ProjectID string             `json:"projectId"`
+ 	Bindings  []BindingReadiness `json:"bindings"`
+@@ -137,7 +137,7 @@ func cliOf(r ReviewerConfig) string {
+ 	case "codex":
+ 		return "codex"
+ 	}
+-	return r.Kind
++	return r.Kind // agy is AO's name too
+ }
+ 
+ // cliStates reads AO's readiness once; without a source everything is unknown.
+@@ -170,6 +170,13 @@ func (s *Service) bindingReady(cfg ProjectConfig, binding string) bool {
+ 	return state != CLINotReady
+ }
+ 
++// reviewerReady is the engine's view when it picks among reviewers: only one
++// AO knows to be not ready is passed over.
++func (s *Service) reviewerReady(cfg ProjectConfig, binding string) bool {
++	state, _ := stateOf(s.cliStates(context.Background()), cliOf(cfg.Reviewers[binding]))
++	return state != CLINotReady
++}
++
+ // Readiness returns the CLI readiness of a project's bindings.
+ func (s *Service) Readiness(ctx context.Context, projectID string) (ProjectReadiness, error) {
+ 	acc, err := s.access(ctx)
+@@ -199,10 +206,12 @@ func (s *Service) Readiness(ctx context.Context, projectID string) (ProjectReadi
+ 		state, reason := stateOf(states, cli)
+ 		out.Bindings = append(out.Bindings, BindingReadiness{Binding: b, Role: "worker", CLI: cli, State: state, Reason: reason, Paid: paid[b]})
+ 	}
+-	if r, ok := cfg.Reviewers[cfg.ReviewerBinding]; ok {
+-		cli := cliOf(r)
+-		state, reason := stateOf(states, cli)
+-		out.Bindings = append(out.Bindings, BindingReadiness{Binding: cfg.ReviewerBinding, Role: "reviewer", CLI: cli, State: state, Reason: reason})
++	for _, b := range cfg.reviewers() {
++		if r, ok := cfg.Reviewers[b]; ok {
++			cli := cliOf(r)
++			state, reason := stateOf(states, cli)
++			out.Bindings = append(out.Bindings, BindingReadiness{Binding: b, Role: "reviewer", CLI: cli, State: state, Reason: reason})
++		}
+ 	}
+ 	if cfg.Planner != nil {
+ 		cli := cliOf(cfg.Planner.ReviewerConfig)
+diff --git a/backend/internal/service/managedrun/reviewers_test.go b/backend/internal/service/managedrun/reviewers_test.go
+new file mode 100644
+index 0000000000..29923815ac
+--- /dev/null
++++ b/backend/internal/service/managedrun/reviewers_test.go
+@@ -0,0 +1,258 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"slices"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
++	"github.com/aoagents/agent-orchestrator/managedrun/plan"
++)
++
++// reviewersOf are a project's settings with several reviewers (B23 S6).
++func reviewersOf(order ...string) ProjectConfig {
++	return ProjectConfig{WorkerBindings: map[string]string{"worker-cli": "codex"}, ReviewerOrder: order, Reviewers: map[string]ReviewerConfig{
++		"review-codex": {Kind: "codex"}, "review-claude": {Kind: "claude"}, "review-agy": {Kind: "agy", Model: "gemini-4-neon-high"},
++		"review-agy-claude": {Kind: "agy", Model: "claude-opus-5-5-high"}, "script": {Argv: []string{"review.exe"}}}}
++}
++
++func TestReviewerOrderSetting(t *testing.T) {
++	if err := reviewersOf("review-claude", "review-codex", "review-agy", "script").check(); err != nil {
++		t.Fatal(err)
++	}
++	for want, change := range map[string]func(*ProjectConfig){
++		"both set":             func(p *ProjectConfig) { p.ReviewerBinding = "review-codex" },
++		"empty":                func(p *ProjectConfig) { p.ReviewerOrder = nil },
++		"not in reviewers":     func(p *ProjectConfig) { p.ReviewerOrder = []string{"review-codex", "other"} },
++		"twice":                func(p *ProjectConfig) { p.ReviewerOrder = []string{"review-codex", "review-agy", "review-codex"} },
++		"kind agy needs model": func(p *ProjectConfig) { p.Reviewers["review-agy"] = ReviewerConfig{Kind: "agy"} },
++		"\"agy models\" lists": func(p *ProjectConfig) { p.Reviewers["review-agy"] = ReviewerConfig{Kind: "agy", Model: "--sandbox"} },
++		"model is for kind agy;": func(p *ProjectConfig) {
++			p.Reviewers["review-codex"] = ReviewerConfig{Kind: "codex", Model: "gpt-6-luna"}
++		},
++		"argv says itself":     func(p *ProjectConfig) { p.Reviewers["script"] = ReviewerConfig{Argv: []string{"x"}, Model: "m"} },
++		"claude, codex or agy": func(p *ProjectConfig) { p.Reviewers["review-agy"] = ReviewerConfig{Kind: "gemini"} },
++		"not the one of kind": func(p *ProjectConfig) {
++			p.Reviewers["review-agy"] = ReviewerConfig{Kind: "agy", Model: "gemini-4-neon-high", Vendor: "openai"}
++		},
++		"planner: kind agy": func(p *ProjectConfig) { p.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "agy"}} },
++	} {
++		p := reviewersOf("review-claude", "review-codex", "review-agy", "script")
++		change(&p)
++		if err := p.check(); err == nil || !strings.Contains(err.Error(), want) {
++			t.Errorf("%s: %v", want, err)
++		}
++	}
++	p := reviewersOf("review-claude")
++	p.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "agy", Model: "gemini-4-neon-high"}}
++	if err := p.check(); err != nil || CLIPlanner(p) == nil {
++		t.Fatalf("Antigravity as the planning agent: %v", err)
++	}
++}
++
++// Antigravity runs models of several companies: the reviewer's is its
++// model's, and it is asked for by name.
++func TestAntigravityReviewer(t *testing.T) {
++	cfg := reviewersOf("review-agy")
++	vendor := vendorOf(cfg)
++	if a, b := vendor("review-agy"), vendor("review-agy-claude"); a != "google" || b != "anthropic" {
++		t.Errorf("companies %q and %q", a, b)
++	}
++	cfg.Reviewers["other"] = ReviewerConfig{Kind: "agy", Model: "nova-1"}
++	if v := vendorOf(cfg)("other"); v != "" {
++		t.Errorf("a model of an unknown company is said to be of %q", v)
++	}
++	c := reviewCommand(ReviewerConfig{Kind: "agy", Bin: "C:/agy.exe", Model: "gemini-4-neon-high", TimeoutSec: 90})
++	if got := strings.Join(c.Argv, " "); !strings.HasPrefix(got, "C:/agy.exe --model gemini-4-neon-high --mode plan ") || c.Timeout != 90*time.Second {
++		t.Errorf("command %q, timeout %s", got, c.Timeout)
++	}
++}
++
++// The order is the owner's policy, for it decides who judges the work; a
++// project without one keeps the digest its open runs have.
++func TestReviewerOrderIsPolicy(t *testing.T) {
++	a, b := reviewersOf("review-codex", "review-claude"), reviewersOf("review-claude", "review-codex")
++	if policyRef(a).Digest == policyRef(b).Digest {
++		t.Error("another order did not move the policy")
++	}
++	one := reviewersOf()
++	one.ReviewerBinding = "review-codex"
++	was := policyRef(one).Digest
++	one.ReviewerOrder = []string{}
++	if policyRef(one).Digest != was {
++		t.Error("an empty order moved the policy")
++	}
++}
++
++func TestReadinessListsEveryReviewer(t *testing.T) {
++	cfg := reviewersOf("review-agy", "script", "review-codex")
++	s := &Service{d: Deps{Config: Config{Projects: map[string]ProjectConfig{"mer": cfg}}, CLIReady: func(context.Context) map[string]CLIReadiness {
++		return map[string]CLIReadiness{"codex": {State: CLIReady}, "agy": {State: CLINotReady, Reason: "signed out"}}
++	}}, usage: newUsageCache()}
++	r, err := s.Readiness(context.Background(), "mer")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var got []string
++	for _, b := range r.Bindings {
++		if b.Role == "reviewer" {
++			got = append(got, fmt.Sprintf("%s %s %s %s", b.Binding, b.CLI, b.State, strconvBool(s.reviewerReady(cfg, b.Binding))))
++		}
++	}
++	if want := []string{"review-agy agy not_ready no", "script custom unknown yes", "review-codex codex ready yes"}; !slices.Equal(got, want) {
++		t.Fatalf("reviewers %q, want %q", got, want)
++	}
++}
++
++func strconvBool(b bool) string {
++	if b {
++		return "yes"
++	}
++	return "no"
++}
++
++// A headless reviewer runs on the computer's own login of its CLI, whatever
++// account AO gives new sessions and whatever the pool leaves out, and uses the
++// limits of its model.
++func TestUsageOfAReviewer(t *testing.T) {
++	cfg := reviewersOf("review-codex", "review-claude", "review-agy", "review-agy-claude", "script")
++	cfg.Pool = &PoolConfig{Exclude: PoolExclude{Accounts: []string{"device-claude"}}}
++	in := pairInput{cfg: cfg, reg: registered(), regKnown: true, usage: map[string][]AccountUsage{
++		"claude-code": {{CLI: "claude-code", Account: "acc-2", ReadAt: usageNow, Windows: []UsageWindow{weeklyLeft(.9, "", "")}},
++			{CLI: "claude-code", Account: "device-claude", ReadAt: usageNow, Windows: []UsageWindow{weeklyLeft(.5, "", ""), weeklyLeft(.1, "", "opus")}}},
++		"codex": {{CLI: "codex", Account: "device-codex", SignedOut: true}},
++		"agy":   {{CLI: "agy", Account: AgyAccount, ReadAt: usageNow, Windows: []UsageWindow{weeklyLeft(.7, "gemini", ""), weeklyLeft(.6, "3p", "")}}},
++	}}
++	for binding, want := range map[string]string{
++		"review-claude": "device-claude claude-code/device-claude/all  weekly=0.5", "review-codex": "device-codex codex/device-codex/codex not_ready",
++		"review-agy": "device-agy agy/device-agy/gemini  weekly-gemini=0.7", "review-agy-claude": "device-agy agy/device-agy/3p  weekly-3p=0.6", "script": "",
++	} {
++		p := in.reviewer(binding)
++		got := strings.TrimSpace(p.Account + " " + p.Key + " " + p.Excluded)
++		if p.State != nil {
++			got += " "
++			for _, w := range p.State.Windows {
++				got += fmt.Sprintf(" %s=%v", w.ID, w.Remaining)
++			}
++		}
++		if got != want || p.Binding != binding {
++			t.Errorf("%s: %q, want %q", binding, got, want)
++		}
++	}
++	// The key is the one a worker on that login has: a limit it hits holds for
++	// the reviewer too.
++	if w := in.pairs("worker-cli", plan.RiskLow); w[0].Key != in.reviewer("review-codex").Key {
++		t.Errorf("a worker's limit is %q", w[0].Key)
++	}
++}
++
++// The reviewers' CLIs are read when there is a reviewer to pick, but the first
++// task does not wait for them.
++func TestUsageIsReadForTheReviewersToo(t *testing.T) {
++	cfg := reviewersOf("review-codex", "review-agy", "script")
++	if got := usageCLIs(cfg); !slices.Equal(got, []string{"codex", "agy"}) {
++		t.Errorf("compared %v", got)
++	}
++	if got := workerCLIs(cfg); !slices.Equal(got, []string{"codex"}) {
++		t.Errorf("a worker waits for %v", got)
++	}
++	if got := usageCLIs(reviewersOf("review-agy")); !slices.Equal(got, []string{"codex"}) {
++		t.Errorf("with one reviewer nothing is picked, and %v is read", got)
++	}
++
++	reviewing := fact.Projection{Run: fact.RunView{ProjectID: "mer", Phase: "working"}, Tasks: []fact.TaskView{{ID: "T01", State: fact.StateValidating}}}
++	for name, tc := range map[string]struct {
++		mode  string
++		order []string
++		ok    bool
++		want  int32
++	}{
++		"a review to give out": {AssignQuotaPace, []string{"review-codex", "review-agy"}, false, 1}, "one reviewer": {AssignQuotaPace, []string{"review-agy"}, false, 0},
++		"reviewed": {AssignQuotaPace, []string{"review-codex", "review-agy"}, true, 0}, "shadow": {AssignShadow, []string{"review-codex", "review-agy"}, false, 0},
++	} {
++		c := reviewersOf(tc.order...)
++		c.Assignment.Mode = tc.mode
++		var asked atomic.Int32
++		s := &Service{d: Deps{Config: Config{Projects: map[string]ProjectConfig{"mer": c}}, Now: time.Now, Usage: func(context.Context, []string) []AccountUsage { asked.Add(1); return nil }}, usage: newUsageCache()}
++		pr := reviewing
++		pr.Tasks = []fact.TaskView{reviewing.Tasks[0]}
++		pr.Tasks[0].ReviewOK = tc.ok
++		s.readUsage(context.Background(), pr)
++		s.wg.Wait()
++		if got := asked.Load(); got != tc.want {
++			t.Errorf("%s: read %d times, want %d", name, got, tc.want)
++		}
++	}
++}
++
++// T-AQ17 through the service: with the reviewers of the settings the one of
++// another company than the worker reviews, picked by what is left of the
++// computer's own logins, and the run says so to the owner.
++func TestServicePicksTheReviewer(t *testing.T) {
++	for name, tc := range map[string]struct {
++		agy  float64
++		want string
++	}{"by usage": {.9, "review-agy [{review-codex openai} same_provider] [{review-claude anthropic} less_left]"},
++		"by the order": {.3, "review-claude [{review-codex openai} same_provider]"}} {
++		t.Run(name, func(t *testing.T) {
++			f := newFixture(t)
++			cfg := f.svc.d.Config.Projects["mer"]
++			order := reviewersOf("review-codex", "review-claude", "review-agy")
++			cfg.ReviewerBinding, cfg.ReviewerOrder, cfg.Reviewers = "", order.ReviewerOrder, order.Reviewers
++			cfg.Assignment.Mode = AssignQuotaPace
++			f.svc.d.Config.Projects["mer"] = cfg
++			f.svc.d.Registry = func(context.Context) (Registry, error) { return registered(), nil }
++			f.svc.d.Usage = func(_ context.Context, clis []string) []AccountUsage {
++				reset := time.Now().Add(24 * time.Hour)
++				var out []AccountUsage
++				for _, c := range clis {
++					u := AccountUsage{CLI: c, Account: deviceAccounts[c], ReadAt: time.Now(), Windows: []UsageWindow{{ID: "weekly", Minutes: week, Remaining: .3, ResetsAt: &reset}}}
++					if c == "agy" {
++						u.Windows[0].Group, u.Windows[0].Remaining = "gemini", tc.agy
++					}
++					out = append(out, u)
++				}
++				return out
++			}
++			ctx, stop := context.WithCancel(context.Background())
++			done := f.svc.Start(ctx)
++			t.Cleanup(func() { stop(); <-done })
++			run := f.createRun(t, "mer")
++			pr := f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++			// Every login has been read once the plan waits for its approval.
++			for deadline := time.Now().Add(time.Minute); len(f.svc.usage.snapshot()) < 3; time.Sleep(10 * time.Millisecond) {
++				if time.Now().After(deadline) {
++					t.Fatalf("read %v", f.svc.usage.snapshot())
++				}
++			}
++			if _, err := f.svc.Command(ctx, run, approvePlanCmd("a-1", pr, t)); err != nil {
++				t.Fatal(err)
++			}
++			pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++			r := pr.Task("T01").Review
++			if r == nil {
++				t.Fatal("the task does not say who reviewed it")
++			}
++			got := r.Reviewer.Binding
++			for _, p := range r.Passed {
++				got += fmt.Sprintf(" [{%s %s} %s]", p.Binding, p.Vendor, p.Why)
++			}
++			if got != tc.want {
++				t.Errorf("review by %s, want %s", got, tc.want)
++			}
++			var pkg finalpkg.Package
++			if err := json.Unmarshal(pr.Run.FinalPackage.Package, &pkg); err != nil {
++				t.Fatal(err)
++			}
++			if got := pkg.Risk.ReviewIndependence; len(got) != 1 || !strings.HasPrefix(got[0], "T01: different_provider: worker worker-cli (openai), reviewer "+r.Reviewer.String()) {
++				t.Errorf("package says %q", got)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index c6b1729dd9..2d85505357 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -238,6 +238,8 @@ func reviewCommand(r ReviewerConfig) clireview.Command {
+ 		c = clireview.Claude(r.Bin)
+ 	case r.Kind == "codex":
+ 		c = clireview.Codex(r.Bin)
++	case r.Kind == "agy":
++		c = clireview.Agy(r.Bin, r.Model)
+ 	}
+ 	c.Timeout = time.Duration(r.TimeoutSec) * time.Second
+ 	return c
+@@ -288,7 +290,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	c, err := engine.New(engine.Deps{
+ 		Facts: noticingFacts{Store: s.d.Facts, project: projectID, hub: &s.changes}, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+-		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, Vendor: vendorOf(cfg), WorkerRules: s.workerRules(cfg), Assignment: s.assignment(cfg),
++		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, ReviewerOrder: cfg.ReviewerOrder, Vendor: vendorOf(cfg), WorkerRules: s.workerRules(cfg), Assignment: s.assignment(cfg),
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 		// Validations and reviews run in the background of the controller: a
+ 		// command, or another run of the project, does not wait for checks
+@@ -310,7 +312,8 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 		WaitsChanged:  func(run string) { s.changes.publish(runChange(run, projectID)) },
+ 		Planner:       s.d.Planners(cfg), PlannerBinding: PlannerBinding,
+ 		PaidBindings: paid, QuotaWaitLimit: time.Duration(cfg.QuotaWaitMinutes) * time.Minute,
+-		BindingReady: func(binding string) bool { return s.bindingReady(cfg, binding) },
++		BindingReady:  func(binding string) bool { return s.bindingReady(cfg, binding) },
++		ReviewerReady: func(binding string) bool { return s.reviewerReady(cfg, binding) },
+ 	})
+ 	if err != nil {
+ 		return nil, err
+diff --git a/backend/internal/service/managedrun/usage.go b/backend/internal/service/managedrun/usage.go
+index 9b472e731c..267cd6081a 100644
+--- a/backend/internal/service/managedrun/usage.go
++++ b/backend/internal/service/managedrun/usage.go
+@@ -284,8 +284,22 @@ func (u *usageCache) snapshot() map[string][]AccountUsage {
+ 	return out
+ }
+ 
+-// usageCLIs are the CLIs a project's workers run on whose usage can be read.
++// usageCLIs are the CLIs whose usage a project compares: those its workers run
++// on, and those of its reviewers when there are several to pick from.
+ func usageCLIs(cfg ProjectConfig) []string {
++	out := workerCLIs(cfg)
++	if rs := cfg.reviewers(); len(rs) > 1 {
++		for _, c := range poolCLIs {
++			if !slices.Contains(out, c) && slices.ContainsFunc(rs, func(b string) bool { return cliOf(cfg.Reviewers[b]) == c }) {
++				out = append(out, c)
++			}
++		}
++	}
++	return out
++}
++
++// workerCLIs are the CLIs a project's workers run on whose usage can be read.
++func workerCLIs(cfg ProjectConfig) []string {
+ 	out := []string{}
+ 	for _, c := range poolCLIs {
+ 		used := cfg.Pool != nil && !cfg.Pool.Exclude.cli(c)
+@@ -299,10 +313,10 @@ func usageCLIs(cfg ProjectConfig) []string {
+ 	return out
+ }
+ 
+-// askedCLIs are the CLIs of a project whose usage is asked for: not one AO
+-// knows to be not ready.
+-func askedCLIs(cfg ProjectConfig, states map[string]CLIReadiness) []string {
+-	return slices.DeleteFunc(usageCLIs(cfg), func(c string) bool {
++// asked are the CLIs whose usage is asked for: not one AO knows to be not
++// ready.
++func asked(clis []string, states map[string]CLIReadiness) []string {
++	return slices.DeleteFunc(clis, func(c string) bool {
+ 		state, _ := stateOf(states, c)
+ 		return state == CLINotReady
+ 	})
+@@ -310,13 +324,18 @@ func askedCLIs(cfg ProjectConfig, states map[string]CLIReadiness) []string {
+ 
+ // readUsage reads the usage of the project's CLIs, in the background, when
+ // the last reading is due and the run has work to assign, or, when the rule
+-// also ranks handoffs, work that may have to move.
++// also ranks handoffs and reviewers, work that may have to move or a review to
++// give out.
+ func (s *Service) readUsage(ctx context.Context, pr fact.Projection) {
+ 	cfg := s.d.Config.Projects[pr.Run.ProjectID]
+-	if s.d.Usage == nil || !cfg.Assignment.on() || !engine.HasUnstarted(pr) && !(cfg.Assignment.assigns() && engine.HasWorking(pr)) {
++	if s.d.Usage == nil || !cfg.Assignment.on() {
+ 		return
+ 	}
+-	due := s.usage.take(askedCLIs(cfg, s.cliStates(ctx)), s.d.Now())
++	ranks := engine.HasWorking(pr) || len(cfg.reviewers()) > 1 && engine.HasUnreviewed(pr)
++	if !engine.HasUnstarted(pr) && !(cfg.Assignment.assigns() && ranks) {
++		return
++	}
++	due := s.usage.take(asked(usageCLIs(cfg), s.cliStates(ctx)), s.d.Now())
+ 	if len(due) == 0 {
+ 		return
+ 	}
+@@ -349,8 +368,8 @@ func (s *Service) assignment(cfg ProjectConfig) func() *engine.Assignment {
+ 	}
+ 	return func() *engine.Assignment {
+ 		in := s.pairInput(context.Background(), cfg)
+-		return &engine.Assignment{Mode: cfg.Assignment.Mode, Settings: cfg.Assignment.settings(), Pairs: in.pairs,
+-			Reading: s.d.Usage != nil && s.usage.first(askedCLIs(cfg, in.states), s.d.Now())}
++		return &engine.Assignment{Mode: cfg.Assignment.Mode, Settings: cfg.Assignment.settings(), Pairs: in.pairs, Reviewer: in.reviewer,
++			Reading: s.d.Usage != nil && s.usage.first(asked(workerCLIs(cfg), in.states), s.d.Now())}
+ 	}
+ }
+ 
+@@ -364,7 +383,7 @@ func (s *Service) supply(ctx context.Context, cfg ProjectConfig, d *planner.Defa
+ 		return
+ 	}
+ 	if s.d.Usage != nil {
+-		if due := s.usage.take(askedCLIs(cfg, s.cliStates(ctx)), s.d.Now()); len(due) > 0 {
++		if due := s.usage.take(asked(workerCLIs(cfg), s.cliStates(ctx)), s.d.Now()); len(due) > 0 {
+ 			s.askUsage(ctx, due)
+ 		}
+ 	}
+@@ -431,19 +450,58 @@ func (in pairInput) pairs(binding, risk string) []quota.Pair {
+ 				p.Excluded = quota.ExcludedNotReady
+ 			}
+ 		}
+-		if read && !u.ReadAt.IsZero() {
+-			p.State = &quota.State{ReadAt: u.ReadAt, ExtraUsage: u.ExtraUsage}
+-			for _, w := range u.Windows {
+-				if (w.Group == "" || w.Group == group) && (w.Model == "" || modelMatches(model, w.Model)) {
+-					p.State.Windows = append(p.State.Windows, quota.Window{ID: w.ID, Minutes: w.Minutes, Remaining: w.Remaining, ResetsAt: w.ResetsAt})
+-				}
+-			}
++		if read {
++			p.State = u.state(group, model)
+ 		}
+ 		out = append(out, p)
+ 	}
+ 	return out
+ }
+ 
++// state is what was read of the limits that a model of the account uses, nil
++// when nothing was.
++func (u AccountUsage) state(group, model string) *quota.State {
++	if u.ReadAt.IsZero() {
++		return nil
++	}
++	out := &quota.State{ReadAt: u.ReadAt, ExtraUsage: u.ExtraUsage}
++	for _, w := range u.Windows {
++		if (w.Group == "" || w.Group == group) && (w.Model == "" || modelMatches(model, w.Model)) {
++			out.Windows = append(out.Windows, quota.Window{ID: w.ID, Minutes: w.Minutes, Remaining: w.Remaining, ResetsAt: w.ResetsAt})
++		}
++	}
++	return out
++}
++
++// deviceAccounts are the AO accounts of this computer's own logins, by CLI. A
++// headless reviewer runs on them, whatever account AO gives a new session.
++var deviceAccounts = map[string]string{
++	string(domain.HarnessClaudeCode): domain.DeviceAgentAccountID(domain.AgentAccountProviderClaude),
++	string(domain.HarnessCodex):      domain.DeviceAgentAccountID(domain.AgentAccountProviderCodex),
++	string(domain.HarnessAgy):        AgyAccount,
++}
++
++// reviewer is what a reviewer is judged by (engine.Assignment.Reviewer): the
++// computer's own login of its CLI. The owner named it, so what the pool leaves
++// out does not count. Of a configured command nothing is known.
++func (in pairInput) reviewer(binding string) quota.Pair {
++	r := in.cfg.Reviewers[binding]
++	cli := cliOf(r)
++	p := quota.Pair{Binding: binding, Account: deviceAccounts[cli]}
++	if p.Account == "" {
++		return p
++	}
++	group := limitGroup(cli, r.Model)
++	p.Key = strings.Join([]string{cli, p.Account, group}, "/")
++	if u, read := in.of(cli, p.Account); read {
++		if u.SignedOut {
++			p.Excluded = quota.ExcludedNotReady
++		}
++		p.State = u.state(group, r.Model)
++	}
++	return p
++}
++
+ // gone reports whether AO's list of the CLI's models no longer has the model.
+ // A list that is empty says nothing: AO has not read it yet, or could not (a
+ // saved login that has to be renewed by the CLI).
+diff --git a/backend/internal/service/managedrun/vendors.go b/backend/internal/service/managedrun/vendors.go
+index efb27940d8..d39f82f7cb 100644
+--- a/backend/internal/service/managedrun/vendors.go
++++ b/backend/internal/service/managedrun/vendors.go
+@@ -28,6 +28,18 @@ func vendorOf(cfg ProjectConfig) func(binding string) string {
+ 	}
+ }
+ 
++// reviewerVendor is the company of the model a reviewer runs.
++func reviewerVendor(r ReviewerConfig) string {
++	switch {
++	case len(r.Argv) > 0:
++		// The command decides what runs, whatever the kind says.
++		return r.Vendor
++	case r.Kind == "agy":
++		return modelVendor(string(domain.HarnessAgy), r.Model)
++	}
++	return kindVendors[r.Kind]
++}
++
+ // bindingVendors maps the project's worker and reviewer bindings to their
+ // companies. A name used for both sides with two companies says nothing.
+ func bindingVendors(cfg ProjectConfig) map[string]string {
+@@ -36,11 +48,7 @@ func bindingVendors(cfg ProjectConfig) map[string]string {
+ 		out[b] = harnessVendors[domain.AgentHarness(h)]
+ 	}
+ 	for b, r := range cfg.Reviewers {
+-		v := kindVendors[r.Kind]
+-		if len(r.Argv) > 0 {
+-			// The command decides what runs, whatever the kind says.
+-			v = r.Vendor
+-		}
++		v := reviewerVendor(r)
+ 		if w, both := out[b]; both && w != v {
+ 			v = ""
+ 		}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index e5d89b1332..e0157bbb8a 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6344,6 +6344,8 @@ export interface components {
+             kind: "baseline" | "candidate" | "integration" | "final" | "review";
+             /** @description The validation profile; absent for a review. A run may run validations of several profiles at once (host max_validations). */
+             profileId?: string;
++            /** @description The reviewer binding that makes the review; absent for a validation. */
++            reviewer?: string;
+             /** Format: date-time */
+             started: string;
+             /** @description The task validated or reviewed; absent for a validation of the whole run (baseline, integration, final). */
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 4715675194..4e31d81fa2 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -566,7 +566,7 @@ describe("ManagedRunsView", () => {
+ 		const value = detail("run-a", "running", ["cancel_run"], {}, {
+ 			activities: [
+ 				{ kind: "candidate", taskId: "T01", started: "2026-12-15T01:00:00Z" },
+-				{ kind: "review", taskId: "T03", started: "2026-12-15T01:02:00Z" },
++				{ kind: "review", taskId: "T03", reviewer: "review-agy", started: "2026-12-15T01:02:00Z" },
+ 			],
+ 		});
+ 		value.projection.tasks = [
+@@ -586,7 +586,7 @@ describe("ManagedRunsView", () => {
+ 		await user.click(screen.getByRole("button", { name: "Show details of run-a" }));
+ 		const running = await screen.findByRole("region", { name: "Running now" });
+ 		expect(running).toHaveTextContent("Candidate validation T01");
+-		expect(running).toHaveTextContent("Review T03");
++		expect(running).toHaveTextContent("Review T03 by review-agy since");
+ 		expect(within(running).getAllByText(/^since /)).toHaveLength(2);
+ 		// T02 is validating too, but only T01's checks run: T02 waits for its turn.
+ 		const checks = screen.getAllByText("checks running");
+@@ -1265,6 +1265,23 @@ describe("ManagedRunsView", () => {
+ 		expect(within(tasks).getAllByText(/^Worker:/)).toHaveLength(1);
+ 	});
+ 
++	it("says beside a task who reviewed it and which reviewers were passed over (B23 S6)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		const run = detail("run-a", "running", ["cancel_run"], { plan_approved: true });
++		Object.assign(run.projection.tasks[0], { review: {
++			reviewer: { binding: "review-agy", vendor: "google" }, workers: [{ binding: "codex.a", vendor: "openai" }],
++			passed: [{ binding: "review-codex", vendor: "openai", why: "same_provider" }, { binding: "review-claude", vendor: "anthropic", why: "less_left" }],
++		} });
++		mocks.details["run-a"] = run;
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const tasks = await screen.findByRole("region", { name: "Tasks" });
++		expect(within(tasks).getByText("Reviewer: review-agy (google), from another company than the worker. Passed over: "
++			+ "review-codex (not another company than the worker), review-claude (less of its subscription is left).")).toBeInTheDocument();
++		expect(within(tasks).getAllByText(/^Reviewer:/)).toHaveLength(1);
++	});
++
+ 	it("says that usage picks the worker at the start, where a task went, and until when one waits, when usage assigns the work (B23 S5)", async () => {
+ 		const user = userEvent.setup();
+ 		const paced = (...options: Array<Record<string, unknown>>) => ({ ...ranked(...options), mode: "quota_pace" });
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 1b6f2c5837..50d2bff674 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
+ import { ConfirmDialog } from "./ConfirmDialog";
+ import { ManagedRunPlanGraph } from "./ManagedRunPlanGraph";
+ import { choiceNowText, choiceRecordedText, usageAssigns, usageWindowName } from "./managedRunChoice";
++import { reviewText } from "./managedRunReview";
+ import { taskWorkers, taskWorkersText } from "./managedRunTaskWorkers";
+ import { PLAN_GRAPH_MAX_TASKS } from "./managedRunPlanLayout";
+ import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
+@@ -404,6 +405,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 								<span className="text-foreground">{t(`managedRuns.activity.${activity.kind}`)}</span>
+ 								{/* A task's validation names the task; one of the whole run, its profile (b61: two may run at once). */}
+ 								{activity.taskId ?? activity.profileId ? <>{" "}<span className="font-mono text-foreground">{activity.taskId ?? activity.profileId}</span></> : null}
++								{activity.reviewer ? <>{" "}{t("managedRuns.activities.by", { reviewer: activity.reviewer })}</> : null}
+ 								{" "}<time dateTime={activity.started}>{t("managedRuns.activities.since", { time: new Date(activity.started).toLocaleTimeString() })}</time>
+ 							</li>
+ 						))}
+@@ -809,6 +811,7 @@ function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: stri
+ 				{task.hold_reason || task.wait_reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{task.hold_reason || task.wait_reason}</span> : null}
+ 			</div>
+ 			{task.choice && task.binding && !waits ? <p className="mt-1 break-words text-muted-foreground">{choiceRecordedText(t, task.choice, task.binding, i18n.language)}</p> : null}
++			{task.review ? <p className="mt-1 break-words text-muted-foreground">{reviewText(t, task.review)}</p> : null}
+ 			{scope.length > 0 ? <p className="mt-1 text-muted-foreground">{t("managedRuns.task.scopeRequest", { paths: scope.join(", ") })}</p> : null}
+ 			{canResolve ? (
+ 				<div className="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.task.decide", { task: task.id })}>
+diff --git a/frontend/src/renderer/components/managedRunChoice.ts b/frontend/src/renderer/components/managedRunChoice.ts
+index 05304a58da..f39d324ac7 100644
+--- a/frontend/src/renderer/components/managedRunChoice.ts
++++ b/frontend/src/renderer/components/managedRunChoice.ts
+@@ -17,6 +17,9 @@ const OUT = {
+ 	long_reserve: "managedRuns.choice.out.reserve",
+ } as const;
+ 
++/** Why something is left out, in words. A reason this build does not know is shown as the daemon names it. */
++export const leftOutText = (t: TFunction, why: string): string => (why in OUT ? t(OUT[why as keyof typeof OUT]) : why);
++
+ /** The name of a limit's window by its length. */
+ export function usageWindowName(t: TFunction, minutes: number): string {
+ 	return minutes === 7 * 24 * 60 ? t("managedRuns.usage.window.week") : t("managedRuns.usage.window.hours", { hours: Math.round(minutes / 60) });
+@@ -49,8 +52,7 @@ function comparedWorkers(t: TFunction, choice: ManagedRunChoice, locale: string)
+ 		const name = option.account && (accounts.get(option.binding) ?? 0) > 1 ? `${option.binding} · ${option.account}` : option.binding;
+ 		const known = left(t, option, locale);
+ 		const why = option.excluded
+-			// A reason this build does not know is shown as the daemon names it.
+-			? [option.excluded in OUT ? t(OUT[option.excluded as keyof typeof OUT]) : option.excluded, option.excluded.endsWith("_reserve") ? known : ""].filter(Boolean).join(", ")
++			? [leftOutText(t, option.excluded), option.excluded.endsWith("_reserve") ? known : ""].filter(Boolean).join(", ")
+ 			: known || t("managedRuns.choice.unknown");
+ 		const worker = `${name} (${why})`;
+ 		return option.excluded ? t("managedRuns.choice.not", { worker }) : index > 0 ? t("managedRuns.choice.then", { worker }) : worker;
+diff --git a/frontend/src/renderer/components/managedRunReview.test.ts b/frontend/src/renderer/components/managedRunReview.test.ts
+new file mode 100644
+index 0000000000..db9793f43f
+--- /dev/null
++++ b/frontend/src/renderer/components/managedRunReview.test.ts
+@@ -0,0 +1,41 @@
++import { describe, expect, it } from "vitest";
++import type { ManagedRunReview } from "../hooks/useManagedRuns";
++import { appI18n } from "../i18n";
++import { APP_LOCALES } from "../i18n/locales";
++import { reviewText } from "./managedRunReview";
++
++const t = appI18n.getFixedT("en");
++const by = (binding: string, vendor?: string) => ({ binding, vendor });
++const review = (over: Partial<ManagedRunReview>): ManagedRunReview => ({ reviewer: by("review-b", "anthropic"), workers: [by("worker-a", "openai")], ...over });
++
++describe("reviewText", () => {
++	it("says whether the reviewer is of another company than every worker", () => {
++		expect(reviewText(t, review({}))).toBe("Reviewer: review-b (anthropic), from another company than the worker.");
++		// One of the workers of a handed-off task is enough.
++		for (const other of [by("worker-a", "openai"), by("worker-a")]) {
++			expect(reviewText(t, review({ workers: [other, by("worker-b", "anthropic")] }))).toBe("Reviewer: review-b (anthropic), from the worker’s own company, in a session of its own.");
++		}
++		for (const over of [{ workers: [by("worker-a")] }, { workers: [by("worker-a", "openai"), by("worker-b")] }, { workers: [] }]) {
++			expect(reviewText(t, review(over))).toContain("not known to be from another company");
++		}
++		expect(reviewText(t, review({ reviewer: by("script"), workers: [by("worker-a")] }))).toMatch(/^Reviewer: script, in a session of its own\. It is not known/);
++	});
++
++	it("names the reviewers that were passed over and why", () => {
++		const passed = [{ ...by("review-a", "openai"), why: "same_provider" }, { ...by("review-c"), why: "long_reserve" }, { ...by("review-d"), why: "new_reason" }];
++		expect(reviewText(t, review({ passed }))).toBe("Reviewer: review-b (anthropic), from another company than the worker. "
++			+ "Passed over: review-a (not another company than the worker), review-c (kept for you), review-d (new_reason).");
++		expect(reviewText(t, review({ despite: "failed" }))).toMatch(/No reviewer was free, so it was asked all the same \(its review of this version could not be used\)\.$/);
++	});
++
++	it("fills every value of the sentences in every language", () => {
++		for (const locale of APP_LOCALES) {
++			const local = appI18n.getFixedT(locale);
++			for (const workers of [[by("w", "openai")], [by("w")], [by("w", "anthropic")]]) {
++				const text = reviewText(local, review({ workers, passed: [{ ...by("review-a"), why: "failed" }, { ...by("review-c"), why: "less_left" }], despite: "quota" }));
++				expect(text, locale).toMatch(/review-b.*review-a.*review-c/);
++				expect(text, locale).not.toMatch(/\{\{|managedRuns\./);
++			}
++		}
++	});
++});
+diff --git a/frontend/src/renderer/components/managedRunReview.ts b/frontend/src/renderer/components/managedRunReview.ts
+new file mode 100644
+index 0000000000..8d97a71e47
+--- /dev/null
++++ b/frontend/src/renderer/components/managedRunReview.ts
+@@ -0,0 +1,30 @@
++import type { TFunction } from "i18next";
++import type { ManagedRunReview } from "../hooks/useManagedRuns";
++import { leftOutText } from "./managedRunChoice";
++
++/** Why a reviewer was passed over, besides the reasons a worker is left out for (fact.Passed*). */
++const PASSED = {
++	same_provider: "managedRuns.review.out.sameProvider",
++	failed: "managedRuns.review.out.failed",
++	less_left: "managedRuns.review.out.lessLeft",
++} as const;
++
++const whyText = (t: TFunction, why: string) => (why in PASSED ? t(PASSED[why as keyof typeof PASSED]) : leftOutText(t, why));
++
++/** How the reviewer's company stands to the workers': another one only when that is known of each (fact.ReviewParties.Independent). */
++function standing({ reviewer, workers }: ManagedRunReview) {
++	if (reviewer.vendor && workers.some((worker) => worker.vendor === reviewer.vendor)) return "managedRuns.review.sameCompany";
++	return reviewer.vendor && workers.length > 0 && workers.every((worker) => worker.vendor) ? "managedRuns.review.independent" : "managedRuns.review.unknownCompany";
++}
++
++/** Who reviewed a task, whether that is another company than its worker's, and which reviewers were passed over. */
++export function reviewText(t: TFunction, review: ManagedRunReview): string {
++	const { binding, vendor } = review.reviewer;
++	const reviewer = vendor ? `${binding} (${vendor})` : binding;
++	const passed = (review.passed ?? []).map((item) => `${item.binding} (${whyText(t, item.why)})`);
++	return [
++		t(standing(review), { reviewer }),
++		passed.length > 0 ? t("managedRuns.review.passed", { reviewers: passed.join(", ") }) : "",
++		review.despite ? t("managedRuns.review.despite", { why: whyText(t, review.despite) }) : "",
++	].filter(Boolean).join(" ");
++}
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index c234f22fb8..e0b3d54088 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -31,6 +31,21 @@ export type ManagedRunTask = {
+ 	binding?: string;
+ 	/** How the task's workers compared by usage when the attempt was reserved; absent when they were not compared (assignment.mode). */
+ 	choice?: ManagedRunChoice;
++	/** Who made the last review of the attempt's version, and of whose work. */
++	review?: ManagedRunReview;
++};
++
++/**
++ * Who reviewed whose work (engine fact.ReviewParties). vendor is the company of
++ * the model, absent when the daemon does not know it. With several reviewers,
++ * passed are those that would have come first and why they did not; despite is
++ * why this one would have been left out too, had another been free.
++ */
++export type ManagedRunReview = {
++	reviewer: { binding: string; vendor?: string };
++	workers: Array<{ binding: string; vendor?: string }>;
++	passed?: Array<{ binding: string; vendor?: string; why: string }>;
++	despite?: string;
+ };
+ 
+ /**
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 0b7414e521..c9095172e6 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3654,6 +3654,7 @@
+ 	"managedRuns.running.both": "Wird validiert und geprüft",
+ 	"managedRuns.activities.title": "Läuft gerade",
+ 	"managedRuns.activities.since": "seit {{time}}",
++	"managedRuns.activities.by": "durch {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Worker, die dich brauchen könnten",
+ 	"managedRuns.workerWaits.hint": "Ein Worker hat in seinem Zug angehalten, um dich zu fragen, oder zeigt seit 10 Minuten nichts Neues. Öffne seine Sitzung, um zu antworten oder nachzusehen: Der Lauf geht weiter, wenn der Worker weitermacht.",
+ 	"managedRuns.workerWaits.kind.approval": "Freigabe",
+@@ -3869,6 +3870,14 @@
+ 	"managedRuns.choice.out.reviewer": "die Prüfung braucht ein anderes Unternehmen",
+ 	"managedRuns.choice.out.capacity": "bereits beschäftigt",
+ 	"managedRuns.choice.out.reserve": "für Sie zurückgehalten",
++	"managedRuns.review.independent": "Reviewer: {{reviewer}}, von einem anderen Unternehmen als der Worker.",
++	"managedRuns.review.sameCompany": "Reviewer: {{reviewer}}, vom selben Unternehmen wie der Worker, in einer eigenen Sitzung.",
++	"managedRuns.review.unknownCompany": "Reviewer: {{reviewer}}, in einer eigenen Sitzung. Es ist nicht bekannt, dass er von einem anderen Unternehmen als der Worker ist.",
++	"managedRuns.review.passed": "Übergangen: {{reviewers}}.",
++	"managedRuns.review.despite": "Kein Reviewer war frei, daher wurde er trotzdem gefragt ({{why}}).",
++	"managedRuns.review.out.sameProvider": "kein anderes Unternehmen als der Worker",
++	"managedRuns.review.out.failed": "sein Review dieser Version war nicht verwendbar",
++	"managedRuns.review.out.lessLeft": "von seinem Abo ist weniger übrig",
+ 	"managedRuns.changes.title": "Änderungen",
+ 	"managedRuns.changes.final": "Das finale Paket gegenüber der Basis: Genau das wird beim Freigeben angewendet.",
+ 	"managedRuns.changes.soFar": "Bisher integriert, gegenüber der Basis. Das finale Paket kann noch abweichen.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 9f10d603b6..5e91abdbc5 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3635,6 +3635,7 @@
+ 	"managedRuns.running.both": "Validating and reviewing",
+ 	"managedRuns.activities.title": "Running now",
+ 	"managedRuns.activities.since": "since {{time}}",
++	"managedRuns.activities.by": "by {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers that may need you",
+ 	"managedRuns.workerWaits.hint": "A worker stopped in its turn to ask you, or has shown nothing new for 10 minutes. Open its session to answer or to see what it is doing: the run goes on when the worker does.",
+ 	"managedRuns.workerWaits.kind.approval": "Approval",
+@@ -3850,6 +3851,14 @@
+ 	"managedRuns.choice.out.reviewer": "the review needs another company",
+ 	"managedRuns.choice.out.capacity": "already busy",
+ 	"managedRuns.choice.out.reserve": "kept for you",
++	"managedRuns.review.independent": "Reviewer: {{reviewer}}, from another company than the worker.",
++	"managedRuns.review.sameCompany": "Reviewer: {{reviewer}}, from the worker’s own company, in a session of its own.",
++	"managedRuns.review.unknownCompany": "Reviewer: {{reviewer}}, in a session of its own. It is not known to be from another company than the worker.",
++	"managedRuns.review.passed": "Passed over: {{reviewers}}.",
++	"managedRuns.review.despite": "No reviewer was free, so it was asked all the same ({{why}}).",
++	"managedRuns.review.out.sameProvider": "not another company than the worker",
++	"managedRuns.review.out.failed": "its review of this version could not be used",
++	"managedRuns.review.out.lessLeft": "less of its subscription is left",
+ 	"managedRuns.changes.title": "Changes",
+ 	"managedRuns.changes.final": "The final package against the base: this is what approving the apply applies.",
+ 	"managedRuns.changes.soFar": "Integrated so far, against the base. The final package may still differ.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index c39216f14e..1d4e005862 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3723,6 +3723,7 @@
+ 	"managedRuns.running.both": "Validando y revisando",
+ 	"managedRuns.activities.title": "En curso ahora",
+ 	"managedRuns.activities.since": "desde {{time}}",
++	"managedRuns.activities.by": "por {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers que pueden necesitarte",
+ 	"managedRuns.workerWaits.hint": "Un worker se detuvo en su turno para preguntarte o no muestra nada nuevo desde hace 10 minutos. Abre su sesión para responder o ver qué hace: la ejecución sigue cuando el worker sigue.",
+ 	"managedRuns.workerWaits.kind.approval": "Aprobación",
+@@ -3938,6 +3939,14 @@
+ 	"managedRuns.choice.out.reviewer": "la revisión necesita otra empresa",
+ 	"managedRuns.choice.out.capacity": "ya está ocupado",
+ 	"managedRuns.choice.out.reserve": "reservado para usted",
++	"managedRuns.review.independent": "Revisor: {{reviewer}}, de otra empresa que el worker.",
++	"managedRuns.review.sameCompany": "Revisor: {{reviewer}}, de la misma empresa que el worker, en su propia sesión.",
++	"managedRuns.review.unknownCompany": "Revisor: {{reviewer}}, en su propia sesión. No consta que sea de otra empresa que el worker.",
++	"managedRuns.review.passed": "Omitidos: {{reviewers}}.",
++	"managedRuns.review.despite": "No había ningún revisor libre, así que se le pidió de todos modos ({{why}}).",
++	"managedRuns.review.out.sameProvider": "no es de otra empresa que el worker",
++	"managedRuns.review.out.failed": "no se pudo usar su revisión de esta versión",
++	"managedRuns.review.out.lessLeft": "le queda menos de su suscripción",
+ 	"managedRuns.changes.title": "Cambios",
+ 	"managedRuns.changes.final": "El paquete final frente a la base: esto es lo que se aplica al aprobar.",
+ 	"managedRuns.changes.soFar": "Integrado hasta ahora, frente a la base. El paquete final aún puede diferir.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 5c5c07f156..399854338f 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3723,6 +3723,7 @@
+ 	"managedRuns.running.both": "Validation et revue en cours",
+ 	"managedRuns.activities.title": "En cours",
+ 	"managedRuns.activities.since": "depuis {{time}}",
++	"managedRuns.activities.by": "par {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers qui ont peut-être besoin de vous",
+ 	"managedRuns.workerWaits.hint": "Un worker s'est arrêté pendant son tour pour vous demander quelque chose, ou ne montre rien de nouveau depuis 10 minutes. Ouvrez sa session pour répondre ou voir ce qu'il fait : l'exécution reprend quand le worker reprend.",
+ 	"managedRuns.workerWaits.kind.approval": "Approbation",
+@@ -3938,6 +3939,14 @@
+ 	"managedRuns.choice.out.reviewer": "la revue demande une autre entreprise",
+ 	"managedRuns.choice.out.capacity": "déjà occupé",
+ 	"managedRuns.choice.out.reserve": "gardé pour vous",
++	"managedRuns.review.independent": "Relecteur : {{reviewer}}, d’une autre entreprise que le worker.",
++	"managedRuns.review.sameCompany": "Relecteur : {{reviewer}}, de la même entreprise que le worker, dans sa propre session.",
++	"managedRuns.review.unknownCompany": "Relecteur : {{reviewer}}, dans sa propre session. Rien n’indique qu’il soit d’une autre entreprise que le worker.",
++	"managedRuns.review.passed": "Écartés : {{reviewers}}.",
++	"managedRuns.review.despite": "Aucun relecteur n’était disponible, il a donc été sollicité quand même ({{why}}).",
++	"managedRuns.review.out.sameProvider": "pas une autre entreprise que le worker",
++	"managedRuns.review.out.failed": "sa revue de cette version n’a pas pu être utilisée",
++	"managedRuns.review.out.lessLeft": "il lui reste moins de son abonnement",
+ 	"managedRuns.changes.title": "Modifications",
+ 	"managedRuns.changes.final": "Le paquet final par rapport à la base : c'est ce qu'applique l'approbation.",
+ 	"managedRuns.changes.soFar": "Intégré jusqu'ici, par rapport à la base. Le paquet final peut encore différer.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 200105a41a..bafb36d9d4 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3654,6 +3654,7 @@
+ 	"managedRuns.running.both": "検証・レビュー中",
+ 	"managedRuns.activities.title": "実行中の処理",
+ 	"managedRuns.activities.since": "{{time}} から",
++	"managedRuns.activities.by": "担当 {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "確認が必要なワーカー",
+ 	"managedRuns.workerWaits.hint": "ワーカーがターンの途中で止まってあなたに尋ねているか、10 分以上新しい動きがありません。セッションを開いて回答するか、状況を確認してください。ワーカーが続くとランも続きます。",
+ 	"managedRuns.workerWaits.kind.approval": "承認",
+@@ -3869,6 +3870,14 @@
+ 	"managedRuns.choice.out.reviewer": "レビューは別の会社が必要",
+ 	"managedRuns.choice.out.capacity": "すでに作業中",
+ 	"managedRuns.choice.out.reserve": "所有者のために残しています",
++	"managedRuns.review.independent": "レビュアー: {{reviewer}}。ワーカーとは別の会社です。",
++	"managedRuns.review.sameCompany": "レビュアー: {{reviewer}}。ワーカーと同じ会社で、独立したセッションでレビューしました。",
++	"managedRuns.review.unknownCompany": "レビュアー: {{reviewer}}。独立したセッションでレビューしました。ワーカーと別の会社かどうかは確認できていません。",
++	"managedRuns.review.passed": "見送ったレビュアー: {{reviewers}}。",
++	"managedRuns.review.despite": "空いているレビュアーがいないため、そのまま依頼しました（{{why}}）。",
++	"managedRuns.review.out.sameProvider": "ワーカーと別の会社ではない",
++	"managedRuns.review.out.failed": "この版のレビューを使用できませんでした",
++	"managedRuns.review.out.lessLeft": "残りの使用量が少ない",
+ 	"managedRuns.changes.title": "変更",
+ 	"managedRuns.changes.final": "ベースに対する最終パッケージです。適用を承認するとこの内容が適用されます。",
+ 	"managedRuns.changes.soFar": "これまでに統合された内容です。最終パッケージは変わる可能性があります。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 405672fa83..1d7739aa01 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3654,6 +3654,7 @@
+ 	"managedRuns.running.both": "검증·리뷰 중",
+ 	"managedRuns.activities.title": "지금 도는 일",
+ 	"managedRuns.activities.since": "{{time}}부터",
++	"managedRuns.activities.by": "리뷰어 {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "살펴볼 worker",
+ 	"managedRuns.workerWaits.hint": "worker가 turn 중에 멈추고 묻고 있거나, 10분 넘게 새 움직임이 없습니다. 세션을 열어 답하거나 무엇을 하는지 살펴보세요. worker가 이어 가면 Run도 이어집니다.",
+ 	"managedRuns.workerWaits.kind.approval": "승인",
+@@ -3869,6 +3870,14 @@
+ 	"managedRuns.choice.out.reviewer": "리뷰어와 다른 회사여야 함",
+ 	"managedRuns.choice.out.capacity": "이미 작업 중",
+ 	"managedRuns.choice.out.reserve": "소유자 몫으로 남김",
++	"managedRuns.review.independent": "리뷰어: {{reviewer}}. worker와 다른 회사입니다.",
++	"managedRuns.review.sameCompany": "리뷰어: {{reviewer}}. worker와 같은 회사이고, 따로 연 세션에서 리뷰했습니다.",
++	"managedRuns.review.unknownCompany": "리뷰어: {{reviewer}}. 따로 연 세션에서 리뷰했습니다. worker와 다른 회사인지는 확인되지 않습니다.",
++	"managedRuns.review.passed": "건너뛴 리뷰어: {{reviewers}}.",
++	"managedRuns.review.despite": "맡을 수 있는 리뷰어가 없어 그대로 맡겼습니다({{why}}).",
++	"managedRuns.review.out.sameProvider": "worker와 다른 회사가 아님",
++	"managedRuns.review.out.failed": "이 버전의 리뷰를 쓸 수 없었음",
++	"managedRuns.review.out.lessLeft": "남은 사용량이 더 적음",
+ 	"managedRuns.changes.title": "변경",
+ 	"managedRuns.changes.final": "기준 대비 최종 패키지입니다. 적용을 승인하면 이 내용이 적용됩니다.",
+ 	"managedRuns.changes.soFar": "지금까지 통합된 내용입니다. 최종 패키지는 달라질 수 있습니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 9084aff07c..96de1db182 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3723,6 +3723,7 @@
+ 	"managedRuns.running.both": "Validando e revisando",
+ 	"managedRuns.activities.title": "Em andamento agora",
+ 	"managedRuns.activities.since": "desde {{time}}",
++	"managedRuns.activities.by": "por {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers que podem precisar de você",
+ 	"managedRuns.workerWaits.hint": "Um worker parou no seu turno para perguntar a você ou não mostra nada novo há 10 minutos. Abra a sessão dele para responder ou ver o que está fazendo: a execução continua quando o worker continuar.",
+ 	"managedRuns.workerWaits.kind.approval": "Aprovação",
+@@ -3938,6 +3939,14 @@
+ 	"managedRuns.choice.out.reviewer": "a revisão precisa de outra empresa",
+ 	"managedRuns.choice.out.capacity": "já ocupado",
+ 	"managedRuns.choice.out.reserve": "reservado para você",
++	"managedRuns.review.independent": "Revisor: {{reviewer}}, de outra empresa que não a do worker.",
++	"managedRuns.review.sameCompany": "Revisor: {{reviewer}}, da mesma empresa que o worker, em uma sessão própria.",
++	"managedRuns.review.unknownCompany": "Revisor: {{reviewer}}, em uma sessão própria. Não se sabe se é de outra empresa que não a do worker.",
++	"managedRuns.review.passed": "Preteridos: {{reviewers}}.",
++	"managedRuns.review.despite": "Nenhum revisor estava livre, então ele foi chamado mesmo assim ({{why}}).",
++	"managedRuns.review.out.sameProvider": "não é de outra empresa que não a do worker",
++	"managedRuns.review.out.failed": "não foi possível usar a revisão dele desta versão",
++	"managedRuns.review.out.lessLeft": "resta menos da assinatura dele",
+ 	"managedRuns.changes.title": "Alterações",
+ 	"managedRuns.changes.final": "O pacote final em relação à base: é isto que a aprovação aplica.",
+ 	"managedRuns.changes.soFar": "Integrado até agora, em relação à base. O pacote final ainda pode mudar.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index d22d27fe0d..2ec7d21e81 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3636,6 +3636,7 @@
+ 	"managedRuns.running.both": "验证和审查中",
+ 	"managedRuns.activities.title": "正在运行",
+ 	"managedRuns.activities.since": "自 {{time}} 起",
++	"managedRuns.activities.by": "由 {{reviewer}} 进行",
+ 	"managedRuns.workerWaits.title": "可能需要你的 worker",
+ 	"managedRuns.workerWaits.hint": "某个 worker 在其轮次中停下来向你提问，或已超过 10 分钟没有新动静。请打开它的会话回复或查看：worker 继续后，运行也会继续。",
+ 	"managedRuns.workerWaits.kind.approval": "批准",
+@@ -3851,6 +3852,14 @@
+ 	"managedRuns.choice.out.reviewer": "审查需要另一家公司",
+ 	"managedRuns.choice.out.capacity": "正在忙",
+ 	"managedRuns.choice.out.reserve": "为您保留",
++	"managedRuns.review.independent": "审查者：{{reviewer}}，与执行者属于不同公司。",
++	"managedRuns.review.sameCompany": "审查者：{{reviewer}}，与执行者属于同一公司，在单独的会话中审查。",
++	"managedRuns.review.unknownCompany": "审查者：{{reviewer}}，在单独的会话中审查。无法确认其与执行者属于不同公司。",
++	"managedRuns.review.passed": "已跳过：{{reviewers}}。",
++	"managedRuns.review.despite": "没有可用的审查者，因此仍交给它（{{why}}）。",
++	"managedRuns.review.out.sameProvider": "与执行者并非不同公司",
++	"managedRuns.review.out.failed": "其对此版本的审查无法使用",
++	"managedRuns.review.out.lessLeft": "剩余用量更少",
+ 	"managedRuns.changes.title": "更改",
+ 	"managedRuns.changes.final": "最终包相对于基线的更改:批准应用后将应用这些内容。",
+ 	"managedRuns.changes.soFar": "目前已集成的内容(相对于基线)。最终包仍可能不同。",

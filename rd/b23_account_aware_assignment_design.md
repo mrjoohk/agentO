@@ -1,9 +1,10 @@
 # B23 설계 — 계정·모델 상태를 보고 배정하기
 
-문서 버전: 0.2.6 (제안. S0~S5 구현, S7 실측)
+문서 버전: 0.2.7 (제안. S0~S6 구현, S7 실측)
 작성일: 2026-12-21 (KST)
 입력: 사용자 요청 넷(2026-12-21 셋, 12-22 하나). ① 연결된 Codex·Claude·Antigravity 계정의 모델 상태를 반영해 에이전트를 구성하는지 확인. ② "이 계정은 사용량이 많이 남았고 곧 리셋되니 먼저 쓰자" 같은 판단이 들어갈 수 있는지 검토. ③ **세 계정을 모두 쓸 수 있는 것을 전제로 한다.** ④ 에이전트마다 모델·계정을 설정하는 것이 아니라, **AO에 등록해 둔 모델·계정을 오케스트레이터 에이전트가 하위 에이전트에 할당**한다.
 관련: REQ-011·REQ-045(`requirements.md`), CL-84(한도에서의 인계), `b17_host_capacity_design.md`, `b18_plan_agent_design.md`, `../review_docs/three_structures_review_2026-12-15.md` 3.3절과 D-5, 결정 CL-158, CL-161
+0.2.7에서 바뀐 것: S6(리뷰어 고르기, Antigravity 리뷰어와 계획 에이전트)을 구현했다(CL-180, AO patch b91, `evaluation_plan.md` 6.130). 정한 것은 7.1절에 있다. Antigravity를 띄우는 명령은 8절에 적었던 것과 다르다(7.1절의 7). 실제 리뷰나 계획을 Antigravity에 시켜 보지는 않았다.
 0.2.6에서 바뀐 것: S7(세 계정이 모두 후보인 실제 Run)을 했다(`evaluation_plan.md` 6.118). 규칙은 바뀌지 않았다. 찾은 결함 둘(F50, F51)은 11절의 S7 결과에 있다.
 0.2.5에서 바뀐 것: S5(규칙대로 배정하는 `quota_pace`, 한도 묶음 회로, 인계 순위, 쓸 수 없는 모델)를 구현했다(CL-168, AO patch b86, `evaluation_plan.md` 6.116). 정한 것은 6.2절에 있다. 기본값은 그대로 `fixed`다.
 0.2.4에서 바뀐 것: S4(사용량 읽기, 화면, 기록만 하는 `shadow`)를 구현했다(CL-165, AO patch b84, `evaluation_plan.md` 6.114). 정한 것은 6.1절에 있다. 6절의 빼는 순서에서 `risk`가 `quota`보다 앞이 됐고, 9절의 사실에는 `choice`만 먼저 들어갔다.
@@ -170,6 +171,11 @@
     "default": ["codex.gpt-6.3-astra.high"]
   },
   "reviewer_order": ["review-claude", "review-codex", "review-agy"],
+  "reviewers": {
+    "review-claude": { "kind": "claude" },
+    "review-codex": { "kind": "codex" },
+    "review-agy": { "kind": "agy", "model": "gemini-4-neon-high" }
+  },
   "assignment": {
     "mode": "shadow",
     "weekly_reserve_percent": 10,
@@ -188,11 +194,13 @@
 | `….max_risk` | 맡길 수 있는 가장 높은 태스크 위험도 | `high` |
 | `pool.exclude` | 뺄 CLI, AO 계정 ID, 모델(`*` 가능) | 없음 |
 | `pool.default` | 설명이 없어도 오케스트레이터에게 주는 후보. 설명으로 정할 수 없을 때 시작할 수 있는 첫째를 쓰라고 한다 | 오케스트레이터에게 준 것 가운데 첫째 |
+| `reviewer_order` | 리뷰어 여럿을 소유자의 순서로(S6). `reviewer_binding`(하나)과 함께 적으면 설정 오류 | `reviewer_binding` 하나 |
+| `reviewers.<이름>.model` | `kind`가 `agy`일 때 돌릴 모델(`agy models`의 이름). 꼭 적는다: 모델이 회사를 정한다. 다른 `kind`에는 적을 수 없다(그 CLI의 기본 모델) | `agy`면 설정 오류 |
 | `assignment.mode` | `fixed`(첫 후보와 AO의 기본 계정), `shadow`(`fixed`로 배정하고 골랐을 곳을 기록), `quota_pace`(규칙으로 배정) | `fixed` |
 
 같은 모델이 두 CLI에 있으면(`claude-opus-5-5`는 Claude Code에도 Antigravity에도 있다) 이름이 다르므로(`claude-opus-5-5-high`) 설명도 따로 적는다. 설정은 저장소 밖에 있어 worker가 바꿀 수 없다(CL-58). 계정은 ID로만 적고 이메일은 적지 않는다.
 
-정책 digest에는 `pool.exclude`, `max_risk`, `paid_bindings`가 들어간다. `note`, `offer`, `assignment`의 숫자, 모델 목록은 들어가지 않는다(AQ-16).
+정책 digest에는 `pool.exclude`, `max_risk`, `paid_bindings`와, 적었으면 `reviewer_order`가 들어간다. `note`, `offer`, `assignment`의 숫자, 모델 목록은 들어가지 않는다(AQ-16).
 
 ### 4.3 오케스트레이터의 배정
 
@@ -356,7 +364,23 @@
 3. 다른 회사를 요구하는 태스크(정책 `different_provider`나 `provider_must_differ`)는 회사가 다른 리뷰어가 있을 때만 리뷰를 시작한다. 없으면 `reviewer independence`로 **보류**한다. 소유자가 설정을 고치고 retry하면 worker를 다시 부르지 않고 리뷰만 다시 시작한다. 계획 제안 때 이미 알 수 있으면 검사가 `E-REVIEW-POLICY` 오류를 낸다.
 4. 인계에서도 회사로 견준다.
 
-**리뷰어 고르기(S6).** 오케스트레이터가 아니라 규칙이 고른다(AQ-18). worker가 정해진 뒤 `reviewer_order`에서 회사가 다른 것을 먼저 찾고, 그 안에서 6절의 규칙으로 고른다. 회사가 다른 리뷰어가 없고 태스크가 요구하지 않으면 같은 회사의 다른 세션으로 리뷰하고 `independent_session`으로 적는다. 쓴 리뷰어는 `ReviewCompleted`에 남긴다.
+**리뷰어 고르기(S6, 구현됨: CL-180, b91).** 오케스트레이터가 아니라 규칙이 고른다(AQ-18). 7.1절.
+
+### 7.1 S6에서 정한 것 (구현, CL-180)
+
+1. **언제.** 리뷰를 시작하는 순간에 고른다. worker가 그때 정해져 있고, 인계된 attempt는 일한 worker를 모두 안다. `reviewer_binding` 하나만 있는 프로젝트는 전과 똑같다.
+2. **순서.** ① attempt에서 일한 모든 worker와 회사가 다른 리뷰어가 먼저다. ② 지금 맡을 수 없는 것은 뺀다: CLI가 준비되지 않음, 이 후보를 이미 리뷰했다가 쓸 수 없는 답을 냄, 구독에 자리가 없음. ③ 남은 것에서 `quota_pace`면 6절의 규칙(`any`), 아니면 소유자의 순서로 고른다.
+3. **다른 회사가 없을 때.** 태스크가 요구하지 않으면 같은 회사의 리뷰어가 따로 연 세션에서 리뷰하고 `independent_session`으로 적는다. 요구하면 시작하지 않는다. 회사가 다른 리뷰어가 설정에 아예 없으면 S0처럼 보류하고 가진 리뷰어를 모두 적는다.
+4. **아무도 맡을 수 없을 때.** 리뷰어 때문에 태스크를 기다리게 하지 않는다. 걸림이 가장 작은 리뷰어(사용량이 모자란 것, 그다음 실패했던 것, 그다음 준비되지 않은 것)에게 그대로 맡기고 그 사실을 적는다. 남길 몫은 소유자의 몫이지만, 다 된 일을 리뷰 하나 때문에 세워 두는 쪽이 더 비싸다고 봤다.
+5. **사용량.** 헤드리스 리뷰어는 이 PC의 CLI 로그인으로 돈다. 그래서 AO가 새 세션에 주는 기본 계정이 아니라 `device-*` 계정(Antigravity는 하나)의 값을 본다. `pool.exclude`는 worker의 후보를 정하는 것이라 리뷰어에는 쓰지 않는다. 리뷰어가 둘 이상이고 리뷰가 남은 Run이 있으면 리뷰어의 CLI도 5분마다 읽는다. 첫 읽기를 기다리는 것은 worker의 CLI만이다.
+6. **검사와 인계.** 다른 회사의 리뷰를 요구하는 태스크는 리뷰어 가운데 하나만 맞으면 계획 검사를 통과한다. 인계와 배정은 "지금까지 일한 worker 모두와 회사가 다른 리뷰어가 남는 곳"으로만 간다.
+7. **Antigravity의 명령.** `agy --model <이름> --mode plan --sandbox --no-server --output-format text`로 띄우고 지시문은 표준 입력으로 준다. 8절에 적었던 `-p`와 `json`을 쓰지 않는다: 1.6.3의 `-p`는 지시문을 인자로만 받는데 리뷰 지시문은 Windows의 명령줄 길이를 넘을 수 있고, `json`은 답을 한 겹 더 싸서 "출력 끝의 결과 객체"라는 공통 약속과 어긋난다. 변경 기록에는 `-p` 없이 표준 입력을 주면 print 방식으로 돈다고 되어 있다. **입력이 실제로 지시문으로 읽히는지는 아직 보지 않았다**(구독을 쓴다).
+8. **로그인하지 않은 `agy`.** 헤드리스로 부르면 로그인 주소를 내고 60초가 지나도 끝나지 않는다(빈 홈 폴더로 본 것). 그래서 준비 상태로 먼저 거르고, 거르지 못하면 리뷰의 제한 시간(기본 20분)에서 끊긴다.
+9. **사실과 화면.** `ReviewCompleted.parties`에 `passed`(먼저 왔어야 하는데 건너뛴 리뷰어와 이유)와 `despite`(그래도 맡긴 이유)를 더했다. 최종 패키지의 `review_independence`는 다른 회사의 리뷰어가 있었는데 쓰지 못한 때만 그 이유를 덧붙인다. Run 화면은 태스크마다 리뷰어, 회사가 다른지, 건너뛴 리뷰어를 한 줄로 보이고, 도는 리뷰에는 리뷰어 이름을 적는다.
+10. **계획 에이전트.** 설정의 `planner`에 `kind: "agy"`와 `model`을 적을 수 있다. 리뷰어가 여럿이면 지시문이 그들의 이름과 회사를 알리고, 고르는 것은 host라고 적는다. 하나면 지시문이 전과 같다.
+11. **넣지 않은 것.** 계획 에이전트의 자동 선택(하나를 적는다), 리뷰의 난이도에 따른 리뷰어, 계정이 여럿일 때 리뷰어의 계정 고르기.
+
+**F56(다른 세션이 찾음, 고치지 않음).** 실측용 격리(`b12.ps1`)를 켠 데이터 폴더에서는 Codex의 sandbox가 `review` 아래의 작업 트리에 들어가지 못한다(`codex sandbox`로 본 것. 리뷰가 쓰는 `codex exec`로는 확인하지 않았다). 그런 폴더에서는 `reviewer_order`에 Codex를 넣지 않는다. 넣었을 때 리뷰가 실패로 끝나면 규칙은 다음 리뷰어로 간다.
 
 ## 8. Antigravity 연결
 
@@ -368,7 +392,7 @@
 | 묻는 요청 | 관리 worker의 요청은 **자동으로 거절**한다. 아무도 기다리지 않고, 아무도 권한을 넓힐 수 없다. worker에게는 시작할 때 "명령은 거절되니 파일만 고치고, 돌리지 못한 확인은 보고에 적으라"고 알린다. 검증은 엔진이 돌린다. 사용자가 직접 여는 Antigravity 세션은 전처럼 묻는다 |
 | 모델 | 후보의 이름(`gemini-4-neon-high`)을 세션의 `model` 옵션으로 보낸다. 서버가 모델과 추론 강도를 나눠 받는다 |
 | 키 | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, `AGY_ADC_AUTH`, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_GENAI_USE_ENTERPRISE`를 모든 관리 worker에서 비운다. `GOOGLE_CLOUD_PROJECT`는 그대로 둔다: 그것만으로는 과금되지 않고, 회사 계정의 로그인에 필요할 수 있다. 여섯을 비운 채로 세션이 열리는 것을 봤다 |
-| 리뷰어·계획 (S6) | `agy -p`를 `--mode plan --sandbox --no-server --model … --output-format json`으로 띄운다. 비-TTY에서 멈춘다는 보고가 있으므로 실제로 돌려 본 뒤에 연다 |
+| 리뷰어·계획 (S6) | `agy --model … --mode plan --sandbox --no-server --output-format text`로 띄우고 지시문은 표준 입력으로 준다(7.1절의 7, 8). 연결은 넣었지만 실제로 시켜 보지 않았다. 보기 전에는 `reviewer_order`의 첫째로 두지 않는다 |
 | 정리 | 세션을 끝낸 뒤 남는 프로세스가 없는 것을 봤다. turn 뒤와 취소 뒤는 실측에서 본다 |
 
 프롬프트를 보내는 것과 `agy -p`는 구독을 쓰므로 실측은 사용자에게 묻고 한다. 빈 세션을 열고 닫는 것은 쓰지 않는다.
@@ -413,7 +437,7 @@ choice { mode, fit, score, window, remaining, resets_at, read_at,
 | S3 | Antigravity worker 연결(띄우기, 준비 상태, 권한, 키). **끝남.** 실제 worker는 S7에서 봄 | 시험만 할 때는 없음 | T-AQ8~T-AQ10 |
 | S4 | 상태 읽기 셋, 화면, `shadow` 기록. **끝남** | 없음 | T-AQ11, T-AQ12 |
 | S5 | `quota_pace` 배정, 한도 묶음 회로, 인계 순위, 모델 때문에 시작하지 못한 때. **끝남**(실제 worker는 S7에서 봄) | 없음 | T-AQ13~T-AQ16, T-AQ24, T-AQ25 |
-| S6 | 리뷰어 고르기, Antigravity 리뷰어·계획 에이전트 | 실제 호출은 묻고 한다 | T-AQ17 |
+| S6 | 리뷰어 고르기, Antigravity 리뷰어·계획 에이전트. **끝남**(Antigravity에 실제로 시켜 보지는 않음) | 시험은 없음. 실제 호출은 묻고 한다 | T-AQ17 |
 | S7 | 실측: 세 계정이 모두 후보인 Run 하나. **끝남**(6.118) | **있음. 묻고 한다** | T-AQ18, T-AQ26 |
 
 S2까지 하면 오케스트레이터가 고른 모델로 실제로 돈다(각 태스크의 첫 후보, AO의 기본 계정). Claude worker의 첫 실측(B12의 남은 일)은 S7이 겸했다.
@@ -454,6 +478,8 @@ S7의 결과(6.118): T-AQ18과 T-AQ26을 실제 daemon과 실제 구독으로 �
 S7에서 찾은 것(고치지 않음, `b12_runbook.md` 8절):
 - **F50**: 설치된 Claude Code의 세션이 내놓지 않는 모델을 후보로 두면 오류 없이 그 CLI의 기본 모델로 돈다. 6.2절의 10("쓸 수 없는 모델")이 알아채지 못하는 경우다. 고치기 전에는 세션 목록에 있는 모델만 `pool`에 적는다.
 - **F51**: Antigravity는 요청이 거절되면 그 turn을 스스로 끝낸다. 8절은 거절 뒤에도 worker가 이어서 보고한다고 보았다. 실제로는 엔진의 보고 요청으로 이어진다.
+
+S6의 결과(6.130): T-AQ17을 엔진과 서비스 시험으로 통과했다. 실제 daemon에서 리뷰어 셋과 Antigravity 계획 에이전트의 설정이 읽히고, 리뷰어만 쓰는 CLI의 사용량도 읽히는 것을 봤다(세션 0, 프롬프트 없음). 실제 리뷰에서 규칙이 고른 것과 Antigravity의 리뷰·계획은 보지 않았다.
 
 S5의 결과(6.116): T-AQ13~T-AQ16, T-AQ24, T-AQ25를 시험으로 통과했다. 구독은 쓰지 않았다. 규칙대로 배정된 실제 worker는 S7에서 본다(T-AQ18).
 

@@ -36,12 +36,15 @@ type HandoffInput struct {
 	RotationRemaining int64         `json:"rotation_remaining"`
 	HandoffRemaining  int64         `json:"handoff_remaining"`
 	Alternatives      []Binding     `json:"alternatives"`
-	// Reviewer is the binding that reviews this task and ReviewerVendor the
-	// company of its model; with RequireDifferentReviewer the worker must not
-	// move to a binding that is not known to be of another company.
-	Reviewer                 string `json:"reviewer"`
-	ReviewerVendor           string `json:"reviewer_vendor,omitempty"`
-	RequireDifferentReviewer bool   `json:"require_different_reviewer"`
+	// Reviewer names the bindings that may review this task, ReviewerVendors
+	// the companies of their models and WorkerVendors those of the workers the
+	// attempt had so far. With RequireDifferentReviewer the task moves only
+	// where one reviewer is still known to be of another company than all of
+	// its workers.
+	Reviewer                 string   `json:"reviewer"`
+	ReviewerVendors          []string `json:"reviewer_vendors,omitempty"`
+	WorkerVendors            []string `json:"worker_vendors,omitempty"`
+	RequireDifferentReviewer bool     `json:"require_different_reviewer"`
 }
 
 // HandoffDecision is wait, handoff, rotate or hold, with reasons.
@@ -96,8 +99,8 @@ func DecideHandoff(in HandoffInput) HandoffDecision {
 			case b.Paid:
 				d.Reasons = append(d.Reasons, b.Name+" bills a paid API (excluded)")
 				continue
-			case in.RequireDifferentReviewer && !plan.DifferentProvider(b.Vendor, in.ReviewerVendor):
-				d.Reasons = append(d.Reasons, b.Name+" is not known to be of another provider than the reviewer "+in.Reviewer+" (independence)")
+			case in.RequireDifferentReviewer && !plan.Reviewable(append([]string{b.Vendor}, in.WorkerVendors...), in.ReviewerVendors):
+				d.Reasons = append(d.Reasons, b.Name+" is left out (independence): no reviewer ("+in.Reviewer+") is known to be of another provider than every worker of the task")
 				continue
 			}
 			d.Action, d.Target, d.TargetAccount, d.TargetQuotaKey = fact.ActHandoff, b.Name, b.Account, b.QuotaKey

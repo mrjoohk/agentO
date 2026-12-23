@@ -149,10 +149,10 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 			d.Profiles = append(d.Profiles, info)
 		}
 	}
-	if d.ReviewerBinding == "" {
-		d.ReviewerBinding = c.d.ReviewerBinding
+	d.Reviewers = nil
+	for _, r := range c.namedReviewers() {
+		d.Reviewers = append(d.Reviewers, planner.ReviewerInfo{ID: r, Vendor: c.vendor(r)})
 	}
-	d.ReviewerVendor = c.vendor(d.ReviewerBinding)
 	d.IgnoreCase, d.AnyWorker = c.d.IgnoreCase, c.assignment().assigns()
 	if d, err = d.Normalize(); err != nil {
 		return DraftOutcome{}, fmt.Errorf("%w: %v", ErrInvalidCommand, err)

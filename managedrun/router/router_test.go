@@ -260,12 +260,32 @@ func TestDecideHandoffKeepsTheReviewerIndependent(t *testing.T) {
 	} {
 		d := DecideHandoff(HandoffInput{Class: FQuota, Current: "worker-codex", HandoffRemaining: 1,
 			Alternatives: []Binding{{Name: "worker-claude", Ready: true, Vendor: tc.target}},
-			Reviewer:     "review-claude", ReviewerVendor: tc.reviewer, RequireDifferentReviewer: tc.require})
+			Reviewer:     "review-claude", ReviewerVendors: []string{tc.reviewer}, WorkerVendors: []string{"google"}, RequireDifferentReviewer: tc.require})
 		if d.Action != tc.want {
 			t.Errorf("%s: %+v", tc.name, d)
 		}
 		if tc.want == fact.ActHold && !strings.Contains(strings.Join(d.Reasons, ";"), "independence") {
 			t.Errorf("%s: the reason is missing: %+v", tc.name, d)
+		}
+	}
+}
+
+// With several reviewers the task may move when one of them still differs from
+// all its workers, the ones before the move too.
+func TestDecideHandoffCountsEarlierWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		workers, reviewers []string
+		want               string
+	}{
+		{[]string{"openai"}, []string{"anthropic", "openai"}, fact.ActHold},
+		{[]string{"openai"}, []string{"anthropic", "openai", "google"}, fact.ActHandoff},
+		{[]string{"google"}, []string{"anthropic", "openai"}, fact.ActHandoff},
+	} {
+		d := DecideHandoff(HandoffInput{Class: FQuota, Current: "w", HandoffRemaining: 1,
+			Alternatives: []Binding{{Name: "worker-claude", Ready: true, Vendor: "anthropic"}},
+			Reviewer:     "r1, r2", ReviewerVendors: tc.reviewers, WorkerVendors: tc.workers, RequireDifferentReviewer: true})
+		if d.Action != tc.want {
+			t.Errorf("%v reviewed by %v: %+v", tc.workers, tc.reviewers, d)
 		}
 	}
 }

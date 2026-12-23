@@ -131,6 +131,14 @@ type WorkerInfo struct {
 	Supply string
 }
 
+// ReviewerInfo is one binding that may review: the host picks among them, not
+// the agent.
+type ReviewerInfo struct {
+	ID string
+	// Vendor is the company of its model, "" when it is not known.
+	Vendor string
+}
+
 // MaxWorkersPerTask bounds how many workers the agent names for one task.
 const MaxWorkersPerTask = 3
 
@@ -143,11 +151,10 @@ type Defaults struct {
 	OwnerPolicyVersion string
 	// WorkerBindings are the bindings tasks may run on; WorkerBinding is
 	// the one a task gets when it names none.
-	WorkerBindings  []string
-	WorkerBinding   string
-	ReviewerBinding string
-	// ReviewerVendor is the company of the reviewer's model, "" unknown.
-	ReviewerVendor string
+	WorkerBindings []string
+	WorkerBinding  string
+	// Reviewers may review the tasks, in the owner's order.
+	Reviewers []ReviewerInfo
 	// Workers, when set, are the workers the agent assigns to tasks itself
 	// (B23), in the order it is shown them: every task then names its workers
 	// and why. WorkerBinding is what it takes when nothing speaks for another.
@@ -323,7 +330,15 @@ func RenderBrief(b Brief) string {
 	if len(d.Workers) == 0 {
 		p("- worker bindings (role.allowed_bindings): %s; default %s", strings.Join(d.WorkerBindings, ", "), d.WorkerBinding)
 	} else {
-		p("- reviewer: %s (%s)", d.ReviewerBinding, orUnknown(d.ReviewerVendor))
+		names := make([]string, len(d.Reviewers))
+		for i, r := range d.Reviewers {
+			names[i] = fmt.Sprintf("%s (%s)", r.ID, orUnknown(r.Vendor))
+		}
+		if len(names) == 1 {
+			p("- reviewer: %s", names[0])
+		} else {
+			p("- reviewers: %s. The host picks one when a review starts, of another company than the task's worker when it can", strings.Join(names, ", "))
+		}
 	}
 	for _, pr := range d.Profiles {
 		p("- validation profile %s, checks: %s", pr.ID, strings.Join(pr.Checks, ", "))
@@ -443,6 +458,10 @@ func RenderBrief(b Brief) string {
 		p("- Leave role.allowed_bindings and validation_profile_id out to get the defaults. Do not write any other plan")
 		p("  field than the ones in the format below: the owner's settings fill the rest.")
 	} else {
+		reviewer := "the reviewer"
+		if len(d.Reviewers) > 1 {
+			reviewer = "one of the reviewers"
+		}
 		p("- Every task names its workers in role. allowed_bindings: one to %d worker ids of the list above that can do this", MaxWorkersPerTask)
 		p("  task, best first; when more than one company's worker can, name more than one company. fit: \"any\" when each of")
 		p("  them is good enough, \"ordered\" when the first is clearly better. reason: one sentence on why, from the task")
@@ -451,10 +470,10 @@ func RenderBrief(b Brief) string {
 		p("  %s. Set a task's risk by the task, not by the worker you want: a worker takes no task", d.WorkerBinding)
 		if d.AnyWorker {
 			p("  above its risk. When a task's review.policy is \"different_provider\", at least one of its workers must be of")
-			p("  another company than the reviewer: only those get the task.")
+			p("  another company than %s: only those get the task.", reviewer)
 		} else {
 			p("  above its risk. When a task's review.policy is \"different_provider\", its first worker must be of another")
-			p("  company than the reviewer.")
+			p("  company than %s.", reviewer)
 		}
 		p("- Leave validation_profile_id out to get the default. Do not write any other plan field than the ones in the")
 		p("  format below: the owner's settings fill the rest.")
@@ -632,8 +651,10 @@ func Assemble(agent json.RawMessage, r Request, d Defaults) ([]byte, error) {
 		}
 	}
 	bindings := append([]string{}, d.WorkerBindings...)
-	if d.ReviewerBinding != "" && !has(bindings, d.ReviewerBinding) {
-		bindings = append(bindings, d.ReviewerBinding)
+	for _, r := range d.Reviewers {
+		if !has(bindings, r.ID) {
+			bindings = append(bindings, r.ID)
+		}
 	}
 	p := plan.Plan{
 		SchemaVersion: plan.SchemaVersion,

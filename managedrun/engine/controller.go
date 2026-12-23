@@ -113,6 +113,16 @@ type Deps struct {
 	UnmanagedEvery time.Duration
 	// ReviewerBinding is the CLI binding used for reviews.
 	ReviewerBinding string
+	// ReviewerOrder are, instead of ReviewerBinding, several of them in the
+	// owner's order (B23 S6). When a review starts the host's rule picks one:
+	// of another company than every worker of the attempt when it can, and
+	// among those by what is left of their subscriptions when it assigns the
+	// work by that (Assignment), else by the order. Neither the plan nor the
+	// planning agent names it.
+	ReviewerOrder []string
+	// ReviewerReady says whether a reviewer's CLI is installed and signed in;
+	// it is asked when there are several. Nil: every one counts as ready.
+	ReviewerReady func(binding string) bool
 	// Vendor is the company of a binding's model, for workers and reviewers
 	// ("openai", "anthropic"; "" when it is not known; nil: none is). A review
 	// counts as from a different
@@ -247,6 +257,9 @@ func New(d Deps) (*Controller, error) {
 	}
 	if d.Workspaces == nil {
 		d.Workspaces = GitWorkspaces{Git: d.Git, Repo: d.Repo, Root: filepath.Join(d.DataDir, "worktrees")}
+	}
+	if len(d.ReviewerOrder) == 0 {
+		d.ReviewerOrder = []string{d.ReviewerBinding}
 	}
 	c := &Controller{d: d}
 	if d.Gate != nil {

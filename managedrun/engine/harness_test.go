@@ -333,6 +333,10 @@ type world struct {
 	// waitsChanged is the controller's hook for a change of a run's
 	// capacity waits.
 	waitsChanged func(runID string)
+	// reviewers are several of them instead of review-cli; reviewerReady says
+	// which can start.
+	reviewers     []string
+	reviewerReady func(binding string) bool
 }
 
 func newWorld(t *testing.T, limit int, files map[string]string) *world {
@@ -401,7 +405,7 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 	c, err := engine.New(engine.Deps{
 		Facts: facts, Effects: w.effects, Receipts: receipts, Git: git, Repo: w.repo.Dir, DataDir: w.dataDir, Workspaces: w.workspaces,
 		Worker: worker, Reviewer: reviewer, Profiles: profiles,
-		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", Clock: w.clock, Host: w.host,
+		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", ReviewerOrder: w.reviewers, ReviewerReady: w.reviewerReady, Clock: w.clock, Host: w.host,
 		AsyncChecks: w.async || asyncSuite, RunValidations: w.runValidationsOrSuite(), AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone, ChecksStarted: w.checksStarted, WaitsChanged: w.waitsChanged,
 		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Vendor: func(b string) string { return w.vendors[b] }, WorkerRules: w.rules, Assignment: w.assignment, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
 		NewID: func(prefix string) string { *w.ids++; return fmt.Sprintf("%s-%03d", prefix, *w.ids) },

@@ -216,6 +216,50 @@ func TestDeriveRoutingBetweenFacts(t *testing.T) {
 	}
 }
 
+// The task says who reviewed its candidate until there is another candidate or
+// another attempt.
+func TestDeriveReviewOfTheCandidate(t *testing.T) {
+	p := onePlan()
+	l := newLedger(t)
+	l.start(p)
+	l.add(DispatchReserved, "T01", "a1", DispatchReservedPayload{N: 1})
+	l.add(AttemptStarted, "T01", "a1", AttemptStartedPayload{Workspace: "/ws"})
+	freeze := func(attempt, commit string) {
+		l.add(CompletionReported, "T01", attempt, CompletionReportedPayload{Status: ReportDone})
+		l.add(CandidateFrozen, "T01", attempt, CandidateFrozenPayload{N: 1, Commit: commit, Outcome: GatePass})
+	}
+	review := func(attempt, commit, by string) {
+		l.add(ReviewCompleted, "T01", attempt, ReviewCompletedPayload{Snapshot: commit, ReviewID: "rv", Valid: true, Blocking: true, Parties: &ReviewParties{Reviewer: Party{Binding: by}}})
+	}
+	want := func(when, by string) {
+		t.Helper()
+		got := ""
+		if r := l.derive(p).Tasks[0].Review; r != nil {
+			got = r.Reviewer.Binding
+		}
+		if got != by {
+			t.Fatalf("%s: reviewed by %q, want %q", when, got, by)
+		}
+	}
+	freeze("a1", "c1")
+	want("not reviewed yet", "")
+	review("a1", "c0", "review-x")
+	want("a review of another candidate", "")
+	review("a1", "c1", "review-a")
+	want("reviewed", "review-a")
+	l.add(RouteDecided, "T01", "a1", RouteDecidedPayload{Class: "F-REVIEW", Action: ActRepair, Bucket: "repair", Signature: "sha256:s"})
+	l.add(RepairSent, "T01", "a1", RepairSentPayload{Round: 1})
+	want("while it is repaired", "review-a")
+	freeze("a1", "c2")
+	want("the next candidate", "")
+	review("a1", "c2", "review-b")
+	want("reviewed again", "review-b")
+	l.add(HoldRaised, "T01", "", HoldRaisedPayload{Reason: "x"})
+	l.add(HoldResolved, "T01", "", HoldResolvedPayload{Decision: DecisionRestart})
+	l.add(DispatchReserved, "T01", "a2", DispatchReservedPayload{N: 2})
+	want("another attempt", "")
+}
+
 func TestDeriveFencing(t *testing.T) {
 	p := onePlan()
 	l := newLedger(t)

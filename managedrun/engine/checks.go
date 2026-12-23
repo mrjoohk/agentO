@@ -323,8 +323,10 @@ type Activity struct {
 	TaskID string `json:"task_id,omitempty"`
 	// Profile is the validation profile; empty for a review. The baselines of
 	// two profiles may run at once (Deps.RunValidations).
-	Profile string    `json:"profile,omitempty"`
-	Started time.Time `json:"started"`
+	Profile string `json:"profile,omitempty"`
+	// Reviewer is the binding that reviews; empty for a validation.
+	Reviewer string    `json:"reviewer,omitempty"`
+	Started  time.Time `json:"started"`
 }
 
 // Activities lists the validations and reviews of the run that run in the
@@ -336,7 +338,11 @@ func (c *Controller) Activities(runID string) []Activity {
 		if r.ended() || r.ctx.Err() != nil {
 			continue
 		}
-		out = append(out, Activity{Kind: r.kind, TaskID: r.task, Profile: r.profile, Started: r.started})
+		a := Activity{Kind: r.kind, TaskID: r.task, Profile: r.profile, Started: r.started}
+		if r.rev != nil {
+			a.Reviewer = r.rev.prep.parties.Reviewer.Binding
+		}
+		out = append(out, a)
 	}
 	return out
 }

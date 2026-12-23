@@ -388,7 +388,33 @@ type Party struct {
 type ReviewParties struct {
 	Reviewer Party   `json:"reviewer"`
 	Workers  []Party `json:"workers"`
+	// Passed are, when the host chose among several reviewers (CL-180), those
+	// that would have come before this one, and why they did not: the ones the
+	// owner named earlier and, for a reviewer that is not independent, every
+	// one that would have been.
+	Passed []PassedReviewer `json:"passed,omitempty"`
+	// Despite is why this reviewer would have been left out too, had there
+	// been one that was not.
+	Despite string `json:"despite,omitempty"`
 }
+
+// PassedReviewer is a reviewer that did not get a review. Why is one of the
+// Passed constants or of quota's Excluded ones.
+type PassedReviewer struct {
+	Party
+	Why string `json:"why"`
+}
+
+// Why a reviewer was passed over, besides quota's Excluded constants.
+const (
+	// PassedSameProvider: it is not known to be of another company than the
+	// workers, and another reviewer is.
+	PassedSameProvider = "same_provider"
+	// PassedFailed: a review of this candidate by it could not be used.
+	PassedFailed = "failed"
+	// PassedLessLeft: more is left of the other one's subscription.
+	PassedLessLeft = "less_left"
+)
 
 // Independent reports whether the reviewer's provider is known to differ
 // from that of every worker. Binding names say nothing about it: they are
@@ -402,20 +428,32 @@ func (p ReviewParties) Independent() bool {
 	return len(p.Workers) > 0
 }
 
-// String names the parties: "worker codex-main (openai), reviewer
-// review-claude (anthropic)".
-func (p ReviewParties) String() string {
-	name := func(x Party) string {
-		if x.Vendor == "" {
-			return x.Binding + " (unknown provider)"
-		}
-		return x.Binding + " (" + x.Vendor + ")"
+// String is the binding with its company: "codex-main (openai)".
+func (p Party) String() string {
+	if p.Vendor == "" {
+		return p.Binding + " (unknown provider)"
 	}
+	return p.Binding + " (" + p.Vendor + ")"
+}
+
+// String names the parties: "worker codex-main (openai), reviewer
+// review-claude (anthropic)". When the review is not independent though a
+// reviewer that would have been was there, it says why that one was not taken.
+func (p ReviewParties) String() string {
 	out := ""
 	for _, w := range p.Workers {
-		out += "worker " + name(w) + ", "
+		out += "worker " + w.String() + ", "
 	}
-	return out + "reviewer " + name(p.Reviewer)
+	out += "reviewer " + p.Reviewer.String()
+	if p.Independent() {
+		return out
+	}
+	for _, x := range p.Passed {
+		if (ReviewParties{Reviewer: x.Party, Workers: p.Workers}).Independent() {
+			out += ", not " + x.String() + ": " + x.Why
+		}
+	}
+	return out
 }
 
 // AdoptionDecidedPayload records the adoption rule outcome.

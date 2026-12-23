@@ -19,7 +19,7 @@ func request() planner.Request {
 
 func defaults() planner.Defaults {
 	return planner.Defaults{ProjectID: "proj", TargetRef: "refs/heads/main", BaseSHA: "abc123",
-		WorkerBindings: []string{"worker-b", "worker-a"}, ReviewerBinding: "review-cli",
+		WorkerBindings: []string{"worker-b", "worker-a"}, Reviewers: []planner.ReviewerInfo{{ID: "review-cli"}},
 		Profiles: []planner.ProfileInfo{{ID: "native", Checks: []string{"unit"}}}}
 }
 
@@ -185,10 +185,42 @@ func TestAssemble(t *testing.T) {
 // assigning are defaults with workers the agent assigns itself (B23 S2).
 func assigning() planner.Defaults {
 	d := defaults()
-	d.WorkerBindings, d.ReviewerVendor = nil, "anthropic"
+	d.WorkerBindings, d.Reviewers = nil, []planner.ReviewerInfo{{ID: "review-cli", Vendor: "anthropic"}}
 	d.Workers = []planner.WorkerInfo{{ID: "codex.gpt-6.3-astra.high", Vendor: "openai", Sandboxed: true, Note: "hard changes"},
 		{ID: "claude-code.claude-opus-5-5.high", Vendor: "anthropic", MaxRisk: "medium", Note: "careful\nedits"}, {ID: "agy.other"}}
 	return d
+}
+
+// With several reviewers the agent learns who they are, that the host picks,
+// and that one of another company is enough; the plan allows them all.
+func TestBriefNamesSeveralReviewers(t *testing.T) {
+	r, _ := request().Normalize()
+	d := assigning()
+	d.Reviewers = append(d.Reviewers, planner.ReviewerInfo{ID: "review-agy", Vendor: "google"}, planner.ReviewerInfo{ID: "review-x"})
+	d, err := d.Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, any := range []bool{true, false} {
+		d.AnyWorker = any
+		text := planner.RenderBrief(planner.Brief{Request: r, Defaults: d})
+		for _, want := range []string{"- reviewers: review-cli (anthropic), review-agy (google), review-x (company unknown). The host picks one", "than one of the reviewers"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("any %v: brief lacks %q", any, want)
+			}
+		}
+		if strings.Contains(text, "- reviewer: ") || strings.Contains(text, "than the reviewer") {
+			t.Errorf("any %v: the brief speaks of one reviewer", any)
+		}
+	}
+	raw, err := planner.Assemble(json.RawMessage(`{"tasks": [{"id": "T01", "goal": "x", "role": {"allowed_bindings": ["agy.other"]}}]}`), r, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan.Parse(raw)
+	if err != nil || !strings.HasSuffix(strings.Join(p.Providers.AllowedBindings, " "), " review-cli review-agy review-x") {
+		t.Fatalf("err %v, allowed %v", err, p.Providers.AllowedBindings)
+	}
 }
 
 func TestBriefHasTheAgentAssignWorkers(t *testing.T) {

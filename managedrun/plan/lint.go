@@ -116,14 +116,14 @@ type Requirements struct {
 type LintOptions struct {
 	// IgnoreCase compares paths case-insensitively (core.ignorecase).
 	IgnoreCase bool
-	// ReviewerBinding is the binding the host reviews with and Vendor the
-	// model provider of a binding ("" or nil: not known). With a reviewer, a task whose review
-	// must come from another provider is checked against it. Empty: the check
+	// Reviewers are the bindings the host reviews with and Vendor the model
+	// provider of a binding ("" or nil: not known). A task whose review must
+	// come from another provider needs one of them that is. Empty: the check
 	// is left out (a plan looked at without a host).
-	ReviewerBinding string
-	Vendor          func(binding string) string
+	Reviewers []string
+	Vendor    func(binding string) string
 	// AnyWorker is true when the host chooses among a task's workers at its
-	// start: one of them that the reviewer may review is then enough, and the
+	// start: one of them that a reviewer may review is then enough, and the
 	// host leaves the others out. Otherwise the first gets the work.
 	AnyWorker bool
 	// Workers are the owner's rules on workers. Nil: every binding the plan
@@ -619,7 +619,7 @@ func (l *linter) policy() {
 		default:
 			l.err(CodeReviewPolicy, "task "+t.ID, "unknown review policy %q", t.Review.Policy)
 		}
-		if r := l.opt.ReviewerBinding; r != "" && t.NeedsDifferentProvider() {
+		if len(l.opt.Reviewers) > 0 && t.NeedsDifferentProvider() {
 			// A handoff checks its target itself.
 			t := t
 			vendor := l.opt.Vendor
@@ -630,15 +630,20 @@ func (l *linter) policy() {
 			if l.opt.AnyWorker {
 				workers = p.Workers(&t)
 			}
+			reviewers := make([]string, len(l.opt.Reviewers))
+			reviewerNames := make([]string, len(reviewers))
+			for i, r := range l.opt.Reviewers {
+				reviewers[i], reviewerNames[i] = vendor(r), withVendor(r, vendor(r))
+			}
 			fits := false
 			names := make([]string, len(workers))
 			for i, b := range workers {
-				fits = fits || DifferentProvider(vendor(b), vendor(r))
+				fits = fits || Reviewable([]string{vendor(b)}, reviewers)
 				names[i] = withVendor(b, vendor(b))
 			}
 			if !fits {
 				l.err(CodeReviewPolicy, "task "+t.ID, "the review must come from another provider, but worker %s and reviewer %s are not known to differ",
-					strings.Join(names, ", "), withVendor(r, vendor(r)))
+					strings.Join(names, ", "), strings.Join(reviewerNames, ", "))
 			}
 		}
 		switch t.Risk {

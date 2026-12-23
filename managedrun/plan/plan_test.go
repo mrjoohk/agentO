@@ -344,13 +344,54 @@ func TestLintReviewerFromAnotherProvider(t *testing.T) {
 		p := basePlan()
 		p.Tasks[0].Review = tc.review
 		b := p.Binding(&p.Tasks[0])
-		opt := LintOptions{ReviewerBinding: "the-reviewer", Vendor: func(x string) string { return map[string]string{b: tc.worker, "the-reviewer": tc.reviewer}[x] }}
+		opt := LintOptions{Reviewers: []string{"the-reviewer"}, Vendor: func(x string) string { return map[string]string{b: tc.worker, "the-reviewer": tc.reviewer}[x] }}
 		if r := Lint(p, reqs(), opt); r.Has(CodeReviewPolicy) != tc.bad {
 			t.Errorf("%s: %+v", tc.name, r.Errors)
 		}
 		// Without a host there is no reviewer to compare with.
 		if r := Lint(p, reqs(), LintOptions{}); r.Has(CodeReviewPolicy) {
 			t.Errorf("%s without a reviewer: %+v", tc.name, r.Errors)
+		}
+	}
+}
+
+// With several reviewers one that fits is enough, and the refusal names all.
+func TestLintReviewerFitsOneOfTheReviewers(t *testing.T) {
+	vendor := func(b string) string {
+		return map[string]string{"a": "anthropic", "ra": "anthropic", "ro": "openai"}[b]
+	}
+	for _, tc := range []struct {
+		reviewers []string
+		bad       bool
+	}{{[]string{"ra", "ro"}, false}, {[]string{"ra", "unknown"}, true}} {
+		p := basePlan()
+		p.Providers.AllowedBindings = append([]string{"a"}, p.Providers.AllowedBindings...)
+		p.Tasks[0].Review = Review{ProviderMustDiffer: true}
+		p.Tasks[0].Role.AllowedBindings = []string{"a"}
+		r := Lint(p, reqs(), LintOptions{Reviewers: tc.reviewers, Vendor: vendor})
+		if r.Has(CodeReviewPolicy) != tc.bad {
+			t.Errorf("%v: %+v", tc.reviewers, r.Errors)
+		}
+		if tc.bad && !strings.Contains(fmt.Sprint(r.Errors), `reviewer "ra" (anthropic), "unknown" (unknown provider)`) {
+			t.Errorf("the refusal does not name the reviewers: %+v", r.Errors)
+		}
+	}
+}
+
+// A reviewer has to differ from every worker whose work it reviews.
+func TestReviewable(t *testing.T) {
+	for _, tc := range []struct {
+		workers, reviewers []string
+		want               bool
+	}{
+		{[]string{"openai"}, []string{"openai", "anthropic"}, true},
+		{[]string{"openai", "anthropic"}, []string{"openai", "anthropic"}, false},
+		{[]string{"openai", "anthropic"}, []string{"openai", "anthropic", "google"}, true},
+		{[]string{"openai", ""}, []string{"google"}, false}, {[]string{"openai"}, []string{""}, false},
+		{nil, []string{"google"}, false}, {[]string{"openai"}, nil, false},
+	} {
+		if got := Reviewable(tc.workers, tc.reviewers); got != tc.want {
+			t.Errorf("%v by %v: %v", tc.workers, tc.reviewers, got)
 		}
 	}
 }
@@ -371,7 +412,7 @@ func TestLintReviewerFitsOneOfTheWorkers(t *testing.T) {
 		p.Providers.AllowedBindings = append([]string{"a", "o", "r"}, p.Providers.AllowedBindings...)
 		p.Tasks[0].Review = Review{ProviderMustDiffer: true}
 		p.Tasks[0].Role.AllowedBindings = tc.workers
-		r := Lint(p, reqs(), LintOptions{ReviewerBinding: "r", Vendor: vendor, AnyWorker: tc.any})
+		r := Lint(p, reqs(), LintOptions{Reviewers: []string{"r"}, Vendor: vendor, AnyWorker: tc.any})
 		if r.Has(CodeReviewPolicy) != tc.bad {
 			t.Errorf("%v, any %v: %+v", tc.workers, tc.any, r.Errors)
 		}

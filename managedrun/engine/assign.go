@@ -44,6 +44,10 @@ type Assignment struct {
 	// what was last read. The run's own reasons (a limited subscription, the
 	// reviewer, the plan's limits) are the engine's to add.
 	Pairs func(binding, risk string) []quota.Pair
+	// Reviewer is the account a reviewer runs on, with what was last read of
+	// it (nil: nothing is known of the reviewers). It is asked when the host
+	// has several reviewers and the rule assigns the work.
+	Reviewer func(binding string) quota.Pair
 }
 
 // assignment is the host's comparison now, nil when it makes none.
@@ -58,8 +62,9 @@ func (c *Controller) assignment() *Assignment {
 func (a *Assignment) assigns() bool { return a != nil && a.Mode == AssignQuotaPace }
 
 // choose ranks the workers of a task. busy counts the tasks that work on
-// each limit (fact.TaskView.LimitKey).
-func (c *Controller) choose(a *Assignment, p *plan.Plan, run fact.RunView, pt *plan.Task, busy map[string]int) *fact.DispatchChoice {
+// each limit (fact.TaskView.LimitKey); before are the workers whose work the
+// task's next worker carries on (a handoff).
+func (c *Controller) choose(a *Assignment, p *plan.Plan, run fact.RunView, pt *plan.Task, busy map[string]int, before ...fact.Party) *fact.DispatchChoice {
 	if a == nil {
 		return nil
 	}
@@ -74,7 +79,7 @@ func (c *Controller) choose(a *Assignment, p *plan.Plan, run fact.RunView, pt *p
 			ps = []quota.Pair{{Binding: b}} // nothing is known of it
 		}
 		most := p.Providers.MaxConcurrentPerAccount[b]
-		sameReviewer := pt.NeedsDifferentProvider() && !plan.DifferentProvider(c.vendor(b), c.vendor(c.d.ReviewerBinding))
+		noReviewer := pt.NeedsDifferentProvider() && !plan.Reviewable(append(vendorsOf(before), c.vendor(b)), c.reviewerVendors())
 		for _, q := range ps {
 			// A limit is known by its key, or, for an attempt that was given
 			// no account, by the binding's name.
@@ -92,7 +97,7 @@ func (c *Controller) choose(a *Assignment, p *plan.Plan, run fact.RunView, pt *p
 				if at, ok := run.BreakerResetAt[limit]; ok {
 					q.BackAt = &at
 				}
-			case sameReviewer:
+			case noReviewer:
 				q.Excluded = quota.ExcludedReviewer
 			case most > 0 && working >= most:
 				q.Excluded = quota.ExcludedCapacity
@@ -303,6 +308,16 @@ func waitsToStart(tv *fact.TaskView) bool {
 func HasWorking(pr fact.Projection) bool {
 	for i := range pr.Tasks {
 		if t := &pr.Tasks[i]; t.TurnOpen && sched.Active(t.State) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasUnreviewed is true when a task of the run is on its way to a review.
+func HasUnreviewed(pr fact.Projection) bool {
+	for i := range pr.Tasks {
+		if t := &pr.Tasks[i]; sched.Active(t.State) && !t.ReviewOK {
 			return true
 		}
 	}

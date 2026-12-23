@@ -526,9 +526,9 @@ func (c *Controller) buildPackage(st *runState, finalPID string) (finalpkg.Packa
 			}
 		}
 		if parties == nil {
-			// A review recorded without its parties (before CL-159).
-			p := c.reviewParties(st, ad.Attempt)
-			parties = &p
+			// A review recorded without its parties (before CL-159), by the
+			// one reviewer the host had then.
+			parties = &fact.ReviewParties{Reviewer: c.party(c.d.ReviewerOrder[0]), Workers: c.workersOf(st, ad.Attempt)}
 		}
 		ev.ReviewIndependence = plan.ReviewIndependentSession
 		if parties.Independent() {

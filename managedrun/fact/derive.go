@@ -152,6 +152,8 @@ type TaskView struct {
 	ValidationID string `json:"validation_id,omitempty"`
 	ReviewID     string `json:"review_id,omitempty"`
 	ReviewOK     bool   `json:"review_ok,omitempty"`
+	// Review says who made the review ReviewID, and of whose work.
+	Review *ReviewParties `json:"review,omitempty"`
 
 	// RoutingCause is the seq of the failure fact the router must decide on.
 	RoutingCause int64 `json:"routing_cause,omitempty"`
@@ -942,7 +944,7 @@ func (d *deriver) applyTask(f Fact) {
 		}
 		t.ReadyToFreeze, t.FreezeN = false, pl.N
 		t.Snapshot, t.SnapshotTree, t.SnapshotBase = pl.Commit, pl.Tree, pl.Base
-		t.ValidationID, t.ReviewID, t.ReviewOK = "", "", false
+		t.ValidationID, t.ReviewID, t.ReviewOK, t.Review = "", "", false, nil
 		if pl.Outcome == GatePass {
 			t.State = StateValidating
 		} else {
@@ -964,7 +966,7 @@ func (d *deriver) applyTask(f Fact) {
 		if !current(t, f.AttemptID) || pl.Snapshot != t.Snapshot {
 			return
 		}
-		t.ReviewID = pl.ReviewID
+		t.ReviewID, t.Review = pl.ReviewID, pl.Parties
 		if pl.Valid && !pl.Blocking {
 			t.State, t.ReviewOK = StateReviewing, true
 		} else {

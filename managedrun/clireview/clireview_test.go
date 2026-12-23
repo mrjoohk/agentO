@@ -183,3 +183,12 @@ func evalDir(t *testing.T, dir string) string {
 	}
 	return d
 }
+
+// Antigravity's -p takes the prompt as an argument only; the brief goes to
+// standard input, so the flag must not be there, and the run must not write.
+func TestAgyCommand(t *testing.T) {
+	c := clireview.Agy("", "gemini-4-neon-high")
+	if got := strings.Join(c.Argv, " "); got != "agy --model gemini-4-neon-high --mode plan --sandbox --no-server --output-format text" {
+		t.Fatalf("command %q", got)
+	}
+}

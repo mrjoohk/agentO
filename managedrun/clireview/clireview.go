@@ -3,7 +3,7 @@
 // with the managed environment, the brief on standard input and the result
 // object at the end of standard output. The CLI's own permission settings
 // keep it read-only (Claude: read-tool allowlist and write denylist; Codex:
-// read-only sandbox); the engine checks the snapshot and the git
+// read-only sandbox; Antigravity: plan mode); the engine checks the snapshot and the git
 // configuration after the review either way, so a write voids the review.
 package clireview
 
@@ -62,6 +62,19 @@ func Codex(bin string) Command {
 		bin = "codex"
 	}
 	return Command{Argv: []string{bin, "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--color", "never", "-"}}
+}
+
+// Agy is a headless Antigravity reviewer on one of its models, in plan mode
+// (it reads and answers, and edits nothing) with its terminal sandbox. A
+// prompt that comes on standard input runs it once and prints the answer:
+// its -p takes the prompt as an argument only, and a brief can be longer than
+// a command line may be on Windows. --no-server keeps the run its own, not a
+// guest of a server another session started.
+func Agy(bin, model string) Command {
+	if bin == "" {
+		bin = "agy"
+	}
+	return Command{Argv: []string{bin, "--model", model, "--mode", "plan", "--sandbox", "--no-server", "--output-format", "text"}}
 }
 
 // Reviewer implements engine.Reviewer.

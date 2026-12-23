@@ -15,17 +15,28 @@ func (c *Controller) vendor(binding string) string {
 	return c.d.Vendor(binding)
 }
 
-// reviewParties names the reviewer and every binding that worked on the
-// attempt: the one it was reserved for and those it was handed off to. A
-// candidate of a handed-off attempt holds the work of all of them.
-func (c *Controller) reviewParties(st *runState, attempt string) fact.ReviewParties {
-	party := func(b string) fact.Party { return fact.Party{Binding: b, Vendor: c.vendor(b)} }
-	p := fact.ReviewParties{Reviewer: party(c.d.ReviewerBinding), Workers: []fact.Party{}}
+func (c *Controller) party(binding string) fact.Party {
+	return fact.Party{Binding: binding, Vendor: c.vendor(binding)}
+}
+
+func vendorsOf(ps []fact.Party) []string {
+	out := make([]string, 0, len(ps)+1)
+	for _, p := range ps {
+		out = append(out, p.Vendor)
+	}
+	return out
+}
+
+// workersOf are the bindings that worked on the attempt: the one it was
+// reserved for and those it was handed off to. A candidate of a handed-off
+// attempt holds the work of all of them.
+func (c *Controller) workersOf(st *runState, attempt string) []fact.Party {
+	out := []fact.Party{}
 	seen := map[string]bool{"": true}
 	add := func(b string) {
 		if !seen[b] {
 			seen[b] = true
-			p.Workers = append(p.Workers, party(b))
+			out = append(out, c.party(b))
 		}
 	}
 	for _, f := range st.facts {
@@ -42,17 +53,24 @@ func (c *Controller) reviewParties(st *runState, attempt string) fact.ReviewPart
 			}
 		}
 	}
-	return p
+	return out
 }
 
 // holdReviewer holds a validated candidate whose review must come from
-// another provider while the host has no such reviewer. The plan check and
+// another provider while the host has no such reviewer (it names those it
+// has). The plan check and
 // the handoff keep a new plan from getting here; a plan approved before the
 // check knew the providers, or under other settings, still can. The owner
 // changes the reviewer and retries (the review is asked for again, not the
 // worker), or restarts or abandons the task.
 func (c *Controller) holdReviewer(ctx context.Context, st *runState, tv *fact.TaskView, p fact.ReviewParties) (bool, error) {
+	detail := p.String()
+	for _, r := range c.d.ReviewerOrder {
+		if r != p.Reviewer.Binding {
+			detail += ", reviewer " + c.party(r).String()
+		}
+	}
 	_, err := c.record(ctx, st.runID, fact.HoldRaised, tv.ID, tv.Attempt, "", fact.HoldRaisedPayload{
-		Reason: fact.HoldReviewer + ": the review must come from another provider", Detail: p.String(), Class: string(router.FInfra)})
+		Reason: fact.HoldReviewer + ": the review must come from another provider", Detail: detail, Class: string(router.FInfra)})
 	return true, err
 }

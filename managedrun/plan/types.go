@@ -295,6 +295,21 @@ func (t *Task) NeedsDifferentProvider() bool {
 // never different: independence is claimed only when it is known.
 func DifferentProvider(a, b string) bool { return a != "" && b != "" && a != b }
 
+// Reviewable reports whether one of the reviewers is known to be of another
+// company than every one of the workers; both are given by their companies.
+func Reviewable(workers, reviewers []string) bool {
+	for _, r := range reviewers {
+		fits := len(workers) > 0
+		for _, w := range workers {
+			fits = fits && DifferentProvider(w, r)
+		}
+		if fits {
+			return true
+		}
+	}
+	return false
+}
+
 // Binding returns the CLI binding the task runs on: the first binding of its
 // role, else the first plan-wide binding.
 func (p *Plan) Binding(t *Task) string {

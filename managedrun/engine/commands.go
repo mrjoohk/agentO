@@ -94,7 +94,7 @@ func (c *Controller) checkPlan(ctx context.Context, raw []byte, reqs plan.Requir
 			return nil, plan.Report{}, "", fmt.Errorf("%w: %s is at %s, plan expects %s", ErrBadBase, p.Base.TargetRef, cur, p.Base.ExpectedTargetSHA)
 		}
 	}
-	opt := plan.LintOptions{IgnoreCase: c.d.IgnoreCase, ReviewerBinding: c.d.ReviewerBinding, Vendor: c.d.Vendor, AnyWorker: c.assignment().assigns()}
+	opt := plan.LintOptions{IgnoreCase: c.d.IgnoreCase, Reviewers: c.namedReviewers(), Vendor: c.d.Vendor, AnyWorker: c.assignment().assigns()}
 	if c.d.WorkerRules != nil {
 		opt.Workers, opt.Settled = c.d.WorkerRules(), settledTasks(inForce, p)
 	}
