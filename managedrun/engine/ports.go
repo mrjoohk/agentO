@@ -207,6 +207,9 @@ type ReviewRequest struct {
 	// for workers (it reads code a worker wrote). Like WorkerRequest.Env it
 	// can hold credentials of the daemon; do not store or log it.
 	Env []string
+	// Git is the run's git, for an adapter that has to read the change
+	// itself because its reviewer's session cannot.
+	Git gitx.Runner
 }
 
 // Reviewer runs an independent review session.

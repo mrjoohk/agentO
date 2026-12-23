@@ -3,7 +3,8 @@
 // with the managed environment, the brief on standard input and the result
 // object at the end of standard output. The CLI's own permission settings
 // keep it read-only (Claude: read-tool allowlist and write denylist; Codex:
-// read-only sandbox; Antigravity: plan mode); the engine checks the snapshot and the git
+// read-only sandbox; Antigravity: plan mode, and no commands, so its brief
+// holds the change itself); the engine checks the snapshot and the git
 // configuration after the review either way, so a write voids the review.
 package clireview
 
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 	"github.com/aoagents/agent-orchestrator/managedrun/review"
 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
 )
@@ -35,6 +37,10 @@ type Command struct {
 	Argv []string
 	// Timeout bounds the run (default DefaultTimeout).
 	Timeout time.Duration
+	// NoCommands says that the program's session cannot run commands, not
+	// even to read: the change goes into a review's brief as text, and the
+	// brief says to run none.
+	NoCommands bool
 }
 
 // ReadTools are the tools a Claude Code reviewer may use without asking.
@@ -70,11 +76,14 @@ func Codex(bin string) Command {
 // its -p takes the prompt as an argument only, and a brief can be longer than
 // a command line may be on Windows. --no-server keeps the run its own, not a
 // guest of a server another session started.
+//
+// It cannot run commands: headless agy asks nobody, declines, and ends the
+// whole turn with an empty answer and exit code 0 (F65).
 func Agy(bin, model string) Command {
 	if bin == "" {
 		bin = "agy"
 	}
-	return Command{Argv: []string{bin, "--model", model, "--mode", "plan", "--sandbox", "--no-server", "--output-format", "text"}}
+	return Command{Argv: []string{bin, "--model", model, "--mode", "plan", "--sandbox", "--no-server", "--output-format", "text"}, NoCommands: true}
 }
 
 // Reviewer implements engine.Reviewer.
@@ -96,11 +105,25 @@ func (r Reviewer) Review(ctx context.Context, req engine.ReviewRequest) (review.
 	if req.Workspace == "" {
 		return review.Result{}, errors.New("clireview: no snapshot work tree")
 	}
+	if c.NoCommands {
+		git := req.Git
+		if git == nil {
+			git = gitx.ExecRunner{BaseEnv: req.Env}
+		}
+		in, err := review.InlineChange(ctx, git, req.Workspace, req.Brief.Base, req.Brief.Commit)
+		if err != nil {
+			return review.Result{}, fmt.Errorf("clireview: reading the change for %s: %w", req.Binding, err)
+		}
+		req.Brief.Inline = &in
+	}
 	out, err := Exec(ctx, c, req.Binding, req.Workspace, req.Env, review.RenderBrief(req.Brief))
 	if err != nil {
 		return review.Result{}, err
 	}
 	res, ok := review.ParseResult(out)
+	if !ok && strings.TrimSpace(out) == "" {
+		return review.Result{}, fmt.Errorf("clireview: %s ended without an answer%s", req.Binding, c.emptyHint())
+	}
 	if !ok {
 		return review.Result{}, fmt.Errorf("clireview: %s ended without a result object: %s", req.Binding, lastLines(out, 5))
 	}
@@ -127,7 +150,19 @@ func (p Planner) Plan(ctx context.Context, req engine.PlanRequest) (string, erro
 	if req.Workspace == "" {
 		return "", errors.New("clireview: no work tree to plan in")
 	}
-	return Exec(ctx, c, req.Binding, req.Workspace, req.Env, req.Brief)
+	brief := req.Brief
+	if c.NoCommands {
+		brief = "# This session\n\n" + review.NoCommands + " Read the repository with your file tools.\n\n" + brief
+	}
+	return Exec(ctx, c, req.Binding, req.Workspace, req.Env, brief)
+}
+
+// emptyHint says what an empty answer most likely means.
+func (c Command) emptyHint() string {
+	if c.NoCommands {
+		return " (it ends its turn when it asks for a permission)"
+	}
+	return ""
 }
 
 // Exec runs one headless command in dir with env (the engine's managed

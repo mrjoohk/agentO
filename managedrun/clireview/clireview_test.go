@@ -12,6 +12,8 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/managedrun/clireview"
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
+	"github.com/aoagents/agent-orchestrator/managedrun/internal/gittest"
 	"github.com/aoagents/agent-orchestrator/managedrun/review"
 )
 
@@ -31,6 +33,8 @@ func TestHelperProcess(t *testing.T) {
 			[]byte(fmt.Sprintf("%s\n%s\n%s", wd, os.Getenv("SECRET_KEY"), in)), 0o600)
 		fmt.Println("Looked at the diff. Tool output: {\"verdict\": \"changes\", \"findings\": []} was quoted.")
 		fmt.Println(`{"verdict": "approve", "per_req": {"REQ-1": "met"}, "findings": [{"id": "F1", "severity": "nit", "claim": "naming"}]}`)
+	case "empty":
+		// What headless agy does when a command is declined (F65).
 	case "noresult":
 		fmt.Println("I could not finish.")
 	case "fail":
@@ -118,7 +122,76 @@ func TestReviewErrors(t *testing.T) {
 	}
 }
 
+// TestReviewWithoutCommands: a reviewer whose session cannot run git gets the
+// change in its brief, read with the run's git, and is told to run nothing; an
+// empty answer says what it most likely means (F65).
+func TestReviewWithoutCommands(t *testing.T) {
+	repo := gittest.New(t)
+	repo.Write("calc.py", "def add(a, b):\n    return a + b\n")
+	base := repo.Commit("base")
+	repo.Write("calc.py", "def add(a, b):\n    return a - b\n")
+	commit := repo.Commit("change")
+	r, out := helper(t, "ok", 0)
+	c := r.Commands["review-cli"]
+	c.NoCommands = true
+	r.Commands["review-cli"] = c
+	req := request(t, "ok", out)
+	req.Workspace, req.Brief.Base, req.Brief.Commit = repo.Dir, base, commit
+	git := &countingGit{}
+	for _, g := range []gitx.Runner{git, nil} {
+		req.Git = g
+		if _, err := r.Review(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		seen, err := os.ReadFile(filepath.Join(out, "seen.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{review.NoCommands, "-    return a + b\n+    return a - b\n", "add the 2+2 case"} {
+			if !strings.Contains(string(seen), want) {
+				t.Fatalf("the brief lacks %q:\n%s", want, seen)
+			}
+		}
+		if err := os.Remove(filepath.Join(out, "seen.txt")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if git.n != 1 || req.Brief.Inline != nil {
+		t.Fatalf("the run's git was used %d times; the request was changed: %v", git.n, req.Brief.Inline != nil)
+	}
+	req.Brief.Commit = strings.Repeat("0", 40)
+	if _, err := r.Review(context.Background(), req); err == nil || !strings.Contains(err.Error(), "reading the change for review-cli") {
+		t.Fatalf("a change that cannot be read: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "seen.txt")); err == nil {
+		t.Fatal("the reviewer ran without the change")
+	}
+	req.Brief.Commit = commit
+	req.Env = append(req.Env, "CLIREVIEW_HELPER=empty")
+	if _, err := r.Review(context.Background(), req); err == nil || !strings.Contains(err.Error(), "ended without an answer (it ends its turn when it asks for a permission)") {
+		t.Fatalf("empty answer: %v", err)
+	}
+	c.NoCommands = false
+	r.Commands["review-cli"] = c
+	if _, err := r.Review(context.Background(), req); err == nil || !strings.HasSuffix(err.Error(), "ended without an answer") {
+		t.Fatalf("empty answer of another program: %v", err)
+	}
+}
+
+type countingGit struct {
+	gitx.ExecRunner
+	n int
+}
+
+func (g *countingGit) Run(ctx context.Context, c gitx.Cmd) (gitx.Result, error) {
+	g.n++
+	return g.ExecRunner.Run(ctx, c)
+}
+
 func TestDefaultCommands(t *testing.T) {
+	if clireview.Claude("").NoCommands || clireview.Codex("").NoCommands {
+		t.Fatal("a reviewer that can read with git is kept from it")
+	}
 	c := clireview.Claude("")
 	joined := strings.Join(c.Argv, " ")
 	for _, want := range []string{"claude -p", "--permission-mode default", "--allowedTools Read,Grep,Glob,Bash(git diff:*)", "--disallowedTools Edit,Write"} {
@@ -163,6 +236,19 @@ func TestPlannerRunsHeadless(t *testing.T) {
 	if got, _ := filepath.EvalSymlinks(lines[0]); got != evalDir(t, ws) || lines[1] != "" || !strings.Contains(lines[2], "the brief") {
 		t.Fatalf("planner saw %q", seen)
 	}
+	if strings.Contains(lines[2], review.NoCommands) {
+		t.Fatalf("a planner that can run commands is told it cannot: %q", lines[2])
+	}
+	// One that cannot is told so before the brief (F65).
+	c := p.Commands["plan-cli"]
+	c.NoCommands = true
+	p.Commands["plan-cli"] = c
+	if _, err := p.Plan(context.Background(), engine.PlanRequest{ID: "d1", Workspace: ws, Binding: "plan-cli", Brief: "# Plan request\nthe brief", Env: env}); err != nil {
+		t.Fatal(err)
+	}
+	if seen, err = os.ReadFile(filepath.Join(out, "seen.txt")); err != nil || !strings.HasSuffix(string(seen), "\n\n# Plan request\nthe brief") || !strings.Contains(string(seen), review.NoCommands) {
+		t.Fatalf("planner without commands saw %q, %v", seen, err)
+	}
 	env[len(env)-3] = "CLIREVIEW_HELPER=fail"
 	if _, err := p.Plan(context.Background(), engine.PlanRequest{Workspace: ws, Binding: "plan-cli", Env: env}); err == nil || !strings.Contains(err.Error(), "auth required") {
 		t.Fatalf("failure: %v", err)
@@ -190,5 +276,8 @@ func TestAgyCommand(t *testing.T) {
 	c := clireview.Agy("", "gemini-4-neon-high")
 	if got := strings.Join(c.Argv, " "); got != "agy --model gemini-4-neon-high --mode plan --sandbox --no-server --output-format text" {
 		t.Fatalf("command %q", got)
+	}
+	if !c.NoCommands {
+		t.Fatal("headless agy ends its turn when it declines a command")
 	}
 }

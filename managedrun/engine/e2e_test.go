@@ -62,6 +62,9 @@ func TestE2ESingleTaskToApply(t *testing.T) {
 		t.Fatalf("package of a run without guidance: %s", raw)
 	}
 	// Nor does the reviewer's brief.
+	if w.reviewer.calls[0].Git == nil {
+		t.Fatal("the reviewer's adapter has no git to read the change with")
+	}
 	if b := w.reviewer.calls[0].Brief; b.Guidance != "" || b.GuidanceDigest != "" || strings.Contains(review.RenderBrief(b), "guidance") {
 		t.Fatalf("review brief of a run without guidance:\n%s", review.RenderBrief(b))
 	}

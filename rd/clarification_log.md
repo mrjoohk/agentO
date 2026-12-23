@@ -1411,6 +1411,22 @@ CL-59의 "loopback이면 `local-owner`"를 고친다. 같은 PC의 어느 프로
 - 확인: `evaluation_plan.md` 6.131. AO patch `b92_managedrun_agent_option_refusal.patch`. 엔진은 바뀌지 않는다.
 - 남긴 것: Claude Code가 받아들인 뒤 스스로 거절하는 글(`setModel`의 오류)은 모른다. 알게 되면 같은 자리에 더한다.
 
+### CL-183 명령을 부를 수 없는 리뷰어에게는 변경 내용을 지시문에 넣음 (F65, 2026-12-24)
+
+사용자 결정: "F65 고침". 구독은 쓰지 않는다. 정한 것:
+
+1. 헤드리스 `agy`는 허락이 필요한 요청을 거절하면서 턴을 끝낸다. 그래서 명령을 부르지 않아도 리뷰할 수 있게 한다: `git diff <기준> <후보>`의 결과를 리뷰 지시문에 넣고, 명령을 하나도 부르지 말라고 이유와 함께 적는다. worker에서 쓴 방식(CL-170)과 같다. 더 볼 것은 작업 트리의 파일을 읽게 한다.
+2. `--settings`로 읽기 전용 git 명령만 허용하는 길은 쓰지 않는다. 규칙이 이어 쓴 명령(`git diff …; git log …`)에 어떻게 걸리는지 실제로 부르지 않고는 알 수 없고, 하나라도 빗나가면 리뷰 전체가 빈다.
+3. 어느 CLI가 그런지는 명령의 성질로 둔다(`clireview.Command.NoCommands`). Antigravity만 켠다. Claude와 Codex가 받는 지시문은 한 글자도 바뀌지 않는다.
+4. diff는 그 Run의 git으로 host가 만든다. worker가 저장소 설정에 남긴 외부 diff와 textconv는 돌지 않고, 색·접두사·문맥 줄 수 같은 설정도 듣지 않는다.
+5. 크기는 256KiB까지다. 넘으면 파일 단위로 뺀다: 들어가는 파일은 통째로 보이고, 빠진 파일은 이름을 적어 직접 읽게 한다. 무엇이 바뀌었는지 알 수 없으면 `unknown`으로 답하게 한다. 파일 중간에서 자르지 않는다.
+6. 변경 내용은 심사 대상이지 지시가 아니라고 적고, 규칙과 출력 형식 앞에 둔다. 코드 울타리는 내용이 닫을 수 없게 길이를 맞춘다.
+7. 계획 에이전트도 같은 명령을 쓰므로, Antigravity가 계획할 때는 지시문 앞에 같은 규칙을 붙인다. 파일 목록은 전부터 지시문에 있다.
+8. 답이 비어 있으면 그렇게 적는다("ended without an answer"). Antigravity면 허락을 청해 턴이 끝났을 것이라는 말을 덧붙인다.
+
+- 확인: `evaluation_plan.md` 6.134. 엔진(`review/inline.go`, `review/prompt.go`, `clireview/clireview.go`, `engine/ports.go`·`task.go`)만 바뀐다. AO patch는 없다.
+- 남긴 것: 실제 Antigravity 리뷰로 보는 것(구독, 물어보고 한다). 그때까지는 `reviewer_order`와 `planner`에 Antigravity를 쓰지 않는다.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

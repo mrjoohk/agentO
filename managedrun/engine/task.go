@@ -716,7 +716,7 @@ func (c *Controller) prepareReview(ctx context.Context, st *runState, pt *plan.T
 	}
 	return &reviewPrep{id: id, ws: ws, mode: mode, prior: prior, pf: pf, parties: parties,
 		req: ReviewRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: ws,
-			Binding: parties.Reviewer.Binding, Brief: brief, Env: env}}, false, nil
+			Binding: parties.Reviewer.Binding, Brief: brief, Env: env, Git: c.d.Git}}, false, nil
 }
 
 // finishReview checks what the reviewer returned in the review's work tree

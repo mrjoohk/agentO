@@ -108,6 +108,10 @@ type Brief struct {
 	// not inside the JSON brief.
 	GuidanceDigest digest.Digest `json:"guidance_digest,omitempty"`
 	Guidance       string        `json:"-"`
+	// Inline is the change itself, for a reviewer whose session cannot run
+	// commands: the brief then holds the change and says to run none. Nil for
+	// a reviewer that reads the change with git.
+	Inline *Inline `json:"-"`
 }
 
 // Reopen is why the task was opened again.
