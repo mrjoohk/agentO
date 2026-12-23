@@ -1397,6 +1397,20 @@ CL-59의 "loopback이면 `local-owner`"를 고친다. 같은 PC의 어느 프로
 - 확인: `evaluation_plan.md` 6.130. AO patch `b91_managedrun_reviewer_order.patch`.
 - 남긴 것: Antigravity의 실제 리뷰와 실제 계획(구독 사용, 묻고 한다), 규칙이 고른 리뷰어의 실제 Run, 격리를 켠 폴더의 Codex 리뷰어(F56).
 
+### CL-181 에이전트가 스스로 거절한 모델과 effort도 "쓸 수 없는 모델"로 읽음 (F52, F53, 2026-12-23)
+
+사용자 결정: "F52·F53 고침". 구독은 쓰지 않는다. 정한 것:
+
+1. 관리 worker의 세션(`NoEscalation`)에서 에이전트가 청한 값을 모른다고 답하면 AO 자신의 거절과 같은 문구와 오류로 바꾼다. 엔진은 그 태스크의 다음 worker로 간다(CL-168, CL-170 그대로).
+2. 알아보는 문구는 둘뿐이고, 청한 설정의 이름과 값까지 똑같아야 한다: `Invalid value for config option <이름>: <값>`, `Unknown config option: <이름>`. 설치된 Claude 어댑터(0.70.0)의 소스와 실제 응답에서 확인한 것이다. 자리는 오류의 `data.details`다(번호는 모두 -32603, 글은 "Internal error"뿐이다).
+3. 다른 -32603(세션이 끝남, 세션이 없음, Claude Code가 스스로 낸 오류)은 전처럼 보통의 시작 실패다. 모델 탓으로 읽으면 쓸 수 있는 모델을 그 Run에서 빼게 된다.
+4. effort도 함께 본다. 같은 자리에서 같은 모양으로 거절되고, 엔진 쪽은 effort의 거절을 이미 같은 것으로 읽는다. 모델을 별칭(`opus`)으로 적은 경우도 같다.
+5. 일반 채팅은 바꾸지 않는다: 이 거절은 전처럼 시작 실패로, 에이전트의 글 그대로 나온다.
+6. F53은 시험만 고친다. 도우미 파일을 그 운영체제의 이름으로 만든다(Windows는 `.exe`). 코드는 맞았다.
+
+- 확인: `evaluation_plan.md` 6.131. AO patch `b92_managedrun_agent_option_refusal.patch`. 엔진은 바뀌지 않는다.
+- 남긴 것: Claude Code가 받아들인 뒤 스스로 거절하는 글(`setModel`의 오류)은 모른다. 알게 되면 같은 자리에 더한다.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

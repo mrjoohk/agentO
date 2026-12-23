@@ -2469,3 +2469,19 @@ B23의 S5다. 설계는 `b23_account_aware_assignment_design.md` 6절, 6.2절, 9
 | 하지 않은 것 | Antigravity의 실제 리뷰와 계획(표준 입력이 지시문으로 읽히는지 포함), 규칙이 고른 리뷰어의 실제 Run, Codex 리뷰어의 실제 실행(격리를 켠 폴더에서는 F56 때문에 막힐 수 있다) |
 
 진척: 값 그대로(P0 밖). Σ 3089, 96.53%. 수용 시험 87% 그대로.
+
+### 6.131 F52·F53 고침: 에이전트가 스스로 거절한 모델·effort를 알아봄, Windows에서 실패하던 시험. AO patch b92 (2026-12-23, 새 PC, CL-181)
+
+사용자 결정 "F52·F53 고침". 구독은 쓰지 않았다: 실제 worker도 Claude Code도 띄우지 않았다. 엔진(`managedrun`)은 바꾸지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 실제 응답(F52) | 설치된 `claude-agent-acp` 0.70.0의 코드에 만든 세션을 넣고 `session/set_config_option`을 보내 JSON을 그대로 받음(Claude Code와 로그인 없음). 없는 모델: `-32603`, `Internal error`, `data.details` = `Invalid value for config option model: claude-sonnet-5-6`. 별칭 `opus`도 같은 꼴. 없는 effort: `Invalid value for config option effort: max`. effort가 없는 모델: `Unknown config option: effort`. 끝난 세션과 없는 세션, Claude Code가 낸 오류도 번호가 `-32603`이다: 번호로는 가릴 수 없다 |
+| 새 시험(F52) | `chatdriver/acp`의 `TestACPDriverReadsAnAgentsRefusalOfAManagedWorkersOption`, 아홉 경우. 관리 세션에서 모델, 별칭, effort, effort가 없는 모델의 거절은 `ErrChatConfigOptionInvalid`와 AO의 문구가 된다. 일반 세션, 다른 값, 다른 설정, 없는 세션, 끝난 세션의 오류는 에이전트의 것 그대로다. `managedrunsession`의 `TestModelRefusals`에 하나(effort가 아예 없음). 그 문구에서 다음 worker로 가는 것은 전부터 `TestEngineGoesOnPastARefusedModel`이 본다 |
+| F53 | 고치기 전 `TestLaunchPointsTheServerAtItsHarness` 실패, 고친 뒤 통과. 같은 이름을 쓰던 `TestHarnessPathFollowsASymlinkedServer`도 고쳤으나 이 PC에서는 심볼릭 링크 권한이 없어 건너뛴다(확인 못 함) |
+| 변이 확인 | 9군데를 하나씩 망가뜨려 모두 시험이 잡음(코드의 `.exe`를 빼면 F53의 시험이 실패하는 것 포함). 처음에 넣은 오류 번호 조건은 잡는 시험이 없었고, 글을 똑같이 견주므로 필요도 없어 지웠다 |
+| 패키지 시험 | `chatdriver/acp` 18.7초, `claudeacp` 1.5초, `agyacp` 2.0초, `managedrunsession` 49.4초 통과. Windows·Linux·macOS용 `go vet` 통과. `chatdriver`의 나머지 가운데 넷(`codexappserver`, `cursoracp`, `kimiacp`, `persistenthost`)은 이 PC에서 75건이 실패한다: b91의 파일로 돌려도 같은 75건이다(`/tmp/ws`가 절대 경로가 아님, 심볼릭 링크, 파일 권한 등 AO 원본의 시험) |
+| AO patch | `b92_managedrun_agent_option_refusal.patch`(4개 파일, +91 −7). patch 작업 트리 HEAD `d4dfe9eda4`(b92), tree `8f77c78437d7aee930732211c1412bfa9c0e27d0`. `package_check.sh e16e6f002 d4dfe9eda4`: patch 80개 적용, 같은 tree, 빌드, 서비스 109.231초·httpd 9.291초 통과, PACKAGE CHECK OK |
+| 하지 않은 것 | 실제 Claude worker에서 보는 것(구독을 씀, 목록을 모르는 세션이 드물다). `b12/bin/ao.exe`는 다시 빌드하지 않았다(b88 그대로) |
+
+진척: 값 그대로.

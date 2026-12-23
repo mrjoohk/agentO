@@ -1,0 +1,178 @@
+diff --git a/backend/internal/adapters/chatdriver/acp/confined_test.go b/backend/internal/adapters/chatdriver/acp/confined_test.go
+index 3ed3d29c9d..73d8355aed 100644
+--- a/backend/internal/adapters/chatdriver/acp/confined_test.go
++++ b/backend/internal/adapters/chatdriver/acp/confined_test.go
+@@ -290,3 +290,54 @@ func TestACPDriverRefusesAManagedWorkersModelTheSessionDoesNotOffer(t *testing.T
+ 		})
+ 	}
+ }
++
++// F52: Claude Code's adapter (0.70.0) answers a value it does not have with an
++// internal error, whose data alone says what was wrong. A managed worker's
++// session reads the two texts that are about the option asked for as the
++// refusal they are; any other internal error stays the agent's own failure,
++// and an ordinary session's error stays as it was.
++func TestACPDriverReadsAnAgentsRefusalOfAManagedWorkersOption(t *testing.T) {
++	id := SessionOption{ID: "model", Value: "claude-sonnet-5-6", Optional: true}
++	alias := SessionOption{ID: "model", Value: "opus"}
++	effort := SessionOption{ID: "effort", Value: "max"}
++	for name, tc := range map[string]struct {
++		ordinary bool
++		option   SessionOption
++		data     any
++		want     string // "" is a failure that is not about the option
++	}{
++		"the model":                {option: id, data: map[string]any{"details": "Invalid value for config option model: claude-sonnet-5-6"}, want: `ACP session option "model" does not offer "claude-sonnet-5-6"`},
++		"a model by its alias":     {option: alias, data: map[string]any{"details": "Invalid value for config option model: opus"}, want: `ACP session option "model" does not offer "opus"`},
++		"the effort":               {option: effort, data: map[string]any{"details": "Invalid value for config option effort: max"}, want: `ACP session option "effort" does not offer "max"`},
++		"a model without effort":   {option: effort, data: map[string]any{"details": "Unknown config option: effort"}, want: `ACP session does not advertise option "effort"`},
++		"an ordinary session":      {ordinary: true, option: id, data: map[string]any{"details": "Invalid value for config option model: claude-sonnet-5-6"}},
++		"another value":            {option: id, data: map[string]any{"details": "Invalid value for config option model: opus"}},
++		"another option":           {option: effort, data: map[string]any{"details": "Unknown config option: fast"}},
++		"the session is not there": {option: id, data: map[string]any{"details": "Session not found"}},
++		"the session has ended":    {option: id},
++	} {
++		t.Run(name, func(t *testing.T) {
++			agent := &fakeAgent{configErr: acpsdk.NewInternalError(tc.data)}
++			driver := New(Config{
++				Harness:        domain.HarnessClaudeCode,
++				Probe:          func(context.Context) error { return nil },
++				Launch:         func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
++				SessionOptions: func(ports.ChatTurnSettings) []SessionOption { return []SessionOption{tc.option} },
++			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
++			driver.useTestProcess(fakeSpawn(agent))
++			opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir(), NoEscalation: !tc.ordinary})
++			if opened != nil {
++				defer opened.Close()
++			}
++			if tc.want == "" {
++				if err == nil || errors.Is(err, ports.ErrChatConfigOptionInvalid) || !isACPInternalError(err) {
++					t.Fatalf("Start: %v, want the agent's own error", err)
++				}
++				return
++			}
++			if !errors.Is(err, ports.ErrChatConfigOptionInvalid) || !strings.Contains(err.Error(), tc.want) {
++				t.Fatalf("Start: %v, want %s", err, tc.want)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/acp/conversation.go b/backend/internal/adapters/chatdriver/acp/conversation.go
+index 28e989f37e..51d2bff0aa 100644
+--- a/backend/internal/adapters/chatdriver/acp/conversation.go
++++ b/backend/internal/adapters/chatdriver/acp/conversation.go
+@@ -582,7 +582,7 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
+ 		// The models offered do not depend on the model chosen, so this is final.
+ 		if offered, known := c.configOptionOffers(option.ID, option.Value); option.Optional && option.ID == "model" && known && !offered {
+ 			if requireModel {
+-				return modelNotOffered(option.Value)
++				return optionNotOffered(option)
+ 			}
+ 			return nil
+ 		}
+@@ -678,10 +678,29 @@ func (c *conversation) applySessionOptions(ctx context.Context, options []Sessio
+ 	return nil
+ }
+ 
+-// modelNotOffered is the refusal of a model the session does not offer, in the
++// optionNotOffered is the refusal of a value the session does not offer, in the
+ // words setSessionOption has for an option that must be advertised.
+-func modelNotOffered(model string) error {
+-	return fmt.Errorf("%w: ACP session option %q does not offer %q", ports.ErrChatConfigOptionInvalid, "model", model)
++func optionNotOffered(option SessionOption) error {
++	return fmt.Errorf("%w: ACP session option %q does not offer %q", ports.ErrChatConfigOptionInvalid, option.ID, option.Value)
++}
++
++// optionRefused is the same refusal when it is the agent that says so, nil for
++// any other failure. Claude Code's adapter throws it as a plain error, which
++// its SDK sends as an internal error with the text in the data (F52); another
++// text there is a failure of the agent's own and says nothing of the option.
++func optionRefused(err error, option SessionOption) error {
++	var requestErr *acpsdk.RequestError
++	if !errors.As(err, &requestErr) {
++		return nil
++	}
++	data, _ := requestErr.Data.(map[string]any)
++	switch details, _ := data["details"].(string); details {
++	case "Invalid value for config option " + option.ID + ": " + option.Value:
++		return optionNotOffered(option)
++	case "Unknown config option: " + option.ID:
++		return fmt.Errorf("%w: ACP session does not advertise option %q", ports.ErrChatConfigOptionInvalid, option.ID)
++	}
++	return nil
+ }
+ 
+ // setSessionOption sends one session/set_config_option and adopts any catalog
+@@ -718,10 +737,13 @@ func (c *conversation) setSessionOption(ctx context.Context, sessionID string, o
+ 		// does not return the new model's options to check in advance.
+ 		if option.Optional && isACPInvalidParams(err) {
+ 			if requireModel && option.ID == "model" {
+-				return modelNotOffered(option.Value)
++				return optionNotOffered(option)
+ 			}
+ 			return nil
+ 		}
++		if refused := optionRefused(err, option); requireModel && refused != nil {
++			return refused
++		}
+ 		if isACPMethodNotFound(err) {
+ 			return fmt.Errorf("%w: session/set_config_option %q", ErrACPSetterUnsupported, option.ID)
+ 		}
+diff --git a/backend/internal/adapters/chatdriver/agyacp/driver_test.go b/backend/internal/adapters/chatdriver/agyacp/driver_test.go
+index c0b2d65ad8..e6003596b0 100644
+--- a/backend/internal/adapters/chatdriver/agyacp/driver_test.go
++++ b/backend/internal/adapters/chatdriver/agyacp/driver_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"reflect"
++	"runtime"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -155,7 +156,7 @@ func TestResolverFallsBackToPATHAndExplainsAMissingServer(t *testing.T) {
+ func TestHarnessPathFollowsASymlinkedServer(t *testing.T) {
+ 	install := t.TempDir()
+ 	server := writeExecutable(t, filepath.Join(install, "agy_acp_server.par"))
+-	harness := writeExecutable(t, filepath.Join(install, "localharness_external"))
++	harness := writeExecutable(t, filepath.Join(install, harnessFile()))
+ 	bin := t.TempDir()
+ 	link := filepath.Join(bin, "agy_acp_server")
+ 	if err := os.Symlink(server, link); err != nil {
+@@ -173,7 +174,7 @@ func TestHarnessPathFollowsASymlinkedServer(t *testing.T) {
+ func TestLaunchPointsTheServerAtItsHarness(t *testing.T) {
+ 	install := t.TempDir()
+ 	server := writeExecutable(t, filepath.Join(install, "agy_acp_server.par"))
+-	harness := writeExecutable(t, filepath.Join(install, "localharness_external"))
++	harness := writeExecutable(t, filepath.Join(install, harnessFile()))
+ 	cfg := buildConfig(nil, testResolver(t, map[string]string{serverPathEnvVar: server}), nil)
+ 	launch, err := cfg.Launch(context.Background(), acpdriver.LaunchConfig{Env: map[string]string{"PATH": "/usr/bin"}})
+ 	if err != nil {
+@@ -332,6 +333,15 @@ func samePath(t *testing.T, a, b string) bool {
+ 	return errA == nil && errB == nil && ra == rb
+ }
+ 
++// harnessFile is the helper's name in an install for the system the test runs
++// on (F53).
++func harnessFile() string {
++	if runtime.GOOS == "windows" {
++		return "localharness_external.exe"
++	}
++	return "localharness_external"
++}
++
+ func writeExecutable(t *testing.T, path string) string {
+ 	t.Helper()
+ 	writeFile(t, path, "#!/bin/sh\n")
+diff --git a/backend/internal/adapters/managedrunsession/model_test.go b/backend/internal/adapters/managedrunsession/model_test.go
+index 43b2c7a943..3c9e9dbca7 100644
+--- a/backend/internal/adapters/managedrunsession/model_test.go
++++ b/backend/internal/adapters/managedrunsession/model_test.go
+@@ -35,6 +35,7 @@ func TestModelRefusals(t *testing.T) {
+ 		"no list at all":       {option("ACP session does not advertise a model option"), true},
+ 		"as an option":         {option(`ACP session option "model" does not offer "m"`), true},
+ 		"the effort's option":  {option(`ACP session option "effort" does not offer "max"`), true},
++		"no effort at all":     {option(`ACP session does not advertise option "effort"`), true},
+ 		"another option":       {option(`ACP session option "mode" does not offer "auto"`), false},
+ 		"the list is not read": {fmt.Errorf("%w for model %q: catalog is stale", ports.ErrModelCapabilitiesUnavailable, "m"), false},
+ 		"the same words only":  {errors.New(`ACP session model does not offer "m"`), false},
