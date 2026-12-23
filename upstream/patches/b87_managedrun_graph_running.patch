@@ -1,0 +1,148 @@
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+index 9c280bc8d3..31a519a7fe 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+@@ -106,7 +106,7 @@ describe("ManagedRunPlanGraph", () => {
+ 		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("the same failure twice");
+ 	});
+ 
+-	it("marks the tasks that run now, and the lines into them, from the tasks' states only (T-PG15)", () => {
++	it("marks the tasks that run now, and the lines into them (T-PG15)", () => {
+ 		const { node, lines, flows } = renderGraph({ tasks: running });
+ 		const live = (id: string) => node(id).getAttribute("data-live");
+ 		expect([live("T02"), live("T03")]).toEqual(["working", "validating"]);
+@@ -124,6 +124,20 @@ describe("ManagedRunPlanGraph", () => {
+ 		expect(lines().find((line) => line.getAttribute("data-edge") === "T01>T02")!.getAttribute("stroke-width")).toBe("2");
+ 	});
+ 
++	it("does not mark a task that waits in a running state, and marks it again when it goes on (F37)", () => {
++		const waiting = running.map((item) => (item.id === "T02" ? { ...item, turn_open: undefined, wait_reason: "plan_migration_proposed" } : item));
++		// T02's worker ended and a new version holds it; T03 waits for the validation slot another task has.
++		const view = renderGraph({ tasks: waiting, activities: [{ taskId: "T09", kind: "candidate" }] });
++		const live = (id: string) => view.node(id).getAttribute("data-live");
++		expect([live("T02"), live("T03"), view.flows()]).toEqual([null, null, []]);
++		expect(view.node("T02").className).not.toContain("plan-graph-node--live");
++		expect(new Set(view.lines().map((line) => line.getAttribute("data-tone")))).toEqual(new Set(["line"]));
++		// The state is still shown as the engine names it.
++		expect(view.node("T02")).toHaveTextContent("implementing · attempt 1");
++		view.rerender(<ManagedRunPlanGraph plan={plan} tasks={running} activities={[{ taskId: "T03", kind: "candidate" }]} />);
++		expect([live("T02"), live("T03"), view.flows()]).toEqual(["working", "validating", ["T01>T02", "T01>T03"]]);
++	});
++
+ 	it("keeps the status color and draws no moving dots with reduced motion (T-PG15)", () => {
+ 		vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+ 			matches: query.includes("prefers-reduced-motion"), media: query, onchange: null,
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+index e84869776b..4f0fb3c34c 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+@@ -23,7 +23,7 @@ import {
+ 	placePlanChecks,
+ 	planTaskGroup,
+ 	planStoppedTask,
+-	planTaskRuns,
++	planTaskLive,
+ 	planVersionKinds,
+ 	stepPlanGraphZoom,
+ 	PLAN_GRAPH_BOX_MAX,
+@@ -248,10 +248,7 @@ export function ManagedRunPlanGraph({ plan, base, preview, tasks, activities, ch
+ 		const state = stateOf.get(id);
+ 		return state ? planTaskGroup(state.state) : undefined;
+ 	};
+-	const liveOf = (id: string) => {
+-		const group = groupOf(id);
+-		return planTaskRuns(group) ? group : undefined;
+-	};
++	const liveOf = (id: string) => planTaskLive(stateOf.get(id), activities);
+ 	const activityOf = (id: string) => activities?.find((activity) => activity.taskId === id)?.kind;
+ 	const activityText = (kind: string | undefined) => (kind ? t(kind === "review" ? "managedRuns.tasks.reviewingNow" : "managedRuns.tasks.validatingNow") : "");
+ 	const versionText = (kind: PlanVersionKind) => t(`managedRuns.plan.version.kind.${kind}`);
+diff --git a/frontend/src/renderer/components/managedRunPlanLayout.test.ts b/frontend/src/renderer/components/managedRunPlanLayout.test.ts
+index bc50bd12c4..654feb7c3b 100644
+--- a/frontend/src/renderer/components/managedRunPlanLayout.test.ts
++++ b/frontend/src/renderer/components/managedRunPlanLayout.test.ts
+@@ -6,7 +6,7 @@ import {
+ 	layoutPlanGraph,
+ 	placePlanChecks,
+ 	planTaskGroup,
+-	planTaskRuns,
++	planTaskLive,
+ 	planVersionKinds,
+ 	PLAN_GRAPH_ZOOMS,
+ 	stepPlanGraphZoom,
+@@ -165,8 +165,8 @@ describe("placePlanChecks", () => {
+ });
+ 
+ describe("task states", () => {
+-	it("marks a task as running by its state only (T-PG15)", () => {
+-		const runs = (state: string) => planTaskRuns(planTaskGroup(state));
++	it("marks a task as running by its state when nothing says that it waits (T-PG15)", () => {
++		const runs = (state: string) => planTaskLive({ id: "T01", state }, undefined) !== undefined;
+ 		expect(["reserved", "implementing", "routing", "validating", "reviewing"].every(runs)).toBe(true);
+ 		expect(["held", "waiting_input", "adopted", "integrated", "pending", "blocked", "ready", "stale", "cancelled", "a_state_of_tomorrow", "constructor"].some(runs)).toBe(false);
+ 		expect(planTaskGroup("held")).toBe("needs");
+@@ -174,6 +174,26 @@ describe("task states", () => {
+ 		expect(planTaskGroup("a_state_of_tomorrow")).toBe("idle");
+ 	});
+ 
++	it("does not mark a task that stands still in a running state (F37)", () => {
++		const of = (state: string, wait_reason?: string, activities?: Array<{ taskId?: string }>) => planTaskLive({ id: "T01", state, wait_reason }, activities);
++		// The worker ended while a new version is proposed; a repair waits for a worker slot.
++		expect(of("implementing", "plan_migration_proposed", [])).toBeUndefined();
++		expect(of("implementing", "worker_capacity", [])).toBeUndefined();
++		// Work has no activity of its own: an open turn, or the moment the engine freezes the candidate.
++		expect(of("implementing", undefined, [])).toBe("working");
++		// A validation or review runs when it is listed: not while it waits for a slot, or behind the integration.
++		expect([of("validating", undefined, []), of("reviewing", undefined, [])]).toEqual([undefined, undefined]);
++		expect(of("validating", undefined, [{ taskId: "T02" }, {}])).toBeUndefined();
++		expect([of("validating", undefined, [{ taskId: "T01" }]), of("reviewing", undefined, [{ taskId: "T01" }])]).toEqual(["validating", "review"]);
++		// One that started before the new version was proposed still runs.
++		expect(of("validating", "plan_migration_proposed", [{ taskId: "T01" }])).toBe("validating");
++		// Without the list, what the task waits for decides.
++		expect([of("validating"), of("validating", "plan_migration_proposed")]).toEqual(["validating", undefined]);
++		// The engine's hold wins over the state; a listed activity does not start a task that is done.
++		expect(planTaskLive({ id: "T01", state: "implementing", hold_reason: "turn_limit" }, [])).toBeUndefined();
++		expect([of("integrated", undefined, [{ taskId: "T01" }]), planTaskLive(undefined, [{ taskId: "T01" }])]).toEqual([undefined, undefined]);
++	});
++
+ 	it("takes a task's kind in a new version from the first list of the preview that names it", () => {
+ 		const kinds = planVersionKinds({ carried: ["T01"], changed: ["T02", "T04"], removed: ["T07"], new: ["T04", "T09"], stale: ["T02", "T05"], stop: ["T05/att-1a", "T06/att-2b"], manifest_remove: [] });
+ 		// The attempts a version ends come as "<task>/<attempt>": the kind is the task's.
+diff --git a/frontend/src/renderer/components/managedRunPlanLayout.ts b/frontend/src/renderer/components/managedRunPlanLayout.ts
+index b85fef4bc4..931111b177 100644
+--- a/frontend/src/renderer/components/managedRunPlanLayout.ts
++++ b/frontend/src/renderer/components/managedRunPlanLayout.ts
+@@ -4,6 +4,7 @@ import type {
+ 	ManagedRunPlanIssue,
+ 	ManagedRunPlanReport,
+ 	ManagedRunPlanTask,
++	ManagedRunTask,
+ } from "../hooks/useManagedRuns";
+ 
+ // The plan graph's layout (B22 G0): the plan document and a width in,
+@@ -289,9 +290,22 @@ export function planTaskGroup(state: string): PlanTaskGroup {
+ 	return TASK_GROUPS.get(state) ?? "idle";
+ }
+ 
+-/** The groups of a task that runs now: its node and the lines into it are marked. */
+-export function planTaskRuns(group: PlanTaskGroup | undefined): group is "working" | "validating" | "review" {
+-	return group === "working" || group === "validating" || group === "review";
++export type PlanTaskLive = "working" | "validating" | "review";
++
++/**
++ * How a task that runs now is marked (its node and the lines into it), or
++ * undefined when it stands still. A state of these groups alone does not say
++ * that something runs (F37): a task keeps it while it waits. A validation or
++ * review runs when the daemon lists it among the run's activities (it may wait
++ * for a slot, or still run while the task is held back by a new plan version);
++ * other work runs unless the engine names what the task waits for. Without a
++ * list of activities (undefined) the wait decides for all of them.
++ */
++export function planTaskLive(task: Pick<ManagedRunTask, "id" | "state" | "wait_reason" | "hold_reason"> | undefined, activities: ReadonlyArray<{ taskId?: string }> | undefined): PlanTaskLive | undefined {
++	const group = task ? planTaskGroup(task.state) : undefined;
++	if (!task || (group !== "working" && group !== "validating" && group !== "review")) return undefined;
++	if (group !== "working" && activities) return activities.some((activity) => activity.taskId === task.id) ? group : undefined;
++	return task.wait_reason || task.hold_reason ? undefined : group;
+ }
+ 
+ export type PlanVersionKind = "added" | "changed" | "stale" | "stop";

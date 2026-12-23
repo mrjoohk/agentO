@@ -505,10 +505,23 @@ func (w *world) factsOf(run string, typ fact.Type) []fact.Fact {
 	return out
 }
 
+// standing says where each task of a run stands and why it is held, for the
+// message of a test whose run did not get where it should.
+func standing(pr fact.Projection) string {
+	var b strings.Builder
+	for _, tv := range pr.Tasks {
+		fmt.Fprintf(&b, "; %s %s", tv.ID, tv.State)
+		if tv.HoldReason != "" {
+			fmt.Fprintf(&b, ", held: %s", tv.HoldReason)
+		}
+	}
+	return b.String()
+}
+
 func (w *world) approveApply(run string, mode string) error {
 	pr, _ := w.c.Projection(ctx, run)
 	if pr.Run.FinalPackage == nil {
-		return fmt.Errorf("no final package (phase %s)", pr.Run.Phase)
+		return fmt.Errorf("no final package (phase %s)%s", pr.Run.Phase, standing(pr))
 	}
 	_, err := w.c.ApproveApply(ctx, "owner", engine.ApproveApplyCmd{ID: "apply-" + run + "-" + mode, RunID: run,
 		PackageDigest: pr.Run.FinalPackage.Digest, ExpectedTargetSHA: pr.Run.FinalPackage.ExpectedTargetSHA, Mode: mode})

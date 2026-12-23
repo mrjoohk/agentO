@@ -661,17 +661,25 @@ func TestTasksGoOnWhileTheIntegrationWaitsForTheHost(t *testing.T) {
 // validation gives way to the wait behind the run's integration, and that
 // one to the host's refusal again once the integration is admitted.
 func TestAWaitBehindTheIntegrationReplacesTheHostWait(t *testing.T) {
+	// The integration has its own profile: a candidate's result would be
+	// reused for it, and it would not wait (F34).
+	chk := newGate(t)
+	chk.open()
+	wide := chk.profile
+	wide.ID = "wide"
 	w := newWorld(t, 0, nil)
-	g := &runLevelGate{reason: "host_validations", free: 1}
+	g := &runLevelGate{reason: "host_validations", free: 2}
 	g.refuseTask("T02", "host_memory")
 	w.host = g
 	pw := newPollingWorker(w.worker, map[string]int{"T01": 1 << 30})
 	w.workerPort = pw
-	w.c = w.controller(w.repo.Runner)
+	w.c = w.controllerWith(w.repo.Runner, nil, map[string]validate.Profile{"wide": wide})
 	for _, id := range []string{"T01", "T02"} {
 		w.worker.scripts[id] = done(writes(map[string]string{"src/" + id + ".txt": "3+3=6\n"}))
 	}
-	run := w.start(w.plan(task("T01", "add", "src/T01.txt"), task("T02", "add", "src/T02.txt")))
+	p := w.plan(task("T01", "add", "src/T01.txt"), task("T02", "add", "src/T02.txt"))
+	p.Integration.IntegrationProfileID, p.Integration.FinalProfileID = "wide", "wide"
+	run := w.start(p)
 	var pr fact.Projection
 	t02 := func() []engine.HostWait {
 		var out []engine.HostWait

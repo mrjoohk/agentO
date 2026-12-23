@@ -151,18 +151,24 @@ func (b *checkBook) all() []*checkRun {
 // default); a call for another slot waits until one of them has ended. A slot
 // never runs twice at once: a call for a slot that runs waits for it. Each
 // running validation has its own pooled work tree of the run, the lowest
-// numbered one that no running validation has. build makes the request and
-// is called only when the validation starts. The background validation lives
+// numbered one that no running validation has. build makes the request. A
+// request that an earlier pass of the run answers is answered at once, in
+// both modes: it runs nothing, so it asks the host for no slot or memory and
+// does not count as a running validation (F34). The background validation lives
 // as long as the ctx of the step that started it: when the host stops, the
 // checks are stopped, and what a stopped validation returned is no verdict
 // (the validation runs again).
 func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot string, wanted func(*runState) bool, build func() validate.Request) (validate.Result, error) {
 	if !c.d.AsyncChecks {
+		req := build()
+		if res, ok := c.reusePass(st, task, req); ok {
+			return res, nil
+		}
 		release, err := c.admitValidation(ctx, st, task, pid)
 		if err != nil {
 			return validate.Result{}, err
 		}
-		res, err := c.runChecks(ctx, build())
+		res, err := c.runChecks(ctx, req)
 		release()
 		return res, err
 	}
@@ -190,11 +196,15 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 			// Stopped before its end: no verdict, it starts again below.
 		}
 	}
-	if limit := c.d.RunValidations; limit >= 0 && running >= max(limit, 1) {
-		return validate.Result{}, errChecksRunning
-	}
 	if err := ctx.Err(); err != nil {
 		return validate.Result{}, err
+	}
+	req := build()
+	if res, ok := c.reusePass(st, task, req); ok {
+		return res, nil
+	}
+	if limit := c.d.RunValidations; limit >= 0 && running >= max(limit, 1) {
+		return validate.Result{}, errChecksRunning
 	}
 	release, err := c.admitValidation(ctx, st, task, pid)
 	if err != nil {
@@ -204,7 +214,6 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 	for pools[pool] {
 		pool++
 	}
-	req := build()
 	req.Pool = pool
 	cctx, cancel := context.WithCancel(ctx)
 	r := &checkRun{slot: slot, wanted: wanted, ctx: cctx, cancel: cancel, done: make(chan struct{}),
@@ -230,6 +239,16 @@ func (c *Controller) check(ctx context.Context, st *runState, task, pid, slot st
 		}
 	}()
 	return validate.Result{}, errChecksRunning
+}
+
+// reusePass answers a validation from an earlier pass of the run. A wait the
+// validation was shown with ends.
+func (c *Controller) reusePass(st *runState, task string, req validate.Request) (validate.Result, bool) {
+	res, ok := c.validator().Reuse(req)
+	if ok {
+		c.waitsChanged(st.runID, c.waits.clear(st.runID, task, WorkValidation))
+	}
+	return res, ok
 }
 
 // sweepChecks stops the background validations and reviews the run's state

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/internal/gittest"
 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
 )
@@ -374,6 +375,36 @@ func TestRunReuse(t *testing.T) {
 	third := f.run(t, "v3", p, func(r *validate.Request) { r.Prior = []validate.Result{first}; r.WorkspaceClass = validate.ClassPooled })
 	if third.ReusedFrom != "" {
 		t.Fatal("a different workspace class must not reuse")
+	}
+}
+
+// Reuse alone answers from a prior pass, without a work tree or a check: only
+// a pass, and only of the same tree.
+func TestReuse(t *testing.T) {
+	r := validate.Runner{Root: t.TempDir()}
+	p := validate.Profile{ID: "p", Checks: []validate.Check{check("build", true, helperArgv("exit", "0")...)}}
+	req := validate.Request{ID: "v2", Kind: validate.KindIntegration, RunID: "r1", Commit: "c2", Tree: "t1", Profile: p}
+	key := validate.ReuseKey("t1", p.Digest(), validate.Fingerprint(p, validate.ClassClean, nil), validate.ClassClean)
+	prior := func(outcome string, key digest.Digest) []validate.Result {
+		return []validate.Result{{ID: "v1", Kind: validate.KindCandidate, Commit: "c1", Outcome: outcome, ReuseKey: key, DurationMS: 900}}
+	}
+	req.Prior = prior(validate.Pass, key)
+	got, ok := r.Reuse(req)
+	if !ok || got.ID != "v2" || got.ReusedFrom != "v1" || got.Kind != validate.KindIntegration || got.Commit != "c2" || got.DurationMS != 0 {
+		t.Fatalf("reuse: %v %+v", ok, got)
+	}
+	for _, outcome := range []string{validate.Fail, validate.Blocked} {
+		req.Prior = prior(outcome, key)
+		if got, ok := r.Reuse(req); ok {
+			t.Errorf("a prior %s was reused: %+v", outcome, got)
+		}
+	}
+	req.Prior, req.Tree = prior(validate.Pass, key), "t2"
+	if got, ok := r.Reuse(req); ok {
+		t.Errorf("a pass of another tree was reused: %+v", got)
+	}
+	if es, _ := os.ReadDir(r.Root); len(es) != 0 {
+		t.Errorf("reuse left %d entries on disk", len(es))
 	}
 }
 

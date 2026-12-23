@@ -297,13 +297,15 @@ func TestAsyncCheckStoppedWithTheHostRunsAgain(t *testing.T) {
 // The same plan reaches the same end with validations in the background as
 // with validations inside the step: the same facts (by kind) and the same
 // final tree. The host is told about the start and the end of every
-// background validation; at the start the validation is already listed.
+// background validation; at the start the validation is already listed. A
+// validation answered by an earlier pass runs nothing: the host is not told
+// of it (F34).
 func TestAsyncChecksReachTheSameEnd(t *testing.T) {
-	var started, unlisted int
+	var started, unlisted, reused int
 	end := func(async bool) (map[fact.Type]int, string, int) {
 		w := newWorld(t, 0, nil)
 		ended := make(chan string, 64)
-		started, unlisted = 0, 0
+		started, unlisted, reused = 0, 0, 0
 		w.async, w.checksDone = async, func(run string) { ended <- run }
 		w.checksStarted = func(run string) {
 			// Called with the controller's lock held: Activities does not take it.
@@ -324,6 +326,11 @@ func TestAsyncChecksReachTheSameEnd(t *testing.T) {
 		fs, _ := w.facts.List(ctx, run, 0)
 		for _, f := range fs {
 			kinds[f.Type]++
+			if f.Type == fact.IntegrationValidated || f.Type == fact.ValidationCompleted {
+				if pl, err := fact.Decode[fact.ValidationPayload](f); err == nil && pl.ReusedFrom != "" {
+					reused++
+				}
+			}
 		}
 		return kinds, pr.Run.FinalPackage.Tree, len(ended)
 	}
@@ -347,7 +354,7 @@ func TestAsyncChecksReachTheSameEnd(t *testing.T) {
 		t.Errorf("kinds of facts: %d inside the step, %d in the background", len(inline), len(background))
 	}
 	validations := background[fact.BaselineCompleted] + background[fact.ValidationCompleted] + background[fact.IntegrationValidated]
-	if validations == 0 || told != validations || started != validations || unlisted != 0 {
-		t.Fatalf("the host was told of %d starts (%d not listed) and %d ends for %d validations", started, unlisted, told, validations)
+	if ran := validations - reused; reused == 0 || ran == 0 || told != ran || started != ran || unlisted != 0 {
+		t.Fatalf("the host was told of %d starts (%d not listed) and %d ends for %d validations, %d reused", started, unlisted, told, validations, reused)
 	}
 }

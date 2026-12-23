@@ -147,14 +147,14 @@ func (r Runner) now() time.Time {
 	return time.Now()
 }
 
-// Run executes the request. Check failures are results, not errors; an
-// error means the validation could not run at all.
-func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
-	class := req.WorkspaceClass
+// identity is what a request's result depends on: the workspace class with
+// its default, the profile, the environment and the reuse key made of them.
+func (r Runner) identity(req Request) (class string, profile, env, key digest.Digest) {
+	class = req.WorkspaceClass
 	if class == "" {
 		class = ClassClean
 	}
-	pd := req.Profile.Digest()
+	profile = req.Profile.Digest()
 	extra := req.FingerprintExtra
 	if r.Platform != "" {
 		extra = map[string]string{"platform": r.Platform}
@@ -162,16 +162,35 @@ func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
 			extra[k] = v
 		}
 	}
-	fp := Fingerprint(req.Profile, class, extra)
-	key := ReuseKey(req.Tree, pd, fp, class)
+	env = Fingerprint(req.Profile, class, extra)
+	return class, profile, env, ReuseKey(req.Tree, profile, env, class)
+}
+
+// Reuse returns the result of req when one of its prior passes is of the
+// same tree, profile, environment and workspace class. It runs no check and
+// takes no work tree, so a caller can ask it before the request waits for
+// anything.
+func (r Runner) Reuse(req Request) (Result, bool) {
+	_, _, _, key := r.identity(req)
 	for _, p := range req.Prior {
 		if p.ReuseKey == key && p.Outcome == Pass {
 			reused := p
 			reused.ID, reused.Kind, reused.Commit, reused.ReusedFrom, reused.DurationMS = req.ID, req.Kind, req.Commit, p.ID, 0
 			reused.Warnings = append(append([]string{}, p.Warnings...), "reused result of "+p.ID)
-			return reused, nil
+			return reused, true
 		}
 	}
+	return Result{}, false
+}
+
+// Run executes the request, or returns the prior result it can reuse. Check
+// failures are results, not errors; an error means the validation could not
+// run at all.
+func (r Runner) Run(ctx context.Context, req Request) (Result, error) {
+	if reused, ok := r.Reuse(req); ok {
+		return reused, nil
+	}
+	class, pd, fp, key := r.identity(req)
 	res := Result{ID: req.ID, Kind: req.Kind, Commit: req.Commit, Tree: req.Tree, ProfileDigest: pd,
 		EnvFingerprint: fp, ReuseKey: key, WorkspaceClass: class, Checks: []CheckResult{}, Warnings: []string{}, Platform: r.platform()}
 	start := r.now()
