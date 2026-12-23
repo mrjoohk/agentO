@@ -6,6 +6,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
                                        # 격리 daemon 시작(백그라운드, 로그 logs\daemon.log). -AllowOrigin: 이 PC의 개발 서버
                                        # origin 하나를 이번 daemon에만 허용(화면 승인 실측용, 쓸 때마다 사용자에게 묻는다)
   .\b12.ps1 register                   # 시험 프로젝트 등록(id b12-sample)
+  .\b12.ps1 create -File <plan.json>         # 손으로 쓴 계획. 다른 프로젝트는 환경 변수 B12_SOURCE·B12_ROOT·B12_PORT·B12_PROJECT·B12_CONFIG로(runbook 32)
   .\b12.ps1 plan-request [-File templates\request-mul.json] [-Feedback '<고칠 점>']
                                        # 계획 에이전트에게 계획을 맡긴다(B18). -Feedback이면 지금 Run의 계획을 다시 짠다
   .\b12.ps1 plan-status                # 계획 요청 상태(작성 중·질문·Run 생성·실패)
@@ -70,20 +71,23 @@ $Ao = Join-Path $Here 'bin\ao.exe'
 # trees under its data folder on C:; a work tree on C: of a repository on K: (exFAT,
 # no owner recorded) is refused by git's ownership check unless the user adds that
 # work tree folder to safe.directory (found 2026-11-13, see rd\b12_runbook.md 8).
-$Template = Join-Path $Here 'sample'
+# Another project (B12_SOURCE) is measured in its own folder, port and project id, so the
+# sample's runs and another daemon are not touched (runbook 32).
+$Template = if ($env:B12_SOURCE) { $env:B12_SOURCE } else { Join-Path $Here 'sample' }
 $Templates = Join-Path $Here 'templates'
 $Logs = Join-Path $Here 'logs'
 $StateFile = Join-Path $Here 'logs\run-id.txt'
-$Root = Join-Path $env:USERPROFILE '.ao-e2e'
+$Root = if ($env:B12_ROOT) { $env:B12_ROOT } else { Join-Path $env:USERPROFILE '.ao-e2e' }
 $DataDir = Join-Path $Root 'data'
-$Repo = Join-Path $Root 'repo\sample'
+$Repo = Join-Path $Root ('repo\' + (Split-Path $Template -Leaf))
 # Owner-side files a worker must not read (validation checks): on C: (NTFS) under a
 # folder that setup denies to the Codex sandbox group (Set-SandboxIsolation).
 $OwnerDir = Join-Path $Root 'owner'
 $OwnerChecks = Join-Path $OwnerDir 'checks'
 $OwnerGuidance = Join-Path $OwnerDir 'guidance'
-$Port = 3911
-$ProjectId = 'b12-sample'
+$Port = if ($env:B12_PORT) { [int]$env:B12_PORT } else { 3911 }
+$ProjectId = if ($env:B12_PROJECT) { $env:B12_PROJECT } else { 'b12-sample' }
+$ConfigTemplate = if ($env:B12_CONFIG) { $env:B12_CONFIG } else { Join-Path $Templates 'managedrun-config.json' }
 $Base = "http://127.0.0.1:$Port/api/v1"
 New-Item -ItemType Directory -Force $Logs | Out-Null
 
@@ -368,7 +372,7 @@ switch ($Command) {
             $g = $OwnerGuidance.Replace('\', '\\')
             $guidanceJson = "      `"guidance`": [{ `"path`": `"$g\\GLOBAL_RULES.md`" }, { `"path`": `"$g\\PROJECT_RULES.md`" }],`n"
         }
-        $cfg = (Get-Content (Join-Path $Templates 'managedrun-config.json') -Raw -Encoding UTF8).Replace('{{PROJECT_ID}}', $ProjectId).Replace('{{CHECKS_DIR}}', $OwnerChecks.Replace('\', '\\')).Replace('{{HOST_MAX_WORKERS}}', "$MaxWorkers").Replace('{{GUIDANCE}}', $guidanceJson)
+        $cfg = (Get-Content $ConfigTemplate -Raw -Encoding UTF8).Replace('{{PROJECT_ID}}', $ProjectId).Replace('{{CHECKS_DIR}}', $OwnerChecks.Replace('\', '\\')).Replace('{{HOST_MAX_WORKERS}}', "$MaxWorkers").Replace('{{GUIDANCE}}', $guidanceJson)
         [IO.File]::WriteAllText((Join-Path $DataDir 'managedrun\config.json'), $cfg, (New-Object Text.UTF8Encoding $false))
         Write-Host "설정: $(Join-Path $DataDir 'managedrun\config.json') (host worker 상한 $MaxWorkers, 검증 1, 메모리 게이트 켬)"
         # The owner checks are copied out of b12 (K:, readable by any sandbox) to C:.
@@ -382,7 +386,9 @@ switch ($Command) {
             # autocrlf=false at clone time: set afterwards, the CRLF checkout made by the
             # system setting (true) shows every file as modified (found 2026-11-13).
             & git -c core.autocrlf=false clone -q --no-hardlinks --config core.autocrlf=false $Template $Repo
-            Write-Host "project repo: $Repo (clone of $Template, origin = template)"
+            # A real project's clone has no way back to it: nothing the run does can reach the source.
+            if ($env:B12_SOURCE) { & git -C $Repo remote remove origin }
+            Write-Host "project repo: $Repo (clone of $Template)"
         }
         Write-Host ("도구: " + ((& git --version), (& codex --version), (& claude --version), (& python --version) -join ' | '))
     }
@@ -422,7 +428,7 @@ switch ($Command) {
         throw 'daemon이 120초 안에 준비되지 않았다'
     }
     'register' {
-        $res = Invoke-Api POST '/projects' @{ path = $Repo; projectId = $ProjectId; name = 'B12 sample' }
+        $res = Invoke-Api POST '/projects' @{ path = $Repo; projectId = $ProjectId; name = $(if ($env:B12_PROJECT) { $ProjectId } else { 'B12 sample' }) }
         # sample에는 원격이 없다: AO는 세션 작업 트리의 기준 브랜치를 원격 HEAD나 프로젝트
         # 설정에서 알아낸다. 원격이 없으면 spawn이 거부되므로 기본 브랜치를 설정에 둔다.
         Invoke-Api PUT "/projects/$ProjectId/config" @{ config = @{ defaultBranch = 'main' } } | Out-Null
@@ -431,7 +437,7 @@ switch ($Command) {
     }
     'create' {
         $baseSha = (& git -C $Repo rev-parse HEAD).Trim()
-        $tpl = (Get-Content (Join-Path $Templates "plan-$Plan.json") -Raw -Encoding UTF8)
+        $tpl = (Get-Content $(if ($File) { $File } else { Join-Path $Templates "plan-$Plan.json" }) -Raw -Encoding UTF8)
         $tpl = $tpl.Replace('{{PROJECT_ID}}', $ProjectId).Replace('{{BASE_SHA}}', $baseSha).Replace('{{WORKER_BINDING}}', $Binding)
         $doc = $tpl | ConvertFrom-Json
         $req = @{ packageId = $doc.requirements.package_id; revision = $doc.requirements.revision; ids = @($doc.requirements.ids) }

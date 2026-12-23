@@ -388,6 +388,11 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F51 | 20차(6.118)에서 봄. Antigravity worker가 명령을 시도해 거절되면 agy가 그 turn을 스스로 끝낸다(agy의 기록: `approved=false`와 같은 순간에 취소, AO는 취소를 보내지 않음). worker가 보고를 쓰지 못해 엔진이 보고를 따로 요청한다(worker마다 turn 하나, 8~10초). 고침 횟수는 쓰지 않는다. 두 번 가운데 두 번이고 둘 다 파일을 다 쓴 뒤였다. 명령을 먼저 시도하면 일을 마치기 전에 끝날 수 있다 | **고침**(b88, CL-170, 6.119): 관리 worker에게 주는 안내(`agyacp`의 `confinedInstructions`)가 "거절된 요청은 그 자리에서 turn을 끝낸다, 명령은 시험과 빌드도 돌리지 않는다, 파일을 다 쓰면 바로 보고를 쓴다"로 바뀜. 안내를 따르지 않으면 전처럼 엔진이 보고를 따로 요청한다. 실제 Antigravity worker로는 보지 않음(구독) |
 | F52 | b88을 만들며(2026-12-23) 코드로 찾음. 세션의 모델 목록을 모를 때 Claude Code는 모르는 모델을 -32602가 아니라 -32603("Invalid value for config option model: …")으로 거절한다(다른 세션이 본 것. 이 세션은 다시 보지 않음). b88이 "쓸 수 없는 모델"로 읽는 것은 목록에 없는 경우와 -32602뿐이다. 이 경우 시작은 실패하므로 기본 모델로 조용히 돌지는 않지만, 다음 worker로 가지 않고 보통의 시작 실패로 다뤄진다. 20차에서는 목록을 알았다 | **고치지 않음**. 방향: 관리 worker의 모델 설정이 그 문구로 거절되면 같은 거절로 읽는다. 실제 문구를 먼저 다시 확인한다 |
 | F53 | b88을 만들며(2026-12-23) 봄. `agyacp`의 `TestLaunchPointsTheServerAtItsHarness`가 이 PC에서 실패한다. AO 원본의 시험이 도우미 파일을 `localharness_external`로 만드는데 코드는 Windows에서 `.exe`를 붙여 찾는다. b87의 파일로도 같다. 시험만의 문제이고 동작과는 무관하다. `package_check.sh`는 이 패키지를 돌리지 않아 드러나지 않았다 | **고치지 않음**. 방향: 시험이 Windows에서는 `.exe` 이름으로 만든다 |
+| F55 | 21차를 준비하며(2026-12-23) 봄. 새 데이터 폴더로 daemon을 처음 띄운 직후 계획을 넣으면, 설정에 있는 후보가 모두 "not in the candidate list"로 거절된다. 약 15초 뒤 같은 계획은 받아들여졌다. 원인은 코드로 읽음: 후보 확인은 저장된 모델 목록만 읽고(`daemon/managedrun_wiring.go`의 `managedRunRegistry`), 첫 시작에서는 AO가 CLI들에게 물은 목록이 아직 저장되지 않았다. 이미 쓰던 데이터 폴더에서는 앞의 목록이 있어 걸리지 않는다 | **고치지 않음**. 방향: 목록을 한 번도 읽지 못한 CLI의 모델은 "목록에 없음"이 아니라 "아직 읽는 중"이라고 답하고, 계획을 거절하지 않고 잠시 뒤 다시 하라고 알린다 |
+| F56 | 21차를 준비하며(2026-12-23) 모델 없이 확인함. 읽기 격리(`setup`이 Codex sandbox 그룹에 데이터 폴더를 막는 것)를 켜면, Codex 리뷰어의 sandbox가 리뷰할 작업 트리(`data\managedrun\<프로젝트>\review`)에 들어가지 못한다(`CreateProcessWithLogonW failed: 267`). worker의 작업 트리는 Codex가 쓰기 폴더로 스스로 권한을 열지만, 읽기만 하는 리뷰용 작업 트리는 열리지 않는다. Codex를 리뷰어로 실제로 시켜 보지는 않았다 | **고치지 않음**. 21차는 리뷰어를 Claude로 두었다. 격리를 풀지 않는다. 방향: `Set-SandboxIsolation`이 리뷰용 작업 트리를 읽기만 되게 연다. `reviewer_order`(b91)에 Codex를 넣기 전에 필요하다 |
+| F57 | 21차에서 봄. 태스크가 준비됐는데 Run의 통합 검증을 기다릴 때, 화면과 API의 대기 사유가 앞의 것(`worker_capacity`, worker 자리 부족)으로 남는다. 그때 worker는 2개 중 1개만 쓰였다. 원인은 코드로 읽음: 통합 검증이 자기 Run의 다른 검증 뒤에 서거나 도는 중이면 step이 `reserve` 앞에서 돌아가므로(설계대로) 시작 대기의 기록이 새로 쓰이지 않는다. 통합 검증 자신이 기다리는 것도 대기로 보이지 않는다(host 자리가 없을 때만 적는다) | **고치지 않음**. 표시만 틀리고 순서는 설계대로다. 방향: 통합 검증이 끝나지 않은 동안 준비된 태스크의 사유를 "통합 검증을 기다림"으로 적는다 |
+| F58 | 21차에서 봄. 기준선 항목에서 원래 있던 실패가 "New failures"로, 이유가 `regression`으로 보인다. 바로 위의 설명("What fails here already is not counted against a task")과 어긋난다. 원인: 기준선은 비교할 앞 결과가 없어 `validate`가 실패한 시험을 모두 `diff.new`에 넣고, 화면은 종류를 가리지 않고 그대로 보인다. 태스크의 판정은 맞았다(원래 있던 실패를 새 실패로 세지 않음) | **고치지 않음**. 표시만 틀림. 방향: 화면이 기준선의 실패를 "이미 있던 실패"로 적는다(`ManagedRunsView.tsx`의 `newFailures` 줄). 화면 시험의 기준선 예시도 실제 값(`newFailures`가 비지 않음)으로 바꾼다 |
+| F59 | 21차의 정리에서 봄. Codex worker가 pytest를 돌린 작업 트리를 `cleanup`이 지우지 못한다(`git clean`: `.pytest_cache`를 열 수 없음). 정리는 멈추지 않고 그 작업 트리와 브랜치만 이유와 함께 남긴다. 원인: Python 3.15의 `mkdtemp`는 Windows에서 만든 계정·관리자·SYSTEM만 열 수 있는 폴더를 만들고, pytest는 `.pytest_cache`를 그것으로 만든다. Codex의 sandbox는 worker의 명령을 다른 Windows 계정으로 돌리므로, 관리자 권한이 아닌 사용자는 그 폴더를 지울 수 없다. 이 폴더는 엔진의 제외 목록(`**/.pytest_cache/**`)에 있어 결과에는 영향이 없었다 | **고치지 않음**. 남은 폴더는 관리자 PowerShell로 지울 수 있다. 방향: worker 환경에 `PYTEST_ADDOPTS=-p no:cacheprovider`를 둔다(프로젝트가 정한 값이 있으면 덧붙임). 같은 방식으로 만드는 다른 임시 폴더는 남을 수 있으니, 정리가 "다른 계정이 만든 폴더"라고 이유를 분명히 적게 한다 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -779,3 +784,26 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
 - Claude worker의 세션은 사용자의 Claude Code 설정을 물려받는다. worker의 기록에서 다른 모델을 부른 것이 없는지 함께 본다(이번에는 없었다).
 - Antigravity worker는 명령을 시도하면 turn이 끝난다(F51). `RouteDecided`가 `F-STALL`·`request_report`인 것은 그 때문이다.
 - 이번 Run의 Codex 세션 1개가 `~/.codex`에 남아 있다. 18차의 둘과 19차의 넷도 그대로다. 보관은 사용자가 정한다.
+
+## 32. 21차 실측(실제 프로젝트의 복제본, 데스크톱 앱으로) — 2026-12-23
+
+결과 표는 `evaluation_plan.md` 6.120절이다. 샘플이 아닌 프로젝트의 첫 실측이다. 사용자가 준비를 본 뒤 "지금 시작"이라고 허락했다.
+
+준비(구독 없음):
+- 폴더를 따로 둔다: 이번에는 `C:\Users\user\.ao-t21`(포트 3921). `env.ps1`이 `B12_SOURCE`(원본 저장소), `B12_ROOT`, `B12_PORT`, `B12_PROJECT`, `B12_CONFIG`(그 프로젝트의 설정 틀), `B12_CODEX_DIR`, `AO_ACP_RUNTIME_DIR`를 정한다. 다시 할 때의 메모는 그 폴더의 `NOTES.md`에 있다.
+- `setup`이 원본을 복제하고 원격을 지운다. 이어서 `isolation-check`.
+- 앱은 AO 작업본의 `git worktree`에서 포장했다(`frontend`에서 `AO_APP_VARIANT=agento`). 앱을 따로 만든 프로필과 DevTools 포트로 띄운다. **앱을 먼저 띄운다**: 앱은 자기가 띄우지 않은 daemon을 자기 것으로 바꾸고, 그때 돌던 기준선은 처음부터 다시 돈다.
+- 새 데이터 폴더의 첫 시작에서는 후보의 모델 목록이 저장될 때까지 약 15초 기다린다(F55).
+- `create -File <계획>`으로 손으로 쓴 계획을 넣는다. 기준선이 끝나 `awaiting_plan_approval`이 되면 앱과 daemon을 꺼도 된다. 다시 띄우면 그대로 기다린다.
+
+절차와 결과:
+1. 앱의 "Approve plan" → 대화상자 → 승인. 2초 표본 기록과, 그래프 표시를 daemon의 답과 견주는 3초 기록을 백그라운드로 둔다.
+2. T01(Antigravity)과 T03(Codex)이 함께 시작, T02는 자리를 기다림. T04의 첫 후보는 일부러 세션이 내놓지 않는 모델로 두어 F50의 고침을 봤다.
+3. 최종 검증이 도는 동안 T04의 결과를 따로 푼 사본에서 확인하고, 리뷰어의 지적이 사실이라 앱의 "Reopen task"로 이유를 적어 다시 열었다. 이 양식은 대화상자가 아니라 그 줄에 펼쳐진다.
+4. 최종 패키지의 커밋이 따로 확인한 것과 같은지 보고 앱의 "Approve apply".
+5. `cleanup -DryRun` → `cleanup` → `reports` → 앱을 닫음(daemon도 끝남).
+
+알아 둘 것:
+- 전체 시험을 검사로 쓰면 시간의 대부분이 검증이다(이번에는 86%). 원래 실패하던 검사가 있는 트리는 그 검사를 한 번 더 돌아 약 90초가 더 걸렸다.
+- `.pytest_cache` 때문에 작업 트리 하나가 남았다(F59): `.ao-t21\data\worktrees` 아래의 하나. 결과는 이미 적용됐으므로 잃을 것은 없다. 지우려면 관리자 PowerShell이 필요하다.
+- 이번 Run의 Codex 세션 둘이 `~/.codex`에 남아 있다.
