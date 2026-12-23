@@ -1441,7 +1441,7 @@ CL-59의 "loopback이면 `local-owner`"를 고친다. 같은 PC의 어느 프로
 8. 답이 비어 있으면 그렇게 적는다("ended without an answer"). Antigravity면 허락을 청해 턴이 끝났을 것이라는 말을 덧붙인다.
 
 - 확인: `evaluation_plan.md` 6.134. 엔진(`review/inline.go`, `review/prompt.go`, `clireview/clireview.go`, `engine/ports.go`·`task.go`)만 바뀐다. AO patch는 없다.
-- 실제 Antigravity 리뷰 한 번으로 봄(2026-12-24, 6.135): 명령 없이 끝까지 답했다. 남긴 것: 실제 계획(구독, 물어보고 한다). 그때까지 `planner`에는 Antigravity를 쓰지 않는다.
+- 실제 Antigravity 리뷰 한 번으로 봄(2026-12-24, 6.135): 명령 없이 끝까지 답했다. 실제 계획도 한 번 봄(2026-12-24, 22차 6.136): 첫 시도에 쓸 수 있는 계획을 냈다. 이제 `planner`에도 쓸 수 있다.
 
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
