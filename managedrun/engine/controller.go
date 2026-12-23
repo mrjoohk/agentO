@@ -124,6 +124,11 @@ type Deps struct {
 	// workers tasks name. It is asked once per check, so its answers are of
 	// one moment. Nil: every binding the plan allows may take every task.
 	WorkerRules func() *plan.WorkerRules
+	// Assignment compares the workers a task may go to by what is left of
+	// their subscriptions (B23). It is asked once per round of reservations,
+	// inside the Step: it answers from what the host last read. Nil, or a nil
+	// answer: a task goes to its first worker and nothing is compared.
+	Assignment func() *Assignment
 	// PaidBindings are CLI bindings that bill an API. A task is never handed
 	// off to one (D09: no automatic switch to a paid API).
 	PaidBindings map[string]bool

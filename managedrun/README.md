@@ -36,6 +36,7 @@ Step 반복 ─ ref 무결성 → 적용 효과(A1/A2/A3) ─ ApplyCompleted 또
 | `fact` | 사실 타입·기록 모듈·저장소·상태 도출 | `New`, `MemStore`, `Derive` | UF-09~11 |
 | `budget` | 사실에서 계산하는 예산 원장 | `Compute`, `Ledger` | UF-13 |
 | `sched` | Ready 태스크 선택과 기준 SHA | `Select` | UF-12 |
+| `quota` | 태스크를 맡을 수 있는 worker를 구독에 남은 비율과 리셋 시각으로 견주는 순수 규칙(B23, CL-165). 값은 host가 읽어서 주고, `engine`은 지금 그 답을 기록만 한다(`shadow`) | `Rank`, `Pair`, `Settings`, `Ranking` | — |
 | `effect` | EffectRecord와 재조정기 | `MemStore`, `Reconciler`, `RefProber`, `WorkspaceProber` | UF-14 |
 | `envguard` | worker·리뷰어·검증 환경 정리, push 차단과 그 확인, 감시 대상 git 설정 읽기(세션 기준) | `WorkerEnv`, `Verify`, `RunPreflight`, `CheckPushBlocked`, `EnvPrefix`, `Redact` | UF-15 |
 | `gitx` | git 실행 port와 연산(ref CAS, merge-tree, 후보 고정 등), 안전 인자(hook·fsmonitor 끔, 일반 push 차단) | `Runner`, `ExecRunner`, `SafeArgs`, `SecretVars`, `WithoutRepoVars`, `FreezeCandidate`, `MergeOnto`, `CheckRefs` | UF-16, 17, 29, 31 |

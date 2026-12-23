@@ -8,6 +8,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/guidance"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+	"github.com/aoagents/agent-orchestrator/managedrun/quota"
 )
 
 // Payloads of the fact types. Fields that Derive reads are typed; detailed
@@ -192,6 +193,18 @@ type DispatchReservedPayload struct {
 	Branch    string `json:"branch"`
 	Binding   string `json:"binding"`
 	Reason    string `json:"reason"`
+	// Choice is how the workers of the task compared when it was reserved
+	// (B23), nil when the host did not compare them. It is read back, never
+	// worked out again.
+	Choice *DispatchChoice `json:"choice,omitempty"`
+}
+
+// DispatchChoice is the rule's answer on where a task should go, by what was
+// left of the subscriptions.
+type DispatchChoice struct {
+	// Mode says what the answer was for: "shadow", a record only.
+	Mode string `json:"mode"`
+	quota.Ranking
 }
 
 // ReservationReleasedPayload undoes a reservation whose effects failed.

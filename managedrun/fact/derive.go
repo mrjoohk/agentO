@@ -108,6 +108,9 @@ type TaskView struct {
 	Branch    string `json:"branch,omitempty"`
 	Binding   string `json:"binding,omitempty"`
 	Workspace string `json:"workspace,omitempty"`
+	// Choice is how the task's workers compared when Binding was reserved;
+	// nil when they were not compared, or the task was handed off since.
+	Choice *DispatchChoice `json:"choice,omitempty"`
 
 	// TurnOpen is true while a worker turn is in flight (instruction sent,
 	// no completion report yet).
@@ -861,7 +864,7 @@ func (d *deriver) applyTask(f Fact) {
 		pl := decode[DispatchReservedPayload](f)
 		*t = TaskView{ID: t.ID, State: StateReserved, Routes: t.Routes, Reopens: t.Reopens, ApprovedScope: t.ApprovedScope,
 			Adopted: t.Adopted, IntegratedVersion: t.IntegratedVersion, LastSeq: f.Seq,
-			Attempt: firstNonEmpty(f.AttemptID, pl.AttemptID), AttemptN: pl.N, BaseSHA: pl.BaseSHA, Branch: pl.Branch, Binding: pl.Binding}
+			Attempt: firstNonEmpty(f.AttemptID, pl.AttemptID), AttemptN: pl.N, BaseSHA: pl.BaseSHA, Branch: pl.Branch, Binding: pl.Binding, Choice: pl.Choice}
 	case ReservationReleased:
 		if current(t, f.AttemptID) {
 			t.State, t.Attempt = stateWaiting, ""
@@ -961,7 +964,7 @@ func (d *deriver) applyTask(f Fact) {
 				// The attempt continues on another CLI binding (draft 11.3):
 				// its next session, its account limit and its breaker are
 				// that binding's from here on.
-				t.Binding = pl.Target
+				t.Binding, t.Choice = pl.Target, nil
 			}
 		case ActRetryValidation:
 			t.State = StateValidating

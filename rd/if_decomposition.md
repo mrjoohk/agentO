@@ -28,6 +28,7 @@ flowchart TD
     sched["sched"]
     budget["budget"]
     fact["fact<br/>사실 · 소유 · 도출"]
+    quota["quota<br/>사용량으로 견주는 규칙(B23)"]
     planner["planner<br/>계획 에이전트 요청·brief"]
     guidance["guidance"]
     gate["gate"]
@@ -44,7 +45,7 @@ flowchart TD
     storetest --> engine & effect & fact & plan & review & validate & digest
     evalset --> semeval
     semeval --> validate & digest
-    engine --> finalpkg & apply & manifest & validate & review & router & sched & budget & fact & planner & guidance & gate & effect & envguard & gitx & plan & pathglob & digest
+    engine --> finalpkg & apply & manifest & validate & review & router & sched & budget & fact & quota & planner & guidance & gate & effect & envguard & gitx & plan & pathglob & digest
     finalpkg --> digest
     apply --> gitx
     manifest --> gitx & digest & pathglob
@@ -53,7 +54,7 @@ flowchart TD
     router --> budget & digest & fact
     sched --> fact & plan & budget
     budget --> fact & plan
-    fact --> plan & guidance & digest
+    fact --> plan & guidance & quota & digest
     planner --> plan & digest
     guidance --> digest
     gate --> pathglob
@@ -64,11 +65,11 @@ flowchart TD
 
 | 패키지 | 직접 의존(모듈 내부) |
 |---|---|
-| `digest`, `pathglob`, `gitx`, `testresult`, `hostcap` | 없음 |
+| `digest`, `pathglob`, `gitx`, `testresult`, `hostcap`, `quota` | 없음 |
 | `guidance` | `digest` |
 | `plan` | `digest`, `pathglob` |
 | `planner` | `digest`, `plan` |
-| `fact` | `digest`, `guidance`, `plan` |
+| `fact` | `digest`, `guidance`, `plan`, `quota` |
 | `budget` | `fact`, `plan` |
 | `sched` | `budget`, `fact`, `plan` |
 | `router` | `budget`, `digest`, `fact` |

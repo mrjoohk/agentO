@@ -303,6 +303,8 @@ type world struct {
 	vendors map[string]string
 	// rules are the owner's rules on workers (nil: none).
 	rules func() *plan.WorkerRules
+	// assignment compares the workers of a task (nil: not done).
+	assignment func() *engine.Assignment
 	// ready says whether a binding's CLI can take a task (nil: all can).
 	ready func(binding string) bool
 	// unmanaged reports the project's activity outside managed runs when set.
@@ -400,7 +402,7 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 		Worker: worker, Reviewer: reviewer, Profiles: profiles,
 		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", Clock: w.clock, Host: w.host,
 		AsyncChecks: w.async || asyncSuite, RunValidations: w.runValidationsOrSuite(), AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone, ChecksStarted: w.checksStarted, WaitsChanged: w.waitsChanged,
-		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Vendor: func(b string) string { return w.vendors[b] }, WorkerRules: w.rules, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
+		Planner: w.planner, PlannerBinding: "plan-cli", PaidBindings: w.paid, BindingReady: w.ready, Vendor: func(b string) string { return w.vendors[b] }, WorkerRules: w.rules, Assignment: w.assignment, Guidance: w.guidance, Unmanaged: w.unmanaged, UnmanagedEvery: w.unmanagedEvery, Policy: w.policy,
 		NewID: func(prefix string) string { *w.ids++; return fmt.Sprintf("%s-%03d", prefix, *w.ids) },
 	})
 	if err != nil {

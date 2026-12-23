@@ -530,6 +530,11 @@ func (c *Controller) reserve(ctx context.Context, st *runState) (bool, error) {
 	}
 	admitted := 0
 	var refused *HostDecision
+	var assign *Assignment
+	if len(sel.Selected) > 0 {
+		assign = c.assignment()
+	}
+	busy := busyBindings(st.proj)
 	for _, s := range sel.Selected {
 		if refused != nil {
 			waits = append(waits, HostWait{TaskID: s.TaskID, Kind: WorkStart, Scope: WaitScopeHost, Reason: refused.Reason,
@@ -548,11 +553,14 @@ func (c *Controller) reserve(ctx context.Context, st *runState) (bool, error) {
 		admitted++
 		tv := st.proj.Task(s.TaskID)
 		attempt := c.d.NewID("att")
+		pt, _ := st.plan.Task(s.TaskID)
 		if _, err := c.record(ctx, st.runID, fact.DispatchReserved, s.TaskID, attempt, "", fact.DispatchReservedPayload{
-			AttemptID: attempt, N: tv.AttemptN + 1, BaseSHA: s.BaseSHA, Branch: "ao/mr/" + attempt, Binding: s.Binding, Reason: s.Reason}); err != nil {
+			AttemptID: attempt, N: tv.AttemptN + 1, BaseSHA: s.BaseSHA, Branch: "ao/mr/" + attempt, Binding: s.Binding, Reason: s.Reason,
+			Choice: c.choose(assign, st.plan, st.proj.Run, pt, busy)}); err != nil {
 			c.waitsChanged(st.runID, c.waits.replaceStarts(st.runID, waits))
 			return true, err
 		}
+		busy[s.Binding]++
 	}
 	c.waitsChanged(st.runID, c.waits.replaceStarts(st.runID, waits))
 	return admitted > 0, nil

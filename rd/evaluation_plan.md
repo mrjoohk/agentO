@@ -2225,3 +2225,25 @@ B23의 S3이다. 설계는 `b23_account_aware_assignment_design.md` 8절. P0 밖
 | 하지 않은 것 | Antigravity worker에게 실제로 일을 시키는 것(구독 사용): 파일 고치기가 작업 트리에 묶이는지, 거절된 뒤에도 일을 끝내는지, 취소 뒤 남는 프로세스가 없는지. 로그인되지 않은 `agy`의 실제 응답(이 PC는 로그인돼 있음) |
 
 진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.114 세 구독의 남은 사용량을 읽고 골랐을 곳을 기록: 엔진과 AO patch b84 (2026-12-23, 새 PC, CL-165)
+
+B23의 S4다. 설계는 `b23_account_aware_assignment_design.md` 5절, 6절, 6.1절, 9절. P0 밖이다. 구독은 쓰지 않았다: 사용량은 프롬프트 없이 읽고, 실제 daemon에서는 계획을 승인하지 않았다. 이 문서와 견본의 사용량 숫자는 모두 지어낸 것이다.
+
+| 항목 | 결과 |
+|---|---|
+| 새 시험(읽기, T-AQ11) | `agy usage --json`의 견본(리셋 시각 없음, 모르는 창, 남은 비율 없음, 깨진 JSON, 낮은 버전에는 묻지 않음), `TestSubscriptionWindowsSayTheirLength`, `TestSubscriptionUsageOfAnAccount`, `TestManagedRunUsageReadsAOsAccountsAndAntigravity`(이메일과 AO의 오류 글은 넘어가지 않음, 답이 없는 확인은 로그아웃이 아님), `TestUsageCacheKeepsTheLastReading`, `TestUsageIsReadOnlyForWorkToAssign`(고정 방식·시작할 태스크 없음·끝난 Run·초안은 읽지 않음, 5분 간격), `TestServiceAsksOnlyTheCLIsInUse` |
+| 새 시험(규칙) | 패키지 `quota` 6개: 설계 6절의 두 예시 표를 그대로 재현, 남길 몫의 줄어듦과 추가 과금의 예외, 여유 폭, 모르는 상태의 순서, 모두 빠진 때의 가장 이른 시각, host의 이유가 남음 |
+| 새 시험(기록, T-AQ12) | 엔진 6개: `TestE2EShadowRecordsWhatUsageWouldHaveChosen`(가는 곳은 `fixed`와 같고 골랐을 곳이 사실에 남음, 재시작 뒤에도 그대로), `TestE2EShadowKnowsTheRun`(한도에 걸린 worker, 같은 회사의 리뷰어), `TestE2EShadowCountsBusyWorkers`, `TestE2EChoicesBeforeTheApproval`, `TestE2EChoicesNotOfADraft`, `TestE2EChoicesOfAProposedVersion`. 서비스 `TestServiceRecordsWhatUsageWouldHaveChosen`(읽기 → 승인 전 비교 → 승인 → 기록, 원격 호출자에게는 계정이 보이지 않음) |
+| 화면 시험 | 문장(8개 언어 모두 값이 채워짐), 준비 상태의 계정 다섯 가지 상태, 승인 전 계획, 시작한 태스크, 그래프 상세. 세 파일 92개 통과, 형 검사 통과. 문자열 31개를 8개 언어로 더함 |
+| 프런트 전체 | 569개 파일: 539개 파일 9,476건 통과, 30개 파일 204건 실패. 실패의 수와 파일이 6.108의 기록과 같고(macOS·설치·main 프로세스 시험 25개, 한국어 로캘·KST에 걸리는 화면 시험 5개), 이번에 바꾼 파일은 없다 |
+| 변이 확인 | 37군데를 하나씩 망가뜨림. 첫 회에 28개를 잡고 4개는 변이 코드가 컴파일되지 않았다. 5개는 시험이 못 잡아 시험을 더했다(host의 이유, 새 버전의 태스크, 고정 방식에서 읽지 않음, 시작할 태스크가 없으면 읽지 않음, 답이 없는 확인). 빠진 9개를 다시 돌려 모두 잡았다 |
+| 실제 daemon | 따로 만든 데이터 폴더와 포트에서 승인 대기 Run 하나(태스크 둘: `any` 셋, `ordered` 둘). Run을 만든 뒤 6초에 세 CLI가 모두 `read`: Codex 주간 하나, Claude 5시간·주간·모델별 주간, Antigravity 묶음 둘의 창 넷. 두 태스크 모두 고른 곳이 나옴. `assignment`가 없는 설정으로 다시 띄우면 사용량도 비교도 없음. 시작한 세션 0, 응답과 daemon 기록에 이메일 없음 |
+| 실제 daemon에서 찾은 것 | 첫 시도의 계획에 검사 오류가 있어 Run이 초안에 머물렀는데도 사용량을 읽었다. 승인할 수 없는 계획 때문에 5분마다 CLI를 부를 이유가 없어, 초안은 읽기와 비교에서 뺐다 |
+| 함께 고친 결함 | F38: 용량 대기의 `resource`를 API가 채우지 않아 화면의 "waits for …"가 나온 적이 없었다(b70부터). `TestRunResponseSaysWhatAWaitWaitsFor` |
+| 화면 확인 | 개발 서버에 견본 Run 둘과 지어낸 사용량을 넣어 봄(daemon 없음, 견본 서버). 영어 밝은 화면(그래프), 영어 어두운 화면의 좁은 폭(실행 중 Run), 한국어(목록)에서 남은 비율 막대, 읽은 시각, 비교 문장이 보이고 가로 넘침 없음. 구역 제목 하나를 고쳤다 |
+| 전체 시험 | 엔진 26개 패키지 통과. engine은 마지막 코드로 189개를 다섯으로 나눠 동시에 돌렸고 실패 0. AO: 서비스 전체 199.2초, 세션 어댑터 57.7초, daemon 4.9초, SQLite 저장소 24.7초, httpd 3.5초. `httpd/controllers` 4개와 `agent/agy` 2개는 전부터 이 PC에서 실패하는 시험이다(controllers의 4개는 b83의 파일로 다시 돌려도 같다). Windows·Linux·macOS용 `go vet` 통과 |
+| AO patch | `b84_managedrun_usage_shadow.patch`(34개 파일). patch 작업 트리 HEAD `5e74145f35`(b84), tree `693f5792cf75bebefc3aed78420020d93b800ef3`. `package_check.sh e16e6f002 5e74145f35`: patch 74개 적용, 같은 tree, 빌드, 서비스 100.521초·httpd 9.300초 통과, PACKAGE CHECK OK |
+| 하지 않은 것 | 실제 Run이 끝까지 도는 동안의 `shadow` 기록(worker가 구독을 씀), 로그아웃된 `agy`의 실제 응답, 계정이 여럿인 실제 AO(이 PC는 회사마다 하나), 실제 daemon의 응답으로 화면을 띄우는 것(견본 서버로 봄) |
+
+진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.

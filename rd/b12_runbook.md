@@ -380,6 +380,7 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F35 | 실측이 아니라 B23 설계 검토(2026-12-21)에서 코드로 찾음. 리뷰어가 worker와 다른 회사인지를 binding의 **이름**으로 견준다. 시험 설정의 `worker-claude`와 `review-claude`는 이름이 달라서, 같은 Claude인데도 최종 패키지에 `different_provider`로 적힌다(`engine/integrate.go`). 다른 회사의 리뷰를 요구하는 태스크(`provider_must_differ`)가 한도에 걸리면 `worker-claude`로 넘어가는 것도 막지 못한다(`router/handoff.go`: 규칙 함수를 그 이름들로 불러 확인). 리뷰 정책 `different_provider`는 리뷰를 시작할 때 확인하지 않는다. 지금까지의 실측은 worker가 모두 Codex라 드러나지 않았다 | 고침(12-21, b79, CL-159, 6.109): 모델 회사로 견준다. 모르면 다르다고 하지 않는다. 계획 검사, 인계, 리뷰 시작에서 막고 최종 패키지에 양쪽 회사를 적는다. 실제 Claude worker로는 아직 |
 | F36 | 19차에서 찾음. 새 계획 버전의 미리보기에서 끝낼 attempt 목록 `stop`은 `T03/att-55f56b7fc309`처럼 "태스크/attempt"인데, 계획 그래프(b78)는 태스크 ID와 그대로 견줬다. 그 태스크의 상세에 "Attempts that end" 줄이 빠지고, `stop`에만 있는 태스크는 구분 표시도 받지 못한다. 화면 시험의 견본이 `stop`을 태스크 ID로 줬다 | 고침(12-21, b80, CL-160, 6.110): `/` 앞을 태스크로 읽는다. 실제 데이터로 확인 |
 | F37 | 19차에서 찾음. 계획 그래프는 "실행 중" 고리와 들어오는 선의 흐르는 점을 태스크의 상태 이름으로만 붙인다. 새 버전이 걸려 worker가 끝난 뒤 멈춘 `implementing`(`wait_reason` `plan_migration_proposed`, turn 닫힘, 19차에서 3분 29초)과 검증 슬롯을 기다리는 `validating`도 실행 중으로 그린다. 태스크 목록 줄과 상세는 대기 사유를 보인다 | 다음 단계에서 정함. 후보: 태스크에 `wait_reason`이나 `hold_reason`이 있으면 고리와 흐르는 점을 붙이지 않는다 |
+| F38 | 실측이 아니라 B23의 S4를 만들며(2026-12-22) 코드로 찾음. 용량 대기의 `resource`(worker 자리, 검증 자리, 메모리)를 AO의 응답 변환(`runResponse`)이 채우지 않아, b70(CL-144)에서 만든 화면의 "waits for …"가 실제 daemon에서는 나온 적이 없다. 대기 사유와 설명은 나왔다. 화면 시험은 견본에 값을 넣어 주므로 잡지 못했다 | 고침(12-23, b84, CL-165, 6.114): 값을 넘기고, 응답 변환을 직접 보는 시험을 더함 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 

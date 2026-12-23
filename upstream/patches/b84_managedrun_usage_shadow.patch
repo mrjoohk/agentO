@@ -1,0 +1,2970 @@
+diff --git a/backend/internal/adapters/agent/agy/usage.go b/backend/internal/adapters/agent/agy/usage.go
+new file mode 100644
+index 0000000000..b24e732063
+--- /dev/null
++++ b/backend/internal/adapters/agent/agy/usage.go
+@@ -0,0 +1,120 @@
++package agy
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os/exec"
++	"strings"
++	"time"
++
++	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
++)
++
++// UsageWindow is one limit of the signed-in Antigravity account.
++type UsageWindow struct {
++	// Group is the models that share the limit: "gemini", or "3p" for the
++	// Claude and GPT models.
++	Group string
++	// ID is agy's name of the limit ("gemini-weekly").
++	ID string
++	// Length is how long the limit's window is.
++	Length time.Duration
++	// Remaining is the share left of it, 0 to 1.
++	Remaining float64
++	// ResetsAt is when it starts over; nil while it has not been used.
++	ResetsAt *time.Time
++}
++
++// ErrNoUsage means the installed agy is older than the command that tells
++// the usage (currentCLI).
++var ErrNoUsage = errors.New("this agy does not tell its usage")
++
++// usageLengths are the windows agy reports, by its words.
++var usageLengths = map[string]time.Duration{"5h": 5 * time.Hour, "weekly": 7 * 24 * time.Hour}
++
++// Usage reads what is left of the account's limits with `agy usage --json`.
++// It asks no model and starts no conversation; --no-server keeps it from
++// starting agy's shared background server. ctx bounds it.
++func Usage(ctx context.Context, binary string) ([]UsageWindow, error) {
++	return readUsage(ctx, binary, installedCLI, execUsage)
++}
++
++func readUsage(ctx context.Context, binary string, cli *cliVersions, run runCLI) ([]UsageWindow, error) {
++	if !cli.current(ctx, binary) {
++		return nil, ErrNoUsage
++	}
++	out, exit, err := run(ctx, binary, "--no-server", "usage", "--json")
++	if err != nil {
++		return nil, err
++	}
++	if exit != 0 {
++		return nil, fmt.Errorf("agy usage ended with %d", exit)
++	}
++	return parseUsage(out)
++}
++
++// execUsage runs agy for its standard output only: a warning beside the JSON
++// must not spoil it.
++func execUsage(ctx context.Context, binary string, args ...string) ([]byte, int, error) {
++	out, err := aoprocess.CommandContext(ctx, binary, args...).Output()
++	if ctx.Err() != nil {
++		return nil, -1, ctx.Err()
++	}
++	var exit *exec.ExitError
++	if errors.As(err, &exit) {
++		return out, exit.ExitCode(), nil
++	}
++	if err != nil {
++		return nil, -1, err
++	}
++	return out, 0, nil
++}
++
++// parseUsage reads agy's answer. A limit without a share, of a length this
++// does not know or without a group is left out: a guess would steer work.
++func parseUsage(out []byte) ([]UsageWindow, error) {
++	var body struct {
++		Status  string `json:"status"`
++		Command struct {
++			Data struct {
++				Groups []struct {
++					Buckets []struct {
++						ID        string   `json:"id"`
++						Window    string   `json:"window"`
++						Remaining *float64 `json:"remaining_fraction"`
++						ResetTime string   `json:"reset_time"`
++					} `json:"buckets"`
++				} `json:"groups"`
++			} `json:"data"`
++		} `json:"command"`
++	}
++	if err := json.Unmarshal(out, &body); err != nil {
++		return nil, fmt.Errorf("agy usage: %w", err)
++	}
++	if body.Status != "SUCCESS" {
++		return nil, fmt.Errorf("agy usage answered %q", body.Status)
++	}
++	windows := []UsageWindow{}
++	for _, g := range body.Command.Data.Groups {
++		for _, b := range g.Buckets {
++			group, ok := strings.CutSuffix(b.ID, "-"+b.Window)
++			length := usageLengths[b.Window]
++			if !ok || group == "" || length == 0 || b.Remaining == nil {
++				continue
++			}
++			w := UsageWindow{Group: group, ID: b.ID, Length: length, Remaining: min(max(*b.Remaining, 0), 1)}
++			if b.ResetTime != "" {
++				at, err := time.Parse(time.RFC3339, b.ResetTime)
++				if err != nil {
++					continue
++				}
++				at = at.UTC()
++				w.ResetsAt = &at
++			}
++			windows = append(windows, w)
++		}
++	}
++	return windows, nil
++}
+diff --git a/backend/internal/adapters/agent/agy/usage_test.go b/backend/internal/adapters/agent/agy/usage_test.go
+new file mode 100644
+index 0000000000..5e57c2b50b
+--- /dev/null
++++ b/backend/internal/adapters/agent/agy/usage_test.go
+@@ -0,0 +1,93 @@
++package agy
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++)
++
++// usageAnswer is agy 1.6.2's answer in form, with made-up numbers: one group
++// in use, one not used yet (no reset time), and entries this does not know.
++const usageAnswer = `{"conversation_id":"","status":"SUCCESS","response":"text","num_turns":0,"usage":{"total_tokens":0},
++ "command":{"name":"usage","data":{"description":"d","groups":[
++  {"name":"Gemini Models","buckets":[
++   {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.625,"reset_time":"2030-01-08T12:00:00Z"},
++   {"id":"gemini-5h","window":"5h","remaining_fraction":1,"reset_time":"2030-01-07T21:30:00+09:00"},
++   {"id":"gemini-monthly","window":"monthly","remaining_fraction":0.1},
++   {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.2,"reset_time":"soon"}]},
++  {"name":"Claude and GPT models","buckets":[
++   {"id":"3p-weekly","window":"weekly","remaining_fraction":1},
++   {"id":"3p-5h","window":"5h"},
++   {"id":"other","window":"5h","remaining_fraction":0.5}]}]}}}`
++
++// T-AQ11 (Antigravity).
++func TestUsageReadsTheLimits(t *testing.T) {
++	var asked []string
++	cli := &scriptCLI{version: "1.6.2"}
++	got, err := readUsage(context.Background(), "agy", &cliVersions{run: cli.run, seen: map[string]cliVersionEntry{}},
++		func(_ context.Context, _ string, args ...string) ([]byte, int, error) {
++			asked = append(asked, strings.Join(args, " "))
++			return []byte(usageAnswer), 0, nil
++		})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var lines []string
++	for _, w := range got {
++		reset := "-"
++		if w.ResetsAt != nil {
++			reset = w.ResetsAt.Format(time.RFC3339)
++		}
++		lines = append(lines, fmt.Sprintf("%s %s %s %v %s", w.Group, w.ID, w.Length, w.Remaining, reset))
++	}
++	want := "gemini gemini-weekly 168h0m0s 0.625 2030-01-08T12:00:00Z\ngemini gemini-5h 5h0m0s 1 2030-01-07T12:30:00Z\n3p 3p-weekly 168h0m0s 1 -"
++	if strings.Join(lines, "\n") != want {
++		t.Fatalf("windows\n%s", strings.Join(lines, "\n"))
++	}
++	if strings.Join(asked, "|") != "--no-server usage --json" {
++		t.Fatalf("asked %v", asked)
++	}
++}
++
++func TestUsageSaysWhenItCannotTell(t *testing.T) {
++	for name, tc := range map[string]struct {
++		version, out string
++		exit         int
++		err          error
++		want         string
++		asked        bool
++	}{
++		"older agy":    {"1.5.9", usageAnswer, 0, nil, ErrNoUsage.Error(), false},
++		"broken JSON":  {"1.6.2", usageAnswer[:200], 0, nil, "agy usage: ", true},
++		"not JSON":     {"1.6.2", "Please sign in", 0, nil, "agy usage: ", true},
++		"another end":  {"1.6.2", usageAnswer, 1, nil, "ended with 1", true},
++		"no success":   {"1.6.2", `{"status":"ERROR"}`, 0, nil, `answered "ERROR"`, true},
++		"did not run":  {"1.6.2", "", -1, errors.New("timeout"), "timeout", true},
++		"no groups ok": {"1.6.2", `{"status":"SUCCESS"}`, 0, nil, "", true},
++	} {
++		t.Run(name, func(t *testing.T) {
++			asked := false
++			cli := &scriptCLI{version: tc.version}
++			got, err := readUsage(context.Background(), "agy", &cliVersions{run: cli.run, seen: map[string]cliVersionEntry{}},
++				func(context.Context, string, ...string) ([]byte, int, error) {
++					asked = true
++					return []byte(tc.out), tc.exit, tc.err
++				})
++			if asked != tc.asked {
++				t.Fatalf("asked %v", asked)
++			}
++			if tc.want == "" {
++				if err != nil || got == nil || len(got) != 0 {
++					t.Fatalf("windows %v, %v", got, err)
++				}
++				return
++			}
++			if err == nil || !strings.Contains(err.Error(), tc.want) || got != nil {
++				t.Fatalf("windows %v, error %v", got, err)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/daemon/daemon.go b/backend/internal/daemon/daemon.go
+index 885c2d6d4c..0f2c5f696e 100644
+--- a/backend/internal/daemon/daemon.go
++++ b/backend/internal/daemon/daemon.go
+@@ -657,7 +657,7 @@ func Run(buildVersion string) error {
+ 		stop()
+ 		<-reportDeliveryDone
+ 	}()
+-	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, agentSvc, cdcPipe.Broadcaster, log)
++	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, agentSvc, agentAccountSvc, cdcPipe.Broadcaster, log)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 9576880077..cf3e465fc7 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -11,6 +11,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	agyagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+@@ -19,6 +20,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
+ 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
++	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+@@ -45,7 +47,7 @@ var (
+ // through AO's process package (SEAM-09: no console windows on Windows), its
+ // workers are AO sessions (B15). Unreadable settings disable managed runs
+ // (logged) instead of stopping the daemon.
+-func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, agents *agentsvc.Service, events *cdc.Broadcaster, log *slog.Logger) (*managedrunsvc.Service, error) {
++func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, agents *agentsvc.Service, accounts *agentaccounts.Service, events *cdc.Broadcaster, log *slog.Logger) (*managedrunsvc.Service, error) {
+ 	mgr, ok := sessions.(managedrunsession.SessionManager)
+ 	if !ok {
+ 		return nil, errors.New("managed runs: session manager lacks spawn, semantic send or kill")
+@@ -71,6 +73,7 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		Logger:   log,
+ 		CLIReady: managedRunCLIReadiness(agents),
+ 		Registry: managedRunRegistry(store),
++		Usage:    managedRunUsage(accounts, readAgyUsage, log),
+ 		Sessions: func(ctx context.Context, projectID string) ([]managedrunsvc.ProjectSession, error) {
+ 			recs, err := store.ListSessions(ctx, domain.ProjectID(projectID))
+ 			if err != nil {
+@@ -168,6 +171,72 @@ func managedRunRegistry(store managedRunRegistryStore) func(context.Context) (ma
+ 	}
+ }
+ 
++// managedRunAccounts lists AO's accounts with what is left of them.
++type managedRunAccounts interface {
++	List(ctx context.Context, refresh bool) ([]agentaccounts.AccountView, error)
++}
++
++// managedRunUsage reads what is left of the subscriptions (B23 S4). AO's
++// account service asks Codex and Claude and reuses its own reading for five
++// minutes; Antigravity, which AO has no accounts of, tells it through its
++// CLI. Neither uses the subscription. Accounts are passed on by ID; e-mails
++// and AO's error texts, which can hold one, are not.
++func managedRunUsage(accounts managedRunAccounts, readAgy func(context.Context) ([]agyagent.UsageWindow, error), log *slog.Logger) func(context.Context, []string) []managedrunsvc.AccountUsage {
++	fromAO := func(ctx context.Context, clis []string) []managedrunsvc.AccountUsage {
++		views, err := accounts.List(ctx, false)
++		if err != nil {
++			log.Warn("managed runs: AO's accounts could not be read", "err", err)
++			return nil
++		}
++		var out []managedrunsvc.AccountUsage
++		for _, v := range views {
++			// "signed out" is AO's finding; a check that did not answer, or a
++			// folder that holds another login, leaves the state unknown.
++			signedOut := !v.SignedIn && v.IdentityErr == "" && v.LimitsErr != ""
++			u := managedrunsvc.SubscriptionUsage(v.Account.Provider, v.Account.ID, v.Limits, signedOut)
++			if slices.Contains(clis, u.CLI) {
++				out = append(out, u)
++			}
++		}
++		return out
++	}
++	return func(ctx context.Context, clis []string) []managedrunsvc.AccountUsage {
++		var wg sync.WaitGroup
++		var ao, agy []managedrunsvc.AccountUsage
++		if slices.Contains(clis, string(domain.HarnessCodex)) || slices.Contains(clis, string(domain.HarnessClaudeCode)) {
++			wg.Go(func() { ao = fromAO(ctx, clis) })
++		}
++		if slices.Contains(clis, string(domain.HarnessAgy)) {
++			wg.Go(func() {
++				u := managedrunsvc.AccountUsage{CLI: string(domain.HarnessAgy), Account: managedrunsvc.AgyAccount}
++				windows, err := readAgy(ctx)
++				if err != nil {
++					log.Warn("managed runs: Antigravity's usage could not be read", "err", err)
++					u.Failed = true
++				} else {
++					u.ReadAt = time.Now().UTC()
++				}
++				for _, w := range windows {
++					u.Windows = append(u.Windows, managedrunsvc.UsageWindow{ID: w.ID, Group: w.Group, Minutes: int(w.Length / time.Minute),
++						Remaining: w.Remaining, ResetsAt: w.ResetsAt})
++				}
++				agy = []managedrunsvc.AccountUsage{u}
++			})
++		}
++		wg.Wait()
++		return append(ao, agy...)
++	}
++}
++
++// readAgyUsage asks the installed Antigravity CLI.
++func readAgyUsage(ctx context.Context) ([]agyagent.UsageWindow, error) {
++	binary, err := agyagent.New().ResolveBinary(ctx)
++	if err != nil {
++		return nil, err
++	}
++	return agyagent.Usage(ctx, binary)
++}
++
+ // managedRunSessionChanges passes the sessions AO's change feed reports as
+ // updated (B01) to the managed runs, which step the run whose worker turn is
+ // open there. Only a change of the session's activity state or of its end
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index 58c3de0d1d..cc1386dc80 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -3,15 +3,18 @@ package daemon
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"log/slog"
+ 	"reflect"
+ 	"slices"
+ 	"testing"
+ 	"time"
+ 
++	agyagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
+ )
+@@ -353,3 +356,80 @@ func TestManagedRunRegistryReadsModelsAndAccountsFromTheStore(t *testing.T) {
+ 		t.Fatal("a broken model list was read")
+ 	}
+ }
++
++type accountList struct {
++	views []agentaccounts.AccountView
++	err   error
++	calls int
++}
++
++func (a *accountList) List(_ context.Context, refresh bool) ([]agentaccounts.AccountView, error) {
++	a.calls++
++	if refresh {
++		return nil, errors.New("AO's own reading must be reused")
++	}
++	return a.views, a.err
++}
++
++// B23 S4: the usage of the CLIs asked for, from AO's account service and from
++// Antigravity's CLI. An account is named by its ID; its e-mail, and AO's
++// error text that can hold one, stay behind. Only AO's plain "signed out" is
++// one: a check without an answer leaves the account unknown.
++func TestManagedRunUsageReadsAOsAccountsAndAntigravity(t *testing.T) {
++	ctx := context.Background()
++	at := time.Date(2030, 1, 7, 12, 0, 0, 0, time.UTC)
++	reset := at.Add(24 * time.Hour)
++	account := func(id string, p domain.AgentAccountProvider) domain.AgentAccount {
++		return domain.AgentAccount{ID: id, Provider: p, Email: "dev@example.com"}
++	}
++	list := &accountList{views: []agentaccounts.AccountView{
++		{Account: account("device-claude", domain.AgentAccountProviderClaude), SignedIn: true, Limits: &domain.AgentAccountLimits{FetchedAt: at,
++			Windows: []domain.AgentAccountLimitWindow{{ID: "seven_day", UsedPercent: 25, ResetsAt: &reset}}}},
++		{Account: account("acc-out", domain.AgentAccountProviderClaude), LimitsErr: "signed out"},
++		{Account: account("acc-other", domain.AgentAccountProviderClaude), IdentityErr: "the folder is now signed in as dev@example.com"},
++		{Account: account("acc-asked", domain.AgentAccountProviderClaude), IdentityErr: "timeout", LimitsErr: "signed out"},
++		{Account: account("acc-slow", domain.AgentAccountProviderClaude), SignedIn: true, LimitsErr: "timeout"},
++		{Account: account("device-codex", domain.AgentAccountProviderCodex), SignedIn: true, Limits: &domain.AgentAccountLimits{FetchedAt: at}},
++	}}
++	var agyErr error
++	asked := 0
++	read := managedRunUsage(list, func(context.Context) ([]agyagent.UsageWindow, error) {
++		asked++
++		if agyErr != nil {
++			return nil, agyErr
++		}
++		return []agyagent.UsageWindow{{Group: "gemini", ID: "gemini-5h", Length: 5 * time.Hour, Remaining: .5, ResetsAt: &reset}}, nil
++	}, slog.New(slog.DiscardHandler))
++
++	got := read(ctx, []string{"claude-code", "agy"})
++	if len(got) != 6 {
++		t.Fatalf("usage %+v", got)
++	}
++	agy := got[5]
++	if agy.ReadAt.IsZero() {
++		t.Fatalf("Antigravity %+v", agy)
++	}
++	got[5].ReadAt = at
++	want := []managedrunsvc.AccountUsage{
++		{CLI: "claude-code", Account: "device-claude", ReadAt: at, Windows: []managedrunsvc.UsageWindow{{ID: "seven_day", Minutes: 7 * 24 * 60, Remaining: .75, ResetsAt: &reset}}},
++		{CLI: "claude-code", Account: "acc-out", SignedOut: true},
++		{CLI: "claude-code", Account: "acc-other", Failed: true},
++		{CLI: "claude-code", Account: "acc-asked", Failed: true},
++		{CLI: "claude-code", Account: "acc-slow", Failed: true},
++		{CLI: "agy", Account: managedrunsvc.AgyAccount, ReadAt: at, Windows: []managedrunsvc.UsageWindow{{ID: "gemini-5h", Group: "gemini", Minutes: 300, Remaining: .5, ResetsAt: &reset}}},
++	}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("usage\n%+v, want\n%+v", got, want)
++	}
++	if got := read(ctx, []string{"codex"}); len(got) != 1 || got[0].Account != "device-codex" || asked != 1 || list.calls != 2 {
++		t.Fatalf("codex alone %+v (agy asked %d times)", got, asked)
++	}
++	agyErr = agyagent.ErrNoUsage
++	if got := read(ctx, []string{"agy"}); len(got) != 1 || !got[0].Failed || !got[0].ReadAt.IsZero() || list.calls != 2 {
++		t.Fatalf("Antigravity without an answer %+v (AO asked %d times)", got, list.calls)
++	}
++	list.err = errors.New("store")
++	if got := read(ctx, []string{"codex"}); len(got) != 0 {
++		t.Fatalf("AO without an answer %+v", got)
++	}
++}
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index ff28c39630..1ad0fb5524 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -19150,6 +19150,10 @@ components:
+             for a project without one.
+         projectId:
+           type: string
++        usage:
++          $ref: '#/components/schemas/ManagedRunUsage'
++          description: What was last read of the subscriptions the project's workers
++            use; left out when the project does not compare workers (assignment.mode).
+       required:
+       - projectId
+       - bindings
+@@ -19210,6 +19214,14 @@ components:
+           items:
+             $ref: '#/components/schemas/ManagedRunActivity'
+           type: array
++        choices:
++          description: 'Where the tasks that wait to start would go now if what is
++            left of the subscriptions decided, in the order of the plan''s tasks:
++            observations beside the derived state, not recorded facts. Empty when
++            the project does not compare workers (assignment.mode).'
++          items:
++            $ref: '#/components/schemas/ManagedRunTaskChoice'
++          type: array
+         cleanup:
+           description: 'The last cleanup a finished run recorded: its fact sequence
+             (seq), when (at) and what was done with each attempt work tree and its
+@@ -19256,6 +19268,7 @@ components:
+       - hostWaits
+       - activities
+       - workerWaits
++      - choices
+       - lastSeq
+       - hostRef
+       type: object
+@@ -19322,6 +19335,107 @@ components:
+       - lastSeq
+       - hostRef
+       type: object
++    ManagedRunTaskChoice:
++      properties:
++        choice:
++          description: 'The comparison, in the form a task''s recorded one has in
++            the projection (choice): mode, fit (any, ordered), picked, back_at, and
++            options in order, the pick first: binding, account, quota_key, excluded
++            (why it cannot be taken), score, window, window_minutes, remaining (0
++            to 1), resets_at, read_at. A remote caller gets no account and no quota_key.'
++        taskId:
++          type: string
++      required:
++      - taskId
++      - choice
++      type: object
++    ManagedRunUsage:
++      properties:
++        accounts:
++          items:
++            $ref: '#/components/schemas/ManagedRunUsageAccount'
++          type: array
++        mode:
++          description: 'How usage takes part in the assignment. shadow: a task goes
++            to its first worker, and where usage would have sent it is recorded.'
++          enum:
++          - shadow
++          type: string
++      required:
++      - mode
++      - accounts
++      type: object
++    ManagedRunUsageAccount:
++      properties:
++        account:
++          description: AO's ID of the account; left out for a remote caller.
++          type: string
++        cli:
++          type: string
++        extraUsage:
++          description: Use beyond the subscription is billed.
++          type: boolean
++        failed:
++          description: The last try to read it did not answer; what is shown is from
++            before.
++          type: boolean
++        readAt:
++          format: date-time
++          type:
++          - "null"
++          - string
++        resetCredits:
++          description: Codex's usage-limit resets. They are never spent by a run.
++          type:
++          - "null"
++          - integer
++        state:
++          description: 'stale: read too long ago to compare with.'
++          enum:
++          - read
++          - stale
++          - unread
++          - signed_out
++          type: string
++        windows:
++          items:
++            $ref: '#/components/schemas/ManagedRunUsageWindow'
++          type: array
++      required:
++      - cli
++      - state
++      - windows
++      type: object
++    ManagedRunUsageWindow:
++      properties:
++        group:
++          description: The part of the account's models it is for; left out when it
++            is for all.
++          type: string
++        id:
++          type: string
++        minutes:
++          description: The length of the limit's window.
++          type: integer
++        model:
++          description: The model or family of models it is for; left out when it is
++            for all.
++          type: string
++        remaining:
++          description: The share left, 0 to 1.
++          format: double
++          type: number
++        resetsAt:
++          description: When it starts over; left out while it has not been used.
++          format: date-time
++          type:
++          - "null"
++          - string
++      required:
++      - id
++      - minutes
++      - remaining
++      type: object
+     MarkAllNotificationsReadRequest:
+       properties:
+         ids:
+diff --git a/backend/internal/httpd/apispec/specgen/build.go b/backend/internal/httpd/apispec/specgen/build.go
+index adabc9704a..a44947e62a 100644
+--- a/backend/internal/httpd/apispec/specgen/build.go
++++ b/backend/internal/httpd/apispec/specgen/build.go
+@@ -322,6 +322,10 @@ var schemaNames = map[string]string{ //nolint:gosec // Public OpenAPI type names
+ 	"ControllersManagedRunPool":                            "ManagedRunPool",
+ 	"ControllersManagedRunPoolModel":                       "ManagedRunPoolModel",
+ 	"ControllersManagedRunPoolAccount":                     "ManagedRunPoolAccount",
++	"ControllersManagedRunTaskChoice":                      "ManagedRunTaskChoice",
++	"ControllersManagedRunUsage":                           "ManagedRunUsage",
++	"ControllersManagedRunUsageAccount":                    "ManagedRunUsageAccount",
++	"ControllersManagedRunUsageWindow":                     "ManagedRunUsageWindow",
+ 	"ControllersManagedRunPlanDocumentResponse":            "ManagedRunPlanDocumentResponse",
+ 	"ControllersManagedRunCommandRequest":                  "ManagedRunCommandRequest",
+ 	"ControllersManagedRunCommandResponse":                 "ManagedRunCommandResponse",
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 01032f0878..bb06b58504 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3951,12 +3951,19 @@ type ManagedRunResponse struct {
+ 	HostWaits          []ManagedRunHostWait   `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
+ 	Activities         []ManagedRunActivity   `json:"activities" description:"Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded."`
+ 	WorkerWaits        []ManagedRunWorkerWait `json:"workerWaits" description:"Requests of the run's workers that wait for the owner's answer, in the order of the plan's tasks: observations beside the derived state, not recorded facts. The owner answers in the worker's AO session."`
++	Choices            []ManagedRunTaskChoice `json:"choices" description:"Where the tasks that wait to start would go now if what is left of the subscriptions decided, in the order of the plan's tasks: observations beside the derived state, not recorded facts. Empty when the project does not compare workers (assignment.mode)."`
+ 	LastSeq            int64                  `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
+ 	HostRef            string                 `json:"hostRef"`
+ 	Cleanup            any                    `json:"cleanup,omitempty" description:"The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now."`
+ 	PlanningRoundsLeft *int64                 `json:"planningRoundsLeft,omitempty" description:"How many more plans the run may be proposed (limits.max_planning_rounds and grants, less every proposal so far; a withdrawal is not one), told while its plan waits for approval or a new plan version can be asked for. With none left the planning agent is not asked for another plan."`
+ }
+ 
++// ManagedRunTaskChoice is how the workers of one task compare now.
++type ManagedRunTaskChoice struct {
++	TaskID string `json:"taskId"`
++	Choice any    `json:"choice" description:"The comparison, in the form a task's recorded one has in the projection (choice): mode, fit (any, ordered), picked, back_at, and options in order, the pick first: binding, account, quota_key, excluded (why it cannot be taken), score, window, window_minutes, remaining (0 to 1), resets_at, read_at. A remote caller gets no account and no quota_key."`
++}
++
+ // ManagedRunChangesQuery is the reconnecting client's cursor.
+ type ManagedRunChangesQuery struct {
+ 	Since int64 `query:"since" required:"true" description:"The last fact sequence of the run the client has seen."`
+@@ -4093,6 +4100,7 @@ type ManagedRunReadinessResponse struct {
+ 	ProjectID string                       `json:"projectId"`
+ 	Bindings  []ManagedRunBindingReadiness `json:"bindings"`
+ 	Pool      *ManagedRunPool              `json:"pool,omitempty" description:"The candidate list made from what AO has registered; left out for a project without one."`
++	Usage     *ManagedRunUsage             `json:"usage,omitempty" description:"What was last read of the subscriptions the project's workers use; left out when the project does not compare workers (assignment.mode)."`
+ }
+ 
+ // ManagedRunPool is a project's candidate list: the models AO has registered
+@@ -4127,6 +4135,35 @@ type ManagedRunPoolAccount struct {
+ 	Excluded bool   `json:"excluded"`
+ }
+ 
++// ManagedRunUsage is what was last read of the subscriptions a project's
++// workers use.
++type ManagedRunUsage struct {
++	Mode     string                   `json:"mode" enum:"shadow" description:"How usage takes part in the assignment. shadow: a task goes to its first worker, and where usage would have sent it is recorded."`
++	Accounts []ManagedRunUsageAccount `json:"accounts"`
++}
++
++// ManagedRunUsageAccount is one account and what is left of it.
++type ManagedRunUsageAccount struct {
++	CLI          string                  `json:"cli"`
++	Account      string                  `json:"account,omitempty" description:"AO's ID of the account; left out for a remote caller."`
++	State        string                  `json:"state" enum:"read,stale,unread,signed_out" description:"stale: read too long ago to compare with."`
++	Failed       bool                    `json:"failed,omitempty" description:"The last try to read it did not answer; what is shown is from before."`
++	ReadAt       *time.Time              `json:"readAt,omitempty"`
++	ExtraUsage   bool                    `json:"extraUsage,omitempty" description:"Use beyond the subscription is billed."`
++	ResetCredits *int64                  `json:"resetCredits,omitempty" description:"Codex's usage-limit resets. They are never spent by a run."`
++	Windows      []ManagedRunUsageWindow `json:"windows"`
++}
++
++// ManagedRunUsageWindow is one limit of an account.
++type ManagedRunUsageWindow struct {
++	ID        string     `json:"id"`
++	Group     string     `json:"group,omitempty" description:"The part of the account's models it is for; left out when it is for all."`
++	Model     string     `json:"model,omitempty" description:"The model or family of models it is for; left out when it is for all."`
++	Minutes   int        `json:"minutes" description:"The length of the limit's window."`
++	Remaining float64    `json:"remaining" description:"The share left, 0 to 1."`
++	ResetsAt  *time.Time `json:"resetsAt,omitempty" description:"When it starts over; left out while it has not been used."`
++}
++
+ // ManagedRunRemoteResponse is the state of remote access to managed runs.
+ type ManagedRunRemoteResponse struct {
+ 	State        string   `json:"state" enum:"disabled,ready"`
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 7c60c6d383..1153911272 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -137,7 +137,7 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 	waits := make([]ManagedRunHostWait, 0, len(d.HostWaits))
+ 	for _, x := range d.HostWaits {
+ 		waits = append(waits, ManagedRunHostWait{TaskID: x.TaskID, Kind: string(x.Kind), Scope: x.Scope, Reason: x.Reason,
+-			Detail: x.Detail, Since: x.Since, Seen: x.Seen})
++			Detail: x.Detail, Resource: x.Resource, Since: x.Since, Seen: x.Seen})
+ 	}
+ 	acts := make([]ManagedRunActivity, 0, len(d.Activities))
+ 	for _, x := range d.Activities {
+@@ -153,7 +153,11 @@ func runResponse(d managedrunsvc.RunDetail) ManagedRunResponse {
+ 		}
+ 		workers = append(workers, w)
+ 	}
+-	out := ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, Activities: acts, WorkerWaits: workers,
++	choices := make([]ManagedRunTaskChoice, 0, len(d.Choices))
++	for _, x := range d.Choices {
++		choices = append(choices, ManagedRunTaskChoice{TaskID: x.TaskID, Choice: x.Choice})
++	}
++	out := ManagedRunResponse{Projection: d.Projection, PendingDecisions: decisions, HostWaits: waits, Activities: acts, WorkerWaits: workers, Choices: choices,
+ 		LastSeq: d.LastSeq, HostRef: d.HostRef, PlanningRoundsLeft: d.PlanningRoundsLeft}
+ 	if d.Cleanup != nil {
+ 		out.Cleanup = d.Cleanup
+@@ -287,6 +291,17 @@ func (c *ManagedRunsController) readiness(w http.ResponseWriter, r *http.Request
+ 			out.Pool.Accounts = append(out.Pool.Accounts, ManagedRunPoolAccount(a))
+ 		}
+ 	}
++	if u := pr.Usage; u != nil {
++		out.Usage = &ManagedRunUsage{Mode: u.Mode, Accounts: make([]ManagedRunUsageAccount, 0, len(u.Accounts))}
++		for _, a := range u.Accounts {
++			x := ManagedRunUsageAccount{CLI: a.CLI, Account: a.Account, State: a.State, Failed: a.Failed, ReadAt: a.ReadAt,
++				ExtraUsage: a.ExtraUsage, ResetCredits: a.ResetCredits, Windows: make([]ManagedRunUsageWindow, 0, len(a.Windows))}
++			for _, w := range a.Windows {
++				x.Windows = append(x.Windows, ManagedRunUsageWindow(w))
++			}
++			out.Usage.Accounts = append(out.Usage.Accounts, x)
++		}
++	}
+ 	envelope.WriteJSON(w, http.StatusOK, out)
+ }
+ 
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 4b9ce62393..71cb8644aa 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -17,6 +17,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/hostcap"
++	"github.com/aoagents/agent-orchestrator/managedrun/quota"
+ )
+ 
+ type fakeManagedRuns struct {
+@@ -35,6 +36,8 @@ type fakeManagedRuns struct {
+ 	// whether the caller was marked remote.
+ 	watch       *fakeWatch
+ 	watchRemote []bool
++	// usage is what Readiness tells of the subscriptions.
++	usage *managedrunsvc.UsageReadiness
+ }
+ 
+ func (f *fakeManagedRuns) WatchChanges(ctx context.Context) (managedrunsvc.ChangeWatch, error) {
+@@ -141,7 +144,7 @@ func (f *fakeManagedRuns) Readiness(_ context.Context, projectID string) (manage
+ 	}
+ 	return managedrunsvc.ProjectReadiness{ProjectID: projectID, Bindings: []managedrunsvc.BindingReadiness{
+ 		{Binding: "worker-cli", Role: "worker", CLI: "codex", State: managedrunsvc.CLIReady},
+-		{Binding: "review-cli", Role: "reviewer", CLI: "claude-code", State: managedrunsvc.CLINotReady, Reason: "not signed in"}}}, nil
++		{Binding: "review-cli", Role: "reviewer", CLI: "claude-code", State: managedrunsvc.CLINotReady, Reason: "not signed in"}}, Usage: f.usage}, nil
+ }
+ 
+ func (f *fakeManagedRuns) RemoteStatus(context.Context) managedrunsvc.RemoteStatus {
+@@ -423,6 +426,42 @@ func TestManagedRunReconnectAndRemoteRoutes(t *testing.T) {
+ 	}
+ }
+ 
++// B12 F38: a capacity wait says what it waits for (b70); the field was in the
++// API's form but never filled.
++func TestRunResponseSaysWhatAWaitWaitsFor(t *testing.T) {
++	out := runResponse(managedrunsvc.RunDetail{HostWaits: []engine.HostWait{{TaskID: "T01", Kind: engine.WorkStart, Scope: engine.WaitScopeHost, Reason: "host_workers", Resource: "worker_slots"}}})
++	if len(out.HostWaits) != 1 || out.HostWaits[0].Resource != "worker_slots" {
++		t.Fatalf("waits %+v", out.HostWaits)
++	}
++}
++
++// B23 S4: what was read of the subscriptions, and where the waiting tasks
++// would go by it, reach the screen in one form.
++func TestReadinessAndRunTellTheUsage(t *testing.T) {
++	at, reset, credits := time.Date(2030, 1, 7, 12, 0, 0, 0, time.UTC), time.Date(2030, 1, 8, 12, 0, 0, 0, time.UTC), int64(2)
++	svc := &fakeManagedRuns{}
++	h := managedRunRouter(svc)
++	svc.usage = &managedrunsvc.UsageReadiness{Mode: "shadow", Accounts: []managedrunsvc.UsageAccount{
++		{CLI: "codex", Account: "device-codex", State: "read", Failed: true, ReadAt: &at, ExtraUsage: true, ResetCredits: &credits,
++			Windows: []managedrunsvc.UsageAccountWindow{{ID: "weekly", Group: "g", Model: "m", Minutes: 10080, Remaining: .7, ResetsAt: &reset}}},
++		{CLI: "agy", State: "unread"}}}
++	w := serve(h, http.MethodGet, "/api/v1/managed-run-readiness?projectId=mer", "", false)
++	want := `"usage":{"mode":"shadow","accounts":[{"cli":"codex","account":"device-codex","state":"read","failed":true,"readAt":"2030-01-07T12:00:00Z","extraUsage":true,"resetCredits":2,` +
++		`"windows":[{"id":"weekly","group":"g","model":"m","minutes":10080,"remaining":0.7,"resetsAt":"2030-01-08T12:00:00Z"}]},{"cli":"agy","state":"unread","windows":[]}]}`
++	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
++		t.Fatalf("readiness: %d %s", w.Code, w.Body)
++	}
++	score := 4.9
++	out, err := json.Marshal(runResponse(managedrunsvc.RunDetail{Choices: []engine.TaskChoice{{TaskID: "T01", Choice: fact.DispatchChoice{Mode: "shadow",
++		Ranking: quota.Ranking{Fit: "any", Picked: true, Options: []quota.Option{{Binding: "w", Score: &score}, {Binding: "x", Excluded: "quota"}}}}}}}))
++	if want := `"choices":[{"taskId":"T01","choice":{"mode":"shadow","fit":"any","picked":true,"options":[{"binding":"w","score":4.9},{"binding":"x","excluded":"quota"}]}}]`; err != nil || !strings.Contains(string(out), want) {
++		t.Fatalf("run: %s %v", out, err)
++	}
++	if out, _ := json.Marshal(runResponse(managedrunsvc.RunDetail{})); !strings.Contains(string(out), `"choices":[]`) {
++		t.Fatalf("a run without choices: %s", out)
++	}
++}
++
+ // A running validation names its profile, a review its task only: the
+ // baselines of two profiles may run at once (b61).
+ func TestRunResponseActivitiesNameTheProfile(t *testing.T) {
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index eb72e9faeb..0436ecc805 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -73,6 +73,11 @@ type RunDetail struct {
+ 	// owner's answer in their AO sessions (B15): observations beside the
+ 	// derived state, not facts. The owner answers in the session.
+ 	WorkerWaits []WorkerWait `json:"workerWaits"`
++	// Choices are where the rule would send the tasks that wait to start,
++	// by what was last read of the subscriptions (B23 S4): observations
++	// beside the derived state, not facts. Empty when the project does not
++	// compare workers.
++	Choices []engine.TaskChoice `json:"choices"`
+ 	// LastSeq is the run's last fact: a client that holds it asks Changes
+ 	// whether anything moved (B11).
+ 	LastSeq int64  `json:"lastSeq"`
+@@ -246,7 +251,18 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 	if !acc.sees(pr.Run.ProjectID) {
+ 		return RunDetail{}, errRunNotFound(runID)
+ 	}
+-	raw, err := json.Marshal(pr)
++	choices, err := pc.c.Choices(ctx, runID)
++	if err != nil {
++		return RunDetail{}, engineError(err)
++	}
++	shown := pr
++	if acc.remote {
++		shown = hideAccounts(pr)
++		for i := range choices {
++			choices[i].Choice = hideChoice(choices[i].Choice)
++		}
++	}
++	raw, err := json.Marshal(shown)
+ 	if err != nil {
+ 		return RunDetail{}, err
+ 	}
+@@ -274,7 +290,7 @@ func (s *Service) Get(ctx context.Context, runID string) (RunDetail, error) {
+ 		rounds = &n
+ 	}
+ 	return RunDetail{Projection: raw, PendingDecisions: PendingDecisions(pr), HostWaits: waits, Activities: acts,
+-		WorkerWaits: s.workerWaitsOf(runID), LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal, Cleanup: cleanup,
++		WorkerWaits: s.workerWaitsOf(runID), Choices: choices, LastSeq: pr.Run.LastSeq, HostRef: HostRefLocal, Cleanup: cleanup,
+ 		PlanningRoundsLeft: rounds}, nil
+ }
+ 
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 1fd2b3f68b..60d6f45796 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -203,6 +203,9 @@ type ProjectConfig struct {
+ 	// QuotaWaitMinutes is how long a task waits for an announced subscription
+ 	// reset before it moves to another of its allowed bindings (default 30).
+ 	QuotaWaitMinutes int `json:"quota_wait_minutes,omitempty"`
++	// Assignment compares the workers of a task by what is left of their
++	// subscriptions (B23 S4). Empty: they are not compared.
++	Assignment AssignmentConfig `json:"assignment,omitempty"`
+ }
+ 
+ // PlannerConfig is the planning agent: a headless CLI like a reviewer
+@@ -318,6 +321,9 @@ func (p ProjectConfig) check() error {
+ 	if p.QuotaWaitMinutes < 0 {
+ 		return fmt.Errorf("quota_wait_minutes %d is negative", p.QuotaWaitMinutes)
+ 	}
++	if err := p.Assignment.check(); err != nil {
++		return err
++	}
+ 	for id, prof := range p.ValidationProfiles {
+ 		if prof.ID != id {
+ 			return fmt.Errorf("validation profile %q has id %q", id, prof.ID)
+diff --git a/backend/internal/service/managedrun/policy.go b/backend/internal/service/managedrun/policy.go
+index 42119ed702..727630a8f6 100644
+--- a/backend/internal/service/managedrun/policy.go
++++ b/backend/internal/service/managedrun/policy.go
+@@ -14,7 +14,8 @@ import (
+ // and reviewer bindings, the validation profiles, path case, the workers'
+ // permission mode, which bindings are paid, and what a pool leaves out or
+ // limits (not what AO has registered). Guidance has its own
+-// snapshot; the host's capacity settings and the planner are not policy.
++// snapshot; the host's capacity settings, the planner and how workers are
++// compared by usage are not policy.
+ //
+ // The settings are read when the daemon starts, so a change takes effect,
+ // and is seen by open runs, at the next start.
+diff --git a/backend/internal/service/managedrun/readiness.go b/backend/internal/service/managedrun/readiness.go
+index 4be0242ceb..72184799ba 100644
+--- a/backend/internal/service/managedrun/readiness.go
++++ b/backend/internal/service/managedrun/readiness.go
+@@ -51,6 +51,9 @@ type ProjectReadiness struct {
+ 	Bindings  []BindingReadiness `json:"bindings"`
+ 	// Pool is the candidate list (B23), nil for a project without one.
+ 	Pool *PoolReadiness `json:"pool,omitempty"`
++	// Usage is what is left of the workers' subscriptions (B23 S4), nil when
++	// the project does not compare them.
++	Usage *UsageReadiness `json:"usage,omitempty"`
+ }
+ 
+ // PoolReadiness is a project's candidate list for the owner to look at: one
+@@ -207,5 +210,6 @@ func (s *Service) Readiness(ctx context.Context, projectID string) (ProjectReadi
+ 		out.Bindings = append(out.Bindings, BindingReadiness{Binding: PlannerBinding, Role: "planner", CLI: cli, State: state, Reason: reason})
+ 	}
+ 	out.Pool = s.poolReadiness(ctx, cfg, acc.remote)
++	out.Usage = s.usageReadiness(ctx, cfg, acc.remote)
+ 	return out, nil
+ }
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 98ded21531..183417e00f 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -91,6 +91,12 @@ type Deps struct {
+ 	// Registry reads the accounts and models AO has registered, as stored
+ 	// (B23): it must not ask a CLI. Nil: a project's pool is empty.
+ 	Registry func(ctx context.Context) (Registry, error)
++	// Usage reads what is left of the subscriptions of the CLIs named (B23
++	// S4): it asks the CLIs, uses none of the subscriptions, and returns
++	// every account of them. The service calls it beside the runs, at most
++	// every five minutes for a CLI, and ends ctx after 45 seconds. Nil:
++	// nothing is known of them.
++	Usage func(ctx context.Context, clis []string) []AccountUsage
+ 	// Sessions lists the AO sessions of a project, so that an open run can
+ 	// warn about sessions no managed run drives (AT49). Nil: only commits
+ 	// on the target ref are seen.
+@@ -133,7 +139,9 @@ type Service struct {
+ 	// as last observed (session -> run): a change of one wakes the run.
+ 	turnSessions map[domain.SessionID]string
+ 	sessionWakes chan domain.SessionID
+-	gate         *hostGate
++	// usage is what was last read of the subscriptions (B23 S4).
++	usage *usageCache
++	gate  *hostGate
+ 	// changes tells the watchers of the stream route that a run moved (B16).
+ 	changes changeHub
+ 	ctx     context.Context
+@@ -180,7 +188,7 @@ func New(d Deps) (*Service, error) {
+ 	}
+ 	s := &Service{d: d, controllers: map[string]*projectController{}, loops: map[string]chan struct{}{},
+ 		notified: map[string]notice{}, plans: map[string]*planJob{}, workerWaits: map[string][]WorkerWait{},
+-		turnSessions: map[domain.SessionID]string{}, sessionWakes: make(chan domain.SessionID, sessionWakeBuffer)}
++		turnSessions: map[domain.SessionID]string{}, sessionWakes: make(chan domain.SessionID, sessionWakeBuffer), usage: newUsageCache()}
+ 	s.gate = newHostGate(d.Config, d.Probe, d.Now, d.Interval, d.Logger, s.wake)
+ 	return s, nil
+ }
+@@ -269,7 +277,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	c, err := engine.New(engine.Deps{
+ 		Facts: noticingFacts{Store: s.d.Facts, project: projectID, hub: &s.changes}, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+-		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, Vendor: vendorOf(cfg), WorkerRules: s.workerRules(cfg),
++		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, Vendor: vendorOf(cfg), WorkerRules: s.workerRules(cfg), Assignment: s.assignment(cfg),
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 		// Validations and reviews run in the background of the controller: a
+ 		// command, or another run of the project, does not wait for checks
+@@ -458,6 +466,7 @@ func (s *Service) loop(ctx context.Context, runID string, wake chan struct{}) {
+ 			s.gate.observe(ctx, pr)
+ 			s.syncNotices(ctx, pr)
+ 			s.observeWorkerWaits(ctx, pr)
++			s.readUsage(ctx, pr)
+ 			if finished(pr.Run.Phase) {
+ 				return
+ 			}
+diff --git a/backend/internal/service/managedrun/usage.go b/backend/internal/service/managedrun/usage.go
+new file mode 100644
+index 0000000000..5bda17052d
+--- /dev/null
++++ b/backend/internal/service/managedrun/usage.go
+@@ -0,0 +1,545 @@
++package managedrun
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"regexp"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++	"unicode"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/quota"
++)
++
++// What is left of the subscriptions (B23 S4, CL-165): it is read beside the
++// runs, never inside a Step, and the engine's rule compares a task's workers
++// by the last reading. With "shadow" the answer is only recorded.
++
++// Values of AssignmentConfig.Mode.
++const (
++	// AssignFixed sends a task to its first worker, on AO's default account.
++	AssignFixed = "fixed"
++	// AssignShadow does the same and records where the rule would have sent it.
++	AssignShadow = engine.AssignShadow
++)
++
++// AssignmentConfig says how the workers of a task are compared. It is not
++// owner policy: another number does not hold a run (AQ-16).
++type AssignmentConfig struct {
++	// Mode is fixed (default) or shadow.
++	Mode string `json:"mode,omitempty"`
++	// WeeklyReservePercent and ShortReservePercent are what the owner keeps
++	// of a window longer than a day (default 10) and of a shorter one
++	// (default 20). They shrink as the window's reset nears.
++	WeeklyReservePercent *int `json:"weekly_reserve_percent,omitempty"`
++	ShortReservePercent  *int `json:"short_reserve_percent,omitempty"`
++	// SwitchMarginPercent is how much better a later worker must be to come
++	// before an earlier one (default 20).
++	SwitchMarginPercent *int `json:"switch_margin_percent,omitempty"`
++	// StaleAfterMinutes is how old a reading may be (default 15).
++	StaleAfterMinutes *int `json:"stale_after_minutes,omitempty"`
++}
++
++const (
++	// usageEvery is how often the usage is read while a run has work to
++	// assign; usageTimeout bounds one reading.
++	usageEvery   = 5 * time.Minute
++	usageTimeout = 45 * time.Second
++
++	defaultWeeklyReserve = 10
++	defaultShortReserve  = 20
++	defaultSwitchMargin  = 20
++	defaultStaleAfter    = 15
++)
++
++func (a AssignmentConfig) check() error {
++	switch a.Mode {
++	case "", AssignFixed, AssignShadow:
++	case "quota_pace":
++		return errors.New("assignment.mode quota_pace is not built yet: fixed or shadow")
++	default:
++		return fmt.Errorf("assignment.mode %q: fixed or shadow", a.Mode)
++	}
++	for _, p := range []struct {
++		name string
++		v    *int
++	}{{"weekly_reserve_percent", a.WeeklyReservePercent}, {"short_reserve_percent", a.ShortReservePercent}, {"switch_margin_percent", a.SwitchMarginPercent}} {
++		if p.v != nil && (*p.v < 0 || *p.v > 100) {
++			return fmt.Errorf("assignment.%s %d: 0 to 100", p.name, *p.v)
++		}
++	}
++	if least := int(usageEvery / time.Minute); a.StaleAfterMinutes != nil && *a.StaleAfterMinutes < least {
++		return fmt.Errorf("assignment.stale_after_minutes %d: at least %d, the time between two readings", *a.StaleAfterMinutes, least)
++	}
++	return nil
++}
++
++func (a AssignmentConfig) on() bool { return a.Mode == AssignShadow }
++
++func (a AssignmentConfig) settings() quota.Settings {
++	or := func(v *int, d int) int {
++		if v == nil {
++			return d
++		}
++		return *v
++	}
++	share := func(v *int, d int) float64 { return float64(or(v, d)) / 100 }
++	return quota.Settings{WeeklyReserve: share(a.WeeklyReservePercent, defaultWeeklyReserve), ShortReserve: share(a.ShortReservePercent, defaultShortReserve),
++		SwitchMargin: share(a.SwitchMarginPercent, defaultSwitchMargin), StaleAfter: time.Duration(or(a.StaleAfterMinutes, defaultStaleAfter)) * time.Minute}
++}
++
++// AccountUsage is what one account's CLI last told of its subscription. It
++// carries no e-mail and no error text, which can hold one.
++type AccountUsage struct {
++	CLI, Account string
++	// SignedOut is true when the account has no subscription signed in.
++	SignedOut bool
++	// Failed is true when the last try did not answer; the rest is then what
++	// was known before it.
++	Failed bool
++	// ReadAt is when Windows were read, zero when they never were.
++	ReadAt  time.Time
++	Windows []UsageWindow
++	// ExtraUsage is true when use beyond the subscription is billed.
++	ExtraUsage bool
++	// ResetCredits are Codex's usage-limit resets. They are the owner's:
++	// shown, never spent.
++	ResetCredits *int64
++}
++
++// UsageWindow is one limit of a subscription.
++type UsageWindow struct {
++	ID string
++	// Group is the part of the account's models the limit is for ("" all).
++	Group string
++	// Model is the one model, or family of models, the limit is for ("" all
++	// of the group). It counts for workers of that model only.
++	Model   string
++	Minutes int
++	// Remaining is the share left, 0 to 1.
++	Remaining float64
++	ResetsAt  *time.Time
++}
++
++const week = 7 * 24 * 60
++
++// AgyAccount names the one login of Antigravity, which AO has no account of.
++const AgyAccount = "device-agy"
++
++var hoursLabel = regexp.MustCompile(`^(\d+)h$`)
++
++// SubscriptionWindow reads one limit window of an AO account. AO keeps no
++// length with a window; its ID says it. ok is false for a window of unknown
++// length, which is not used.
++func SubscriptionWindow(p domain.AgentAccountProvider, w domain.AgentAccountLimitWindow) (out UsageWindow, ok bool) {
++	out = UsageWindow{ID: w.ID, Remaining: 1 - min(max(w.UsedPercent, 0), 100)/100, ResetsAt: w.ResetsAt}
++	switch p {
++	case domain.AgentAccountProviderClaude:
++		switch id := w.ID; {
++		case id == "five_hour":
++			out.Minutes = 5 * 60
++		case id == "seven_day":
++			out.Minutes = week
++		case strings.HasPrefix(id, "seven_day_"):
++			out.Minutes, out.Model = week, strings.TrimPrefix(id, "seven_day_")
++		case strings.HasPrefix(id, "model:"):
++			out.Minutes, out.Model = week, strings.TrimPrefix(id, "model:")
++		}
++	case domain.AgentAccountProviderCodex:
++		// "<limit>:<length>", and for the limit of one model
++		// "<limit>:<its name> · <length>".
++		_, label, _ := strings.Cut(w.ID, ":")
++		if i := strings.LastIndex(label, " · "); i >= 0 {
++			out.Model, label = label[:i], label[i+len(" · "):]
++		}
++		switch {
++		case label == "Session (5h)":
++			out.Minutes = 5 * 60
++		case label == "Weekly":
++			out.Minutes = week
++		default:
++			if m := hoursLabel.FindStringSubmatch(label); m != nil {
++				h, _ := strconv.Atoi(m[1])
++				out.Minutes = h * 60
++			}
++		}
++	}
++	return out, out.Minutes > 0
++}
++
++// SubscriptionUsage reads the limits AO last read of an account. signedOut
++// is AO's finding that no subscription is signed in there.
++func SubscriptionUsage(p domain.AgentAccountProvider, account string, limits *domain.AgentAccountLimits, signedOut bool) AccountUsage {
++	u := AccountUsage{Account: account, SignedOut: signedOut, Failed: limits == nil && !signedOut}
++	switch p {
++	case domain.AgentAccountProviderClaude:
++		u.CLI = string(domain.HarnessClaudeCode)
++	case domain.AgentAccountProviderCodex:
++		u.CLI = string(domain.HarnessCodex)
++	}
++	if limits == nil || signedOut {
++		return u
++	}
++	u.ReadAt, u.ResetCredits = limits.FetchedAt, limits.ResetCredits
++	u.ExtraUsage = limits.ExtraUsage != nil && limits.ExtraUsage.Enabled
++	for _, w := range limits.Windows {
++		if x, ok := SubscriptionWindow(p, w); ok {
++			u.Windows = append(u.Windows, x)
++		}
++	}
++	return u
++}
++
++// usageCache holds the last readings, by CLI.
++type usageCache struct {
++	mu    sync.Mutex
++	asked map[string]time.Time
++	busy  map[string]bool
++	read  map[string][]AccountUsage
++}
++
++func newUsageCache() *usageCache {
++	return &usageCache{asked: map[string]time.Time{}, busy: map[string]bool{}, read: map[string][]AccountUsage{}}
++}
++
++// take returns the CLIs whose reading is due, and marks them as asked.
++func (u *usageCache) take(clis []string, now time.Time) []string {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	var due []string
++	for _, c := range clis {
++		if at, ok := u.asked[c]; u.busy[c] || ok && now.Sub(at) < usageEvery {
++			continue
++		}
++		u.asked[c], u.busy[c] = now, true
++		due = append(due, c)
++	}
++	return due
++}
++
++// put stores the answer for the CLIs asked. A try that failed keeps what was
++// read before: it ages, and the rule stops using it when it is too old.
++func (u *usageCache) put(clis []string, got []AccountUsage) {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	for _, c := range clis {
++		u.busy[c] = false
++		before := u.read[c]
++		var now []AccountUsage
++		for _, a := range got {
++			if a.CLI != c {
++				continue
++			}
++			if a.Failed && a.ReadAt.IsZero() {
++				if i := slices.IndexFunc(before, func(b AccountUsage) bool { return b.Account == a.Account && !b.SignedOut }); i >= 0 {
++					a = before[i]
++					a.Failed = true
++				}
++			}
++			now = append(now, a)
++		}
++		u.read[c] = now
++	}
++}
++
++func (u *usageCache) snapshot() map[string][]AccountUsage {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	out := make(map[string][]AccountUsage, len(u.read))
++	for c, as := range u.read {
++		out[c] = as
++	}
++	return out
++}
++
++// usageCLIs are the CLIs a project's workers run on whose usage can be read.
++func usageCLIs(cfg ProjectConfig) []string {
++	out := []string{}
++	for _, c := range poolCLIs {
++		used := cfg.Pool != nil && !cfg.Pool.Exclude.cli(c)
++		for _, h := range cfg.WorkerBindings {
++			used = used || h == c
++		}
++		if used {
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
++// readUsage reads the usage of the project's CLIs, in the background, when
++// the run has work to assign and the last reading is due. A CLI AO knows to
++// be not ready is not asked.
++func (s *Service) readUsage(ctx context.Context, pr fact.Projection) {
++	cfg := s.d.Config.Projects[pr.Run.ProjectID]
++	if s.d.Usage == nil || !cfg.Assignment.on() || !engine.HasUnstarted(pr) {
++		return
++	}
++	states := s.cliStates(ctx)
++	clis := slices.DeleteFunc(usageCLIs(cfg), func(c string) bool {
++		state, _ := stateOf(states, c)
++		return state == CLINotReady
++	})
++	due := s.usage.take(clis, s.d.Now())
++	if len(due) == 0 {
++		return
++	}
++	s.wg.Add(1)
++	go func() {
++		defer s.wg.Done()
++		rctx, cancel := context.WithTimeout(ctx, usageTimeout)
++		defer cancel()
++		s.usage.put(due, s.d.Usage(rctx, due))
++		// The screen shows where waiting tasks would go now.
++		s.changes.publish(runChange(pr.Run.ID, pr.Run.ProjectID))
++	}()
++}
++
++// assignment is engine.Deps.Assignment: nil in the fixed mode.
++func (s *Service) assignment(cfg ProjectConfig) func() *engine.Assignment {
++	if !cfg.Assignment.on() {
++		return nil
++	}
++	return func() *engine.Assignment {
++		ctx := context.Background()
++		reg, err := s.registry(ctx)
++		in := pairInput{cfg: cfg, reg: reg, regKnown: err == nil, states: s.cliStates(ctx), usage: s.usage.snapshot()}
++		return &engine.Assignment{Mode: cfg.Assignment.Mode, Settings: cfg.Assignment.settings(), Pairs: in.pairs}
++	}
++}
++
++// pairInput is what the accounts of a worker are judged by.
++type pairInput struct {
++	cfg      ProjectConfig
++	reg      Registry
++	regKnown bool
++	states   map[string]CLIReadiness
++	usage    map[string][]AccountUsage
++}
++
++// pairs are the accounts a worker can run on, AO's default first, with why
++// one is left out and what was last read of it.
++func (in pairInput) pairs(binding, risk string) []quota.Pair {
++	cli := workerCLI(in.cfg, binding)
++	model := ""
++	_, named := in.cfg.WorkerBindings[binding]
++	why := ""
++	if state, _ := stateOf(in.states, cli); cli == "" || state == CLINotReady {
++		why = quota.ExcludedNotReady
++	}
++	if c, ok := parseCandidate(binding); ok && !named && in.cfg.Pool != nil {
++		model = c.Model
++		switch {
++		case why != "":
++		case in.cfg.Pool.Exclude.cli(cli) || in.cfg.Pool.Exclude.model(model):
++			why = quota.ExcludedByOwner
++		case in.regKnown && !slices.ContainsFunc(in.reg.cli(cli).Models, func(m RegisteredModel) bool { return m.ID == model }):
++			why = quota.ExcludedGone
++		case riskRank(risk) > riskRank(in.cfg.Pool.Models[model].MaxRisk):
++			why = quota.ExcludedRisk
++		}
++	}
++	if slices.Contains(in.cfg.PaidBindings, binding) && (why == "" || why == quota.ExcludedRisk || why == quota.ExcludedGone) {
++		why = quota.ExcludedPaid
++	}
++	var out []quota.Pair
++	group := limitGroup(cli, model)
++	for _, id := range in.accounts(cli) {
++		p := quota.Pair{Binding: binding, Account: id, Excluded: why}
++		if id != "" {
++			p.Key = strings.Join([]string{cli, id, group}, "/")
++		}
++		u, read := in.of(cli, id)
++		if p.Excluded == "" {
++			switch {
++			case in.cfg.Pool != nil && slices.Contains(in.cfg.Pool.Exclude.Accounts, id):
++				p.Excluded = quota.ExcludedByOwner
++			case read && u.SignedOut:
++				p.Excluded = quota.ExcludedNotReady
++			}
++		}
++		if read && !u.ReadAt.IsZero() {
++			p.State = &quota.State{ReadAt: u.ReadAt, ExtraUsage: u.ExtraUsage}
++			for _, w := range u.Windows {
++				if (w.Group == "" || w.Group == group) && (w.Model == "" || modelMatches(model, w.Model)) {
++					p.State.Windows = append(p.State.Windows, quota.Window{ID: w.ID, Minutes: w.Minutes, Remaining: w.Remaining, ResetsAt: w.ResetsAt})
++				}
++			}
++		}
++		out = append(out, p)
++	}
++	return out
++}
++
++// accounts are the account IDs of a CLI, AO's default first; one nameless
++// account for a CLI AO has none of.
++func (in pairInput) accounts(cli string) []string {
++	if cli == string(domain.HarnessAgy) {
++		return []string{AgyAccount}
++	}
++	var first, rest []string
++	for _, a := range in.reg.cli(cli).Accounts {
++		if a.Default {
++			first = append(first, a.ID)
++		} else {
++			rest = append(rest, a.ID)
++		}
++	}
++	if out := append(first, rest...); len(out) > 0 {
++		return out
++	}
++	return []string{""}
++}
++
++func (in pairInput) of(cli, account string) (AccountUsage, bool) {
++	for _, a := range in.usage[cli] {
++		if a.Account == account {
++			return a, true
++		}
++	}
++	return AccountUsage{}, false
++}
++
++// limitGroup names the limit of an account that a CLI's model uses. An
++// Antigravity login has two: its Gemini models and the others.
++func limitGroup(cli, model string) string {
++	switch {
++	case cli == string(domain.HarnessCodex):
++		return "codex"
++	case cli != string(domain.HarnessAgy):
++		return "all"
++	case model == "":
++		return "unknown"
++	case strings.HasPrefix(model, "gemini-"):
++		return "gemini"
++	}
++	return "3p"
++}
++
++// modelMatches says whether a limit named for a model ("opus", "Opus 5.5")
++// is one of the worker's model ("claude-opus-5-5").
++func modelMatches(model, limit string) bool {
++	plain := func(s string) string {
++		return strings.Map(func(r rune) rune {
++			if unicode.IsLetter(r) || unicode.IsDigit(r) {
++				return unicode.ToLower(r)
++			}
++			return -1
++		}, s)
++	}
++	l := plain(limit)
++	return l != "" && strings.Contains(plain(model), l)
++}
++
++// UsageReadiness is what was last read of the subscriptions a project's
++// workers use.
++type UsageReadiness struct {
++	// Mode is how work is assigned: shadow.
++	Mode     string         `json:"mode"`
++	Accounts []UsageAccount `json:"accounts"`
++}
++
++// States of a UsageAccount.
++const (
++	UsageRead      = "read"
++	UsageStale     = "stale"
++	UsageUnread    = "unread"
++	UsageSignedOut = "signed_out"
++)
++
++// UsageAccount is one account and what is left of it.
++type UsageAccount struct {
++	CLI string `json:"cli"`
++	// Account is AO's ID of it, "" for a remote caller.
++	Account string `json:"account,omitempty"`
++	State   string `json:"state"`
++	// Failed is true when the last try to read it did not answer.
++	Failed       bool                 `json:"failed,omitempty"`
++	ReadAt       *time.Time           `json:"readAt,omitempty"`
++	ExtraUsage   bool                 `json:"extraUsage,omitempty"`
++	ResetCredits *int64               `json:"resetCredits,omitempty"`
++	Windows      []UsageAccountWindow `json:"windows"`
++}
++
++// UsageAccountWindow is one limit of the account.
++type UsageAccountWindow struct {
++	ID string `json:"id"`
++	// Group and Model name the models the limit is for, "" for all.
++	Group   string `json:"group,omitempty"`
++	Model   string `json:"model,omitempty"`
++	Minutes int    `json:"minutes"`
++	// Remaining is the share left, 0 to 1.
++	Remaining float64    `json:"remaining"`
++	ResetsAt  *time.Time `json:"resetsAt,omitempty"`
++}
++
++// usageReadiness lists the accounts of the project's CLIs that the owner did
++// not exclude. A remote caller gets the limits only: not which account it
++// is, whether more would be billed, or what the owner has in hand.
++func (s *Service) usageReadiness(ctx context.Context, cfg ProjectConfig, remote bool) *UsageReadiness {
++	if !cfg.Assignment.on() {
++		return nil
++	}
++	reg, _ := s.registry(ctx)
++	in := pairInput{cfg: cfg, reg: reg, usage: s.usage.snapshot()}
++	stale := cfg.Assignment.settings().StaleAfter
++	out := &UsageReadiness{Mode: cfg.Assignment.Mode, Accounts: []UsageAccount{}}
++	for _, cli := range usageCLIs(cfg) {
++		for _, id := range in.accounts(cli) {
++			if cfg.Pool != nil && slices.Contains(cfg.Pool.Exclude.Accounts, id) {
++				continue
++			}
++			a := UsageAccount{CLI: cli, Account: id, State: UsageUnread, Windows: []UsageAccountWindow{}}
++			if u, ok := in.of(cli, id); ok {
++				a.Failed, a.ExtraUsage, a.ResetCredits = u.Failed, u.ExtraUsage, u.ResetCredits
++				switch {
++				case u.SignedOut:
++					a.State = UsageSignedOut
++				case !u.ReadAt.IsZero():
++					at := u.ReadAt.UTC()
++					a.State, a.ReadAt = UsageRead, &at
++					if s.d.Now().Sub(at) > stale {
++						a.State = UsageStale
++					}
++				}
++				for _, w := range u.Windows {
++					a.Windows = append(a.Windows, UsageAccountWindow(w))
++				}
++			}
++			if remote {
++				a.Account, a.ExtraUsage, a.ResetCredits = "", false, nil
++			}
++			out.Accounts = append(out.Accounts, a)
++		}
++	}
++	return out
++}
++
++// hideAccounts takes the owner's account IDs out of the recorded choices of
++// a projection that goes to a remote caller. The projection is the caller's
++// own; the choices it points to are shared, so they are copied.
++func hideAccounts(pr fact.Projection) fact.Projection {
++	pr.Tasks = slices.Clone(pr.Tasks)
++	for i := range pr.Tasks {
++		if c := pr.Tasks[i].Choice; c != nil {
++			h := hideChoice(*c)
++			pr.Tasks[i].Choice = &h
++		}
++	}
++	return pr
++}
++
++func hideChoice(c fact.DispatchChoice) fact.DispatchChoice {
++	c.Options = slices.Clone(c.Options)
++	for i := range c.Options {
++		c.Options[i].Account, c.Options[i].Key = "", ""
++	}
++	return c
++}
+diff --git a/backend/internal/service/managedrun/usage_test.go b/backend/internal/service/managedrun/usage_test.go
+new file mode 100644
+index 0000000000..29e0c487f8
+--- /dev/null
++++ b/backend/internal/service/managedrun/usage_test.go
+@@ -0,0 +1,406 @@
++package managedrun
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++	"github.com/aoagents/agent-orchestrator/managedrun/quota"
++)
++
++// All numbers here are made up.
++var usageNow = time.Date(2030, 1, 7, 12, 0, 0, 0, time.UTC)
++
++func hoursOn(h int) *time.Time {
++	t := usageNow.Add(time.Duration(h) * time.Hour)
++	return &t
++}
++
++// T-AQ11 (Codex and Claude): AO keeps no length with a window; its ID says
++// it. One of unknown length is not used.
++func TestSubscriptionWindowsSayTheirLength(t *testing.T) {
++	const codex, claude = domain.AgentAccountProviderCodex, domain.AgentAccountProviderClaude
++	for _, tc := range []struct {
++		p       domain.AgentAccountProvider
++		id      string
++		minutes int
++		model   string
++	}{
++		{codex, "codex:Session (5h)", 300, ""}, {codex, "codex:Weekly", week, ""}, {codex, "codex:24h", 1440, ""}, {codex, "codex:Limit", 0, ""},
++		{codex, "codex_other:GPT-6-Luna · Weekly", week, "GPT-6-Luna"}, {codex, "codex_other:GPT-6-Luna · Limit", 0, "GPT-6-Luna"}, {codex, "codex", 0, ""},
++		{claude, "five_hour", 300, ""}, {claude, "seven_day", week, ""}, {claude, "seven_day_opus", week, "opus"}, {claude, "model:Opus 5.5", week, "Opus 5.5"},
++		{claude, "one_month", 0, ""}, {"other", "five_hour", 0, ""},
++	} {
++		w, ok := SubscriptionWindow(tc.p, domain.AgentAccountLimitWindow{ID: tc.id, UsedPercent: 25, ResetsAt: hoursOn(3)})
++		if w.Minutes != tc.minutes || w.Model != tc.model || ok != (tc.minutes > 0) || w.Remaining != .75 || w.ResetsAt == nil {
++			t.Errorf("%s %s: %+v %v", tc.p, tc.id, w, ok)
++		}
++	}
++	if w, _ := SubscriptionWindow(claude, domain.AgentAccountLimitWindow{ID: "seven_day", UsedPercent: 130}); w.Remaining != 0 {
++		t.Errorf("more than all used: %+v", w)
++	}
++}
++
++func TestSubscriptionUsageOfAnAccount(t *testing.T) {
++	credits := int64(2)
++	limits := &domain.AgentAccountLimits{FetchedAt: usageNow, ResetCredits: &credits, ExtraUsage: &domain.AgentAccountExtraUsage{Enabled: true},
++		Windows: []domain.AgentAccountLimitWindow{{ID: "seven_day", UsedPercent: 50}, {ID: "one_month", UsedPercent: 99}}}
++	u := SubscriptionUsage(domain.AgentAccountProviderClaude, "acc", limits, false)
++	if u.CLI != "claude-code" || u.Account != "acc" || u.Failed || u.SignedOut || !u.ExtraUsage || *u.ResetCredits != 2 || !u.ReadAt.Equal(usageNow) || len(u.Windows) != 1 {
++		t.Fatalf("read %+v", u)
++	}
++	limits.ExtraUsage.Enabled = false
++	if u = SubscriptionUsage(domain.AgentAccountProviderCodex, "acc", limits, false); u.CLI != "codex" || u.ExtraUsage {
++		t.Fatalf("codex %+v", u)
++	}
++	if u = SubscriptionUsage(domain.AgentAccountProviderCodex, "acc", nil, false); !u.Failed || !u.ReadAt.IsZero() {
++		t.Fatalf("no answer %+v", u)
++	}
++	if u = SubscriptionUsage(domain.AgentAccountProviderCodex, "acc", limits, true); u.Failed || !u.SignedOut || len(u.Windows) != 0 {
++		t.Fatalf("signed out %+v", u)
++	}
++}
++
++func TestAssignmentSettings(t *testing.T) {
++	load := func(assignment string) (Config, error) {
++		dir := t.TempDir()
++		path := filepath.Join(dir, filepath.FromSlash(ConfigFile))
++		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(path, []byte(`{"projects":{"mer":{"worker_bindings":{"w":"codex"},"reviewer_binding":"r","reviewers":{"r":{"kind":"claude"}}`+assignment+`}}}`), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		return LoadConfig(dir)
++	}
++	digests := map[string]bool{}
++	for text, want := range map[string]quota.Settings{
++		``:                               {WeeklyReserve: .1, ShortReserve: .2, SwitchMargin: .2, StaleAfter: 15 * time.Minute},
++		`,"assignment":{"mode":"fixed"}`: {WeeklyReserve: .1, ShortReserve: .2, SwitchMargin: .2, StaleAfter: 15 * time.Minute},
++		`,"assignment":{"mode":"shadow","weekly_reserve_percent":0,"short_reserve_percent":35,"switch_margin_percent":5,"stale_after_minutes":60}`: {ShortReserve: .35, SwitchMargin: .05, StaleAfter: time.Hour},
++	} {
++		c, err := load(text)
++		if err != nil {
++			t.Fatal(err)
++		}
++		p := c.Projects["mer"]
++		if got := p.Assignment.settings(); got != want || p.Assignment.on() != strings.Contains(text, "shadow") {
++			t.Errorf("%s: %+v", text, got)
++		}
++		digests[string(policyRef(p).Digest)] = true
++	}
++	// AQ-16: comparing workers by usage is not owner policy.
++	if len(digests) != 1 {
++		t.Errorf("the settings change the policy digest: %v", digests)
++	}
++	for text, want := range map[string]string{
++		`"mode":"quota_pace"`: "not built yet", `"mode":"auto"`: `mode "auto"`, `"weekly_reserve_percent":-1`: "weekly_reserve_percent -1",
++		`"short_reserve_percent":101`: "short_reserve_percent 101", `"switch_margin_percent":200`: "switch_margin_percent 200", `"stale_after_minutes":4`: "at least 5",
++	} {
++		if _, err := load(`,"assignment":{` + text + `}`); err == nil || !strings.Contains(err.Error(), want) {
++			t.Errorf("%s: %v", text, err)
++		}
++	}
++}
++
++func weeklyLeft(left float64, group, model string) UsageWindow {
++	return UsageWindow{ID: strings.Trim("weekly-"+group+model, "-"), Group: group, Model: model, Minutes: week, Remaining: left, ResetsAt: hoursOn(24)}
++}
++
++// The accounts of a worker, with what the host knows against each and the
++// limits its model uses.
++func TestUsagePairsOfAWorker(t *testing.T) {
++	cfg := poolConfig(PoolConfig{Models: map[string]PoolModel{"gpt-6-luna": {MaxRisk: "low"}},
++		Exclude: PoolExclude{Models: []string{"gemini-pro-*"}, Accounts: []string{"acc-3"}}})
++	cfg.WorkerBindings = map[string]string{"own-claude": "claude-code", "own-agy": "agy", "paid": "codex"}
++	cfg.PaidBindings = []string{"paid"}
++	reg := registered()
++	for i := range reg.CLIs {
++		if reg.CLIs[i].CLI == "claude-code" {
++			reg.CLIs[i].Accounts = []RegisteredAccount{{ID: "acc-2"}, {ID: "device-claude", Default: true}, {ID: "acc-3"}, {ID: "acc-4"}}
++		}
++	}
++	in := pairInput{cfg: cfg, reg: reg, regKnown: true, states: map[string]CLIReadiness{"codex": {State: CLIReady}}, usage: map[string][]AccountUsage{
++		"claude-code": {{CLI: "claude-code", Account: "device-claude", ReadAt: usageNow, ExtraUsage: true, Windows: []UsageWindow{weeklyLeft(.5, "", ""), weeklyLeft(.2, "", "Opus 5.5"), weeklyLeft(.1, "", "haiku")}},
++			{CLI: "claude-code", Account: "acc-4", SignedOut: true}},
++		"codex": {{CLI: "codex", Account: "device-codex", ReadAt: usageNow, Windows: []UsageWindow{weeklyLeft(.4, "", "")}}},
++		"agy":   {{CLI: "agy", Account: AgyAccount, ReadAt: usageNow, Windows: []UsageWindow{weeklyLeft(.7, "gemini", ""), weeklyLeft(.6, "3p", "")}}},
++	}}
++	show := func(in pairInput, binding, risk string) string {
++		var out []string
++		for _, p := range in.pairs(binding, risk) {
++			if p.Binding != binding {
++				t.Errorf("%s: pair of %s", binding, p.Binding)
++			}
++			s := p.Key
++			if p.Excluded != "" {
++				s += "!" + p.Excluded
++			}
++			if p.State != nil {
++				if p.State.ExtraUsage {
++					s += "+"
++				}
++				for _, w := range p.State.Windows {
++					s += fmt.Sprintf(" %s=%v", w.ID, w.Remaining)
++				}
++			}
++			out = append(out, s)
++		}
++		return strings.Join(out, "; ")
++	}
++	const claude = "claude-code/device-claude/all+ weekly=0.5 weekly-Opus 5.5=0.2; claude-code/acc-2/all; claude-code/acc-3/all!excluded; claude-code/acc-4/all!not_ready"
++	for _, tc := range []struct{ binding, risk, want string }{
++		{"claude-code.claude-opus-5-5.high", "high", claude},
++		{"own-claude", "high", strings.Replace(claude, " weekly-Opus 5.5=0.2", "", 1)}, // AO's model: only what holds for all
++		{"codex.gpt-6.3-astra.medium", "high", "codex/device-codex/codex weekly=0.4"},
++		{"codex.gpt-6-luna.medium", "medium", "codex/device-codex/codex!risk weekly=0.4"},
++		{"codex.gpt-6-luna.medium", "low", "codex/device-codex/codex weekly=0.4"},
++		{"codex.gpt-9.high", "low", "codex/device-codex/codex!gone weekly=0.4"},
++		{"paid", "low", "codex/device-codex/codex!paid weekly=0.4"},
++		{"agy.gemini-4-neon-high", "high", "agy/device-agy/gemini weekly-gemini=0.7"},
++		{"agy.claude-opus-5-5-high", "high", "agy/device-agy/3p weekly-3p=0.6"},
++		{"agy.gemini-pro-orchestrator", "high", "agy/device-agy/gemini!excluded weekly-gemini=0.7"},
++		{"own-agy", "high", "agy/device-agy/unknown"},
++		{"nobody", "high", "!not_ready"},
++	} {
++		if got := show(in, tc.binding, tc.risk); got != tc.want {
++			t.Errorf("%s (%s)\n got %s\nwant %s", tc.binding, tc.risk, got, tc.want)
++		}
++	}
++	in.states = map[string]CLIReadiness{"codex": {State: CLINotReady}}
++	if got := show(in, "codex.gpt-6-luna.medium", "high"); got != "codex/device-codex/codex!not_ready weekly=0.4" {
++		t.Errorf("CLI not ready: %s", got)
++	}
++	// AO's lists could not be read: nothing says the model is gone.
++	in.reg, in.regKnown, in.states = Registry{}, false, nil
++	if got := show(in, "codex.gpt-9.high", "low"); got != "" {
++		t.Errorf("registry unreadable: %s", got)
++	}
++}
++
++// A CLI is asked at most every five minutes and never twice at once. A try
++// that does not answer keeps what was read before; a sign-out does not.
++func TestUsageCacheKeepsTheLastReading(t *testing.T) {
++	u, now := newUsageCache(), usageNow
++	if due := u.take([]string{"codex", "agy"}, now); !slices.Equal(due, []string{"codex", "agy"}) {
++		t.Fatalf("first %v", due)
++	}
++	if due := u.take([]string{"codex"}, now.Add(time.Hour)); due != nil {
++		t.Fatalf("asked twice at once: %v", due)
++	}
++	read := AccountUsage{CLI: "codex", Account: "a", ReadAt: now, Windows: []UsageWindow{weeklyLeft(.5, "", "")}}
++	u.put([]string{"codex", "agy"}, []AccountUsage{read, {CLI: "claude-code", Account: "not asked"}})
++	if got := u.snapshot(); len(got["claude-code"]) != 0 || !reflect.DeepEqual(got["codex"], []AccountUsage{read}) {
++		t.Fatalf("stored %+v", got)
++	}
++	if due := u.take([]string{"codex", "claude-code"}, now.Add(usageEvery-time.Second)); !slices.Equal(due, []string{"claude-code"}) {
++		t.Fatalf("within the interval %v", due)
++	}
++	if due := u.take([]string{"codex"}, now.Add(usageEvery)); len(due) != 1 {
++		t.Fatalf("after the interval %v", due)
++	}
++	u.put([]string{"codex"}, []AccountUsage{{CLI: "codex", Account: "a", Failed: true}, {CLI: "codex", Account: "b", Failed: true}})
++	read.Failed = true
++	if got := u.snapshot()["codex"]; len(got) != 2 || !reflect.DeepEqual(got[0], read) || !got[1].ReadAt.IsZero() {
++		t.Fatalf("after a failure %+v", got)
++	}
++	u.take([]string{"codex"}, now.Add(time.Hour))
++	u.put([]string{"codex"}, []AccountUsage{{CLI: "codex", Account: "a", SignedOut: true}})
++	if got := u.snapshot()["codex"]; len(got) != 1 || !got[0].SignedOut || len(got[0].Windows) != 0 {
++		t.Fatalf("after a sign-out %+v", got)
++	}
++}
++
++// usageSource answers from a table and remembers what it was asked.
++type usageSource struct {
++	mu    sync.Mutex
++	asked []string
++	left  float64
++}
++
++func (u *usageSource) read(ctx context.Context, clis []string) []AccountUsage {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	if at, ok := ctx.Deadline(); !ok || time.Until(at) > usageTimeout {
++		u.asked = append(u.asked, "unbounded")
++	}
++	u.asked = append(u.asked, strings.Join(clis, "+"))
++	reset := time.Now().Add(24 * time.Hour)
++	credits := int64(3)
++	return []AccountUsage{{CLI: "codex", Account: "device-codex", ReadAt: time.Now(), ExtraUsage: true, ResetCredits: &credits,
++		Windows: []UsageWindow{{ID: "codex:Weekly", Minutes: week, Remaining: u.left, ResetsAt: &reset}}}}
++}
++
++func (u *usageSource) calls() []string {
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	return slices.Clone(u.asked)
++}
++
++// The service with "shadow": the usage is read beside the run once it has
++// work to assign, the owner sees where the task would go before approving,
++// the reservation records it, and the task goes where it went before. A
++// remote caller sees the limits and no account.
++func TestServiceRecordsWhatUsageWouldHaveChosen(t *testing.T) {
++	f, grant := remoteFixture(t)
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++	src := &usageSource{left: .7}
++	cfg := f.svc.d.Config.Projects["mer"]
++	f.svc.d.Config.Projects["oth"] = cfg // compares nothing
++	cfg.Assignment.Mode = AssignShadow
++	f.svc.d.Config.Projects["mer"] = cfg
++	f.svc.d.Usage = src.read
++	f.svc.d.Registry = func(context.Context) (Registry, error) { return registered(), nil }
++	f.start(t)
++	ctx, remote := context.Background(), WithRemoteCaller(context.Background())
++
++	f.createRun(t, "oth")
++	if got := src.calls(); len(got) != 0 {
++		t.Fatalf("a project that compares nothing asked %v", got)
++	}
++	run := f.createRun(t, "mer")
++	const want = "worker-cli device-codex codex/device-codex/codex 4.9"
++	line := func(c fact.DispatchChoice) string {
++		if len(c.Options) != 1 || c.Options[0].Score == nil {
++			return fmt.Sprintf("%+v", c)
++		}
++		o := c.Options[0]
++		return fmt.Sprintf("%s %s %s %.1f", o.Binding, o.Account, o.Key, *o.Score)
++	}
++	var d RunDetail
++	for deadline := time.Now().Add(time.Minute); ; time.Sleep(10 * time.Millisecond) {
++		var err error
++		if d, err = f.svc.Get(ctx, run); err != nil {
++			t.Fatal(err)
++		}
++		if len(d.Choices) == 1 && d.Choices[0].TaskID == "T01" && line(d.Choices[0].Choice) == want {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("before the approval: %+v", d.Choices)
++		}
++	}
++	rd, err := f.svc.Readiness(ctx, "mer")
++	if err != nil || rd.Usage == nil || rd.Usage.Mode != AssignShadow || len(rd.Usage.Accounts) != 1 {
++		t.Fatalf("readiness %+v, %v", rd.Usage, err)
++	}
++	if a := rd.Usage.Accounts[0]; a.CLI != "codex" || a.Account != "device-codex" || a.State != UsageRead || a.ReadAt == nil || !a.ExtraUsage || *a.ResetCredits != 3 ||
++		len(a.Windows) != 1 || a.Windows[0].Remaining != .7 || a.Windows[0].Minutes != week {
++		t.Fatalf("account %+v", a)
++	}
++	if other, err := f.svc.Readiness(ctx, "oth"); err != nil || other.Usage != nil {
++		t.Fatalf("the other project %+v, %v", other.Usage, err)
++	}
++	rd, err = f.svc.Readiness(remote, "mer")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if a := rd.Usage.Accounts[0]; a.Account != "" || a.ExtraUsage || a.ResetCredits != nil || a.Windows[0].Remaining != .7 {
++		t.Fatalf("remote caller sees %+v", a)
++	}
++
++	var pr fact.Projection
++	if err := json.Unmarshal(d.Projection, &pr); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := f.svc.Command(ctx, run, approvePlanCmd("c1", pr, t)); err != nil {
++		t.Fatal(err)
++	}
++	pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
++	tv := pr.Task("T01")
++	if tv.Binding != "worker-cli" || tv.Choice == nil || tv.Choice.Mode != AssignShadow || line(*tv.Choice) != want {
++		t.Fatalf("recorded %+v", tv.Choice)
++	}
++	if d, err = f.svc.Get(ctx, run); err != nil || len(d.Choices) != 0 {
++		t.Fatalf("nothing waits any more: %+v, %v", d.Choices, err)
++	}
++	if d, err = f.svc.Get(remote, run); err != nil || strings.Contains(string(d.Projection), "device-codex") || !strings.Contains(string(d.Projection), `"choice"`) {
++		t.Fatalf("remote caller sees %s, %v", d.Projection, err)
++	}
++	if d, err = f.svc.Get(ctx, run); err != nil || !strings.Contains(string(d.Projection), "device-codex") {
++		t.Fatalf("hiding the account from one caller took it from the owner: %v", err)
++	}
++	if got := src.calls(); !slices.Equal(got, []string{"codex"}) {
++		t.Fatalf("asked %v", got)
++	}
++}
++
++// A CLI AO knows to be not ready is not asked, and neither is one the owner
++// excluded or no worker of the project runs on.
++func TestServiceAsksOnlyTheCLIsInUse(t *testing.T) {
++	f := newFixture(t)
++	src := &usageSource{}
++	cfg := f.svc.d.Config.Projects["mer"]
++	cfg.Assignment.Mode = AssignShadow
++	cfg.Pool = &PoolConfig{Exclude: PoolExclude{CLIs: []string{"claude-code"}}}
++	f.svc.d.Config.Projects["mer"] = cfg
++	f.svc.d.Usage = src.read
++	f.svc.d.CLIReady = func(context.Context) map[string]CLIReadiness {
++		return map[string]CLIReadiness{"agy": {State: CLINotReady, Reason: "signed out"}}
++	}
++	f.start(t)
++	f.createRun(t, "mer")
++	for deadline := time.Now().Add(time.Minute); len(src.calls()) == 0; time.Sleep(10 * time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("nothing was read")
++		}
++	}
++	if got := src.calls(); !slices.Equal(got, []string{"codex"}) {
++		t.Fatalf("asked %v", got)
++	}
++}
++
++// Nobody is asked for a run without work to assign, nor in a project that
++// compares nothing; and not again before the time between two readings.
++func TestUsageIsReadOnlyForWorkToAssign(t *testing.T) {
++	f := newFixture(t)
++	src := &usageSource{}
++	cfg := f.svc.d.Config.Projects["mer"]
++	f.svc.d.Config.Projects["oth"] = cfg // compares nothing
++	cfg.Assignment.Mode = AssignShadow
++	f.svc.d.Config.Projects["mer"] = cfg
++	f.svc.d.Usage = src.read
++	now := time.Now()
++	f.svc.d.Now = func() time.Time { return now }
++	run := func(project, phase string, task fact.TaskState) fact.Projection {
++		return fact.Projection{Run: fact.RunView{ID: "r", ProjectID: project, Phase: phase}, Tasks: []fact.TaskView{{ID: "T01", State: task}}}
++	}
++	asks := func(pr fact.Projection) int {
++		before := len(src.calls())
++		f.svc.readUsage(context.Background(), pr)
++		f.svc.wg.Wait()
++		return len(src.calls()) - before
++	}
++	for name, pr := range map[string]fact.Projection{
++		"the fixed mode":           run("oth", fact.PhaseRunning, fact.StateReady),
++		"a run whose tasks all go": run("mer", fact.PhaseRunning, fact.StateImplementing),
++		"a run that ended":         run("mer", fact.PhaseCancelled, fact.StateReady),
++		"a draft":                  run("mer", fact.PhaseDraft, fact.StatePending),
++	} {
++		if n := asks(pr); n != 0 {
++			t.Errorf("%s asked %d times", name, n)
++		}
++	}
++	waiting := run("mer", fact.PhaseAwaitingPlanApproval, fact.StatePending)
++	if n := asks(waiting); n != 1 {
++		t.Errorf("a plan that waits for its approval asked %d times", n)
++	}
++	now = now.Add(usageEvery - time.Second)
++	if n := asks(waiting); n != 0 {
++		t.Errorf("asked again after %s", usageEvery-time.Second)
++	}
++	now = now.Add(time.Second)
++	if n := asks(waiting); n != 1 {
++		t.Errorf("not asked again after %s", usageEvery)
++	}
++}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index ce94b91494..2e690e98c8 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6652,6 +6652,8 @@ export interface components {
+             /** @description The candidate list made from what AO has registered; left out for a project without one. */
+             pool?: components["schemas"]["ManagedRunPool"];
+             projectId: string;
++            /** @description What was last read of the subscriptions the project's workers use; left out when the project does not compare workers (assignment.mode). */
++            usage?: components["schemas"]["ManagedRunUsage"];
+         };
+         ManagedRunRemoteResponse: {
+             /**
+@@ -6674,6 +6676,8 @@ export interface components {
+         ManagedRunResponse: {
+             /** @description Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded. */
+             activities: components["schemas"]["ManagedRunActivity"][];
++            /** @description Where the tasks that wait to start would go now if what is left of the subscriptions decided, in the order of the plan's tasks: observations beside the derived state, not recorded facts. Empty when the project does not compare workers (assignment.mode). */
++            choices: components["schemas"]["ManagedRunTaskChoice"][];
+             /** @description The last cleanup a finished run recorded: its fact sequence (seq), when (at) and what was done with each attempt work tree and its branch (items: action, branch_action) and with the run's validation work tree (validation). It is the record of that cleanup, not the work trees as they are now. */
+             cleanup?: unknown;
+             hostRef: string;
+@@ -6714,6 +6718,57 @@ export interface components {
+             /** @description Requests of the run's workers that wait for the owner's answer in their AO sessions. */
+             workerWaits: number;
+         };
++        ManagedRunTaskChoice: {
++            /** @description The comparison, in the form a task's recorded one has in the projection (choice): mode, fit (any, ordered), picked, back_at, and options in order, the pick first: binding, account, quota_key, excluded (why it cannot be taken), score, window, window_minutes, remaining (0 to 1), resets_at, read_at. A remote caller gets no account and no quota_key. */
++            choice: unknown;
++            taskId: string;
++        };
++        ManagedRunUsage: {
++            accounts: components["schemas"]["ManagedRunUsageAccount"][];
++            /**
++             * @description How usage takes part in the assignment. shadow: a task goes to its first worker, and where usage would have sent it is recorded.
++             * @enum {string}
++             */
++            mode: "shadow";
++        };
++        ManagedRunUsageAccount: {
++            /** @description AO's ID of the account; left out for a remote caller. */
++            account?: string;
++            cli: string;
++            /** @description Use beyond the subscription is billed. */
++            extraUsage?: boolean;
++            /** @description The last try to read it did not answer; what is shown is from before. */
++            failed?: boolean;
++            /** Format: date-time */
++            readAt?: null | string;
++            /** @description Codex's usage-limit resets. They are never spent by a run. */
++            resetCredits?: null | number;
++            /**
++             * @description stale: read too long ago to compare with.
++             * @enum {string}
++             */
++            state: "read" | "stale" | "unread" | "signed_out";
++            windows: components["schemas"]["ManagedRunUsageWindow"][];
++        };
++        ManagedRunUsageWindow: {
++            /** @description The part of the account's models it is for; left out when it is for all. */
++            group?: string;
++            id: string;
++            /** @description The length of the limit's window. */
++            minutes: number;
++            /** @description The model or family of models it is for; left out when it is for all. */
++            model?: string;
++            /**
++             * Format: double
++             * @description The share left, 0 to 1.
++             */
++            remaining: number;
++            /**
++             * Format: date-time
++             * @description When it starts over; left out while it has not been used.
++             */
++            resetsAt?: null | string;
++        };
+         MarkAllNotificationsReadRequest: {
+             /** @description Acknowledge exactly these notifications. Omit to acknowledge every unread notification; paginating clients should send the ids they actually rendered so later pages stay unread. */
+             ids?: string[];
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+index 9840838092..9c280bc8d3 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+@@ -276,6 +276,21 @@ describe("ManagedRunPlanGraph", () => {
+ 		expect(screen.getByTestId("plan-graph-detail")).not.toHaveTextContent("why");
+ 	});
+ 
++	it("says in the detail where usage would send a waiting task now, and where it would have sent one that started (B23)", () => {
++		const choice = (...options: Array<{ binding: string; excluded?: string }>) => ({ mode: "shadow", fit: "ordered", picked: true, options });
++		const { node } = renderGraph({
++			tasks: [{ id: "T01", state: "integrated", binding: "codex", choice: choice({ binding: "codex" }) }, { id: "T02", state: "ready", binding: "codex", choice: choice({ binding: "codex" }) }],
++			choices: new Map([["T02", choice({ binding: "claude-code" }, { binding: "codex", excluded: "quota" })]]),
++		});
++		fireEvent.click(node("T01"));
++		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("Worker: codex. Usage would have picked it too: codex (usage not known)");
++		fireEvent.click(node("T02"));
++		expect(screen.getByTestId("plan-graph-detail")).toHaveTextContent("If usage decided now: claude-code (usage not known), not codex (at its limit)");
++		expect(screen.getByTestId("plan-graph-detail")).not.toHaveTextContent("Usage would have");
++		fireEvent.click(node("T03"));
++		expect(screen.getByTestId("plan-graph-detail")).not.toHaveTextContent("sage");
++	});
++
+ 	it("keeps unknown and self dependencies on the task and draws a cycle's line back as an error only when the check says so (T-PG3)", () => {
+ 		const odd: ManagedRunPlanDocument = { tasks: [
+ 			task("A", "First", { depends_on: [{ task: "C", kind: "order" }] }),
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+index eeaf0f7010..e84869776b 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+@@ -4,8 +4,10 @@ import { Check, Circle, CircleAlert, Contrast, Minus, Plus, TriangleAlert, X } f
+ import { Button } from "./ui/button";
+ import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
+ import { cn } from "../lib/utils";
++import { choiceNowText, choiceRecordedText } from "./managedRunChoice";
+ import { taskWorkersShort, taskWorkersText } from "./managedRunTaskWorkers";
+ import type {
++	ManagedRunChoice,
+ 	ManagedRunMigrationPreview,
+ 	ManagedRunPlanDocument,
+ 	ManagedRunPlanIssue,
+@@ -137,6 +139,8 @@ export type ManagedRunPlanGraphProps = {
+ 	/** The run's tasks as the engine derived them; left out while the plan waits for its approval. */
+ 	tasks?: ManagedRunTask[];
+ 	activities?: Array<{ taskId?: string; kind: string }>;
++	/** Where usage would send the tasks that wait to start, were it to decide now. */
++	choices?: ReadonlyMap<string, ManagedRunChoice>;
+ 	/** The engine's plan check of this plan, when the screen has it. */
+ 	report?: ManagedRunPlanReport | null;
+ 	/** Shown at the start and the end of the graph's own row of controls. */
+@@ -146,7 +150,7 @@ export type ManagedRunPlanGraphProps = {
+ 	onShowTask?: (taskId: string) => void;
+ };
+ 
+-export function ManagedRunPlanGraph({ plan, base, preview, tasks, activities, report, title, actions, onShowTask }: ManagedRunPlanGraphProps) {
++export function ManagedRunPlanGraph({ plan, base, preview, tasks, activities, choices, report, title, actions, onShowTask }: ManagedRunPlanGraphProps) {
+ 	const { t } = useTranslation();
+ 	const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+ 	const wrapRef = useRef<HTMLDivElement>(null);
+@@ -456,7 +460,7 @@ export function ManagedRunPlanGraph({ plan, base, preview, tasks, activities, re
+ 				</p>
+ 			) : null}
+ 
+-			<TaskDetail task={selected ? layout.tasks.get(selected) : undefined} plan={plan} edges={layout.edges} isTask={(id) => layout.tasks.has(id)}
++			<TaskDetail task={selected ? layout.tasks.get(selected) : undefined} choice={selected ? choices?.get(selected) : undefined} plan={plan} edges={layout.edges} isTask={(id) => layout.tasks.has(id)}
+ 				state={selected ? stateOf.get(selected) : undefined} activity={selected ? activityText(activityOf(selected)) : ""}
+ 				found={selected ? checks.onTask.get(selected) ?? [] : []} preview={preview}
+ 				onPick={(id) => { setPicked(id); nodeRefs.current.get(id)?.focus(); }} onShowTask={onShowTask} />
+@@ -498,8 +502,9 @@ function Legend({ still }: { still: boolean }) {
+ // The picked task in full: what the node has no room for. It sits under the
+ // graph, so the graph keeps the section's whole width, and has a least
+ // height so picking another task does not move what is below much.
+-function TaskDetail({ task, plan, edges, isTask, state, activity, found, preview, onPick, onShowTask }: {
++function TaskDetail({ task, choice, plan, edges, isTask, state, activity, found, preview, onPick, onShowTask }: {
+ 	task: ManagedRunPlanTask | undefined;
++	choice: ManagedRunChoice | undefined;
+ 	plan: ManagedRunPlanDocument;
+ 	edges: PlanGraphEdge[];
+ 	isTask: (id: string) => boolean;
+@@ -510,7 +515,7 @@ function TaskDetail({ task, plan, edges, isTask, state, activity, found, preview
+ 	onPick: (id: string) => void;
+ 	onShowTask?: (taskId: string) => void;
+ }) {
+-	const { t } = useTranslation();
++	const { t, i18n } = useTranslation();
+ 	if (!task) return <p className="mt-3 min-h-[150px] text-muted-foreground">{t("managedRuns.plan.detail.empty")}</p>;
+ 	const pick = (id: string) => (
+ 		<button type="button" className="cursor-pointer border-0 bg-transparent p-0 font-mono text-xs text-foreground underline decoration-dotted" aria-label={t("managedRuns.plan.detail.select", { task: id })} onClick={() => onPick(id)}>{id}</button>
+@@ -597,6 +602,9 @@ function TaskDetail({ task, plan, edges, isTask, state, activity, found, preview
+ 					{task.risk ? <><dt>{t("managedRuns.plan.detail.risk")}</dt><dd>{task.risk}</dd></> : null}
+ 					<dt>{t("managedRuns.plan.detail.covers")}</dt><dd className="font-mono">{(task.requirement_ids ?? []).join(", ")}</dd>
+ 				</dl>
++				{/* A task that waits: where usage would send it now. One that started: where it would have. */}
++				{choice ? <p className="mt-1 break-words text-muted-foreground">{choiceNowText(t, choice, i18n.language)}</p>
++					: state?.choice && state.binding ? <p className="mt-1 break-words text-muted-foreground">{choiceRecordedText(t, state.choice, state.binding, i18n.language)}</p> : null}
+ 			</div>
+ 		</div>
+ 	);
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index d7ecad5a4f..50d1f591f6 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
+ 	remote: null as Record<string, unknown> | null,
+ 	readiness: [] as Array<Record<string, unknown>>,
+ 	pool: undefined as Record<string, unknown> | undefined,
++	usage: undefined as Record<string, unknown> | undefined,
+ 	diffs: {} as Record<string, unknown>,
+ 	workspaces: [{ id: "demo", name: "Demo" }] as Array<{ id: string; name: string }>,
+ 	evidence: {} as Record<string, unknown>,
+@@ -77,6 +78,7 @@ describe("ManagedRunsView", () => {
+ 		mocks.planVersions = {};
+ 		mocks.readiness = [];
+ 		mocks.pool = undefined;
++		mocks.usage = undefined;
+ 		mocks.diffs = {};
+ 		mocks.workspaces = [{ id: "demo", name: "Demo" }];
+ 		mocks.evidence = {};
+@@ -98,7 +100,7 @@ describe("ManagedRunsView", () => {
+ 			if (path === "/api/v1/managed-runs/{runId}/diff") return { data: mocks.diffs[init?.params?.path?.runId ?? ""] ?? { runId: "", base: "aaa", tip: "", final: false, files: [], patch: "", truncated: false }, error: undefined };
+ 			if (path === "/api/v1/managed-run-plans") return { data: { plans: mocks.plans }, error: undefined };
+ 			if (path === "/api/v1/managed-run-remote") return { data: mocks.remote, error: undefined };
+-			if (path === "/api/v1/managed-run-readiness") return { data: { projectId: "demo", bindings: mocks.readiness, pool: mocks.pool }, error: undefined };
++			if (path === "/api/v1/managed-run-readiness") return { data: { projectId: "demo", bindings: mocks.readiness, pool: mocks.pool, usage: mocks.usage }, error: undefined };
+ 			return { data: undefined, error: `unexpected ${path}` };
+ 		});
+ 	});
+@@ -1194,6 +1196,71 @@ describe("ManagedRunsView", () => {
+ 		expect(within(plan).getByText(/A task starts on the first worker named/)).toBeInTheDocument();
+ 	});
+ 
++	const ranked = (...options: Array<Record<string, unknown>>) => ({ mode: "shadow", fit: "ordered", picked: options.some((option) => !option.excluded), options });
++	const weekly = (remaining: number, days: number) => ({ window: "weekly", window_minutes: 10080, remaining, read_at: "2026-12-22T00:00:00Z", resets_at: new Date(Date.parse("2026-12-22T00:00:00Z") + days * 86_400_000).toISOString() });
++
++	it("shows what is left of each subscription, how old the reading is, and that it only compares (B23)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan"]);
++		mocks.usage = { mode: "shadow", accounts: [
++			{ cli: "codex", account: "device-codex", state: "read", readAt: "2026-12-22T00:00:00Z", resetCredits: 2, windows: [{ id: "weekly", minutes: 10080, remaining: 0.7, resetsAt: "2026-12-24T00:00:00Z" }] },
++			{ cli: "claude-code", account: "acc-2", state: "stale", failed: true, readAt: "2026-12-21T00:00:00Z", extraUsage: true, windows: [{ id: "five", minutes: 300, remaining: 0.2 }, { id: "seven_opus", minutes: 10080, model: "Opus", remaining: 0 }] },
++			{ cli: "agy", state: "read", readAt: "2026-12-22T00:00:00Z", windows: [{ id: "g", group: "gemini", minutes: 300, remaining: 1 }, { id: "o", group: "3p", minutes: 10080, remaining: 0.5 }] },
++			{ cli: "codex", account: "acc-3", state: "unread", windows: [] },
++			{ cli: "claude-code", account: "acc-4", state: "signed_out", windows: [] },
++		] };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const section = await screen.findByRole("region", { name: "Subscription usage left" });
++		expect(section).toHaveTextContent("Compared for the record only: a task still starts on its first worker.");
++		const [codex, claude, agy, unread, signedOut] = within(section).getAllByRole("listitem");
++		expect(codex).toHaveTextContent(/^codexdevice-codexread .+ · 2 resets available/);
++		expect(within(codex).getByRole("progressbar", { name: /Weekly/ })).toHaveAttribute("aria-valuenow", "70");
++		expect(codex).toHaveTextContent("70% left");
++		expect(claude).toHaveTextContent(/too old to compare · read .+ · the last try got no answer · use beyond the plan is billed/);
++		expect(within(claude).getAllByRole("progressbar").map((bar) => bar.getAttribute("aria-valuenow"))).toEqual(["20", "0"]);
++		expect(claude).toHaveTextContent("5-hour");
++		expect(claude).toHaveTextContent("Weekly · Opus");
++		expect(agy).toHaveTextContent("5-hour · Gemini models");
++		expect(agy).toHaveTextContent("Weekly · Claude and GPT models");
++		expect(unread).toHaveTextContent("codexacc-3not read yet");
++		expect(signedOut).toHaveTextContent("claude-codeacc-4signed out");
++		// A reset is the owner's to spend, in AO's settings: nothing here can be pressed.
++		expect(within(section).queryByRole("button")).toBeNull();
++	});
++
++	it("shows before the approval where usage would send each task now, and nothing when it is not compared (B23)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
++		mocks.details["run-a"] = detail("run-a", "awaiting_plan_approval", ["approve_plan"], {}, { choices: [
++			{ taskId: "T01", choice: ranked({ binding: "claude-code.b", ...weekly(0.7, 1) }, { binding: "codex.a", excluded: "quota" }) },
++		] });
++		mocks.planDocs["run-a"] = { runId: "run-a", planDigest: "sha256:plan", plan: { tasks: [
++			{ id: "T01", goal: "one", role: { allowed_bindings: ["codex.a", "claude-code.b"] } }, { id: "T02", goal: "two", role: { allowed_bindings: ["codex.a"] } },
++		] } };
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const plan = await screen.findByRole("region", { name: "Plan" });
++		expect(await within(plan).findByText("If usage decided now: claude-code.b (Weekly 70% left, resets in 24 hours), not codex.a (at its limit)")).toBeInTheDocument();
++		expect(within(plan).getAllByText(/If usage decided/)).toHaveLength(1);
++		expect(screen.queryByRole("region", { name: "Subscription usage left" })).toBeNull();
++	});
++
++	it("shows beside a started task its worker and where usage would have sent it, but not beside one that waits again (B23)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "running")];
++		const run = detail("run-a", "running", ["cancel_run"], { plan_approved: true }, { choices: [{ taskId: "T02", choice: ranked({ binding: "codex.a" }) }] });
++		Object.assign(run.projection.tasks[0], { binding: "codex.a", choice: ranked({ binding: "claude-code.b", ...weekly(0.5, 5) }, { binding: "codex.a", ...weekly(0.1, 6) }) });
++		Object.assign(run.projection.tasks[1], { binding: "codex.a", choice: ranked({ binding: "codex.a" }) });
++		mocks.details["run-a"] = run;
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const tasks = await screen.findByRole("region", { name: "Tasks" });
++		expect(within(tasks).getByText("Worker: codex.a. If usage had decided: claude-code.b (Weekly 50% left, resets in 5 days), then codex.a (Weekly 10% left, resets in 6 days)")).toBeInTheDocument();
++		expect(within(tasks).getAllByText(/^Worker:/)).toHaveLength(1);
++	});
++
+ 	it("says what to do when no model is offered, and shows nothing without a candidate list", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_plan_approval")];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 9005d9c818..09644095fe 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -7,10 +7,13 @@ import { Button } from "./ui/button";
+ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+ import { ConfirmDialog } from "./ConfirmDialog";
+ import { ManagedRunPlanGraph } from "./ManagedRunPlanGraph";
++import { choiceNowText, choiceRecordedText, usageWindowName } from "./managedRunChoice";
+ import { taskWorkers, taskWorkersText } from "./managedRunTaskWorkers";
+ import { PLAN_GRAPH_MAX_TASKS } from "./managedRunPlanLayout";
+ import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
+ import { TopbarButton, topbarProjectLabelClass } from "./TopbarButton";
++import { LimitRow } from "./settings/AgentAccountsSection";
++import { formatResetTime } from "./settings/CodexAccountDetails";
+ import { useWorkspaceQuery } from "../hooks/useWorkspaceQuery";
+ import { Input } from "./ui/input";
+ import {
+@@ -37,12 +40,14 @@ import {
+ 	useManagedRunPlans,
+ 	useManagedRunReadiness,
+ 	type ManagedRunPool,
++	type ManagedRunUsage,
+ 	useManagedRunRemote,
+ 	useManagedRuns,
+ 	useStartManagedRunPlan,
+ 	type ManagedRunAction,
+ 	type ManagedRunApplyHint,
+ 	type ManagedRunApplyMode,
++	type ManagedRunChoice,
+ 	type ManagedRunCleanup,
+ 	type ManagedRunHost,
+ 	type ManagedRunMigration,
+@@ -275,6 +280,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	// validating or reviewing and is not listed is waiting (for its turn, for
+ 	// capacity, or for its ended check or review to be recorded).
+ 	const activities = detail.data?.activities ?? [];
++	// Where usage would send the tasks that wait to start (B23 S4); the comparison is the engine's own form.
++	const choices = new Map((detail.data?.choices ?? []).map((entry) => [entry.taskId, entry.choice as ManagedRunChoice]));
+ 	// On an approved run "approve_plan" approves a new plan version (AT45): it
+ 	// is named and confirmed as that, not as the first plan approval.
+ 	const migrating = Boolean(run.plan_approved && run.migration);
+@@ -342,7 +349,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 			) : null}
+ 			{cleanup ? <CleanupResult report={cleanup} /> : null}
+ 			{run.migration ? (
+-				<PlanMigrationNotice runId={runId} planDigest={run.plan_digest} migration={run.migration} busy={command.isPending}
++				<PlanMigrationNotice runId={runId} planDigest={run.plan_digest} migration={run.migration} choices={choices} busy={command.isPending}
+ 					onWithdraw={run.plan_approved ? () => { command.reset(); setPending("withdraw_plan"); } : undefined} />
+ 			) : null}
+ 			{run.apply_hint ? (
+@@ -367,7 +374,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				{!pending && !abandon && command.error ? <p role="alert" className="mb-2 rounded-md bg-destructive/10 px-3 py-2 text-destructive">{command.error.message}</p> : null}
+ 				{projection.tasks?.length ? (
+ 					<div className="divide-y divide-border">
+-						{projection.tasks.map((task) => <TaskRow key={task.id} rowId={taskRowId(runId, task.id)} task={task} activity={activities.find((activity) => activity.taskId === task.id)?.kind} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
++						{projection.tasks.map((task) => <TaskRow key={task.id} rowId={taskRowId(runId, task.id)} task={task} activity={activities.find((activity) => activity.taskId === task.id)?.kind} waits={choices.has(task.id)} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
+ 					</div>
+ 				) : <p className="text-muted-foreground">{t("managedRuns.tasks.empty")}</p>}
+ 			</section>
+@@ -415,6 +422,8 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 
+ 			<PlanSection runId={runId} planDigest={run.plan_digest} awaitingApproval={run.phase === "awaiting_plan_approval"} working={canAskForPlanVersion(run)} migration={run.migration}
+ 				roundsLeft={detail.data?.planningRoundsLeft} tasks={projection.tasks} activities={activities}
++				// Those of a proposed version are the version's; a re-pin keeps the plan.
++				choices={run.migration && !run.migration.guidance ? undefined : choices}
+ 				onShowTask={(taskId) => {
+ 					const row = document.getElementById(taskRowId(runId, taskId));
+ 					row?.scrollIntoView?.({ block: "center" });
+@@ -522,7 +531,7 @@ const MIGRATION_LISTS = [
+ // the run, as the engine worked it out. The approval names this preview, so
+ // what is listed here is what gets approved. "paused" only holds while the
+ // version waits for the owner.
+-function PlanMigrationNotice({ runId, planDigest, migration, busy, onWithdraw }: { runId: string; planDigest?: string; migration: ManagedRunMigration; busy?: boolean; onWithdraw?: () => void }) {
++function PlanMigrationNotice({ runId, planDigest, migration, choices, busy, onWithdraw }: { runId: string; planDigest?: string; migration: ManagedRunMigration; choices?: ReadonlyMap<string, ManagedRunChoice>; busy?: boolean; onWithdraw?: () => void }) {
+ 	const { t } = useTranslation();
+ 	const proposed = migration.state === "proposed";
+ 	// A guidance re-pin makes the run start its work over by the same steps
+@@ -563,7 +572,7 @@ function PlanMigrationNotice({ runId, planDigest, migration, busy, onWithdraw }:
+ 			) : null}
+ 			{drawn ? (
+ 				<div className="mt-2" role="group" aria-label={t("managedRuns.plan.version.graph")}>
+-					<ManagedRunPlanGraph plan={versionPlan} base={inForce.data?.plan} preview={preview}
++					<ManagedRunPlanGraph plan={versionPlan} base={inForce.data?.plan} preview={preview} choices={choices}
+ 						title={<h4 className="text-[11px] font-medium text-muted-foreground">{t("managedRuns.plan.version.graph")}</h4>} />
+ 				</div>
+ 			) : null}
+@@ -575,7 +584,7 @@ function PlanMigrationNotice({ runId, planDigest, migration, busy, onWithdraw }:
+ 					{version.error ? <p role="alert" className="text-destructive">{version.error.message}</p> : null}
+ 					{defined.length > 0 ? (
+ 						<div className="divide-y divide-border">
+-							{defined.map((task) => <PlanTaskItem key={task.id} task={task} note={t(`managedRuns.migration.kind.${kinds.get(task.id) ?? "changed"}`)} />)}
++							{defined.map((task) => <PlanTaskItem key={task.id} task={task} choice={choices?.get(task.id)} note={t(`managedRuns.migration.kind.${kinds.get(task.id) ?? "changed"}`)} />)}
+ 						</div>
+ 					) : null}
+ 				</div>
+@@ -676,14 +685,15 @@ function CleanupResult({ report }: { report: ManagedRunCleanup }) {
+ 
+ // One task of a plan document: its goal, the paths it may change, what it
+ // waits for and when it counts as done, who does it and why. note says what the task is in a new
+-// plan version (changed, new).
+-function PlanTaskItem({ task, note }: { task: ManagedRunPlanTask; note?: string }) {
+-	const { t } = useTranslation();
++// plan version (changed, new); choice is where usage would send it now.
++function PlanTaskItem({ task, note, choice }: { task: ManagedRunPlanTask; note?: string; choice?: ManagedRunChoice }) {
++	const { t, i18n } = useTranslation();
+ 	return (
+ 		<div className="py-2">
+ 			<p><span className="font-mono font-medium">{task.id}</span>{note ? <>{" "}<span className="text-muted-foreground">{note}</span></> : null}{" "}{task.goal}</p>
+ 			{taskWorkers(task).length > 0 ? <p className="mt-1 break-words text-muted-foreground">{t("managedRuns.plan.workers.label", { workers: taskWorkersText(t, task) })}</p> : null}
+ 			{task.role?.reason ? <p className="mt-1 break-words text-muted-foreground">{t("managedRuns.plan.workers.reason", { reason: task.role.reason })}</p> : null}
++			{choice ? <p className="mt-1 break-words text-muted-foreground">{choiceNowText(t, choice, i18n.language)}</p> : null}
+ 			{task.write_scope?.length ? <p className="mt-1 text-muted-foreground">{t("managedRuns.plan.scope", { paths: task.write_scope.join(", ") })}</p> : null}
+ 			{/* What it waits for, with the kind of each dependency (and the artifact of a contract one). */}
+ 			{task.depends_on?.length ? (
+@@ -766,8 +776,8 @@ function ApplyHintNotice({ hint, busy, packageReady, onApproveA3 }: { hint: Mana
+ 	);
+ }
+ 
+-function TaskRow({ rowId, task, activity, busy, onDecide }:{ rowId?: string; task: ManagedRunTask; activity?: string; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
+-	const { t } = useTranslation();
++function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: string; task: ManagedRunTask; activity?: string; waits?: boolean; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
++	const { t, i18n } = useTranslation();
+ 	const [answer, setAnswer] = useState("");
+ 	const [reason, setReason] = useState("");
+ 	const [reopening, setReopening] = useState(false);
+@@ -787,6 +797,7 @@ function TaskRow({ rowId, task, activity, busy, onDecide }:{ rowId?: string; tas
+ 				{task.attempt_n ? <span className="tabular-nums text-muted-foreground">{t("managedRuns.tasks.attempt", { n: task.attempt_n })}</span> : null}
+ 				{task.hold_reason || task.wait_reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{task.hold_reason || task.wait_reason}</span> : null}
+ 			</div>
++			{task.choice && task.binding && !waits ? <p className="mt-1 break-words text-muted-foreground">{choiceRecordedText(t, task.choice, task.binding, i18n.language)}</p> : null}
+ 			{scope.length > 0 ? <p className="mt-1 text-muted-foreground">{t("managedRuns.task.scopeRequest", { paths: scope.join(", ") })}</p> : null}
+ 			{canResolve ? (
+ 				<div className="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.task.decide", { task: task.id })}>
+@@ -816,9 +827,9 @@ function TaskRow({ rowId, task, activity, busy, onDecide }:{ rowId?: string; tas
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+-function PlanSection({ runId, planDigest, awaitingApproval, working, migration, roundsLeft, tasks: runTasks, activities, onShowTask }: {
++function PlanSection({ runId, planDigest, awaitingApproval, working, migration, roundsLeft, tasks: runTasks, activities, choices, onShowTask }: {
+ 	runId: string; planDigest?: string; awaitingApproval: boolean; working: boolean; migration?: { state?: string; plan_digest?: string }; roundsLeft?: number | null;
+-	tasks?: ManagedRunTask[]; activities?: Array<{ taskId?: string; kind: string }>; onShowTask?: (taskId: string) => void;
++	tasks?: ManagedRunTask[]; activities?: Array<{ taskId?: string; kind: string }>; choices?: ReadonlyMap<string, ManagedRunChoice>; onShowTask?: (taskId: string) => void;
+ }) {
+ 	const { t } = useTranslation();
+ 	const plan = useManagedRunPlan(runId, planDigest);
+@@ -883,7 +894,7 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration,
+ 		<section aria-label={t("managedRuns.plan.title")}>
+ 			{view === "graph" && plan.data && tasks.length > 0 ? (
+ 				// The run's state is on the graph once the run works; a plan that waits for its approval shows how each task would run.
+-				<ManagedRunPlanGraph plan={plan.data.plan} tasks={awaitingApproval ? undefined : runTasks} activities={awaitingApproval ? undefined : activities} report={report} title={head} actions={views} onShowTask={onShowTask} />
++				<ManagedRunPlanGraph plan={plan.data.plan} tasks={awaitingApproval ? undefined : runTasks} activities={awaitingApproval ? undefined : activities} choices={choices} report={report} title={head} actions={views} onShowTask={onShowTask} />
+ 			) : (
+ 				<>
+ 					<div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">{head}<span className="flex-1" />{views}</div>
+@@ -892,7 +903,7 @@ function PlanSection({ runId, planDigest, awaitingApproval, working, migration,
+ 					{tooMany ? <p role="status" className="mb-2 text-muted-foreground">{t("managedRuns.plan.graph.tooMany", { count: tasks.length })}</p> : null}
+ 					{tasks.length > 0 ? (
+ 						<div className="divide-y divide-border">
+-							{tasks.map((task) => <PlanTaskItem key={task.id} task={task} />)}
++							{tasks.map((task) => <PlanTaskItem key={task.id} task={task} choice={choices?.get(task.id)} />)}
+ 						</div>
+ 					) : null}
+ 				</>
+@@ -925,7 +936,8 @@ function ReadinessSection({ projectId }: { projectId: string }) {
+ 	const bindings = readiness.data?.bindings ?? [];
+ 	const pool = readiness.data?.pool;
+ 	if (readiness.error) return <p role="alert" className="text-destructive">{readiness.error.message}</p>;
+-	if (bindings.length === 0 && !pool) return null;
++	const usage = readiness.data?.usage;
++	if (bindings.length === 0 && !pool && !usage) return null;
+ 	return (
+ 		<section aria-label={t("managedRuns.readiness.title")}>
+ 			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.readiness.title")}</h3>
+@@ -941,6 +953,53 @@ function ReadinessSection({ projectId }: { projectId: string }) {
+ 				))}
+ 			</ul>
+ 			{pool ? <CandidateModels pool={pool} /> : null}
++			{usage ? <SubscriptionUsage usage={usage} /> : null}
++		</section>
++	);
++}
++
++const usageStateKeys = { stale: "managedRuns.usage.state.stale", unread: "managedRuns.usage.state.unread", signed_out: "managedRuns.usage.state.signedOut" } as const;
++
++// What is left of the subscriptions the project's workers use, as last read
++// (B23 S4). It is read while a run has a task that waits to start, so an
++// account can be unread or old here; each says so. Codex's usage-limit resets
++// are the owner's: they are counted, never offered to spend.
++function SubscriptionUsage({ usage }: { usage: ManagedRunUsage }) {
++	const { t, i18n } = useTranslation();
++	return (
++		<section aria-label={t("managedRuns.usage.title")} className="mt-3">
++			<h4 className="mb-1 text-xs font-medium">{t("managedRuns.usage.title")}</h4>
++			<p className="mb-2 text-muted-foreground">{t("managedRuns.usage.shadow")}</p>
++			<ul className="max-w-2xl list-none space-y-3 p-0">
++				{usage.accounts.map((account, index) => {
++					const notes = [
++						account.state === "read" ? "" : t(usageStateKeys[account.state]),
++						account.readAt ? t("managedRuns.usage.readAt", { time: formatResetTime(account.readAt, i18n.language)?.visible ?? "" }) : "",
++						account.failed ? t("managedRuns.usage.failed") : "",
++						account.extraUsage ? t("managedRuns.usage.extraUsage") : "",
++						account.resetCredits ? t("settings.codexAccounts.resetCount", { count: account.resetCredits }) : "",
++					].filter(Boolean);
++					return (
++						<li key={`${account.cli}/${account.account ?? index}`}>
++							<p className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
++								<span className="font-mono">{account.cli}</span>
++								{account.account ? <span className="font-mono text-muted-foreground">{account.account}</span> : null}
++								<span className="text-muted-foreground">{notes.join(" · ")}</span>
++							</p>
++							{account.windows.length > 0 ? (
++								<div className="mt-1 grid grid-cols-[auto_minmax(0,1fr)_3rem_auto] items-center gap-x-2 gap-y-1">
++									{account.windows.map((window) => (
++										<LimitRow key={window.id} locale={i18n.language} window={{
++											id: window.id, usedPercent: 100 - window.remaining * 100, resetsAt: window.resetsAt ?? undefined,
++											label: [usageWindowName(t, window.minutes), window.group === "gemini" ? t("managedRuns.usage.group.gemini") : window.group === "3p" ? t("managedRuns.usage.group.others") : window.group, window.model].filter(Boolean).join(" · "),
++										}} />
++									))}
++								</div>
++							) : null}
++						</li>
++					);
++				})}
++			</ul>
+ 		</section>
+ 	);
+ }
+diff --git a/frontend/src/renderer/components/managedRunChoice.test.ts b/frontend/src/renderer/components/managedRunChoice.test.ts
+new file mode 100644
+index 0000000000..c83494828b
+--- /dev/null
++++ b/frontend/src/renderer/components/managedRunChoice.test.ts
+@@ -0,0 +1,60 @@
++import { describe, expect, it } from "vitest";
++import type { ManagedRunChoice, ManagedRunChoiceOption } from "../hooks/useManagedRuns";
++import { appI18n } from "../i18n";
++import { APP_LOCALES } from "../i18n/locales";
++import { choiceNowText, choiceRecordedText, formatSpan, usageWindowName } from "./managedRunChoice";
++
++const week = 7 * 24 * 60;
++const option = (over: Partial<ManagedRunChoiceOption>): ManagedRunChoiceOption => ({ binding: "codex.a", ...over });
++const limit = (remaining: number, hours: number, minutes = week): Partial<ManagedRunChoiceOption> => ({
++	window_minutes: minutes, remaining, read_at: "2026-12-22T00:00:00Z", resets_at: new Date(Date.parse("2026-12-22T00:00:00Z") + hours * 3_600_000).toISOString(),
++});
++const choice = (...options: ManagedRunChoiceOption[]): ManagedRunChoice => ({ mode: "shadow", fit: "any", picked: options.some((entry) => !entry.excluded), options });
++const t = appI18n.getFixedT("en");
++
++describe("managedRunChoice", () => {
++	it("says which worker usage would take now, with what is left and when it resets, then the next and those left out", () => {
++		expect(choiceNowText(t, choice(
++			option({ binding: "codex.a", ...limit(0.7, 24) }),
++			option({ binding: "claude-code.b", ...limit(0.5, 120) }),
++			option({ binding: "agy.c" }),
++			option({ binding: "codex.d", excluded: "quota" }),
++		), "en")).toBe("If usage decided now: codex.a (Weekly 70% left, resets in 24 hours), then claude-code.b (Weekly 50% left, resets in 5 days), then agy.c (usage not known), not codex.d (at its limit)");
++	});
++
++	it("names the account only when a worker could use more than one", () => {
++		expect(choiceNowText(t, choice(
++			option({ account: "acc-1", ...limit(0.7, 24) }),
++			option({ account: "acc-2", ...limit(0.2, 24) }),
++			option({ binding: "claude-code.b", account: "device-claude" }),
++		), "en")).toBe("If usage decided now: codex.a · acc-1 (Weekly 70% left, resets in 24 hours), then codex.a · acc-2 (Weekly 20% left, resets in 24 hours), then claude-code.b (usage not known)");
++	});
++
++	it("says that no worker could take the task, how much is kept for the owner, and a reason it does not know as it is", () => {
++		expect(choiceNowText(t, choice(option({ excluded: "long_reserve", ...limit(0.04, 48) }), option({ binding: "x", excluded: "new_reason" })), "en"))
++			.toBe("If usage decided now, no worker could take it: not codex.a (kept for you, Weekly 4% left, resets in 2 days), not x (new_reason)");
++	});
++
++	it("says for a started task whether usage would have picked the same worker", () => {
++		const ranked = choice(option({ binding: "claude-code.b", ...limit(0.9, 5, 300) }), option({}));
++		expect(choiceRecordedText(t, ranked, "claude-code.b", "en")).toBe("Worker: claude-code.b. Usage would have picked it too: claude-code.b (5-hour 90% left, resets in 5 hours), then codex.a (usage not known)");
++		expect(choiceRecordedText(t, ranked, "codex.a", "en")).toContain("Worker: codex.a. If usage had decided: claude-code.b");
++		expect(choiceRecordedText(t, choice(option({ excluded: "quota" })), "codex.a", "en")).toBe("Worker: codex.a. By usage no worker could have taken it: not codex.a (at its limit)");
++	});
++
++	it("leaves the reset out when the limit has none, and never counts below zero", () => {
++		expect(choiceNowText(t, choice(option({ window_minutes: week, remaining: 1, read_at: "2026-12-22T00:00:00Z" })), "en")).toBe("If usage decided now: codex.a (Weekly 100% left)");
++		expect(formatSpan(-5_000, "en")).toBe("0 minutes");
++		expect(formatSpan(40 * 60_000, "en")).toBe("40 minutes");
++		expect(usageWindowName(t, 300)).toBe("5-hour");
++	});
++
++	it("fills every value of the sentences in every language", () => {
++		for (const locale of APP_LOCALES) {
++			const local = appI18n.getFixedT(locale);
++			const text = choiceRecordedText(local, choice(option({ ...limit(0.7, 72) }), option({ binding: "z", excluded: "risk" })), "z", locale);
++			expect(text, locale).toMatch(/codex\.a.*70.*3.*z/);
++			expect(text, locale).not.toMatch(/\{\{|managedRuns\./);
++		}
++	});
++});
+diff --git a/frontend/src/renderer/components/managedRunChoice.ts b/frontend/src/renderer/components/managedRunChoice.ts
+new file mode 100644
+index 0000000000..965089e173
+--- /dev/null
++++ b/frontend/src/renderer/components/managedRunChoice.ts
+@@ -0,0 +1,70 @@
++import type { TFunction } from "i18next";
++import type { ManagedRunChoice, ManagedRunChoiceOption } from "../hooks/useManagedRuns";
++import { formatPercentage } from "./settings/CodexAccountDetails";
++
++/** Why the rule leaves a worker out, as the engine names it (quota.Excluded*). */
++const OUT = {
++	not_ready: "managedRuns.choice.out.notReady",
++	excluded: "managedRuns.choice.out.excluded",
++	paid: "managedRuns.choice.out.paid",
++	gone: "managedRuns.choice.out.gone",
++	risk: "managedRuns.choice.out.risk",
++	quota: "managedRuns.choice.out.quota",
++	reviewer: "managedRuns.choice.out.reviewer",
++	account_capacity: "managedRuns.choice.out.capacity",
++	short_reserve: "managedRuns.choice.out.reserve",
++	long_reserve: "managedRuns.choice.out.reserve",
++} as const;
++
++/** The name of a limit's window by its length. */
++export function usageWindowName(t: TFunction, minutes: number): string {
++	return minutes === 7 * 24 * 60 ? t("managedRuns.usage.window.week") : t("managedRuns.usage.window.hours", { hours: Math.round(minutes / 60) });
++}
++
++/** A span in the reader's language: minutes, then hours, from two days on days. */
++export function formatSpan(milliseconds: number, locale: string): string {
++	const minutes = Math.max(0, milliseconds / 60_000);
++	const [value, unit, digits] = minutes < 60 ? [minutes, "minute", 0] as const : minutes < 48 * 60 ? [minutes / 60, "hour", 0] as const : [minutes / 1440, "day", 1] as const;
++	return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long", maximumFractionDigits: digits }).format(value);
++}
++
++/** What is left of the limit that decided, with the time to its reset when it was read. */
++function left(t: TFunction, option: ManagedRunChoiceOption, locale: string): string {
++	if (option.remaining == null || !option.window_minutes) return "";
++	const values = { window: usageWindowName(t, option.window_minutes), percent: formatPercentage(option.remaining * 100, locale) };
++	const until = option.resets_at && option.read_at ? Date.parse(option.resets_at) - Date.parse(option.read_at) : Number.NaN;
++	return Number.isFinite(until) ? t("managedRuns.choice.leftUntil", { ...values, time: formatSpan(until, locale) }) : t("managedRuns.choice.left", values);
++}
++
++/**
++ * The workers of a task as the rule compared them: the one it would take with
++ * what is left of its subscription, the next ones, and those it leaves out
++ * with why. An account is named only when a worker could use more than one.
++ */
++function comparedWorkers(t: TFunction, choice: ManagedRunChoice, locale: string): string {
++	const accounts = new Map<string, number>();
++	for (const option of choice.options) accounts.set(option.binding, (accounts.get(option.binding) ?? 0) + 1);
++	return choice.options.map((option, index) => {
++		const name = option.account && (accounts.get(option.binding) ?? 0) > 1 ? `${option.binding} · ${option.account}` : option.binding;
++		const known = left(t, option, locale);
++		const why = option.excluded
++			// A reason this build does not know is shown as the daemon names it.
++			? [option.excluded in OUT ? t(OUT[option.excluded as keyof typeof OUT]) : option.excluded, option.excluded.endsWith("_reserve") ? known : ""].filter(Boolean).join(", ")
++			: known || t("managedRuns.choice.unknown");
++		const worker = `${name} (${why})`;
++		return option.excluded ? t("managedRuns.choice.not", { worker }) : index > 0 ? t("managedRuns.choice.then", { worker }) : worker;
++	}).join(", ");
++}
++
++/** Where a task that waits to start would go now if usage decided. */
++export function choiceNowText(t: TFunction, choice: ManagedRunChoice, locale: string): string {
++	const workers = comparedWorkers(t, choice, locale);
++	return choice.picked ? t("managedRuns.choice.now", { workers }) : t("managedRuns.choice.nowNone", { workers });
++}
++
++/** Which worker a started task went to, and where usage would have sent it. */
++export function choiceRecordedText(t: TFunction, choice: ManagedRunChoice, binding: string, locale: string): string {
++	const workers = comparedWorkers(t, choice, locale);
++	if (!choice.picked) return t("managedRuns.choice.recordedNone", { binding, workers });
++	return choice.options[0]?.binding === binding ? t("managedRuns.choice.recordedSame", { binding, workers }) : t("managedRuns.choice.recordedOther", { binding, workers });
++}
+diff --git a/frontend/src/renderer/components/settings/AgentAccountsSection.tsx b/frontend/src/renderer/components/settings/AgentAccountsSection.tsx
+index fec5b63b66..e7fc1221d7 100644
+--- a/frontend/src/renderer/components/settings/AgentAccountsSection.tsx
++++ b/frontend/src/renderer/components/settings/AgentAccountsSection.tsx
+@@ -200,7 +200,8 @@ function formatMoney(value: number, currency: string | undefined, locale: string
+ 	}
+ }
+ 
+-function LimitRow({ window, locale }: { window: AgentAccountLimitWindow; locale: string }) {
++/** One limit as a row of four grid cells: its name, reset, meter and what is left. */
++export function LimitRow({ window, locale }: { window: AgentAccountLimitWindow; locale: string }) {
+ 	const { t } = useTranslation();
+ 	const remaining = Math.max(0, Math.min(100, 100 - window.usedPercent));
+ 	const value = formatPercentage(remaining, locale);
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 70d3741fcb..1facb64bd7 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -26,6 +26,27 @@ export type ManagedRunTask = {
+ 	/** Paths the worker asked to change beyond its write scope. */
+ 	scope_extension?: string[];
+ 	last_seq?: number;
++	/** The worker of the current attempt. */
++	binding?: string;
++	/** How the task's workers compared by usage when the attempt was reserved; absent when they were not compared (assignment.mode). */
++	choice?: ManagedRunChoice;
++};
++
++/**
++ * How the workers of a task compare by what is left of their subscriptions
++ * (engine quota.Ranking): options in order, the pick first when there is one.
++ */
++export type ManagedRunChoice = { mode: string; fit: string; picked: boolean; options: ManagedRunChoiceOption[] };
++export type ManagedRunChoiceOption = {
++	binding: string;
++	account?: string;
++	/** Why it cannot be taken; absent when it can. */
++	excluded?: string;
++	/** The limit that decided: its length, the share left (0 to 1), its reset and when it was read. */
++	window_minutes?: number;
++	remaining?: number;
++	resets_at?: string;
++	read_at?: string;
+ };
+ 
+ export type ManagedRunFinalPackage = {
+@@ -636,16 +657,17 @@ export function planRevisionFromJob(job: ManagedRunPlanJob | undefined, runId: s
+ 
+ export type ManagedRunBindingReadiness = components["schemas"]["ManagedRunBindingReadiness"];
+ export type ManagedRunPool = components["schemas"]["ManagedRunPool"];
++export type ManagedRunUsage = components["schemas"]["ManagedRunUsage"];
+ 
+ /** The project's bindings and whether their CLIs can run now, and its candidate list when it has one. */
+ export function useManagedRunReadiness(projectId: string | null) {
+ 	return useQuery({
+ 		queryKey: ["managed-runs", "readiness", projectId],
+ 		queryFn: async () => {
+-			if (!projectId) return { bindings: [] as ManagedRunBindingReadiness[], pool: undefined };
++			if (!projectId) return { bindings: [] as ManagedRunBindingReadiness[], pool: undefined, usage: undefined };
+ 			const { data, error } = await apiClient.GET("/api/v1/managed-run-readiness", { params: { query: { projectId } } });
+ 			if (error) throw new Error(apiErrorMessage(error));
+-			return { bindings: data?.bindings ?? [], pool: data?.pool };
++			return { bindings: data?.bindings ?? [], pool: data?.pool, usage: data?.usage };
+ 		},
+ 		enabled: Boolean(projectId),
+ 		refetchInterval: 30_000,
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 02c56d7de6..9021fb4e99 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3828,6 +3828,37 @@
+ 	"managedRuns.pool.account.default": "Standard",
+ 	"managedRuns.pool.account.excluded": "ausgeschlossen",
+ 	"managedRuns.pool.warnings": "Bitte prüfen",
++	"managedRuns.usage.title": "Rest der Abonnements",
++	"managedRuns.usage.shadow": "Nur zur Aufzeichnung: Eine Aufgabe beginnt weiterhin mit ihrem ersten Worker.",
++	"managedRuns.usage.readAt": "gelesen {{time}}",
++	"managedRuns.usage.state.unread": "noch nicht gelesen",
++	"managedRuns.usage.state.stale": "zu alt für den Vergleich",
++	"managedRuns.usage.state.signedOut": "abgemeldet",
++	"managedRuns.usage.failed": "der letzte Versuch blieb ohne Antwort",
++	"managedRuns.usage.extraUsage": "Nutzung über den Tarif hinaus wird berechnet",
++	"managedRuns.usage.window.week": "Wöchentlich",
++	"managedRuns.usage.window.hours": "{{hours}} Stunden",
++	"managedRuns.usage.group.gemini": "Gemini-Modelle",
++	"managedRuns.usage.group.others": "Claude- und GPT-Modelle",
++	"managedRuns.choice.now": "Wenn jetzt die Nutzung entschiede: {{workers}}",
++	"managedRuns.choice.nowNone": "Wenn jetzt die Nutzung entschiede, könnte kein Worker übernehmen: {{workers}}",
++	"managedRuns.choice.recordedSame": "Worker: {{binding}}. Die Nutzung hätte ihn auch gewählt: {{workers}}",
++	"managedRuns.choice.recordedOther": "Worker: {{binding}}. Hätte die Nutzung entschieden: {{workers}}",
++	"managedRuns.choice.recordedNone": "Worker: {{binding}}. Nach der Nutzung hätte kein Worker übernehmen können: {{workers}}",
++	"managedRuns.choice.then": "dann {{worker}}",
++	"managedRuns.choice.not": "nicht {{worker}}",
++	"managedRuns.choice.left": "{{window}} {{percent}} übrig",
++	"managedRuns.choice.leftUntil": "{{window}} {{percent}} übrig, Zurücksetzung in {{time}}",
++	"managedRuns.choice.unknown": "Nutzung unbekannt",
++	"managedRuns.choice.out.notReady": "nicht bereit",
++	"managedRuns.choice.out.excluded": "in den Einstellungen ausgeschlossen",
++	"managedRuns.choice.out.paid": "rechnet über eine API ab",
++	"managedRuns.choice.out.gone": "nicht mehr registriert",
++	"managedRuns.choice.out.risk": "für dieses Risiko nicht freigegeben",
++	"managedRuns.choice.out.quota": "am Limit",
++	"managedRuns.choice.out.reviewer": "die Prüfung braucht ein anderes Unternehmen",
++	"managedRuns.choice.out.capacity": "bereits beschäftigt",
++	"managedRuns.choice.out.reserve": "für Sie zurückgehalten",
+ 	"managedRuns.changes.title": "Änderungen",
+ 	"managedRuns.changes.final": "Das finale Paket gegenüber der Basis: Genau das wird beim Freigeben angewendet.",
+ 	"managedRuns.changes.soFar": "Bisher integriert, gegenüber der Basis. Das finale Paket kann noch abweichen.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 5e3902eac8..523dee3575 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3809,6 +3809,37 @@
+ 	"managedRuns.pool.account.default": "default",
+ 	"managedRuns.pool.account.excluded": "excluded",
+ 	"managedRuns.pool.warnings": "To check",
++	"managedRuns.usage.title": "Subscription usage left",
++	"managedRuns.usage.shadow": "Compared for the record only: a task still starts on its first worker.",
++	"managedRuns.usage.readAt": "read {{time}}",
++	"managedRuns.usage.state.unread": "not read yet",
++	"managedRuns.usage.state.stale": "too old to compare",
++	"managedRuns.usage.state.signedOut": "signed out",
++	"managedRuns.usage.failed": "the last try got no answer",
++	"managedRuns.usage.extraUsage": "use beyond the plan is billed",
++	"managedRuns.usage.window.week": "Weekly",
++	"managedRuns.usage.window.hours": "{{hours}}-hour",
++	"managedRuns.usage.group.gemini": "Gemini models",
++	"managedRuns.usage.group.others": "Claude and GPT models",
++	"managedRuns.choice.now": "If usage decided now: {{workers}}",
++	"managedRuns.choice.nowNone": "If usage decided now, no worker could take it: {{workers}}",
++	"managedRuns.choice.recordedSame": "Worker: {{binding}}. Usage would have picked it too: {{workers}}",
++	"managedRuns.choice.recordedOther": "Worker: {{binding}}. If usage had decided: {{workers}}",
++	"managedRuns.choice.recordedNone": "Worker: {{binding}}. By usage no worker could have taken it: {{workers}}",
++	"managedRuns.choice.then": "then {{worker}}",
++	"managedRuns.choice.not": "not {{worker}}",
++	"managedRuns.choice.left": "{{window}} {{percent}} left",
++	"managedRuns.choice.leftUntil": "{{window}} {{percent}} left, resets in {{time}}",
++	"managedRuns.choice.unknown": "usage not known",
++	"managedRuns.choice.out.notReady": "not ready",
++	"managedRuns.choice.out.excluded": "excluded in the settings",
++	"managedRuns.choice.out.paid": "bills an API",
++	"managedRuns.choice.out.gone": "no longer registered",
++	"managedRuns.choice.out.risk": "not trusted with this risk",
++	"managedRuns.choice.out.quota": "at its limit",
++	"managedRuns.choice.out.reviewer": "the review needs another company",
++	"managedRuns.choice.out.capacity": "already busy",
++	"managedRuns.choice.out.reserve": "kept for you",
+ 	"managedRuns.changes.title": "Changes",
+ 	"managedRuns.changes.final": "The final package against the base: this is what approving the apply applies.",
+ 	"managedRuns.changes.soFar": "Integrated so far, against the base. The final package may still differ.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 9885bc237d..be31cda1dc 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3897,6 +3897,37 @@
+ 	"managedRuns.pool.account.default": "predeterminada",
+ 	"managedRuns.pool.account.excluded": "excluida",
+ 	"managedRuns.pool.warnings": "Para revisar",
++	"managedRuns.usage.title": "Lo que queda de las suscripciones",
++	"managedRuns.usage.shadow": "Solo como registro: la tarea sigue empezando con su primer agente.",
++	"managedRuns.usage.readAt": "leído a las {{time}}",
++	"managedRuns.usage.state.unread": "aún no leído",
++	"managedRuns.usage.state.stale": "demasiado antiguo para comparar",
++	"managedRuns.usage.state.signedOut": "sesión cerrada",
++	"managedRuns.usage.failed": "el último intento no obtuvo respuesta",
++	"managedRuns.usage.extraUsage": "el uso por encima del plan se cobra",
++	"managedRuns.usage.window.week": "Semanal",
++	"managedRuns.usage.window.hours": "{{hours}} horas",
++	"managedRuns.usage.group.gemini": "Modelos Gemini",
++	"managedRuns.usage.group.others": "Modelos Claude y GPT",
++	"managedRuns.choice.now": "Si decidiera el uso ahora: {{workers}}",
++	"managedRuns.choice.nowNone": "Si decidiera el uso ahora, ningún agente podría tomarla: {{workers}}",
++	"managedRuns.choice.recordedSame": "Agente: {{binding}}. El uso también lo habría elegido: {{workers}}",
++	"managedRuns.choice.recordedOther": "Agente: {{binding}}. Si hubiera decidido el uso: {{workers}}",
++	"managedRuns.choice.recordedNone": "Agente: {{binding}}. Según el uso, ningún agente podría haberla tomado: {{workers}}",
++	"managedRuns.choice.then": "luego {{worker}}",
++	"managedRuns.choice.not": "no {{worker}}",
++	"managedRuns.choice.left": "{{window}}: queda {{percent}}",
++	"managedRuns.choice.leftUntil": "{{window}}: queda {{percent}}, se restablece en {{time}}",
++	"managedRuns.choice.unknown": "uso desconocido",
++	"managedRuns.choice.out.notReady": "no está listo",
++	"managedRuns.choice.out.excluded": "excluido en los ajustes",
++	"managedRuns.choice.out.paid": "se cobra por API",
++	"managedRuns.choice.out.gone": "ya no está registrado",
++	"managedRuns.choice.out.risk": "no autorizado para este riesgo",
++	"managedRuns.choice.out.quota": "en su límite",
++	"managedRuns.choice.out.reviewer": "la revisión necesita otra empresa",
++	"managedRuns.choice.out.capacity": "ya está ocupado",
++	"managedRuns.choice.out.reserve": "reservado para usted",
+ 	"managedRuns.changes.title": "Cambios",
+ 	"managedRuns.changes.final": "El paquete final frente a la base: esto es lo que se aplica al aprobar.",
+ 	"managedRuns.changes.soFar": "Integrado hasta ahora, frente a la base. El paquete final aún puede diferir.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 803ed42a76..06b043c97a 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3897,6 +3897,37 @@
+ 	"managedRuns.pool.account.default": "par défaut",
+ 	"managedRuns.pool.account.excluded": "exclu",
+ 	"managedRuns.pool.warnings": "À vérifier",
++	"managedRuns.usage.title": "Reste des abonnements",
++	"managedRuns.usage.shadow": "Pour mémoire seulement : une tâche commence toujours avec son premier agent.",
++	"managedRuns.usage.readAt": "lu à {{time}}",
++	"managedRuns.usage.state.unread": "pas encore lu",
++	"managedRuns.usage.state.stale": "trop ancien pour comparer",
++	"managedRuns.usage.state.signedOut": "déconnecté",
++	"managedRuns.usage.failed": "le dernier essai est resté sans réponse",
++	"managedRuns.usage.extraUsage": "l’usage au-delà du forfait est facturé",
++	"managedRuns.usage.window.week": "Hebdomadaire",
++	"managedRuns.usage.window.hours": "{{hours}} heures",
++	"managedRuns.usage.group.gemini": "Modèles Gemini",
++	"managedRuns.usage.group.others": "Modèles Claude et GPT",
++	"managedRuns.choice.now": "Si l’usage décidait maintenant : {{workers}}",
++	"managedRuns.choice.nowNone": "Si l’usage décidait maintenant, aucun agent ne pourrait la prendre : {{workers}}",
++	"managedRuns.choice.recordedSame": "Agent : {{binding}}. L’usage l’aurait aussi choisi : {{workers}}",
++	"managedRuns.choice.recordedOther": "Agent : {{binding}}. Si l’usage avait décidé : {{workers}}",
++	"managedRuns.choice.recordedNone": "Agent : {{binding}}. D’après l’usage, aucun agent n’aurait pu la prendre : {{workers}}",
++	"managedRuns.choice.then": "puis {{worker}}",
++	"managedRuns.choice.not": "pas {{worker}}",
++	"managedRuns.choice.left": "{{window}} : {{percent}} restants",
++	"managedRuns.choice.leftUntil": "{{window}} : {{percent}} restants, réinitialisation dans {{time}}",
++	"managedRuns.choice.unknown": "usage inconnu",
++	"managedRuns.choice.out.notReady": "pas prêt",
++	"managedRuns.choice.out.excluded": "exclu dans les réglages",
++	"managedRuns.choice.out.paid": "facturé par API",
++	"managedRuns.choice.out.gone": "n’est plus enregistré",
++	"managedRuns.choice.out.risk": "pas autorisé pour ce risque",
++	"managedRuns.choice.out.quota": "à sa limite",
++	"managedRuns.choice.out.reviewer": "la revue demande une autre entreprise",
++	"managedRuns.choice.out.capacity": "déjà occupé",
++	"managedRuns.choice.out.reserve": "gardé pour vous",
+ 	"managedRuns.changes.title": "Modifications",
+ 	"managedRuns.changes.final": "Le paquet final par rapport à la base : c'est ce qu'applique l'approbation.",
+ 	"managedRuns.changes.soFar": "Intégré jusqu'ici, par rapport à la base. Le paquet final peut encore différer.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index a9cbe6d807..7670853748 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3828,6 +3828,37 @@
+ 	"managedRuns.pool.account.default": "既定",
+ 	"managedRuns.pool.account.excluded": "除外",
+ 	"managedRuns.pool.warnings": "確認してください",
++	"managedRuns.usage.title": "サブスクリプションの残り",
++	"managedRuns.usage.shadow": "記録のみです。タスクはこれまでどおり最初のワーカーで始まります。",
++	"managedRuns.usage.readAt": "{{time}} に取得",
++	"managedRuns.usage.state.unread": "まだ取得していません",
++	"managedRuns.usage.state.stale": "古いため比較しません",
++	"managedRuns.usage.state.signedOut": "サインアウト済み",
++	"managedRuns.usage.failed": "前回の取得に応答がありません",
++	"managedRuns.usage.extraUsage": "プランを超えると課金",
++	"managedRuns.usage.window.week": "週間",
++	"managedRuns.usage.window.hours": "{{hours}}時間",
++	"managedRuns.usage.group.gemini": "Gemini モデル",
++	"managedRuns.usage.group.others": "Claude・GPT モデル",
++	"managedRuns.choice.now": "今の使用量で選ぶなら: {{workers}}",
++	"managedRuns.choice.nowNone": "今の使用量で選ぶなら、引き受けられるワーカーがありません: {{workers}}",
++	"managedRuns.choice.recordedSame": "ワーカー: {{binding}}。使用量で選んでも同じ: {{workers}}",
++	"managedRuns.choice.recordedOther": "ワーカー: {{binding}}。使用量で選んでいたら: {{workers}}",
++	"managedRuns.choice.recordedNone": "ワーカー: {{binding}}。使用量では引き受けられるワーカーがありませんでした: {{workers}}",
++	"managedRuns.choice.then": "次は {{worker}}",
++	"managedRuns.choice.not": "対象外 {{worker}}",
++	"managedRuns.choice.left": "{{window}} 残り {{percent}}",
++	"managedRuns.choice.leftUntil": "{{window}} 残り {{percent}}、{{time}}後にリセット",
++	"managedRuns.choice.unknown": "使用量は不明",
++	"managedRuns.choice.out.notReady": "準備できていません",
++	"managedRuns.choice.out.excluded": "設定で除外",
++	"managedRuns.choice.out.paid": "API 課金",
++	"managedRuns.choice.out.gone": "登録から消えました",
++	"managedRuns.choice.out.risk": "このリスクは任せない設定",
++	"managedRuns.choice.out.quota": "上限に到達",
++	"managedRuns.choice.out.reviewer": "レビューは別の会社が必要",
++	"managedRuns.choice.out.capacity": "すでに作業中",
++	"managedRuns.choice.out.reserve": "所有者のために残しています",
+ 	"managedRuns.changes.title": "変更",
+ 	"managedRuns.changes.final": "ベースに対する最終パッケージです。適用を承認するとこの内容が適用されます。",
+ 	"managedRuns.changes.soFar": "これまでに統合された内容です。最終パッケージは変わる可能性があります。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index e2c5658e7c..e91922ef3a 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3828,6 +3828,37 @@
+ 	"managedRuns.pool.account.default": "기본",
+ 	"managedRuns.pool.account.excluded": "제외",
+ 	"managedRuns.pool.warnings": "확인할 것",
++	"managedRuns.usage.title": "구독에 남은 사용량",
++	"managedRuns.usage.shadow": "기록만 합니다. 태스크는 그대로 처음 적힌 작업자로 시작합니다.",
++	"managedRuns.usage.readAt": "{{time}}에 읽음",
++	"managedRuns.usage.state.unread": "아직 읽지 않음",
++	"managedRuns.usage.state.stale": "오래되어 견주지 않음",
++	"managedRuns.usage.state.signedOut": "로그아웃됨",
++	"managedRuns.usage.failed": "마지막 시도에 답이 없음",
++	"managedRuns.usage.extraUsage": "요금제를 넘으면 과금됨",
++	"managedRuns.usage.window.week": "주간",
++	"managedRuns.usage.window.hours": "{{hours}}시간",
++	"managedRuns.usage.group.gemini": "Gemini 모델",
++	"managedRuns.usage.group.others": "Claude·GPT 모델",
++	"managedRuns.choice.now": "지금 사용량으로 고른다면: {{workers}}",
++	"managedRuns.choice.nowNone": "지금 사용량으로 고른다면 맡을 작업자가 없음: {{workers}}",
++	"managedRuns.choice.recordedSame": "작업자: {{binding}}. 사용량으로 골라도 같음: {{workers}}",
++	"managedRuns.choice.recordedOther": "작업자: {{binding}}. 사용량으로 골랐다면: {{workers}}",
++	"managedRuns.choice.recordedNone": "작업자: {{binding}}. 사용량으로는 맡을 작업자가 없었음: {{workers}}",
++	"managedRuns.choice.then": "다음 {{worker}}",
++	"managedRuns.choice.not": "제외 {{worker}}",
++	"managedRuns.choice.left": "{{window}} {{percent}} 남음",
++	"managedRuns.choice.leftUntil": "{{window}} {{percent}} 남음, {{time}} 뒤 재설정",
++	"managedRuns.choice.unknown": "사용량 모름",
++	"managedRuns.choice.out.notReady": "준비 안 됨",
++	"managedRuns.choice.out.excluded": "설정에서 제외함",
++	"managedRuns.choice.out.paid": "API 과금",
++	"managedRuns.choice.out.gone": "등록에서 없어짐",
++	"managedRuns.choice.out.risk": "이 위험도는 맡기지 않음",
++	"managedRuns.choice.out.quota": "한도에 걸림",
++	"managedRuns.choice.out.reviewer": "리뷰어와 다른 회사여야 함",
++	"managedRuns.choice.out.capacity": "이미 작업 중",
++	"managedRuns.choice.out.reserve": "소유자 몫으로 남김",
+ 	"managedRuns.changes.title": "변경",
+ 	"managedRuns.changes.final": "기준 대비 최종 패키지입니다. 적용을 승인하면 이 내용이 적용됩니다.",
+ 	"managedRuns.changes.soFar": "지금까지 통합된 내용입니다. 최종 패키지는 달라질 수 있습니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 633faf8c32..dad9d65677 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3897,6 +3897,37 @@
+ 	"managedRuns.pool.account.default": "padrão",
+ 	"managedRuns.pool.account.excluded": "excluída",
+ 	"managedRuns.pool.warnings": "Para verificar",
++	"managedRuns.usage.title": "O que resta das assinaturas",
++	"managedRuns.usage.shadow": "Apenas para registro: a tarefa continua começando com o primeiro agente.",
++	"managedRuns.usage.readAt": "lido às {{time}}",
++	"managedRuns.usage.state.unread": "ainda não lido",
++	"managedRuns.usage.state.stale": "antigo demais para comparar",
++	"managedRuns.usage.state.signedOut": "sessão encerrada",
++	"managedRuns.usage.failed": "a última tentativa ficou sem resposta",
++	"managedRuns.usage.extraUsage": "o uso acima do plano é cobrado",
++	"managedRuns.usage.window.week": "Semanal",
++	"managedRuns.usage.window.hours": "{{hours}} horas",
++	"managedRuns.usage.group.gemini": "Modelos Gemini",
++	"managedRuns.usage.group.others": "Modelos Claude e GPT",
++	"managedRuns.choice.now": "Se o uso decidisse agora: {{workers}}",
++	"managedRuns.choice.nowNone": "Se o uso decidisse agora, nenhum agente poderia assumir: {{workers}}",
++	"managedRuns.choice.recordedSame": "Agente: {{binding}}. O uso também o teria escolhido: {{workers}}",
++	"managedRuns.choice.recordedOther": "Agente: {{binding}}. Se o uso tivesse decidido: {{workers}}",
++	"managedRuns.choice.recordedNone": "Agente: {{binding}}. Pelo uso, nenhum agente poderia ter assumido: {{workers}}",
++	"managedRuns.choice.then": "depois {{worker}}",
++	"managedRuns.choice.not": "não {{worker}}",
++	"managedRuns.choice.left": "{{window}}: restam {{percent}}",
++	"managedRuns.choice.leftUntil": "{{window}}: restam {{percent}}, redefine em {{time}}",
++	"managedRuns.choice.unknown": "uso desconhecido",
++	"managedRuns.choice.out.notReady": "não está pronto",
++	"managedRuns.choice.out.excluded": "excluído nas configurações",
++	"managedRuns.choice.out.paid": "cobrado por API",
++	"managedRuns.choice.out.gone": "não está mais registrado",
++	"managedRuns.choice.out.risk": "não autorizado para este risco",
++	"managedRuns.choice.out.quota": "no limite",
++	"managedRuns.choice.out.reviewer": "a revisão precisa de outra empresa",
++	"managedRuns.choice.out.capacity": "já ocupado",
++	"managedRuns.choice.out.reserve": "reservado para você",
+ 	"managedRuns.changes.title": "Alterações",
+ 	"managedRuns.changes.final": "O pacote final em relação à base: é isto que a aprovação aplica.",
+ 	"managedRuns.changes.soFar": "Integrado até agora, em relação à base. O pacote final ainda pode mudar.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index b9b3c4eb10..0a1ea387f9 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3810,6 +3810,37 @@
+ 	"managedRuns.pool.account.default": "默认",
+ 	"managedRuns.pool.account.excluded": "已排除",
+ 	"managedRuns.pool.warnings": "请检查",
++	"managedRuns.usage.title": "订阅剩余用量",
++	"managedRuns.usage.shadow": "仅作记录：任务仍由列出的第一个执行者开始。",
++	"managedRuns.usage.readAt": "读取于 {{time}}",
++	"managedRuns.usage.state.unread": "尚未读取",
++	"managedRuns.usage.state.stale": "数据过旧，不参与比较",
++	"managedRuns.usage.state.signedOut": "已退出登录",
++	"managedRuns.usage.failed": "上次读取没有响应",
++	"managedRuns.usage.extraUsage": "超出套餐会计费",
++	"managedRuns.usage.window.week": "每周",
++	"managedRuns.usage.window.hours": "{{hours}} 小时",
++	"managedRuns.usage.group.gemini": "Gemini 模型",
++	"managedRuns.usage.group.others": "Claude 和 GPT 模型",
++	"managedRuns.choice.now": "若现在按用量选择：{{workers}}",
++	"managedRuns.choice.nowNone": "若现在按用量选择，没有可用的执行者：{{workers}}",
++	"managedRuns.choice.recordedSame": "执行者：{{binding}}。按用量选择也相同：{{workers}}",
++	"managedRuns.choice.recordedOther": "执行者：{{binding}}。若按用量选择：{{workers}}",
++	"managedRuns.choice.recordedNone": "执行者：{{binding}}。按用量当时没有可用的执行者：{{workers}}",
++	"managedRuns.choice.then": "其次 {{worker}}",
++	"managedRuns.choice.not": "排除 {{worker}}",
++	"managedRuns.choice.left": "{{window}}剩余 {{percent}}",
++	"managedRuns.choice.leftUntil": "{{window}}剩余 {{percent}}，{{time}}后重置",
++	"managedRuns.choice.unknown": "用量未知",
++	"managedRuns.choice.out.notReady": "未就绪",
++	"managedRuns.choice.out.excluded": "已在设置中排除",
++	"managedRuns.choice.out.paid": "按 API 计费",
++	"managedRuns.choice.out.gone": "已不在注册列表中",
++	"managedRuns.choice.out.risk": "不承担此风险等级",
++	"managedRuns.choice.out.quota": "已达上限",
++	"managedRuns.choice.out.reviewer": "审查需要另一家公司",
++	"managedRuns.choice.out.capacity": "正在忙",
++	"managedRuns.choice.out.reserve": "为您保留",
+ 	"managedRuns.changes.title": "更改",
+ 	"managedRuns.changes.final": "最终包相对于基线的更改:批准应用后将应用这些内容。",
+ 	"managedRuns.changes.soFar": "目前已集成的内容(相对于基线)。最终包仍可能不同。",
