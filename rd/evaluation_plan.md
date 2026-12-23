@@ -2372,3 +2372,21 @@ B23의 S5다. 설계는 `b23_account_aware_assignment_design.md` 6절, 6.2절, 9
 **하지 않은 것.** 한도에 걸려 다른 구독으로 넘어가는 것, 실제로 거부된 모델에서 다음 후보로 가는 것, 한 회사의 계정 여럿, 앱의 "Approve plan"(드라이버로 승인), host가 바쁠 때의 F34. 태스크 하나가 쓰는 사용량도 알 수 없었다: Run이 사용량을 다시 읽는 간격보다 짧아 읽은 값이 한 벌뿐이다.
 
 진척: B12 93 → 94(Claude worker의 첫 실측), B15 93 → 94(Codex가 아닌 worker의 경계 기록과 거절을 실제로 봄). Σ 3089, 96.53%. 수용 시험 87% 그대로.
+
+### 6.119 F50·F51 고침: 관리 worker의 모델은 조용히 넘기지 않고, Antigravity worker는 명령을 돌리지 않게 함. AO patch b88 (2026-12-23, 새 PC, CL-170)
+
+사용자 지시 "다음 단계 진행해줘"(인계 문서의 다음 우선). 구독은 쓰지 않았다: 실제 worker, 계획 에이전트, `agy -p` 어느 것도 띄우지 않았다. 엔진(`managedrun`)은 바꾸지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 새 시험(F50) | `chatdriver/acp`의 `TestACPDriverRefusesAManagedWorkersModelTheSessionDoesNotOffer`, 일곱 경우. 관리 세션에서 목록에 없는 모델은 `ErrChatConfigOptionInvalid`와 `ACP session option "model" does not offer "claude-sonnet-5-6"`로 시작이 실패한다. 일반 세션은 전처럼 시작하고 아무것도 정하지 않는다. 관리 세션에서 이름으로 맞는 모델("Sonnet 5.5")은 그 값(`sonnet`)으로 정한다. 목록이 없고 에이전트가 -32602로 거절하면 관리 세션은 실패하고 일반 세션은 시작한다. 목록이 없고 받아들이면 그 id로 정한다. 모델을 청하지 않으면 시작한다 |
+| 엔진까지(F50) | `managedrunsession`의 `TestEngineGoesOnPastARefusedModel`에 경우 하나("by the session's own list": 드라이버가 내는 문구 그대로). 고침 횟수와 보류 없이 그 태스크의 다음 worker로 간다 |
+| 되돌려 보기(F50) | 고친 세 곳을 하나씩 껐을 때 새 시험이 실패했다: 목록에 없을 때의 거절을 끄면 "managed, not in the list", -32602일 때의 거절을 끄면 "managed, no list and refused", 관리 세션임을 알리는 줄을 빼면 그 둘 모두. 되돌린 뒤 통과 |
+| 새 시험(F51) | `agyacp`의 `TestManagedWorkerIsToldThatRequestsAreDeclined`에 문구 넷: 거절된 요청은 그 자리에서 turn을 끝낸다, 보고도 쓰이지 않는다, 명령을 돌리지 않는다, 파일을 다 쓰면 바로 보고를 쓴다. 일반 세션에는 전처럼 이 안내가 없다 |
+| 패키지 시험(AO 작업본) | `chatdriver/acp` 18.2초, `claudeacp` 0.9초, `managedrunsession` 42.0초 통과. `go vet` 깨끗. `agyacp`는 `TestLaunchPointsTheServerAtItsHarness` 하나만 실패: b87의 파일로도 같다(F53, 이번 변경과 무관) |
+| AO patch | `b88_managedrun_worker_model_required_agy_no_commands.patch`(7개 파일, +117 −6). patch 작업 트리 HEAD `3debd1e54f`(b88), tree `dce69b2fe952c1a010ef767ab9f289b2a3ef21f2`. `package_check.sh e16e6f002 3debd1e54f`: patch 78개 적용, 같은 tree. 첫 번째는 그 뒤의 빌드에서 멈췄다: 스크립트는 작업 폴더의 엔진을 그대로 복사하는데, 그때 다른 세션의 B23 S6 변경(`planner.Defaults`의 리뷰어 항목)이 그 폴더에 있었다. 그래서 같은 단계를 b88의 tree와 commit된 엔진(`583fa31`)을 따로 푼 폴더에서 돌렸다: 빌드, `go vet`, 서비스 132.628초·httpd 9.435초·세션 어댑터 49.305초·`chatdriver/acp` 19.449초·`claudeacp` 1.069초 통과. 그 세션이 폴더를 `583fa31`로 되돌린 뒤 스크립트를 그대로 다시 돌렸다: patch 78개 적용, 같은 tree, 빌드, 서비스 139.940초·httpd 9.271초 통과, PACKAGE CHECK OK |
+| `ao.exe` | 따로 푼 그 폴더(b88 + `583fa31`의 엔진)에서 빌드한 것을 `b12/bin/ao.exe`로 둠(21:38). 띄우지 않았다 |
+| 찾은 것 | F52(목록을 모를 때 Claude Code가 -32603으로 거절하면 "쓸 수 없는 모델"로 읽히지 않음), F53(`agyacp`의 원본 시험 하나가 Windows에서 실패). 둘 다 고치지 않음 |
+| 하지 않은 것 | 실제 Claude worker에서 없는 모델이 다음 후보로 가는 것, 실제 Antigravity worker가 명령을 시도하지 않고 보고까지 쓰는 것(둘 다 구독을 씀). 없는 모델을 후보 목록에서 미리 빼는 것 |
+
+진척: 값 그대로. Σ 3089, 96.53%. 수용 시험 87% 그대로.

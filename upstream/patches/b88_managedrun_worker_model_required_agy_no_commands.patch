@@ -1,0 +1,242 @@
+diff --git a/backend/internal/adapters/chatdriver/acp/confined_test.go b/backend/internal/adapters/chatdriver/acp/confined_test.go
+index f6145a7a6d..3ed3d29c9d 100644
+--- a/backend/internal/adapters/chatdriver/acp/confined_test.go
++++ b/backend/internal/adapters/chatdriver/acp/confined_test.go
+@@ -3,9 +3,11 @@ package acp
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"io"
+ 	"log/slog"
+ 	"slices"
++	"strings"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -218,3 +220,73 @@ func TestACPDriverSetsTheModelThroughThePreferredOption(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// F50: a managed worker (NoEscalation) runs on the model its run assigned or
++// not at all. An ordinary session keeps the agent's own model when the one
++// asked for is not offered; for a managed worker that would leave the run's
++// record naming a model that did not do the work, and the task's next worker
++// would never be tried.
++func TestACPDriverRefusesAManagedWorkersModelTheSessionDoesNotOffer(t *testing.T) {
++	// Claude Code lists a family's newest model under an alias and a name.
++	listed := func() []acpsdk.SessionConfigOption {
++		category := acpsdk.SessionConfigOptionCategory("model")
++		choices := acpsdk.SessionConfigSelectOptionsUngrouped{{Value: "default", Name: "Default"}, {Value: "sonnet", Name: "Sonnet 5.5"}}
++		return []acpsdk.SessionConfigOption{{Select: &acpsdk.SessionConfigOptionSelect{
++			Id: "model", Name: "Model", Category: &category, CurrentValue: "default",
++			Options: acpsdk.SessionConfigSelectOptions{Ungrouped: &choices}, Type: "select",
++		}}}
++	}
++	for name, tc := range map[string]struct {
++		confined bool
++		list     []acpsdk.SessionConfigOption
++		refuses  bool // the agent answers the setting with "invalid params"
++		model    string
++		named    string
++		want     string // the model the agent was set to; "" is none
++		fails    bool
++	}{
++		"managed, not in the list":           {confined: true, list: listed(), model: "claude-sonnet-5-6", named: "Sonnet 5.6", fails: true},
++		"ordinary, not in the list":          {list: listed(), model: "claude-sonnet-5-6", named: "Sonnet 5.6"},
++		"managed, in the list by its name":   {confined: true, list: listed(), model: "claude-sonnet-5-5", named: "Sonnet 5.5", want: "sonnet"},
++		"managed, no list and refused":       {confined: true, refuses: true, model: "claude-sonnet-5-6", named: "Sonnet 5.6", fails: true},
++		"ordinary, no list and refused":      {refuses: true, model: "claude-sonnet-5-6", named: "Sonnet 5.6"},
++		"managed, no list and taken":         {confined: true, model: "claude-sonnet-5-6", named: "Sonnet 5.6", want: "claude-sonnet-5-6"},
++		"managed, no model asked for at all": {confined: true, list: listed()},
++	} {
++		t.Run(name, func(t *testing.T) {
++			agent := &fakeAgent{newConfig: tc.list}
++			if tc.refuses {
++				agent.configErr = acpsdk.NewInvalidParams(map[string]any{"error": "unknown model"})
++			}
++			driver := New(Config{
++				Harness: domain.HarnessClaudeCode,
++				Probe:   func(context.Context) error { return nil },
++				Launch:  func(context.Context, LaunchConfig) (Launch, error) { return Launch{Command: "fake"}, nil },
++				SessionOptions: func(settings ports.ChatTurnSettings) []SessionOption {
++					if settings.Model == "" {
++						return nil
++					}
++					return []SessionOption{{ID: "model", Value: settings.Model, Optional: true, Name: tc.named}}
++				},
++			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
++			driver.useTestProcess(fakeSpawn(agent))
++			opened, err := driver.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: t.TempDir(), Model: tc.model, NoEscalation: tc.confined})
++			if opened != nil {
++				defer opened.Close()
++			}
++			agent.mu.Lock()
++			set := agent.options["model"]
++			agent.mu.Unlock()
++			if tc.fails {
++				// The words are the ones managedrunsession knows a refused model by.
++				if !errors.Is(err, ports.ErrChatConfigOptionInvalid) || !strings.Contains(err.Error(), `ACP session option "model" does not offer "`+tc.model+`"`) {
++					t.Fatalf("Start: %v", err)
++				}
++				return
++			}
++			if err != nil || set != tc.want {
++				t.Fatalf("Start: %v, the agent's model was set to %q, want %q", err, set, tc.want)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/acp/conversation.go b/backend/internal/adapters/chatdriver/acp/conversation.go
+index 884c0d8bb0..28e989f37e 100644
+--- a/backend/internal/adapters/chatdriver/acp/conversation.go
++++ b/backend/internal/adapters/chatdriver/acp/conversation.go
+@@ -124,6 +124,11 @@ type conversation struct {
+ 	// requireAdvertised refuses a config option the session did not advertise
+ 	// instead of sending it. See Config.RequireAdvertisedOptions.
+ 	requireAdvertised bool
++	// requireModel refuses a model the session does not offer where an optional
++	// one would be skipped. A managed worker's model is the one its run assigned
++	// and recorded: on the agent's own model the record would be wrong, and the
++	// run could not go on to the task's next worker (F50).
++	requireModel      bool
+ 	permissionMode    ports.PermissionMode
+ 	permissionFor     PermissionPolicy
+ 	modeAliases       map[string]string
+@@ -506,6 +511,7 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
+ 	validateSettings := c.validateSettings
+ 	legacyModel := c.legacyModel
+ 	legacyMode := c.legacyMode
++	requireModel := c.requireModel
+ 	configOptions := cloneConfigOptions(c.configOptions)
+ 	c.mu.Unlock()
+ 	if sessionID == "" {
+@@ -575,6 +581,9 @@ func (c *conversation) applyTurnSettings(ctx context.Context, settings ports.Cha
+ 		}
+ 		// The models offered do not depend on the model chosen, so this is final.
+ 		if offered, known := c.configOptionOffers(option.ID, option.Value); option.Optional && option.ID == "model" && known && !offered {
++			if requireModel {
++				return modelNotOffered(option.Value)
++			}
+ 			return nil
+ 		}
+ 		return c.setSessionOption(ctx, sessionID, option)
+@@ -669,6 +678,12 @@ func (c *conversation) applySessionOptions(ctx context.Context, options []Sessio
+ 	return nil
+ }
+ 
++// modelNotOffered is the refusal of a model the session does not offer, in the
++// words setSessionOption has for an option that must be advertised.
++func modelNotOffered(model string) error {
++	return fmt.Errorf("%w: ACP session option %q does not offer %q", ports.ErrChatConfigOptionInvalid, "model", model)
++}
++
+ // setSessionOption sends one session/set_config_option and adopts any catalog
+ // the agent returns, preserving the current catalog when it omits one.
+ func (c *conversation) setSessionOption(ctx context.Context, sessionID string, option SessionOption) error {
+@@ -677,6 +692,7 @@ func (c *conversation) setSessionOption(ctx context.Context, sessionID string, o
+ 	}
+ 	c.mu.Lock()
+ 	requireAdvertised := c.requireAdvertised
++	requireModel := c.requireModel
+ 	c.mu.Unlock()
+ 	if requireAdvertised {
+ 		// An agent that acknowledges an option it never offered may simply drop
+@@ -701,6 +717,9 @@ func (c *conversation) setSessionOption(ctx context.Context, sessionID string, o
+ 		// An optional setting the chosen model lacks is skipped; session/set_model
+ 		// does not return the new model's options to check in advance.
+ 		if option.Optional && isACPInvalidParams(err) {
++			if requireModel && option.ID == "model" {
++				return modelNotOffered(option.Value)
++			}
+ 			return nil
+ 		}
+ 		if isACPMethodNotFound(err) {
+diff --git a/backend/internal/adapters/chatdriver/acp/driver.go b/backend/internal/adapters/chatdriver/acp/driver.go
+index 22b10e67b8..9ebe8e474c 100644
+--- a/backend/internal/adapters/chatdriver/acp/driver.go
++++ b/backend/internal/adapters/chatdriver/acp/driver.go
+@@ -779,6 +779,7 @@ func (d *Driver) initialize(
+ 	conv.historyUserChunkIsMessage = d.cfg.HistoryUserChunkIsMessage
+ 	conv.plansSpanTurns = d.cfg.PlansSpanTurns
+ 	conv.requireAdvertised = d.cfg.RequireAdvertisedOptions
++	conv.requireModel = cfg.NoEscalation
+ 	conv.modeAliases = d.cfg.SessionModeAliases
+ 	conv.preferModelOption = d.cfg.PreferModelOption
+ 	if proc.reconnected {
+diff --git a/backend/internal/adapters/chatdriver/agyacp/builtin_test.go b/backend/internal/adapters/chatdriver/agyacp/builtin_test.go
+index 264543fa77..b74282c2e1 100644
+--- a/backend/internal/adapters/chatdriver/agyacp/builtin_test.go
++++ b/backend/internal/adapters/chatdriver/agyacp/builtin_test.go
+@@ -100,8 +100,17 @@ func TestManagedWorkerIsToldThatRequestsAreDeclined(t *testing.T) {
+ 		}
+ 		return blocks[0].Text.Text
+ 	}
+-	if got := text(acpdriver.LaunchConfig{SystemPrompt: "Rules.", NoEscalation: true}); !strings.Contains(got, "Rules.\n\nIn this session every request for permission is declined") {
+-		t.Fatalf("preamble %q", got)
++	managed := text(acpdriver.LaunchConfig{SystemPrompt: "Rules.", NoEscalation: true})
++	if !strings.Contains(managed, "Rules.\n\nIn this session every request for permission is declined") {
++		t.Fatalf("preamble %q", managed)
++	}
++	// F51: Antigravity ends the turn at a declined request, so the worker is
++	// told what that costs, not to run commands, and to report once the files
++	// are done.
++	for _, want := range []string{"a declined request ends your turn at once", "your report included", "do not run any", "write your report as soon as the files are done"} {
++		if !strings.Contains(managed, want) {
++			t.Errorf("the managed worker is not told %q: %q", want, managed)
++		}
+ 	}
+ 	if got := text(acpdriver.LaunchConfig{SystemPrompt: "Rules."}); strings.Contains(got, "declined") {
+ 		t.Fatalf("an ordinary session was told so: %q", got)
+diff --git a/backend/internal/adapters/chatdriver/agyacp/driver.go b/backend/internal/adapters/chatdriver/agyacp/driver.go
+index 7e68f1d008..361ba376df 100644
+--- a/backend/internal/adapters/chatdriver/agyacp/driver.go
++++ b/backend/internal/adapters/chatdriver/agyacp/driver.go
+@@ -162,9 +162,14 @@ func sessionOptions(settings ports.ChatTurnSettings) []acpdriver.SessionOption {
+ }
+ 
+ // confinedInstructions tell a managed worker what to expect of its session.
+-const confinedInstructions = "In this session every request for permission is declined, and terminal commands usually need one. " +
+-	"Read and edit the files of the workspace with your file tools. Do not retry a declined command or look for a way around it: " +
+-	"the run executes the checks itself after your turn. Say in your report which checks you could not run."
++// Antigravity ends the turn by itself the moment a request is declined (F51):
++// whatever the worker had not written by then, its report first of all, is
++// not written, so it is told not to ask rather than not to ask twice.
++const confinedInstructions = "In this session every request for permission is declined, and a declined request ends your turn at once: " +
++	"what you have not written by then is not written, your report included. Terminal commands usually need permission, " +
++	"so do not run any, not even tests or a build. Read and edit the files of the workspace with your file tools, " +
++	"and write your report as soon as the files are done: the run executes the checks itself after your turn. " +
++	"Say in your report which checks you did not run."
+ 
+ // sessionPreamble delivers AO's standing instructions as a text block ahead of
+ // the first prompt. Antigravity accepts no system-prompt launch flag, and it
+diff --git a/backend/internal/adapters/chatdriver/claudeacp/driver.go b/backend/internal/adapters/chatdriver/claudeacp/driver.go
+index 19560f4c66..4fa19c5608 100644
+--- a/backend/internal/adapters/chatdriver/claudeacp/driver.go
++++ b/backend/internal/adapters/chatdriver/claudeacp/driver.go
+@@ -446,7 +446,8 @@ func claudeSessionOptions(settings ports.ChatTurnSettings) []acpdriver.SessionOp
+ 	if claudeModelFamily.MatchString(settings.Model) {
+ 		// Claude Code's chat lists a family's newest model by alias, so a full id
+ 		// (as a terminal switch saves) is matched by name, never by family alias
+-		// ("haiku" is Haiku 4.5). One not offered keeps Claude Code's own model.
++		// ("haiku" is Haiku 4.5). One not offered keeps Claude Code's own model,
++		// except in a managed worker's session, which is refused (F50).
+ 		options = append(options, acpdriver.SessionOption{ID: "model", Value: settings.Model, Optional: true, Name: claudeModelName(settings.Model)})
+ 	} else if settings.Model != "" {
+ 		options = append(options, acpdriver.SessionOption{ID: "model", Value: settings.Model})
+diff --git a/backend/internal/adapters/managedrunsession/model_test.go b/backend/internal/adapters/managedrunsession/model_test.go
+index c98dd100e7..43b2c7a943 100644
+--- a/backend/internal/adapters/managedrunsession/model_test.go
++++ b/backend/internal/adapters/managedrunsession/model_test.go
+@@ -101,6 +101,10 @@ func TestEngineGoesOnPastARefusedModel(t *testing.T) {
+ 	refused := errors.New("session: model is not supported by the selected harness")
+ 	for name, set := range map[string]func(*refusingAO){
+ 		"by AO": func(r *refusingAO) { r.err = fmt.Errorf("spawn: %w: not in the catalog", refused) },
++		// F50: what a managed worker's ACP session says of a model it does not list.
++		"by the session's own list": func(r *refusingAO) {
++			r.err = fmt.Errorf("spawn: configure ACP session: %w: ACP session option %q does not offer %q", ports.ErrChatConfigOptionInvalid, "model", "gpt-6.3-astra")
++		},
+ 		"by the provider": func(r *refusingAO) {
+ 			r.said = "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."
+ 		},

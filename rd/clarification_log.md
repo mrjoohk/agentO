@@ -1355,6 +1355,20 @@ CL-59의 "loopback이면 `local-owner`"를 고친다. 같은 PC의 어느 프로
 - 확인: `evaluation_plan.md` 6.117. AO patch `b87_managedrun_graph_running.patch`(F37). F34는 `managedrun`만 바뀐다.
 - 남긴 것: F34와 F37을 실제 Run에서 보는 것(구독을 씀). 데스크톱 앱에서 "Approve plan"을 누르는 것(worker가 시작된다).
 
+### CL-170 관리 worker의 모델은 세션이 내놓지 않으면 시작을 거절하고, Antigravity worker는 명령을 돌리지 않게 함 (F50, F51, 2026-12-23)
+
+사용자 지시: "다음 단계 진행해줘"(인계 문서의 다음 우선 "F50·F51 고침"). 구독은 쓰지 않는다. 정한 것:
+
+1. 관리 worker의 세션(`NoEscalation`)에서 모델은 "있으면 쓰는 것"이 아니다. 세션의 모델 목록에 값으로도 이름으로도 없으면, 또는 목록을 모르는데 에이전트가 그 값을 잘못된 값(-32602)으로 거절하면 시작이 실패한다. 문구는 이미 있던 `ACP session option "model" does not offer "…"`이다. 엔진은 이를 "쓸 수 없는 모델"로 읽어 고침 횟수 없이 그 태스크의 다음 worker로 간다(CL-168 그대로).
+2. 일반 채팅 세션은 그대로다: 목록에 없는 모델은 넘기고 Claude Code 자신의 모델로 돈다. 이름으로 맞추는 것(`claude-sonnet-5-5`는 "Sonnet 5.5")도 그대로다.
+3. 드라이버 공통(`chatdriver/acp`)에서 고쳤다. 그래서 ACP로 도는 관리 worker 모두에 적용된다. 지금 모델을 `Optional`로 보내는 것은 Claude뿐이다.
+4. 없는 모델을 후보 목록에서 미리 빼지는 않는다: 목록은 세션을 열어야 알 수 있다. 시작에서 걸러지므로 원장과 화면의 모델이 실제와 달라지지 않는다. 없는 모델을 `pool`에 두면 그 태스크의 시작이 한 번 늦어질 뿐이다.
+5. Antigravity worker에게 주는 안내를 바꿨다(F51): 거절된 요청은 그 자리에서 turn을 끝낸다, 그때까지 쓰지 않은 것은 보고까지 쓰이지 않는다, 그래서 명령은 시험과 빌드도 돌리지 않는다, 파일을 다 쓰면 바로 보고를 쓴다, 돌리지 않은 검사를 보고에 적는다. 앞의 안내는 "거절된 명령을 다시 시도하지 말라"였는데 agy는 첫 거절에서 turn을 끝내므로 소용이 없었다.
+6. 안내를 따르지 않아 보고 없이 끝나면 전처럼 엔진이 보고를 따로 요청한다. 그 경로는 바꾸지 않았다.
+
+- 확인: `evaluation_plan.md` 6.119. AO patch `b88_managedrun_worker_model_required_agy_no_commands.patch`. 엔진은 바뀌지 않는다.
+- 남긴 것: 실제 Run에서 보는 것(구독을 씀). F52(목록을 모를 때의 -32603), F53(Windows에서 실패하는 원본 시험).
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.
