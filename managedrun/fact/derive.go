@@ -118,6 +118,9 @@ type TaskView struct {
 	// TurnRequest is the request ID of the instruction that opened the
 	// current turn ("start:<attempt>" or the repair's "<attempt>:<seq>").
 	TurnRequest string `json:"turn_request,omitempty"`
+	// AgentStopped is true once the engine stopped the agent of the attempt's
+	// session (StoppedAgent), until a new session carries on.
+	AgentStopped bool `json:"agent_stopped,omitempty"`
 	// ReadyToFreeze is true after a "done" report until the candidate is
 	// frozen.
 	ReadyToFreeze bool `json:"ready_to_freeze,omitempty"`
@@ -830,9 +833,10 @@ func (d *deriver) apply(f Fact) {
 					t.State = StateReviewing
 				} else if t.Attempt != "" && t.Workspace != "" {
 					t.State, t.RepairPending, t.RepairAction, t.Resuming = StateImplementing, true, ActRepair, true
-					if strings.HasPrefix(heldOn, HoldPushGuard) {
+					if strings.HasPrefix(heldOn, HoldPushGuard) || t.AgentStopped {
 						// The running session's environment no longer
-						// matches the git configuration: a new session.
+						// matches the git configuration, or its agent was
+						// stopped: a new session.
 						t.RepairAction = ActRotate
 					}
 				} else {
@@ -878,7 +882,7 @@ func (d *deriver) applyTask(f Fact) {
 		pl := decode[RepairSentPayload](f)
 		if current(t, f.AttemptID) {
 			t.State, t.TurnOpen, t.RepairPending, t.DeferredRepair, t.Resuming = StateImplementing, true, false, false, false
-			t.TurnRequest = pl.RequestID
+			t.TurnRequest, t.AgentStopped = pl.RequestID, false
 			if pl.Workspace != "" {
 				t.Workspace = pl.Workspace
 			}
@@ -893,6 +897,7 @@ func (d *deriver) applyTask(f Fact) {
 			return
 		}
 		t.TurnOpen, t.LastReport, t.ScopeExtension = false, pl.Status, pl.ScopeExtension
+		t.AgentStopped = pl.Stopped == StoppedAgent
 		if pl.Signal == "quota" && t.Binding != "" {
 			d.p.Run.Breakers[t.Binding] = BreakerLimited
 			delete(d.p.Run.BreakerResetAt, t.Binding)

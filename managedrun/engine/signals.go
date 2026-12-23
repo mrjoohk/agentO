@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/aoagents/agent-orchestrator/managedrun/budget"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/gate"
 	"github.com/aoagents/agent-orchestrator/managedrun/pathglob"
@@ -23,8 +25,10 @@ type evidence struct {
 	scope     []string
 	conflicts []string
 	detail    string
-	result    *validate.Result
-	gate      *gate.Result
+	// stopped is how long a turn ran that the engine stopped; 0: it did not.
+	stopped time.Duration
+	result  *validate.Result
+	gate    *gate.Result
 }
 
 func lastLines(s string, n int) []string {
@@ -102,6 +106,9 @@ func evidenceOf(cause fact.Fact) evidence {
 	case fact.CompletionReported:
 		pl, _ := fact.Decode[fact.CompletionReportedPayload](cause)
 		ev.detail = pl.Summary
+		if pl.Stopped != "" {
+			ev.stopped = time.Duration(pl.DurationMS) * time.Millisecond
+		}
 	case fact.AdoptionDecided:
 		pl, _ := fact.Decode[fact.AdoptionDecidedPayload](cause)
 		ev.detail = strings.Join(pl.Reasons, "; ")
@@ -115,6 +122,10 @@ type contractConcern struct {
 	Artifact string `json:"artifact"`
 	Problem  string `json:"problem"`
 	Evidence string `json:"evidence"`
+}
+
+func (cc contractConcern) text() string {
+	return fmt.Sprintf("%s: %s (%s)", cc.Artifact, cc.Problem, cc.Evidence)
 }
 
 // contractDefect returns the first reported concern (by artifact ID) about
@@ -259,6 +270,38 @@ func clarificationsOf(st *runState, task string) []router.Clarification {
 	return out
 }
 
+// reopensOf lists why the task was opened again, oldest first: the owner's
+// reopen_task and the contract defects its consumers reported. The engine's
+// own reopens (stale evidence, a producer integrated again) ask for nothing
+// new and are left out.
+func reopensOf(st *runState, task string) []router.Reopen {
+	var out []router.Reopen
+	for _, f := range st.facts {
+		if f.Type != fact.TaskReopened || f.TaskID != task {
+			continue
+		}
+		pl, _ := fact.Decode[fact.TaskReopenedPayload](f)
+		if reason := strings.TrimSpace(pl.Reason); pl.Bucket == budget.Reopen && reason != "" {
+			out = append(out, router.Reopen{Owner: f.Principal != "", Reason: reason})
+		}
+	}
+	return out
+}
+
+// contractReopenReason says why the producer of a contract artifact is opened
+// again: the defect as the consumer reported it in cause, so that the
+// producer's worker knows what to change.
+func contractReopenReason(st *runState, consumer string, cause fact.Fact) string {
+	reason := "contract defect reported by " + consumer
+	pt, _ := st.task(consumer)
+	if pl, err := fact.Decode[fact.CompletionReportedPayload](cause); err == nil && pt != nil && cause.Type == fact.CompletionReported {
+		if cc, _, ok := contractDefect(st.plan, pt, pl.Report); ok {
+			reason += ": " + cc.text()
+		}
+	}
+	return reason
+}
+
 // signal turns a cause fact into a router signal.
 func (c *Controller) signal(st *runState, pt *plan.Task, tv *fact.TaskView, cause fact.Fact) router.Signal {
 	ev := evidenceOf(cause)
@@ -274,12 +317,14 @@ func (c *Controller) signal(st *runState, pt *plan.Task, tv *fact.TaskView, caus
 			disputed, isDispute = disputesOf(st, tv, pl.Report)
 		}
 		switch {
+		case pl.Stopped != "":
+			s.Kind = router.KindStall
 		case pl.Signal != "":
 			s.Kind, s.Provider = router.KindProvider, pl.Signal
 		case isContract && pl.Status != fact.ReportDone:
 			// A consumer that stopped on a contract defect (AT42).
 			s.Kind, s.Producer = router.KindContract, producer
-			s.Detail = fmt.Sprintf("%s: %s (%s)", cc.Artifact, cc.Problem, cc.Evidence)
+			s.Detail = cc.text()
 		case pl.Status != fact.ReportDone && len(asked) > 0:
 			// The worker stopped before changing paths outside its scope
 			// and asked for them (B12 F8): a scope extension request.
@@ -377,13 +422,16 @@ func (st *runState) lastRouteFact(tv *fact.TaskView) (fact.Fact, bool) {
 func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView) router.Brief {
 	in := router.BriefInput{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Round: repairRounds(tv), Action: tv.RepairAction,
 		Goal: pt.Goal, Criteria: criteriaText(pt), WriteScope: writeScope(pt, tv), Remaining: st.led.TaskRemaining(pt.ID), RulesDigest: c.rulesDigest(st),
-		Clarifications: clarificationsOf(st, pt.ID)}
+		Clarifications: clarificationsOf(st, pt.ID), Reopens: reopensOf(st, pt.ID)}
 	if rf, ok := st.lastRouteFact(tv); ok {
 		pl, _ := fact.Decode[fact.RouteDecidedPayload](rf)
 		in.Class, in.Reason = router.Class(pl.Class), pl.Reason
 		if cause, ok := st.factBySeq(rf.Cause); ok {
 			ev := evidenceOf(cause)
 			in.NewFailures, in.FailedChecks, in.Findings, in.ConflictPaths = ev.tests, ev.checks, ev.findings, ev.conflicts
+			if ev.stopped > 0 {
+				in.Reason = fmt.Sprintf("승인된 작업 시간을 다 써서 AO가 이전 turn을 중단했다(%d분). 작업 트리에 남은 변경을 확인하고 이어서 끝낸다", int(ev.stopped.Minutes()))
+			}
 			// Out-of-scope paths the owner approved since are no longer
 			// violations to revert.
 			scope := writeScope(pt, tv)
@@ -414,6 +462,7 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 		w("- 요구사항: %s\n", strings.Join(pt.RequirementIDs, ", "))
 	}
 	w("\n## 목표\n%s\n\n", pt.Goal)
+	w("%s", router.WriteReopens(reopensOf(st, pt.ID)))
 	w("%s", router.WriteClarifications(clarificationsOf(st, pt.ID)))
 	w("## 완료 조건\n")
 	for _, cr := range criteriaText(pt) {
@@ -477,6 +526,13 @@ func (c *Controller) reviewBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 		// What the worker of this attempt was given: a re-pin ends the attempts
 		// made under the earlier text, so none of them is reviewed under the new one.
 		b.Guidance, b.GuidanceDigest = text, g.Digest
+	}
+	for _, r := range reopensOf(st, pt.ID) {
+		by := "contract_defect"
+		if r.Owner {
+			by = "owner"
+		}
+		b.Reopens = append(b.Reopens, review.Reopen{By: by, Reason: r.Reason})
 	}
 	for _, cl := range clarificationsOf(st, pt.ID) {
 		b.Clarifications = append(b.Clarifications, review.Clarification{Question: cl.Question, Answer: cl.Answer, RequestRevision: cl.RequestRevision})

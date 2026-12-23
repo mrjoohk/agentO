@@ -292,6 +292,10 @@ func Decide(s Signal, c Class, led budget.Ledger, history []fact.Route) Decision
 		d.Action, d.Bucket, d.Reason = fact.ActRotate, budget.Rotation, "context limit reached"
 		return d
 	case FStall:
+		if s.Kind == KindStall {
+			// The engine stopped the turn: the task's agent time is used up.
+			return hold(budget.HoldReason(budget.AgentMinutes))
+		}
 		for _, h := range history {
 			if h.Action == fact.ActRequestReport {
 				return hold("worker stopped without a completion report twice")

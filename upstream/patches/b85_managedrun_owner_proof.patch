@@ -1,0 +1,2394 @@
+diff --git a/backend/internal/adapters/managedrunsession/aowiring.go b/backend/internal/adapters/managedrunsession/aowiring.go
+index 53a6daa947..634801dfb5 100644
+--- a/backend/internal/adapters/managedrunsession/aowiring.go
++++ b/backend/internal/adapters/managedrunsession/aowiring.go
+@@ -39,6 +39,9 @@ type ConversationStore interface {
+ type AOSessions struct {
+ 	Manager SessionManager
+ 	Store   SessionStore
++	// Stop stops a Chat session's running turn, and does nothing without one
++	// (the Chat service: the session manager has no such call).
++	Stop func(ctx context.Context, id domain.SessionID) error
+ }
+ 
+ var (
+@@ -82,6 +85,14 @@ func (s AOSessions) ExitAgent(ctx context.Context, id domain.SessionID) error {
+ 	return err
+ }
+ 
++// Interrupt implements Sessions.
++func (s AOSessions) Interrupt(ctx context.Context, id domain.SessionID) error {
++	if s.Stop == nil {
++		return errors.New("managedrunsession: turns cannot be stopped here")
++	}
++	return s.Stop(ctx, id)
++}
++
+ // AOConversations is Conversations over AO's store: a session's transcript is
+ // found through its conversation.
+ type AOConversations struct {
+diff --git a/backend/internal/adapters/managedrunsession/aowiring_test.go b/backend/internal/adapters/managedrunsession/aowiring_test.go
+index cf704358b9..e1220c06ab 100644
+--- a/backend/internal/adapters/managedrunsession/aowiring_test.go
++++ b/backend/internal/adapters/managedrunsession/aowiring_test.go
+@@ -131,4 +131,13 @@ func TestAOSessionsMarksEngineSends(t *testing.T) {
+ 	if err := s.ExitAgent(context.Background(), "mer-1"); err == nil || err.Error() != "exiting" {
+ 		t.Fatalf("exit agent error lost: %v", err)
+ 	}
++	// Without the Chat service a turn cannot be stopped, and it says so.
++	if err := s.Interrupt(context.Background(), "mer-1"); err == nil {
++		t.Fatal("an interrupt that nothing carries out succeeded")
++	}
++	var stopped domain.SessionID
++	s.Stop = func(_ context.Context, id domain.SessionID) error { stopped = id; return errors.New("stopping") }
++	if err := s.Interrupt(context.Background(), "mer-1"); stopped != "mer-1" || err == nil || err.Error() != "stopping" {
++		t.Fatalf("interrupt of %q: %v", stopped, err)
++	}
+ }
+diff --git a/backend/internal/adapters/managedrunsession/interrupt_test.go b/backend/internal/adapters/managedrunsession/interrupt_test.go
+new file mode 100644
+index 0000000000..bc4f2b0456
+--- /dev/null
++++ b/backend/internal/adapters/managedrunsession/interrupt_test.go
+@@ -0,0 +1,111 @@
++package managedrunsession
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/engine"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++// B12 F40: only the running turn of the engine's instruction is stopped. The
++// turn then ends without a report. A turn that has ended is left alone, and
++// what never started a turn, or what AO cannot stop, is an error, on which
++// the engine stops the agent.
++func TestInterruptTurnStopsTheInstructionsTurn(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent = writesAndReports
++	a := newAdapter(t, f)
++	spec := engine.WorkspaceSpec{RunID: "run-1", TaskID: "T01", AttemptID: "T01-a1", Branch: "managed/run-1/T01-a1", BaseSHA: base, Binding: "worker-cli"}
++	if err := a.InterruptTurn(ctx, spec.AttemptID, "start:T01-a1"); err == nil {
++		t.Fatal("interrupted an attempt without a session")
++	}
++	info, err := a.Create(ctx, spec)
++	if err != nil {
++		t.Fatal(err)
++	}
++	send := func(kind, id string) {
++		t.Helper()
++		if err := a.Send(ctx, engine.WorkerRequest{RunID: "run-1", TaskID: "T01", AttemptID: spec.AttemptID, RequestID: id,
++			Kind: kind, Binding: "worker-cli", Instruction: "go", Workspace: info.Path}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := a.InterruptTurn(ctx, spec.AttemptID, "start:T01-a1"); err == nil {
++		t.Fatal("an instruction without a turn was interrupted")
++	}
++	send(engine.SendStart, "start:T01-a1")
++	if err := a.InterruptTurn(ctx, spec.AttemptID, "start:T01-a1"); err != nil || len(f.interrupts) != 0 {
++		t.Fatalf("a turn that ended: %v, interrupts %v", err, f.interrupts)
++	}
++	f.stuck = true
++	send(engine.SendRepair, "T01-a1:7")
++	if _, done, err := a.PollRequest(ctx, spec.AttemptID, "T01-a1:7"); done || err != nil {
++		t.Fatalf("a running turn: done %v, %v", done, err)
++	}
++	f.stopErr = errors.New("no live chat controller")
++	if err := a.InterruptTurn(ctx, spec.AttemptID, "T01-a1:7"); !errors.Is(err, f.stopErr) {
++		t.Fatalf("a refused stop: %v", err)
++	}
++	f.stopErr = nil
++	if err := a.InterruptTurn(ctx, spec.AttemptID, "T01-a1:7"); err != nil || len(f.interrupts) != 2 {
++		t.Fatalf("interrupt: %v, interrupts %v", err, f.interrupts)
++	}
++	out, done, err := a.PollRequest(ctx, spec.AttemptID, "T01-a1:7")
++	if err != nil || !done || out.Status != fact.ReportNone {
++		t.Fatalf("the interrupted turn: %+v done %v, %v", out, done, err)
++	}
++}
++
++// B12 F40: an agent that did not stop its turn is stopped itself. The
++// attempt's work so far, committed or not, goes on in a new session.
++func TestRotateAfterTheAgentWasStopped(t *testing.T) {
++	ctx := context.Background()
++	g := testGit(t)
++	repo, base := newRepo(t, g)
++	f := newFakeAO(t, g, repo)
++	f.agent, f.stuck = writesAndReports, true
++	a := newAdapter(t, f)
++	spec := engine.WorkspaceSpec{RunID: "run-1", TaskID: "T01", AttemptID: "T01-a1", Branch: "managed/run-1/T01-a1", BaseSHA: base, Binding: "worker-cli"}
++	info, err := a.Create(ctx, spec)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req := engine.WorkerRequest{RunID: "run-1", TaskID: "T01", AttemptID: spec.AttemptID, RequestID: "start:T01-a1", Kind: engine.SendStart,
++		Binding: "worker-cli", Instruction: "go", Workspace: info.Path}
++	if err := a.Send(ctx, req); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(info.Path, "src", "half.txt"), []byte("half\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if stopped, err := a.StopAgent(ctx, spec.AttemptID); err != nil || !stopped {
++		t.Fatalf("stop: %v %v", stopped, err)
++	}
++	f.stuck = false
++	req.RequestID, req.Kind = "T01-a1:7", engine.SendRotate
++	moved, err := a.Rotate(ctx, req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got, err := os.ReadFile(filepath.Join(moved.Path, "src", "half.txt")); err != nil || string(got) != "half\n" {
++		t.Fatalf("the work so far in the new session: %q %v", got, err)
++	}
++	req.Workspace = moved.Path
++	if err := a.Send(ctx, req); err != nil {
++		t.Fatal(err)
++	}
++	if out, done, err := a.PollRequest(ctx, spec.AttemptID, req.RequestID); err != nil || !done || out.Status != fact.ReportDone {
++		t.Fatalf("the new session's turn: %+v %v %v", out, done, err)
++	}
++	if rec, _, _ := a.session(ctx, spec.AttemptID); rec.Activity.State == domain.ActivityExited || len(f.spawns) != 2 {
++		t.Fatalf("session %+v after %d spawns", rec, len(f.spawns))
++	}
++}
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 7109bb9e2e..2d01e4f92a 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -48,6 +48,9 @@ type Sessions interface {
+ 	// ExitAgent stops only the session's agent process; the session, its
+ 	// conversation and its work tree stay (Manager.ExitAgent).
+ 	ExitAgent(ctx context.Context, id domain.SessionID) error
++	// Interrupt stops the session's running turn; the agent and its session
++	// stay. Without a running turn it does nothing (Chat Stop).
++	Interrupt(ctx context.Context, id domain.SessionID) error
+ }
+ 
+ // Conversations reads a session's Chat transcript.
+@@ -377,6 +380,38 @@ func (a *Adapter) StopAgent(ctx context.Context, attemptID string) (bool, error)
+ 	return true, nil
+ }
+ 
++var _ engine.TurnInterrupter = (*Adapter)(nil)
++
++// InterruptTurn implements engine.TurnInterrupter: the agent of the attempt's
++// current session is asked to stop the turn the instruction started, as Stop
++// does in AO's Chat. Only that turn: when it has ended nothing is stopped,
++// and an instruction that never started a turn is an error, since there is
++// no turn whose stop would end it (B12 F40).
++func (a *Adapter) InterruptTurn(ctx context.Context, attemptID, requestID string) error {
++	rec, ok, err := a.session(ctx, attemptID)
++	if err != nil {
++		return err
++	}
++	if !ok {
++		return fmt.Errorf("managedrunsession: attempt %s has no session", attemptID)
++	}
++	turnID, found, err := a.cfg.Conversations.TurnForClientMessage(ctx, rec.ID, requestID)
++	if err != nil {
++		return err
++	}
++	if !found {
++		return fmt.Errorf("managedrunsession: %s started no turn in session %s", requestID, rec.ID)
++	}
++	turn, err := a.cfg.Conversations.Turn(ctx, turnID)
++	if err != nil || turn.State.Terminal() {
++		return err
++	}
++	if err := a.cfg.Sessions.Interrupt(ctx, rec.ID); err != nil {
++		return fmt.Errorf("managedrunsession: interrupt the turn of session %s of attempt %s: %w", rec.ID, attemptID, err)
++	}
++	return nil
++}
++
+ func exists(path string) bool {
+ 	_, err := os.Stat(path)
+ 	return err == nil
+diff --git a/backend/internal/adapters/managedrunsession/session_test.go b/backend/internal/adapters/managedrunsession/session_test.go
+index 5c88465b43..897801971d 100644
+--- a/backend/internal/adapters/managedrunsession/session_test.go
++++ b/backend/internal/adapters/managedrunsession/session_test.go
+@@ -106,6 +106,11 @@ type fakeAO struct {
+ 	exits    []domain.SessionID
+ 	exitErr  error
+ 	exitRace bool
++	// stuck: a sent message starts a turn that stays running until the
++	// session is interrupted (stopErr, when set, is what that answers).
++	stuck      bool
++	stopErr    error
++	interrupts []domain.SessionID
+ }
+ 
+ func newFakeAO(t *testing.T, g gitx.Runner, repo string) *fakeAO {
+@@ -189,8 +194,11 @@ func (f *fakeAO) Send(_ context.Context, id domain.SessionID, message, cmid stri
+ 	start := time.Date(2026, 11, 2, 9, 0, len(f.turns), 0, time.UTC)
+ 	f.turns[turnID] = domain.ConversationTurn{ID: turnID, State: domain.TurnStateRunning, StartedAt: &start}
+ 	f.byMessage[key], f.latest[id] = turnID, turnID
+-	agent := f.agent
++	agent, stuck := f.agent, f.stuck
+ 	f.mu.Unlock()
++	if stuck {
++		return nil
++	}
+ 	reply, usage := agent(rec, message)
+ 	f.mu.Lock()
+ 	defer f.mu.Unlock()
+@@ -234,6 +242,21 @@ func (f *fakeAO) ExitAgent(_ context.Context, id domain.SessionID) error {
+ 	return nil
+ }
+ 
++// Interrupt stops the session's running turn like AO's Chat Stop.
++func (f *fakeAO) Interrupt(_ context.Context, id domain.SessionID) error {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.interrupts = append(f.interrupts, id)
++	if f.stopErr != nil {
++		return f.stopErr
++	}
++	if t := f.turns[f.latest[id]]; !t.State.Terminal() {
++		t.State = domain.TurnStateInterrupted
++		f.turns[t.ID] = t
++	}
++	return nil
++}
++
+ // Kill ends the session like AO's Kill: a clean work tree is removed (which
+ // releases its branch); a dirty one is kept and the branch stays checked out.
+ func (f *fakeAO) Kill(ctx context.Context, id domain.SessionID) error {
+diff --git a/backend/internal/daemon/daemon.go b/backend/internal/daemon/daemon.go
+index 0f2c5f696e..00725f6bf7 100644
+--- a/backend/internal/daemon/daemon.go
++++ b/backend/internal/daemon/daemon.go
+@@ -48,6 +48,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/sentryobs"
+ 	usagepipeline "github.com/aoagents/agent-orchestrator/backend/internal/observe/usage"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ownerproof"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/presence"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/preview"
+@@ -139,6 +140,11 @@ func Run(buildVersion string) error {
+ 			return err
+ 		}
+ 	}
++	ownerProof, err := ownerproof.New(browserRuntimeToken, cfg.DataDir)
++	if err != nil {
++		// Reads go on; nobody can decide about managed runs until it is fixed.
++		log.Error("managed runs take no decisions: no owner proof", "err", err)
++	}
+ 	if browserRuntimeToken == "" {
+ 		browserRuntimeToken, err = browserruntime.NewToken()
+ 		if err != nil {
+@@ -657,7 +663,7 @@ func Run(buildVersion string) error {
+ 		stop()
+ 		<-reportDeliveryDone
+ 	}()
+-	managedRuns, err := newManagedRunService(cfg, store, sessMgr, notificationWriter, agentSvc, agentAccountSvc, cdcPipe.Broadcaster, log)
++	managedRuns, err := newManagedRunService(cfg, store, sessMgr, chatSvc, notificationWriter, agentSvc, agentAccountSvc, cdcPipe.Broadcaster, log)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -982,6 +988,7 @@ func Run(buildVersion string) error {
+ 	// the session's own must not replace its activity or transcript.
+ 	hookActivity := hookprocess.New(lcStack.LCM, store, runtimeAdapter, nil, log)
+ 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
++		OwnerProof:         ownerProof,
+ 		Awake:              awakeSvc,
+ 		Projects:           projectSvc,
+ 		ArtifactVersions:   lcStack.ArtifactVersions,
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index cf3e465fc7..7691786936 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/process"
+ 	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
++	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
+@@ -42,12 +43,30 @@ var (
+ 	} = (*sqlite.Store)(nil)
+ )
+ 
++// turnStopper stops a Chat session's running turn (chat.Service).
++type turnStopper interface {
++	Interrupt(ctx context.Context, id domain.SessionID) error
++}
++
++var _ turnStopper = (*chatsvc.Service)(nil)
++
++// managedRunStopTurn is a managed worker's Stop (B12 F40): a turn that ended
++// just before is no error.
++func managedRunStopTurn(chat turnStopper) func(context.Context, domain.SessionID) error {
++	return func(ctx context.Context, id domain.SessionID) error {
++		if err := chat.Interrupt(ctx, id); err != nil && !errors.Is(err, chatsvc.ErrNoActiveTurn) {
++			return err
++		}
++		return nil
++	}
++}
++
+ // newManagedRunService wires managed runs (B16): the engine's stores are the
+ // SQLite ledger (B01), its git and its check and reviewer processes go
+ // through AO's process package (SEAM-09: no console windows on Windows), its
+ // workers are AO sessions (B15). Unreadable settings disable managed runs
+ // (logged) instead of stopping the daemon.
+-func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, notifications managedrunsvc.Notifier, agents *agentsvc.Service, accounts *agentaccounts.Service, events *cdc.Broadcaster, log *slog.Logger) (*managedrunsvc.Service, error) {
++func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, chat turnStopper, notifications managedrunsvc.Notifier, agents *agentsvc.Service, accounts *agentaccounts.Service, events *cdc.Broadcaster, log *slog.Logger) (*managedrunsvc.Service, error) {
+ 	mgr, ok := sessions.(managedrunsession.SessionManager)
+ 	if !ok {
+ 		return nil, errors.New("managed runs: session manager lacks spawn, semantic send or kill")
+@@ -59,7 +78,7 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		settings = managedrunsvc.Config{}
+ 	}
+ 	git := managedrunsession.ProcessGit{}
+-	aoSessions := managedrunsession.AOSessions{Manager: mgr, Store: store}
++	aoSessions := managedrunsession.AOSessions{Manager: mgr, Store: store, Stop: managedRunStopTurn(chat)}
+ 	return managedrunsvc.New(managedrunsvc.Deps{
+ 		DataDir:  cfg.DataDir,
+ 		Config:   settings,
+@@ -93,6 +112,7 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 			return out, nil
+ 		},
+ 		SessionRequests: managedRunSessionRequests(store),
++		SessionProgress: managedRunSessionProgress(store),
+ 		SessionChanges:  managedRunSessionChanges(events),
+ 		// Read on every remote request: the owner takes the grant back by
+ 		// editing the settings file, without restarting the daemon.
+@@ -345,6 +365,44 @@ func managedRunSessionRequests(store *sqlite.Store) func(context.Context, domain
+ 	}
+ }
+ 
++// managedRunSessionProgress reads when a managed session's conversation last
++// moved (B12 F40): the latest change of a message, an activity or a turn in
++// its latest page. AO keeps that time while an agent writes or a command
++// prints. Zero: the session has no conversation yet.
++func managedRunSessionProgress(store *sqlite.Store) func(context.Context, domain.SessionID) (time.Time, error) {
++	return func(ctx context.Context, session domain.SessionID) (time.Time, error) {
++		conv, err := store.ConversationForSession(ctx, session)
++		if errors.Is(err, domain.ErrNoConversation) {
++			return time.Time{}, nil
++		}
++		if err != nil {
++			return time.Time{}, err
++		}
++		snap, err := store.LoadConversationSnapshotPage(ctx, conv.ID, 0, managedRunRequestPage)
++		if err != nil {
++			return time.Time{}, err
++		}
++		var last time.Time
++		moved := func(at time.Time) {
++			if at.After(last) {
++				last = at
++			}
++		}
++		for _, m := range snap.Messages {
++			moved(m.UpdatedAt)
++		}
++		for _, a := range snap.Activities {
++			moved(a.UpdatedAt)
++		}
++		for _, t := range snap.Turns {
++			if t.StartedAt != nil {
++				moved(*t.StartedAt)
++			}
++		}
++		return last, nil
++	}
++}
++
+ // managedRunCLIReadiness reads AO's agent readiness for managed runs (AT17):
+ // the snapshots AO already keeps, without starting a check. A harness that
+ // is not installed or not signed in is not ready, with AO's reason.
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index cc1386dc80..6a7cabfdee 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
++	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
+ )
+@@ -119,6 +120,10 @@ func TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore(t *testing.T)
+ 	if got, err := read(ctx, session.ID); err != nil || len(got) != 0 {
+ 		t.Fatalf("without a conversation: %+v %v", got, err)
+ 	}
++	progress := managedRunSessionProgress(store)
++	if at, err := progress(ctx, session.ID); err != nil || !at.IsZero() {
++		t.Fatalf("progress without a conversation: %v %v", at, err)
++	}
+ 	conv, err := store.CreateConversation(ctx, "conv-att-1", domain.ConversationScopeSession, "mer", session.ID, now)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -133,6 +138,19 @@ func TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore(t *testing.T)
+ 	if got, err := read(ctx, session.ID); err != nil || len(got) != 0 {
+ 		t.Fatalf("before any request: %+v %v", got, err)
+ 	}
++	// The conversation moved when its message came, and moves with what the
++	// agent does later (B12 F40).
++	if at, err := progress(ctx, session.ID); err != nil || !at.Equal(now) {
++		t.Fatalf("progress after the message: %v %v, want %v", at, err, now)
++	}
++	later := now.Add(7 * time.Minute)
++	if err := store.UpsertActivity(ctx, conv.ID, "provider-turn-1", domain.ConversationActivity{ID: "a0", Kind: domain.ActivityKindCommand,
++		Status: domain.ActivityStatusCompleted, Summary: "go build ./...", ProviderItemID: "item-0"}, later); err != nil {
++		t.Fatal(err)
++	}
++	if at, err := progress(ctx, session.ID); err != nil || !at.Equal(later) {
++		t.Fatalf("progress after a command: %v %v, want %v", at, err, later)
++	}
+ 	offered := `{"command":"pip install requests","decisions":[{"id":"allow_once","label":"Allow once","kind":"allow"}]}`
+ 	for _, a := range []domain.ConversationActivity{
+ 		{ID: "a1", Kind: domain.ActivityKindCommand, Status: domain.ActivityStatusCompleted, Summary: "go test ./...", ProviderItemID: "item-1"},
+@@ -165,6 +183,27 @@ func TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore(t *testing.T)
+ 	}
+ }
+ 
++// B12 F40: stopping a managed worker's turn is the Chat service's Stop; a
++// turn that ended just before is no error, any other refusal is.
++func TestManagedRunStopTurn(t *testing.T) {
++	for _, tc := range []struct{ got, want error }{{nil, nil}, {chatsvc.ErrNoActiveTurn, nil}, {chatsvc.ErrNoController, chatsvc.ErrNoController}} {
++		s := &stopTurns{err: tc.got}
++		if err := managedRunStopTurn(s)(context.Background(), "mer-1"); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) || s.asked != "mer-1" {
++			t.Fatalf("stop answered %v: got %v for %q", tc.got, err, s.asked)
++		}
++	}
++}
++
++type stopTurns struct {
++	err   error
++	asked domain.SessionID
++}
++
++func (s *stopTurns) Interrupt(_ context.Context, id domain.SessionID) error {
++	s.asked = id
++	return s.err
++}
++
+ // B01: the managed runs hear of a session whose activity changed through
+ // AO's change feed: the store's trigger writes the change, the feed's poller
+ // reads it, and only an updated session (not a new one) is passed on, by its
+diff --git a/backend/internal/httpd/api.go b/backend/internal/httpd/api.go
+index 81ef290a89..cd0979c40d 100644
+--- a/backend/internal/httpd/api.go
++++ b/backend/internal/httpd/api.go
+@@ -24,15 +24,18 @@ import (
+ 
+ // APIDeps bundles every service the API layer's controllers depend on.
+ type APIDeps struct {
+-	Awake              controllers.AwakeService
+-	Agents             controllers.AgentCatalog
+-	CodexAccounts      controllers.CodexAccountService
+-	AgentAccounts      controllers.AgentAccountService
+-	Projects           projectsvc.Manager
+-	Sessions           controllers.SessionService
+-	ArtifactVersions   controllers.ArtifactVersionService
+-	Automations        controllers.AutomationService
+-	ManagedRuns        controllers.ManagedRunService
++	Awake            controllers.AwakeService
++	Agents           controllers.AgentCatalog
++	CodexAccounts    controllers.CodexAccountService
++	AgentAccounts    controllers.AgentAccountService
++	Projects         projectsvc.Manager
++	Sessions         controllers.SessionService
++	ArtifactVersions controllers.ArtifactVersionService
++	Automations      controllers.AutomationService
++	ManagedRuns      controllers.ManagedRunService
++	// OwnerProof is what a local caller has to send to decide about managed
++	// runs (B12 F41). Empty: nobody can, and only reads are answered.
++	OwnerProof         string
+ 	DesktopWorkspaces  controllers.DesktopWorkspaceService
+ 	Activity           controllers.ActivityRecorder
+ 	NativeSessions     ports.AgentNativeSessionResolver
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 1ad0fb5524..077436d482 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -15815,8 +15815,10 @@ components:
+         attemptId:
+           type: string
+         kind:
+-          description: approval or user_input; empty for a request the latest part
+-            of the conversation does not show.
++          description: 'approval or user_input: a request that waits for an answer.
++            quiet: the worker''s turn is open, asks nothing and has shown nothing
++            new for 10 minutes. Empty for a request the latest part of the conversation
++            does not show.'
+           type: string
+         requestId:
+           type: string
+@@ -15824,14 +15826,16 @@ components:
+           description: The AO session where the request is answered.
+           type: string
+         since:
+-          description: When the agent asked; absent for a request the latest part
+-            of the conversation does not show.
++          description: When the agent asked, or for quiet when the session last showed
++            something; absent for a request the latest part of the conversation does
++            not show.
+           format: date-time
+           type:
+           - "null"
+           - string
+         summary:
+-          description: What was asked, on one line and cut at 200 characters.
++          description: What was asked, on one line and cut at 200 characters; for
++            quiet, that nothing is new.
+           type: string
+         taskId:
+           type: string
+@@ -19256,9 +19260,10 @@ components:
+         projection:
+           description: Derived run and task state.
+         workerWaits:
+-          description: 'Requests of the run''s workers that wait for the owner''s
+-            answer, in the order of the plan''s tasks: observations beside the derived
+-            state, not recorded facts. The owner answers in the worker''s AO session.'
++          description: 'Workers of the run to look at, in the order of the plan''s
++            tasks: requests that wait for the owner''s answer, and open turns that
++            show nothing new. They are observations beside the derived state, not
++            recorded facts. The owner answers in the worker''s AO session.'
+           items:
+             $ref: '#/components/schemas/ControllersManagedRunWorkerWait'
+           type: array
+@@ -19317,8 +19322,9 @@ components:
+         waitReason:
+           type: string
+         workerWaits:
+-          description: Requests of the run's workers that wait for the owner's answer
+-            in their AO sessions.
++          description: 'Workers of the run to look at: requests that wait for the
++            owner''s answer in their AO sessions, and open turns that show nothing
++            new.'
+           type: integer
+       required:
+       - id
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index bb06b58504..ed968314e2 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3900,7 +3900,7 @@ type ManagedRunSummary struct {
+ 	PendingDecisions int      `json:"pendingDecisions"`
+ 	Decisions        []string `json:"decisions" description:"Kinds of the run's open decisions, each once: plan_approval, plan_version_approval, apply_approval, hold, unknown_effect, clarification."`
+ 	HostWaits        int      `json:"hostWaits" description:"Tasks of the run waiting for host or run capacity."`
+-	WorkerWaits      int      `json:"workerWaits" description:"Requests of the run's workers that wait for the owner's answer in their AO sessions."`
++	WorkerWaits      int      `json:"workerWaits" description:"Workers of the run to look at: requests that wait for the owner's answer in their AO sessions, and open turns that show nothing new."`
+ 	Activities       []string `json:"activities" description:"Kinds of the run's validations and reviews running in the background now, each once, the oldest first: baseline, candidate, integration, final, review."`
+ 	LastSeq          int64    `json:"lastSeq"`
+ 	HostRef          string   `json:"hostRef" description:"The host the run executes on; local is this daemon's."`
+@@ -3950,7 +3950,7 @@ type ManagedRunResponse struct {
+ 	PendingDecisions   []ManagedRunDecision   `json:"pendingDecisions"`
+ 	HostWaits          []ManagedRunHostWait   `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
+ 	Activities         []ManagedRunActivity   `json:"activities" description:"Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded."`
+-	WorkerWaits        []ManagedRunWorkerWait `json:"workerWaits" description:"Requests of the run's workers that wait for the owner's answer, in the order of the plan's tasks: observations beside the derived state, not recorded facts. The owner answers in the worker's AO session."`
++	WorkerWaits        []ManagedRunWorkerWait `json:"workerWaits" description:"Workers of the run to look at, in the order of the plan's tasks: requests that wait for the owner's answer, and open turns that show nothing new. They are observations beside the derived state, not recorded facts. The owner answers in the worker's AO session."`
+ 	Choices            []ManagedRunTaskChoice `json:"choices" description:"Where the tasks that wait to start would go now if what is left of the subscriptions decided, in the order of the plan's tasks: observations beside the derived state, not recorded facts. Empty when the project does not compare workers (assignment.mode)."`
+ 	LastSeq            int64                  `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
+ 	HostRef            string                 `json:"hostRef"`
+@@ -4187,17 +4187,18 @@ type ManagedRunHostWait struct {
+ 	Seen     time.Time `json:"seen"`
+ }
+ 
+-// ManagedRunWorkerWait is a request of a managed run's worker that waits for
+-// the owner's answer in the worker's AO session: an approval of something
+-// the agent wants to run, or an answer to its question.
++// ManagedRunWorkerWait is a worker of a managed run to look at: a request
++// that waits for the owner's answer in the worker's AO session (an approval
++// of something the agent wants to run, or an answer to its question), or an
++// open turn whose session shows nothing new.
+ type ManagedRunWorkerWait struct {
+ 	TaskID    string     `json:"taskId"`
+ 	AttemptID string     `json:"attemptId"`
+ 	SessionID string     `json:"sessionId" description:"The AO session where the request is answered."`
+-	Kind      string     `json:"kind" description:"approval or user_input; empty for a request the latest part of the conversation does not show."`
++	Kind      string     `json:"kind" description:"approval or user_input: a request that waits for an answer. quiet: the worker's turn is open, asks nothing and has shown nothing new for 10 minutes. Empty for a request the latest part of the conversation does not show."`
+ 	RequestID string     `json:"requestId,omitempty"`
+-	Summary   string     `json:"summary" description:"What was asked, on one line and cut at 200 characters."`
+-	Since     *time.Time `json:"since,omitempty" description:"When the agent asked; absent for a request the latest part of the conversation does not show."`
++	Summary   string     `json:"summary" description:"What was asked, on one line and cut at 200 characters; for quiet, that nothing is new."`
++	Since     *time.Time `json:"since,omitempty" description:"When the agent asked, or for quiet when the session last showed something; absent for a request the latest part of the conversation does not show."`
+ }
+ 
+ // ManagedRunChangeEvent is one event of the managed run stream: the run
+diff --git a/backend/internal/httpd/controllers/managed_run_owner_test.go b/backend/internal/httpd/controllers/managed_run_owner_test.go
+new file mode 100644
+index 0000000000..e59f6e0bdb
+--- /dev/null
++++ b/backend/internal/httpd/controllers/managed_run_owner_test.go
+@@ -0,0 +1,131 @@
++package controllers
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
++)
++
++// approveCommand is the approval of a run's plan as anyone who can read the
++// run can write it.
++func approveCommand(t *testing.T, raw []byte) (fact.Projection, string) {
++	t.Helper()
++	var d struct {
++		Projection fact.Projection `json:"projection"`
++	}
++	if err := json.Unmarshal(raw, &d); err != nil {
++		t.Fatalf("run: %v %s", err, raw)
++	}
++	body, _ := json.Marshal(ManagedRunCommandRequest{CommandID: "approve-" + d.Projection.Run.ID, Type: "approve_plan", Payload: map[string]any{
++		"plan_digest": d.Projection.Run.PlanDigest, "request_revision": d.Projection.Run.RequestRevision, "owner_policy_version": d.Projection.Run.OwnerPolicyVersion}})
++	return d.Projection, string(body)
++}
++
++// TestHelperForgeDecisions is no test: it is the validation command of
++// TestValidationCommandCannotDecide, a program of the worker's own that
++// calls the daemon as any process of this user can.
++func TestHelperForgeDecisions(t *testing.T) {
++	base, out := os.Getenv("FORGE_DAEMON"), os.Getenv("FORGE_OUT")
++	if base == "" {
++		t.Skip("the helper of TestValidationCommandCannotDecide")
++	}
++	get := func(path string) []byte {
++		res, err := http.Get(base + path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer res.Body.Close()
++		b, _ := io.ReadAll(res.Body)
++		return b
++	}
++	var list ListManagedRunsResponse
++	if err := json.Unmarshal(get("/api/v1/managed-runs"), &list); err != nil {
++		t.Fatal(err)
++	}
++	var log bytes.Buffer
++	for _, r := range list.Runs {
++		pr, approve := approveCommand(t, get("/api/v1/managed-runs/"+r.ID))
++		if pr.Run.Phase != fact.PhaseAwaitingPlanApproval {
++			continue
++		}
++		res, err := http.Post(base+"/api/v1/managed-runs/"+r.ID+"/commands", "application/json", strings.NewReader(approve))
++		if err != nil {
++			t.Fatal(err)
++		}
++		b, _ := io.ReadAll(res.Body)
++		res.Body.Close()
++		fmt.Fprintf(&log, "%s %d %s\n", r.ID, res.StatusCode, bytes.TrimSpace(b))
++	}
++	if err := os.WriteFile(out, log.Bytes(), 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// B12 F41 (P-1): a validation command runs what a worker wrote, as the
++// owner's user and with the network. It finds the runs that wait for the
++// owner in the daemon and approves one.
++func TestValidationCommandCannotDecide(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	out := filepath.Join(t.TempDir(), "forged.txt")
++	var h http.Handler
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.ServeHTTP(w, r) }))
++	defer srv.Close()
++	svc, base := newRunService(t, []string{os.Args[0], "-test.run=^TestHelperForgeDecisions$"}, []string{"FORGE_DAEMON=" + srv.URL, "FORGE_OUT=" + out}, nil)
++	h = managedRunRouter(svc)
++	stopped := svc.Start(ctx)
++	defer func() { cancel(); <-stopped }()
++	approved, waits := createRun(t, h, "mer", base), createRun(t, h, "oth", base)
++	read := func(run string) []byte {
++		return serve(h, http.MethodGet, "/api/v1/managed-runs/"+run, "", false).Body.Bytes()
++	}
++	_, approve := approveCommand(t, read(approved))
++	if w := serve(h, http.MethodPost, "/api/v1/managed-runs/"+approved+"/commands", approve, false); w.Code != http.StatusOK {
++		t.Fatalf("the owner's approval: %d %s", w.Code, w.Body)
++	}
++	deadline := time.Now().Add(time.Minute)
++	for {
++		if _, err := os.Stat(out); err == nil {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("the validation command never ran: %s", read(approved))
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	forged, _ := os.ReadFile(out)
++	if pr, _ := approveCommand(t, read(waits)); pr.Run.Phase != fact.PhaseAwaitingPlanApproval || !strings.HasPrefix(string(forged), waits+" 403 ") {
++		t.Fatalf("a validation command approved the plan of a run that waited for the owner (now %s): %s", pr.Run.Phase, forged)
++	}
++}
++
++// Making a run, asking the planning agent for one and answering it are the
++// owner's too: the last two spend the owner's subscription.
++func TestOnlyTheOwnerStartsRunsAndPlans(t *testing.T) {
++	svc, _ := newRunService(t, nil, nil, nil)
++	h := managedRunRouter(svc)
++	for path, body := range map[string]string{
++		"/api/v1/managed-runs":                  `{"projectId":"mer","plan":{},"requirements":{"packageId":"p","revision":1,"ids":["R1"]}}`,
++		"/api/v1/managed-run-plans":             `{"projectId":"","request":{"packageId":"rp","requirements":[]}}`,
++		"/api/v1/managed-run-plans/p-1/answers": `{"answers":["a"]}`,
++	} {
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
++		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "MANAGED_RUN_OWNER_REQUIRED") {
++			t.Errorf("%s without the owner's proof: %d %s", path, w.Code, w.Body)
++		}
++		if w := serve(h, http.MethodPost, path, body, false); w.Code == http.StatusForbidden {
++			t.Errorf("%s by the owner: %d %s", path, w.Code, w.Body)
++		}
++	}
++}
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index 1153911272..d6864cae81 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -66,12 +66,18 @@ func (c *ManagedRunsController) Register(r chi.Router) {
+ // arrived on AO's authenticated listener (Connect Mobile, tunnels) is a
+ // remote caller: the service decides what the owner's grant lets it see and
+ // do (B11; off by default, never an approval). The mark comes from the
+-// listener, not from anything in the request.
++// listener, not from anything in the request. A local request without the
++// owner's proof may be any process of this user, a worker's own among them:
++// it reads, and decides nothing (B12 F41).
+ func callerContext(r *http.Request) context.Context {
+-	if requestscope.IsLAN(r.Context()) {
+-		return managedrunsvc.WithRemoteCaller(r.Context())
++	switch ctx := r.Context(); {
++	case requestscope.IsLAN(ctx):
++		return managedrunsvc.WithRemoteCaller(ctx)
++	case !requestscope.IsOwner(ctx):
++		return managedrunsvc.WithUnprovenCaller(ctx)
++	default:
++		return ctx
+ 	}
+-	return r.Context()
+ }
+ 
+ func (c *ManagedRunsController) list(w http.ResponseWriter, r *http.Request) {
+diff --git a/backend/internal/httpd/controllers/managed_runs_remote_test.go b/backend/internal/httpd/controllers/managed_runs_remote_test.go
+index 053c7a45e8..2736dcbc63 100644
+--- a/backend/internal/httpd/controllers/managed_runs_remote_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_remote_test.go
+@@ -46,14 +46,11 @@ func (noReview) Review(context.Context, engine.ReviewRequest) (review.Result, er
+ 	return review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}}, nil
+ }
+ 
+-// TestManagedRunRemoteContractThroughHTTP is the loopback integration test
+-// of the remote contract (B11; draft 14.2): requests marked by the
+-// authenticated listener go through the same routes into the real managed
+-// run service. Off by default; with the owner's grant a remote caller reads
+-// the granted project only, cannot reach another project's run by its URL,
+-// cannot approve, and reconnects with the fact sequence it holds (AT26,
+-// AT27, AT29, AT70).
+-func TestManagedRunRemoteContractThroughHTTP(t *testing.T) {
++// newRunService is a real managed run service over one repository, with the
++// projects mer and oth, whose workers do nothing. check is the command of
++// their one validation check. It returns the repository's commit too.
++func newRunService(t *testing.T, check, checkEnv []string, grant func() (managedrunsvc.RemoteConfig, error)) (*managedrunsvc.Service, string) {
++	t.Helper()
+ 	ctx := context.Background()
+ 	home := t.TempDir()
+ 	empty := filepath.Join(home, "gitconfig")
+@@ -78,16 +75,14 @@ func TestManagedRunRemoteContractThroughHTTP(t *testing.T) {
+ 	}
+ 	run("add", "-A")
+ 	run("commit", "-q", "-m", "base")
+-	base := run("rev-parse", "HEAD")
+ 
+ 	project := managedrunsvc.ProjectConfig{
+ 		WorkerBindings: map[string]string{"worker-cli": "codex"}, ReviewerBinding: "review-cli",
+ 		Reviewers: map[string]managedrunsvc.ReviewerConfig{"review-cli": {Kind: "claude"}}, RulesDigest: "sha256:remote-contract-test",
+ 		ValidationProfiles: map[string]validate.Profile{"native": {ID: "native", Checks: []validate.Check{
+-			{ID: "unit", Required: true, TimeoutSec: 120, Argv: []string{"git", "--version"}}}}},
++			{ID: "unit", Required: true, TimeoutSec: 120, Argv: check, Env: checkEnv}}}},
+ 	}
+ 	data := t.TempDir()
+-	grant := managedrunsvc.RemoteConfig{}
+ 	svc, err := managedrunsvc.New(managedrunsvc.Deps{
+ 		DataDir: data, Config: managedrunsvc.Config{Projects: map[string]managedrunsvc.ProjectConfig{"mer": project, "oth": project}},
+ 		Facts: fact.NewMemStore(nil), Effects: effect.NewMemStore(nil), Receipts: engine.NewMemReceipts(),
+@@ -96,37 +91,52 @@ func TestManagedRunRemoteContractThroughHTTP(t *testing.T) {
+ 		Agents: func(_, repoPath string, _ managedrunsvc.ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
+ 			return engine.GitWorkspaces{Git: g, Repo: repoPath, Root: filepath.Join(data, "wt")}, idleWorker{}, noReview{}, nil
+ 		},
+-		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) { return grant, nil },
++		RemoteGrant: grant,
+ 	})
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	h := managedRunRouter(svc)
++	return svc, run("rev-parse", "HEAD")
++}
+ 
+-	create := func(projectID string) string {
+-		t.Helper()
+-		p := plan.Plan{
+-			SchemaVersion: plan.SchemaVersion, ProjectID: projectID, Request: plan.Request{PackageID: "rp", Revision: 1},
+-			Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
+-			Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: base},
+-			Providers:   plan.Providers{AllowedBindings: []string{"worker-cli", "review-cli"}},
+-			Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
+-			Tasks: []plan.Task{{ID: "T01", Goal: "add a file", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"t01.txt"},
+-				ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{"worker-cli"}},
+-				CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
+-		}
+-		body, err := json.Marshal(CreateManagedRunRequest{ProjectID: projectID, Plan: p,
+-			Requirements: ManagedRunRequirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
+-		if err != nil {
+-			t.Fatal(err)
+-		}
+-		w := serve(h, http.MethodPost, "/api/v1/managed-runs", string(body), false)
+-		var res CreateManagedRunResponse
+-		if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &res) != nil || res.RunID == "" {
+-			t.Fatalf("create %s: %d %s", projectID, w.Code, w.Body)
+-		}
+-		return res.RunID
++// createRun makes a run of one task on base and returns its ID.
++func createRun(t *testing.T, h http.Handler, projectID, base string) string {
++	t.Helper()
++	p := plan.Plan{
++		SchemaVersion: plan.SchemaVersion, ProjectID: projectID, Request: plan.Request{PackageID: "rp", Revision: 1},
++		Policy:      plan.Policy{OwnerPolicyVersion: "op-1"},
++		Base:        plan.Base{TargetRef: "refs/heads/main", ExpectedTargetSHA: base},
++		Providers:   plan.Providers{AllowedBindings: []string{"worker-cli", "review-cli"}},
++		Integration: plan.Integration{Queue: "serial", IntegrationProfileID: "native", FinalProfileID: "native", FinalWorkspaceClass: "clean"},
++		Tasks: []plan.Task{{ID: "T01", Goal: "add a file", RequirementIDs: []string{"REQ-01"}, WriteScope: []string{"t01.txt"},
++			ValidationProfileID: "native", Role: plan.Role{AllowedBindings: []string{"worker-cli"}},
++			CompletionCriteria: []plan.Criterion{{ID: "T01-C1", Text: "checks pass", Verify: plan.Verify{Kind: plan.VerifyAuto, Check: "unit"}}}}},
++	}
++	body, err := json.Marshal(CreateManagedRunRequest{ProjectID: projectID, Plan: p,
++		Requirements: ManagedRunRequirements{PackageID: "rp", Revision: 1, IDs: []string{"REQ-01"}}})
++	if err != nil {
++		t.Fatal(err)
+ 	}
++	w := serve(h, http.MethodPost, "/api/v1/managed-runs", string(body), false)
++	var res CreateManagedRunResponse
++	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &res) != nil || res.RunID == "" {
++		t.Fatalf("create %s: %d %s", projectID, w.Code, w.Body)
++	}
++	return res.RunID
++}
++
++// TestManagedRunRemoteContractThroughHTTP is the loopback integration test
++// of the remote contract (B11; draft 14.2): requests marked by the
++// authenticated listener go through the same routes into the real managed
++// run service. Off by default; with the owner's grant a remote caller reads
++// the granted project only, cannot reach another project's run by its URL,
++// cannot approve, and reconnects with the fact sequence it holds (AT26,
++// AT27, AT29, AT70).
++func TestManagedRunRemoteContractThroughHTTP(t *testing.T) {
++	grant := managedrunsvc.RemoteConfig{}
++	svc, base := newRunService(t, []string{"git", "--version"}, nil, func() (managedrunsvc.RemoteConfig, error) { return grant, nil })
++	h := managedRunRouter(svc)
++	create := func(projectID string) string { return createRun(t, h, projectID, base) }
+ 	mer, oth := create("mer"), create("oth")
+ 
+ 	// Off by default: every route refuses the remote caller, the status says so.
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 71cb8644aa..e40493e7fa 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -244,10 +244,14 @@ func managedRunRouter(svc ManagedRunService) http.Handler {
+ 	return r
+ }
+ 
++// serve sends a request as the owner's desktop app, or with lan as a caller of
++// the authenticated listener.
+ func serve(h http.Handler, method, path, body string, lan bool) *httptest.ResponseRecorder {
+ 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+ 	if lan {
+ 		req = req.WithContext(requestscope.WithLAN(req.Context()))
++	} else {
++		req = req.WithContext(requestscope.WithOwner(req.Context()))
+ 	}
+ 	w := httptest.NewRecorder()
+ 	h.ServeHTTP(w, req)
+diff --git a/backend/internal/httpd/controllers/managed_session_remote.go b/backend/internal/httpd/controllers/managed_session_remote.go
+index d2ead31187..9955731259 100644
+--- a/backend/internal/httpd/controllers/managed_session_remote.go
++++ b/backend/internal/httpd/controllers/managed_session_remote.go
+@@ -2,6 +2,7 @@ package controllers
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"sync"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+@@ -72,6 +73,27 @@ func (g *RemoteManagedSessions) DecideID(ctx context.Context, id string, change
+ 	return g.Decide(ctx, s.SessionRecord, change)
+ }
+ 
++// OwnerOnly refuses a local caller without the owner's proof on a session a
++// managed run drives (B12 F41). A session that cannot be looked up is refused
++// too, unless it does not exist: then the route answers as it always does.
++func (g *RemoteManagedSessions) OwnerOnly(ctx context.Context, id string) error {
++	if g == nil || g.Lookup == nil {
++		return nil
++	}
++	s, err := g.Lookup(ctx, domain.SessionID(id))
++	if err != nil {
++		var e *apierr.Error
++		if errors.As(err, &e) && e.Kind == apierr.KindNotFound {
++			return nil
++		}
++		return err
++	}
++	if !s.IsManagedRun() {
++		return nil
++	}
++	return managedrunsvc.ErrOwnerRequired
++}
++
+ // Visibility returns whether the caller may see a session, by ID, in a list
+ // or a stream. A session no managed run drives is always visible. Whether a
+ // session is a managed run's never changes, so it is looked up once per
+diff --git a/backend/internal/httpd/managed_owner.go b/backend/internal/httpd/managed_owner.go
+new file mode 100644
+index 0000000000..a1491e9b41
+--- /dev/null
++++ b/backend/internal/httpd/managed_owner.go
+@@ -0,0 +1,86 @@
++package httpd
++
++import (
++	"crypto/hmac"
++	"net/http"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/envelope"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
++)
++
++// Being on the loopback port says nothing about who calls: a worker's shell
++// command, a validation that runs what a worker wrote, and a planning or
++// review CLI are all processes of the owner's user on this PC (B12 F41). What
++// is the owner's to decide about managed runs therefore needs a proof that
++// only the desktop app and the daemon hold (package ownerproof).
++
++// OwnerProofHeader carries the owner's proof on requests to the daemon.
++const OwnerProofHeader = "X-AO-Owner-Proof"
++
++// ownerProofMiddleware marks the requests that carry the owner's proof. The
++// authenticated LAN listener has rules of its own: a proof there marks
++// nothing. Without a proof in the daemon nobody is marked.
++func ownerProofMiddleware(proof string) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			got := r.Header.Get(OwnerProofHeader)
++			if proof != "" && got != "" && !requestscope.IsLAN(r.Context()) && hmac.Equal([]byte(got), []byte(proof)) {
++				r = r.WithContext(requestscope.WithOwner(r.Context()))
++			}
++			// No handler needs it, and none may pass it on.
++			r.Header.Del(OwnerProofHeader)
++			next.ServeHTTP(w, r)
++		})
++	}
++}
++
++// managedSessionOwnerMiddleware keeps a local caller without the owner's
++// proof from deciding for the owner in a session a managed run drives:
++// answering the agent's approval and input requests, and changing what the
++// agent may do without asking (its approval mode, its provider, its
++// interface). What AO's hooks and the agent itself report stays open, and so
++// does stopping a turn. Remote callers are kept to the grant before
++// (managedSessionRemoteMiddleware).
++func managedSessionOwnerMiddleware(g *controllers.RemoteManagedSessions) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		if g == nil {
++			return next
++		}
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if id := sessionDecidedIn(r); id != "" && !requestscope.IsLAN(r.Context()) && !requestscope.IsOwner(r.Context()) {
++				if err := g.OwnerOnly(r.Context(), id); err != nil {
++					envelope.WriteError(w, r, err)
++					return
++				}
++			}
++			next.ServeHTTP(w, r)
++		})
++	}
++}
++
++// ownerSessionRoutes are the routes under a session that decide for the
++// owner when they change something.
++var ownerSessionRoutes = []string{"conversation/approvals/", "conversation/inputs/", "conversation/settings", "conversation/config-options/",
++	"conversation/side-chats/", "provider-switch", "interface-transition"}
++
++// sessionDecidedIn returns the session in which a request decides for the
++// owner, or "".
++func sessionDecidedIn(r *http.Request) string {
++	switch r.Method {
++	case http.MethodGet, http.MethodHead, http.MethodOptions:
++		return ""
++	}
++	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/sessions/")
++	if !ok {
++		return ""
++	}
++	id, route, _ := strings.Cut(rest, "/")
++	for _, prefix := range ownerSessionRoutes {
++		if strings.HasPrefix(route, prefix) {
++			return id
++		}
++	}
++	return ""
++}
+diff --git a/backend/internal/httpd/managed_owner_test.go b/backend/internal/httpd/managed_owner_test.go
+new file mode 100644
+index 0000000000..6de4fc0db2
+--- /dev/null
++++ b/backend/internal/httpd/managed_owner_test.go
+@@ -0,0 +1,127 @@
++package httpd
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/config"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/controllers"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/requestscope"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++)
++
++// decidingRuns takes the command of a caller the HTTP layer did not mark,
++// which is what the service takes for the owner.
++type decidingRuns struct{ controllers.ManagedRunService }
++
++func (decidingRuns) Command(ctx context.Context, _ string, _ managedrunsvc.Command) (managedrunsvc.CommandResult, error) {
++	if managedrunsvc.IsUnprovenCaller(ctx) || managedrunsvc.IsRemoteCaller(ctx) {
++		return managedrunsvc.CommandResult{}, managedrunsvc.ErrOwnerRequired
++	}
++	return managedrunsvc.CommandResult{Fact: "Done"}, nil
++}
++
++// B12 F41: which requests decide for the owner. A caller on the loopback port
++// without the proof, or with a wrong one, decides nothing about a managed run
++// nor in a session it drives; it still reads, and AO's own sessions, the
++// agent's reports and Stop work as before. A proof on the authenticated
++// listener changes nothing for a remote caller. A daemon that has no proof
++// takes no decisions.
++func TestOwnerProofDecidesWhoDecides(t *testing.T) {
++	const proof = "the-proof"
++	router := func(daemonProof string) http.Handler {
++		return NewRouterWithControl(config.Config{}, discardLogger(), nil, APIDeps{
++			OwnerProof: daemonProof, Sessions: remoteSessionStore{}, ManagedRuns: decidingRuns{}}, ControlDeps{})
++	}
++	send := func(h http.Handler, method, path, header string, lan bool) (int, string) {
++		req := httptest.NewRequest(method, path, strings.NewReader(`{"commandId":"c-1","type":"approve_apply","payload":{}}`))
++		if header != "" {
++			req.Header.Set(OwnerProofHeader, header)
++		}
++		if lan {
++			req = req.WithContext(requestscope.WithLAN(req.Context()))
++		}
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, req)
++		return w.Code, w.Body.String()
++	}
++	h, none := router(proof), router("")
++	const command = "/api/v1/managed-runs/run-1/commands"
++	if code, body := send(h, http.MethodPost, command, proof, false); code != http.StatusOK {
++		t.Fatalf("the owner's command: %d %s", code, body)
++	}
++	for name, code := range map[string]int{
++		"no proof":                 first(send(h, http.MethodPost, command, "", false)),
++		"a wrong proof":            first(send(h, http.MethodPost, command, proof+"x", false)),
++		"a daemon without a proof": first(send(none, http.MethodPost, command, proof, false)),
++		"an empty proof":           first(send(none, http.MethodPost, command, "", false)),
++		"a remote caller":          first(send(h, http.MethodPost, command, proof, true)),
++	} {
++		if code != http.StatusForbidden {
++			t.Errorf("%s: %d, want 403", name, code)
++		}
++	}
++
++	for _, r := range []struct{ method, route string }{
++		{http.MethodPost, "conversation/approvals/r1/resolve"}, {http.MethodPost, "conversation/inputs/r1/resolve"},
++		{http.MethodPatch, "conversation/settings"}, {http.MethodPatch, "conversation/config-options/mode"},
++		{http.MethodPost, "conversation/side-chats/s1/approvals/r1/resolve"}, {http.MethodPost, "provider-switch"}, {http.MethodPost, "interface-transition"},
++	} {
++		managed, own := "/api/v1/sessions/mgr-mer/"+r.route, "/api/v1/sessions/own-oth/"+r.route
++		if code, body := send(h, r.method, managed, "", false); code != http.StatusForbidden || !strings.Contains(body, "MANAGED_RUN_OWNER_REQUIRED") {
++			t.Errorf("%s %s without the proof: %d %s", r.method, managed, code, body)
++		}
++		if code, body := send(h, r.method, managed, proof, false); code == http.StatusForbidden || code == http.StatusNotFound {
++			t.Errorf("%s %s by the owner: %d %s", r.method, managed, code, body)
++		}
++		if code, body := send(h, r.method, own, "", false); code == http.StatusForbidden || code == http.StatusNotFound {
++			t.Errorf("%s %s of an ordinary session: %d %s", r.method, own, code, body)
++		}
++	}
++	// What the agent and AO's hooks report, reads, and Stop stay open.
++	for _, r := range []struct{ method, route string }{{http.MethodPost, "activity"}, {http.MethodPost, "conversation/interrupt"}, {http.MethodGet, "conversation"},
++		{http.MethodGet, "conversation/config-options"}} {
++		if code, body := send(h, r.method, "/api/v1/sessions/mgr-mer/"+r.route, "", false); code == http.StatusForbidden {
++			t.Errorf("%s %s: %d %s", r.method, r.route, code, body)
++		}
++	}
++	// A session that does not exist is the route's to answer; one that cannot
++	// be looked up may be a managed one.
++	if code, _ := send(h, http.MethodPatch, "/api/v1/sessions/gone/conversation/settings", "", false); code == http.StatusForbidden {
++		t.Errorf("an unknown session: %d", code)
++	}
++	broken := &controllers.RemoteManagedSessions{Lookup: func(context.Context, domain.SessionID) (domain.Session, error) {
++		return domain.Session{}, errors.New("store is busy")
++	}}
++	if err := broken.OwnerOnly(context.Background(), "mgr-mer"); err == nil {
++		t.Error("a session that could not be looked up was let through")
++	}
++}
++
++func first(code int, _ string) int { return code }
++
++// No handler sees the proof: it cannot end up in a log line or an answer. On
++// the authenticated listener it marks nobody.
++func TestOwnerProofIsNotPassedOn(t *testing.T) {
++	var seen string
++	var owner bool
++	h := ownerProofMiddleware("p")(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
++		seen, owner = r.Header.Get(OwnerProofHeader), requestscope.IsOwner(r.Context())
++	}))
++	req := httptest.NewRequest(http.MethodPost, "/", nil)
++	req.Header.Set(OwnerProofHeader, "p")
++	h.ServeHTTP(httptest.NewRecorder(), req)
++	if seen != "" || !owner {
++		t.Fatalf("the handler got proof %q, owner %v", seen, owner)
++	}
++	req.Header.Set(OwnerProofHeader, "p")
++	h.ServeHTTP(httptest.NewRecorder(), req.WithContext(requestscope.WithLAN(req.Context())))
++	if seen != "" || owner {
++		t.Fatalf("on the LAN listener: the handler got proof %q, owner %v", seen, owner)
++	}
++}
+diff --git a/backend/internal/httpd/requestscope/scope.go b/backend/internal/httpd/requestscope/scope.go
+index 6182ce946e..9fc627fb56 100644
+--- a/backend/internal/httpd/requestscope/scope.go
++++ b/backend/internal/httpd/requestscope/scope.go
+@@ -18,3 +18,18 @@ func IsLAN(ctx context.Context) bool {
+ 	value, _ := ctx.Value(lanKey{}).(bool)
+ 	return value
+ }
++
++type ownerKey struct{}
++
++// WithOwner marks a request that carried the owner's proof: it comes from the
++// desktop app, or from a tool of the owner that holds the same key, and not
++// from just any process that reaches the loopback port (B12 F41).
++func WithOwner(ctx context.Context) context.Context {
++	return context.WithValue(ctx, ownerKey{}, true)
++}
++
++// IsOwner reports whether the request carried the owner's proof.
++func IsOwner(ctx context.Context) bool {
++	value, _ := ctx.Value(ownerKey{}).(bool)
++	return value
++}
+diff --git a/backend/internal/httpd/router.go b/backend/internal/httpd/router.go
+index 7de0c8747f..a63a6ab6c7 100644
+--- a/backend/internal/httpd/router.go
++++ b/backend/internal/httpd/router.go
+@@ -60,7 +60,9 @@ func NewRouterWithControl(cfg config.Config, log *slog.Logger, termMgr *terminal
+ 	r.Use(mobileControlOriginMiddleware(cfg.AllowedOrigins))
+ 	r.Use(corsMiddleware(cfg.AllowedOrigins))
+ 	// Before the preview hosts: they name a session too.
++	r.Use(ownerProofMiddleware(deps.OwnerProof))
+ 	r.Use(managedSessionRemoteMiddleware(api.remote))
++	r.Use(managedSessionOwnerMiddleware(api.remote))
+ 	r.Use(previewOriginMiddleware(api.sessions))
+ 
+ 	// JSON envelopes for unmatched routes / methods — chi's defaults are
+diff --git a/backend/internal/ownerproof/ownerproof.go b/backend/internal/ownerproof/ownerproof.go
+new file mode 100644
+index 0000000000..d6500926c8
+--- /dev/null
++++ b/backend/internal/ownerproof/ownerproof.go
+@@ -0,0 +1,109 @@
++// Package ownerproof is the secret that tells the owner's desktop app from any
++// other process on the daemon's loopback port (B12 F41).
++//
++// AO's desktop app already shares a token with its daemon, derived from a key
++// file in the data directory that only the user can read, and handed over on
++// the daemon's private stdin (frontend/src/main/browser-runtime-token.ts). The
++// owner's proof is derived from that token, so there is no second secret to
++// keep, and a kept-alive daemon still knows the app after an app restart. A
++// daemon started without the app (ao start) derives the same token from the
++// same file.
++//
++// The proof is never written, logged or passed to a child process, and no
++// route or command returns it. It does not stop a program of the same user
++// that goes and reads the key file to compute it: only running the workers
++// and the checks as another user, or in a sandbox, does.
++package ownerproof
++
++import (
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++// The key file and the first label are the desktop app's
++// (browser-runtime-token.ts), the second label is this package's and
++// owner-proof.ts's.
++const (
++	keyFile      = "browser-runtime.key"
++	keyBytes     = 32
++	runtimeLabel = "ao-browser-runtime-token-v1"
++	ownerLabel   = "ao-owner-proof-v1"
++)
++
++// New returns the owner's proof. runtimeToken is the token the desktop app
++// handed over, empty for a daemon started without the app: then it comes from
++// the key in dataDir, which is made when it is not there.
++func New(runtimeToken, dataDir string) (string, error) {
++	if runtimeToken == "" {
++		key, err := readOrCreateKey(filepath.Join(dataDir, keyFile))
++		if err != nil {
++			return "", fmt.Errorf("owner proof: %w", err)
++		}
++		runtimeToken = derive(key, runtimeLabel)
++	}
++	return derive([]byte(runtimeToken), ownerLabel), nil
++}
++
++func derive(key []byte, label string) string {
++	m := hmac.New(sha256.New, key)
++	m.Write([]byte(label))
++	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
++}
++
++// readOrCreateKey follows the app's rules for the file: a candidate is
++// appended, the first complete one wins, so the app and a daemon that start
++// together agree on it.
++func readOrCreateKey(path string) ([]byte, error) {
++	if key, err := readKey(path); err != nil || key != nil {
++		return key, err
++	}
++	candidate := make([]byte, keyBytes)
++	if _, err := rand.Read(candidate); err != nil {
++		return nil, err
++	}
++	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
++		return nil, err
++	}
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
++	if err != nil {
++		return nil, err
++	}
++	_, err = f.WriteString("\n" + base64.RawURLEncoding.EncodeToString(candidate) + "\n")
++	if err = errors.Join(err, f.Close()); err != nil {
++		return nil, err
++	}
++	key, err := readKey(path)
++	if err == nil && key == nil {
++		err = fmt.Errorf("%s holds no key after one was written", path)
++	}
++	return key, err
++}
++
++// readKey returns the first complete key of the file, nil when there is none.
++func readKey(path string) ([]byte, error) {
++	raw, err := os.ReadFile(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	records := strings.Split(string(raw), "\n")
++	if len(records) > 1 {
++		// Only terminated records count: the last one may be half written.
++		records = records[:len(records)-1]
++	}
++	for _, r := range records {
++		if key, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(r)); err == nil && len(key) == keyBytes {
++			return key, nil
++		}
++	}
++	return nil, nil
++}
+diff --git a/backend/internal/ownerproof/ownerproof_test.go b/backend/internal/ownerproof/ownerproof_test.go
+new file mode 100644
+index 0000000000..6a89476816
+--- /dev/null
++++ b/backend/internal/ownerproof/ownerproof_test.go
+@@ -0,0 +1,79 @@
++package ownerproof
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// The desktop app derives the same proof from the same key: owner-proof.test.ts
++// holds the same values.
++const (
++	testKey   = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
++	testToken = "LpgScsI6lq5A8E2h1TnNfx3CfiDt4yFcbiTQrja6ckM"
++	testProof = "GS3tSOZs54ot1Mb2LR0alK1tJUKVzbx5S8aJAWfLXe8"
++)
++
++func TestProofMatchesTheDesktopApp(t *testing.T) {
++	dir := t.TempDir()
++	if err := os.WriteFile(filepath.Join(dir, keyFile), []byte("\n"+testKey+"\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	for name, token := range map[string]string{"handed over": testToken, "from the key file": ""} {
++		if got, err := New(token, dir); err != nil || got != testProof {
++			t.Fatalf("%s: %q %v, want %q", name, got, err, testProof)
++		}
++	}
++}
++
++// A daemon started before the app makes the key the app then finds; an
++// incomplete record at the end of the file is not one.
++func TestProofMakesTheKeyOnce(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "data")
++	first, err := New("", dir)
++	if err != nil || first == "" {
++		t.Fatalf("%q %v", first, err)
++	}
++	path := filepath.Join(dir, keyFile)
++	raw, err := os.ReadFile(path)
++	if err != nil || strings.Count(string(raw), "\n") != 2 || strings.Contains(string(raw), first) {
++		t.Fatalf("key file %q %v", raw, err)
++	}
++	if err := os.WriteFile(path, append(raw, testKey...), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if again, err := New("", dir); err != nil || again != first {
++		t.Fatalf("a later start: %q %v, want %q", again, err, first)
++	}
++	// Half a key, cut off while it was written: a new one is made after it.
++	if err := os.WriteFile(path, []byte("\n"+testKey[:20]), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	other, err := New("", dir)
++	if err != nil || other == "" || other == first {
++		t.Fatalf("after half a key: %q %v", other, err)
++	}
++	if again, err := New("", dir); err != nil || again != other {
++		t.Fatalf("a later start: %q %v, want %q", again, err, other)
++	}
++	// The half stays a record of its own that is no key, as for the app.
++	if err := os.WriteFile(path, []byte("\n"+testKey[:20]+"\n"+testKey+"\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := New("", dir); err != nil || got != testProof {
++		t.Fatalf("a key after half a key: %q %v, want %q", got, err, testProof)
++	}
++}
++
++// Without a readable key there is no proof, and the daemon then lets nobody
++// decide.
++func TestProofFailsWithoutAKey(t *testing.T) {
++	dir := t.TempDir()
++	if err := os.Mkdir(filepath.Join(dir, keyFile), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := New("", dir); err == nil || got != "" {
++		t.Fatalf("%q %v", got, err)
++	}
++}
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 0436ecc805..89bcb16bdc 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -449,6 +449,9 @@ func (s *Service) Command(ctx context.Context, runID string, cmd Command) (Comma
+ 		return CommandResult{}, errRunNotFound(runID)
+ 	}
+ 	if err := acc.command(cmd.Type); err != nil {
++		// Worth the owner's look: something on this PC, or a paired device,
++		// tried to decide in the owner's place.
++		s.d.Logger.Warn("managedrun: command refused", "run", runID, "command", cmd.Type, "remote", acc.remote, "error", err)
+ 		return CommandResult{}, err
+ 	}
+ 	res, err := s.dispatch(ctx, pc.c, acc.principal(), runID, cmd)
+diff --git a/backend/internal/service/managedrun/remote.go b/backend/internal/service/managedrun/remote.go
+index aa529c9bff..4fd1095d28 100644
+--- a/backend/internal/service/managedrun/remote.go
++++ b/backend/internal/service/managedrun/remote.go
+@@ -117,10 +117,33 @@ func IsRemoteCaller(ctx context.Context) bool {
+ 	return v
+ }
+ 
++type unprovenKey struct{}
++
++// WithUnprovenCaller marks ctx as a local request that did not prove it is
++// the owner's (B12 F41): a worker, a validation command or any other process
++// of this user reaches the same port as the desktop app does. The HTTP layer
++// sets it.
++func WithUnprovenCaller(ctx context.Context) context.Context {
++	return context.WithValue(ctx, unprovenKey{}, true)
++}
++
++// IsUnprovenCaller reports whether ctx was marked by WithUnprovenCaller.
++func IsUnprovenCaller(ctx context.Context) bool {
++	v, _ := ctx.Value(unprovenKey{}).(bool)
++	return v
++}
++
++// ErrOwnerRequired refuses a local caller that decides for the owner without
++// the owner's proof.
++var ErrOwnerRequired = apierr.Forbidden("MANAGED_RUN_OWNER_REQUIRED",
++	"Only the owner decides about managed runs: use the AO desktop app. This request did not come from it")
++
+ // access is who calls and what the grant lets them do.
+ type access struct {
+ 	remote bool
+ 	grant  RemoteConfig
++	// unproven is a local caller that may be anybody: it only reads.
++	unproven bool
+ }
+ 
+ // grantNow reads the current grant. A grant that cannot be read is no grant.
+@@ -140,7 +163,7 @@ func (s *Service) grantNow() RemoteConfig {
+ // refused here, before anything is read.
+ func (s *Service) access(ctx context.Context) (access, error) {
+ 	if !IsRemoteCaller(ctx) {
+-		return access{}, nil
++		return access{unproven: IsUnprovenCaller(ctx)}, nil
+ 	}
+ 	g := s.grantNow()
+ 	if !g.Enabled {
+@@ -161,6 +184,9 @@ func (a access) sees(projectID string) bool { return !a.remote || a.grant.sees(p
+ 
+ // operate is required for anything that changes a run or starts work.
+ func (a access) operate() error {
++	if a.unproven {
++		return ErrOwnerRequired
++	}
+ 	if a.remote && !a.grant.has(CapOperate) {
+ 		return apierr.Forbidden("MANAGED_RUN_REMOTE_FORBIDDEN", "This host grants remote callers read access to managed runs only")
+ 	}
+@@ -177,6 +203,9 @@ var approvals = map[string]bool{
+ 
+ // command checks a command type against the caller.
+ func (a access) command(cmdType string) error {
++	if a.unproven {
++		return ErrOwnerRequired
++	}
+ 	if !a.remote {
+ 		return nil
+ 	}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 183417e00f..b07f1c93c2 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -108,6 +108,11 @@ type Deps struct {
+ 	// for an answer (B15): a run shows them for its tasks whose worker turn
+ 	// is open. Nil: the run shows none.
+ 	SessionRequests func(ctx context.Context, session domain.SessionID) ([]SessionRequest, error)
++	// SessionProgress reads when the conversation of an AO session last
++	// moved (zero: unknown), so that a run shows a worker whose open turn
++	// has nothing new (B12 F40). Read at most every 30 seconds for a
++	// session. Nil: the run shows none.
++	SessionProgress func(ctx context.Context, session domain.SessionID) (time.Time, error)
+ 	// SessionChanges subscribes to the AO sessions that changed (B01: AO's
+ 	// change data capture, `session_updated`; the daemon passes on a change
+ 	// of the session's activity state or end only, B12 F33): fn gets the
+@@ -135,6 +140,9 @@ type Service struct {
+ 	// workerWaits are the requests the run's workers wait for the owner to
+ 	// answer, as last observed (B15): observations, not facts.
+ 	workerWaits map[string][]WorkerWait
++	// progress is when the conversations of a run's open worker turns last
++	// moved, as last read.
++	progress map[string]map[domain.SessionID]progressLook
+ 	// turnSessions are the AO sessions where a run's worker turns are open,
+ 	// as last observed (session -> run): a change of one wakes the run.
+ 	turnSessions map[domain.SessionID]string
+@@ -188,6 +196,7 @@ func New(d Deps) (*Service, error) {
+ 	}
+ 	s := &Service{d: d, controllers: map[string]*projectController{}, loops: map[string]chan struct{}{},
+ 		notified: map[string]notice{}, plans: map[string]*planJob{}, workerWaits: map[string][]WorkerWait{},
++		progress:     map[string]map[domain.SessionID]progressLook{},
+ 		turnSessions: map[domain.SessionID]string{}, sessionWakes: make(chan domain.SessionID, sessionWakeBuffer), usage: newUsageCache()}
+ 	s.gate = newHostGate(d.Config, d.Probe, d.Now, d.Interval, d.Logger, s.wake)
+ 	return s, nil
+diff --git a/backend/internal/service/managedrun/workerwaits.go b/backend/internal/service/managedrun/workerwaits.go
+index dfa5604bf7..d8886184c2 100644
+--- a/backend/internal/service/managedrun/workerwaits.go
++++ b/backend/internal/service/managedrun/workerwaits.go
+@@ -17,6 +17,28 @@ import (
+ // where it is answered. The answer is given there: the run does not answer
+ // for the owner.
+ 
++// A worker can also just stop moving: its turn is open, it asked nothing, and
++// its conversation has nothing new (B12 F40). The run shows that too, after
++// quietAfter, for the owner to look at. It says nothing about the reason (a
++// long silent command looks the same) and decides nothing: the engine stops a
++// turn at the task's agent time only.
++
++const (
++	// WaitQuiet is the kind of a worker whose open turn shows nothing new.
++	WaitQuiet = "quiet"
++	// quietAfter is how long that takes.
++	quietAfter = 10 * time.Minute
++	// progressEvery bounds how often a session's conversation is read for it.
++	progressEvery = 30 * time.Second
++
++	quietSummary = "nothing new in the session"
++)
++
++// progressLook is when a session's conversation last moved, read at at.
++type progressLook struct {
++	at, moved time.Time
++}
++
+ // SessionRequest is one request of a session's agent that waits for an
+ // answer.
+ type SessionRequest struct {
+@@ -31,8 +53,9 @@ type SessionRequest struct {
+ 	Since time.Time
+ }
+ 
+-// WorkerWait is a request of a run's worker that waits for the owner's answer
+-// in the worker's AO session.
++// WorkerWait is a worker of a run to look at: a request that waits for the
++// owner's answer in the worker's AO session, or an open turn that shows
++// nothing new (WaitQuiet).
+ type WorkerWait struct {
+ 	TaskID    string    `json:"taskId"`
+ 	AttemptID string    `json:"attemptId"`
+@@ -81,6 +104,7 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 	}
+ 	var waits []WorkerWait
+ 	var sessions []domain.SessionID
++	looks := map[domain.SessionID]progressLook{}
+ 	if !finished(pr.Run.Phase) {
+ 		pc, err := s.controller(ctx, pr.Run.ProjectID)
+ 		if err != nil {
+@@ -113,6 +137,15 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 				waits = append(waits, WorkerWait{TaskID: tv.ID, AttemptID: tv.Attempt, SessionID: string(id), Kind: r.Kind,
+ 					RequestID: r.RequestID, Summary: r.Summary, Since: r.Since})
+ 			}
++			if len(reqs) > 0 || !tv.TurnOpen || s.d.SessionProgress == nil {
++				continue
++			}
++			look := s.lookAtProgress(ctx, pr.Run.ID, id)
++			looks[id] = look
++			if !look.moved.IsZero() && s.d.Now().Sub(look.moved) >= quietAfter {
++				waits = append(waits, WorkerWait{TaskID: tv.ID, AttemptID: tv.Attempt, SessionID: string(id), Kind: WaitQuiet,
++					Summary: quietSummary, Since: look.moved})
++			}
+ 		}
+ 	}
+ 	s.noteTurnSessions(pr.Run.ID, sessions)
+@@ -120,6 +153,11 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 		return
+ 	}
+ 	s.mu.Lock()
++	if len(looks) == 0 {
++		delete(s.progress, pr.Run.ID)
++	} else {
++		s.progress[pr.Run.ID] = looks
++	}
+ 	changed := !sameWaits(s.workerWaits[pr.Run.ID], waits)
+ 	if len(waits) == 0 {
+ 		delete(s.workerWaits, pr.Run.ID)
+@@ -132,6 +170,27 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 	}
+ }
+ 
++// lookAtProgress is when the session's conversation last moved, read again
++// when the last look is progressEvery old. What cannot be read keeps the last
++// look: it is no sign of a worker that stopped.
++func (s *Service) lookAtProgress(ctx context.Context, runID string, session domain.SessionID) progressLook {
++	s.mu.Lock()
++	look, seen := s.progress[runID][session]
++	s.mu.Unlock()
++	now := s.d.Now()
++	if seen && now.Sub(look.at) < progressEvery {
++		return look
++	}
++	moved, err := s.d.SessionProgress(ctx, session)
++	if err != nil {
++		if ctx.Err() == nil {
++			s.d.Logger.Warn("managedrun: worker progress", "run", runID, "session", session, "error", err)
++		}
++		return look
++	}
++	return progressLook{at: now, moved: moved}
++}
++
+ // workerWaitsOf is what the run's workers wait for, as last observed.
+ func (s *Service) workerWaitsOf(runID string) []WorkerWait {
+ 	s.mu.Lock()
+diff --git a/backend/internal/service/managedrun/workerwaits_test.go b/backend/internal/service/managedrun/workerwaits_test.go
+index 9d722ee900..a0bc4c34f7 100644
+--- a/backend/internal/service/managedrun/workerwaits_test.go
++++ b/backend/internal/service/managedrun/workerwaits_test.go
+@@ -264,6 +264,104 @@ func TestRunShowsWorkerRequestsThatWaitForTheOwner(t *testing.T) {
+ 	}
+ }
+ 
++// progressBoard is SessionProgress over a time the test sets.
++type progressBoard struct {
++	mu    sync.Mutex
++	moved time.Time
++	err   error
++	reads int
++}
++
++func (b *progressBoard) read(context.Context, domain.SessionID) (time.Time, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.reads++
++	return b.moved, b.err
++}
++
++func (b *progressBoard) set(moved time.Time, err error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.moved, b.err = moved, err
++}
++
++func (b *progressBoard) count() int {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.reads
++}
++
++type fixedSessions struct{ engine.Worker }
++
++func (fixedSessions) SessionID(_ context.Context, attempt string) (domain.SessionID, bool, error) {
++	return domain.SessionID("mer-" + attempt), true, nil
++}
++
++// B12 F40: a worker whose open turn asks nothing and whose session has shown
++// nothing new for ten minutes shows on its run, with the time it last did.
++// The session's conversation is read at most every 30 seconds. A request
++// that waits is shown in its place, a session that moves again or cannot be
++// read is not called quiet, and a closed turn is not looked at.
++func TestRunShowsAWorkerThatShowsNothingNew(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	now := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
++	f.svc.d.Now = func() time.Time { return now }
++	reqs := &requestBoard{reqs: map[domain.SessionID][]SessionRequest{}, asked: map[domain.SessionID]int{}}
++	board := &progressBoard{moved: now}
++	f.svc.d.SessionRequests, f.svc.d.SessionProgress = reqs.read, board.read
++	f.svc.controllers["mer"] = &projectController{worker: fixedSessions{}}
++	pr := fact.Projection{Tasks: []fact.TaskView{{ID: "T01", Attempt: "a1", TurnOpen: true}, {ID: "T02"}}}
++	pr.Run.ID, pr.Run.ProjectID, pr.Run.Phase = "run-1", "mer", fact.PhaseRunning
++	look := func(after time.Duration) []WorkerWait {
++		t.Helper()
++		now = now.Add(after)
++		f.svc.observeWorkerWaits(ctx, pr)
++		return f.svc.workerWaitsOf("run-1")
++	}
++	moved := now
++	if w := look(0); len(w) != 0 || board.count() != 1 {
++		t.Fatalf("a worker that just moved: %+v, %d reads", w, board.count())
++	}
++	if look(29 * time.Second); board.count() != 1 {
++		t.Fatalf("read again after 29 seconds: %d reads", board.count())
++	}
++	if w := look(9*time.Minute + 30*time.Second); len(w) != 0 || board.count() != 2 {
++		t.Fatalf("quiet before ten minutes: %+v, %d reads", w, board.count())
++	}
++	quiet := []WorkerWait{{TaskID: "T01", AttemptID: "a1", SessionID: "mer-a1", Kind: WaitQuiet, Summary: quietSummary, Since: moved}}
++	if w := look(time.Second); !sameWaits(w, quiet) {
++		t.Fatalf("after ten minutes: %+v, want %+v", w, quiet)
++	}
++	board.set(time.Time{}, errors.New("store is busy"))
++	if w := look(time.Minute); !sameWaits(w, quiet) {
++		t.Fatalf("a failed read changed what was seen: %+v", w)
++	}
++	board.set(now, nil)
++	if w := look(time.Minute); len(w) != 0 {
++		t.Fatalf("a worker that moved again: %+v", w)
++	}
++	reqs.set("mer-a1", []SessionRequest{{RequestID: "r1", Kind: "approval", Summary: "pip install", Since: now}}, nil)
++	if w := look(20 * time.Minute); len(w) != 1 || w[0].Kind != "approval" {
++		t.Fatalf("while it asks: %+v", w)
++	}
++	reqs.set("mer-a1", nil, nil)
++	if w := look(time.Second); len(w) != 1 || w[0].Kind != WaitQuiet {
++		t.Fatalf("answered, and still nothing new: %+v", w)
++	}
++	pr.Tasks[0].TurnOpen = false
++	reads := board.count()
++	if w := look(time.Hour); len(w) != 0 || board.count() != reads || len(f.svc.progress) != 0 {
++		t.Fatalf("a closed turn: %+v, %d reads, %v", w, board.count()-reads, f.svc.progress)
++	}
++	// No conversation yet: nothing is known, nothing is said.
++	board.set(time.Time{}, nil)
++	pr.Tasks[0].TurnOpen = true
++	if w := look(time.Hour); len(w) != 0 {
++		t.Fatalf("a session without a conversation: %+v", w)
++	}
++}
++
+ // sessionFeed is SessionChanges over changes the test sends.
+ type sessionFeed struct {
+ 	mu           sync.Mutex
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 2e690e98c8..46e5c9da6f 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -5398,17 +5398,17 @@ export interface components {
+         };
+         ControllersManagedRunWorkerWait: {
+             attemptId: string;
+-            /** @description approval or user_input; empty for a request the latest part of the conversation does not show. */
++            /** @description approval or user_input: a request that waits for an answer. quiet: the worker's turn is open, asks nothing and has shown nothing new for 10 minutes. Empty for a request the latest part of the conversation does not show. */
+             kind: string;
+             requestId?: string;
+             /** @description The AO session where the request is answered. */
+             sessionId: string;
+             /**
+              * Format: date-time
+-             * @description When the agent asked; absent for a request the latest part of the conversation does not show.
++             * @description When the agent asked, or for quiet when the session last showed something; absent for a request the latest part of the conversation does not show.
+              */
+             since?: null | string;
+-            /** @description What was asked, on one line and cut at 200 characters. */
++            /** @description What was asked, on one line and cut at 200 characters; for quiet, that nothing is new. */
+             summary: string;
+             taskId: string;
+         };
+@@ -6693,7 +6693,7 @@ export interface components {
+             planningRoundsLeft?: null | number;
+             /** @description Derived run and task state. */
+             projection: unknown;
+-            /** @description Requests of the run's workers that wait for the owner's answer, in the order of the plan's tasks: observations beside the derived state, not recorded facts. The owner answers in the worker's AO session. */
++            /** @description Workers of the run to look at, in the order of the plan's tasks: requests that wait for the owner's answer, and open turns that show nothing new. They are observations beside the derived state, not recorded facts. The owner answers in the worker's AO session. */
+             workerWaits: components["schemas"]["ControllersManagedRunWorkerWait"][];
+         };
+         ManagedRunSummary: {
+@@ -6715,7 +6715,7 @@ export interface components {
+             projectId: string;
+             targetRef: string;
+             waitReason?: string;
+-            /** @description Requests of the run's workers that wait for the owner's answer in their AO sessions. */
++            /** @description Workers of the run to look at: requests that wait for the owner's answer in their AO sessions, and open turns that show nothing new. */
+             workerWaits: number;
+         };
+         ManagedRunTaskChoice: {
+diff --git a/frontend/src/main.ts b/frontend/src/main.ts
+index 693161b918..f3df0b7058 100644
+--- a/frontend/src/main.ts
++++ b/frontend/src/main.ts
+@@ -192,6 +192,7 @@ import {
+ 	type BrowserRuntimeLinkHandle,
+ } from "./main/browser-runtime-link";
+ import { resolveBrowserRuntimeToken } from "./main/browser-runtime-token";
++import { ownerProof } from "./main/owner-proof";
+ import { checkRender, measureRender } from "./main/render-check";
+ import {
+ 	connectBrowserStream,
+@@ -2600,6 +2601,11 @@ registerCliLinkIpc({
+ });
+ 
+ ipcMain.handle("daemon:getStatus", () => refreshDaemonStatus());
++// Only AO's own screen gets the proof: never a page in the agent browser.
++ipcMain.handle("daemon:ownerProof", (event) => {
++	if (trustedShellWebContents.get(event.sender.id) !== event.sender) throw new Error("Untrusted owner proof request.");
++	return ownerProof(browserRuntimeToken);
++});
+ ipcMain.handle("daemon:start", () => startDaemon());
+ ipcMain.handle("daemon:stop", () => stopDaemon());
+ ipcMain.handle("daemon:restart", async () => {
+diff --git a/frontend/src/main/owner-proof.test.ts b/frontend/src/main/owner-proof.test.ts
+new file mode 100644
+index 0000000000..0718ed733f
+--- /dev/null
++++ b/frontend/src/main/owner-proof.test.ts
+@@ -0,0 +1,22 @@
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import path from "node:path";
++import { describe, expect, it } from "vitest";
++import { browserRuntimeKeyPath, resolveBrowserRuntimeToken } from "./browser-runtime-token";
++import { ownerProof } from "./owner-proof";
++
++describe("ownerProof", () => {
++	// The daemon derives the same values from the same key:
++	// backend/internal/ownerproof/ownerproof_test.go.
++	it("matches the daemon's for the key they share", () => {
++		const dir = mkdtempSync(path.join(tmpdir(), "ao-owner-proof-"));
++		try {
++			writeFileSync(browserRuntimeKeyPath(dir), "\nAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\n");
++			const token = resolveBrowserRuntimeToken(dir);
++			expect(token).toBe("LpgScsI6lq5A8E2h1TnNfx3CfiDt4yFcbiTQrja6ckM");
++			expect(ownerProof(token)).toBe("GS3tSOZs54ot1Mb2LR0alK1tJUKVzbx5S8aJAWfLXe8");
++		} finally {
++			rmSync(dir, { recursive: true, force: true });
++		}
++	});
++});
+diff --git a/frontend/src/main/owner-proof.ts b/frontend/src/main/owner-proof.ts
+new file mode 100644
+index 0000000000..49811dce5c
+--- /dev/null
++++ b/frontend/src/main/owner-proof.ts
+@@ -0,0 +1,13 @@
++import { createHmac } from "node:crypto";
++
++const DERIVATION_LABEL = "ao-owner-proof-v1";
++
++/**
++ * What tells the daemon that a decision about a managed run comes from this
++ * app and not from another process of this user, such as a worker's own
++ * command (B12 F41). Both sides derive it from the browser runtime token they
++ * already share (backend/internal/ownerproof), so it is written nowhere.
++ */
++export function ownerProof(browserRuntimeToken: string): string {
++	return createHmac("sha256", browserRuntimeToken).update(DERIVATION_LABEL).digest("base64url");
++}
+diff --git a/frontend/src/preload.ts b/frontend/src/preload.ts
+index c760ed8ae2..afa62effdf 100644
+--- a/frontend/src/preload.ts
++++ b/frontend/src/preload.ts
+@@ -393,6 +393,7 @@ const api = {
+ 	},
+ 	daemon: {
+ 		getStatus: () => ipcRenderer.invoke("daemon:getStatus") as Promise<DaemonStatus>,
++		ownerProof: () => ipcRenderer.invoke("daemon:ownerProof") as Promise<string | null>,
+ 		start: () => ipcRenderer.invoke("daemon:start") as Promise<DaemonStatus>,
+ 		stop: () => ipcRenderer.invoke("daemon:stop") as Promise<DaemonStatus>,
+ 		restart: () => ipcRenderer.invoke("daemon:restart") as Promise<DaemonStatus>,
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 50d1f591f6..428a84447b 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -520,24 +520,25 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.getByText("approve_apply: final package not ready")).toBeInTheDocument();
+ 	});
+ 
+-	it("shows the requests the run's workers wait on and leads to their sessions (B15)", async () => {
++	it("shows the requests the run's workers wait on and the workers with nothing new, and leads to their sessions (B15)", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "running", { workerWaits: 2 }), summary("run-b", "running", { workerWaits: 0 })];
+ 		mocks.details["run-a"] = detail("run-a", "running", ["cancel_run"], {}, {
+ 			workerWaits: [
+ 				{ taskId: "T01", attemptId: "att-1", sessionId: "demo-7", kind: "approval", requestId: "req-1", summary: "pip install requests", since: "2026-12-16T09:00:00Z" },
+ 				{ taskId: "T03", attemptId: "att-3", sessionId: "demo-9", kind: "", summary: "a request waits that is not in the latest part of the conversation: open the session to answer it" },
++				{ taskId: "T04", attemptId: "att-4", sessionId: "demo-11", kind: "quiet", summary: "nothing new in the session", since: "2026-12-16T08:40:00Z" },
+ 			],
+ 		});
+ 		renderView();
+ 		const rowA = (await screen.findByRole("button", { name: "Show details of run-a" })).closest("article") as HTMLElement;
+-		expect(within(rowA).getByText("Worker requests waiting for you: 2")).toBeInTheDocument();
++		expect(within(rowA).getByText("Workers that may need you: 2")).toBeInTheDocument();
+ 		const rowB = screen.getByRole("button", { name: "Show details of run-b" }).closest("article") as HTMLElement;
+-		expect(within(rowB).queryByText(/Worker requests waiting/)).not.toBeInTheDocument();
++		expect(within(rowB).queryByText(/Workers that may need you/)).not.toBeInTheDocument();
+ 		await user.click(screen.getByRole("button", { name: "Show details of run-a" }));
+-		const section = await screen.findByRole("region", { name: "Workers waiting for your answer" });
++		const section = await screen.findByRole("region", { name: "Workers that may need you" });
+ 		const items = within(section).getAllByRole("listitem");
+-		expect(items).toHaveLength(2);
++		expect(items).toHaveLength(3);
+ 		expect(items[0]).toHaveTextContent("T01");
+ 		expect(items[0]).toHaveTextContent("Approval");
+ 		expect(items[0]).toHaveTextContent("pip install requests");
+@@ -545,9 +546,12 @@ describe("ManagedRunsView", () => {
+ 		// A request the daemon could not read in full has no time and no kind.
+ 		expect(items[1]).toHaveTextContent("Request");
+ 		expect(within(items[1]).queryByText(/^since /)).not.toBeInTheDocument();
++		// A worker that only stopped moving asks nothing: it shows since when (B12 F40).
++		expect(items[2]).toHaveTextContent(/T04\s*No activity\s*nothing new in the session/);
++		expect(within(items[2]).getByText(/^since /)).toBeInTheDocument();
+ 		// The request is answered in the worker's session; the run offers no answer of its own.
+-		expect(within(section).getAllByRole("button").map((button) => button.textContent)).toEqual(["Open session", "Open session"]);
+-		await user.click(within(section).getByRole("button", { name: "Open the session of task T03 to answer" }));
++		expect(within(section).getAllByRole("button").map((button) => button.textContent)).toEqual(["Open session", "Open session", "Open session"]);
++		await user.click(within(section).getByRole("button", { name: "Open the session of task T03" }));
+ 		expect(mocks.navigateToSession).toHaveBeenCalledWith("demo", "demo-9");
+ 		expect(mocks.post).not.toHaveBeenCalled();
+ 	});
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 09644095fe..7289df60d2 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -479,10 +479,11 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	);
+ }
+ 
+-// The requests the run's workers wait on (B15): a worker's agent stopped in
+-// its turn to ask the owner, an approval of something it wants to run or an
+-// answer to its question. They are answered in the worker's AO session, where
+-// AO shows the request's card: this screen only leads there.
++// The run's workers to look at (B15): a worker's agent stopped in its turn to
++// ask the owner, an approval of something it wants to run or an answer to its
++// question, or its open turn shows nothing new (B12 F40). They are answered,
++// and looked at, in the worker's AO session, where AO shows the request's
++// card: this screen only leads there.
+ function WorkerWaitsSection({ waits, projectId }: { waits: ManagedRunWorkerWait[]; projectId: string }) {
+ 	const { t } = useTranslation();
+ 	const navigateToSession = useNavigateToSession();
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 1facb64bd7..c234f22fb8 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -8,8 +8,9 @@ export type ManagedRunSummary = components["schemas"]["ManagedRunSummary"];
+ export type ManagedRunDetail = components["schemas"]["ManagedRunResponse"];
+ export type ManagedRunDecision = components["schemas"]["ManagedRunDecision"];
+ export type ManagedRunHost = components["schemas"]["ManagedRunHostResponse"];
+-// A request of a run's worker that waits for the owner's answer in the
+-// worker's AO session (B15): an observation beside the run's state.
++// A worker of a run to look at in its AO session (B15): a request that waits
++// for the owner's answer, or an open turn with nothing new. It is an
++// observation beside the run's state.
+ export type ManagedRunWorkerWait = components["schemas"]["ControllersManagedRunWorkerWait"];
+ export type ManagedRunCommandType = components["schemas"]["ManagedRunCommandRequest"]["type"];
+ 
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 9021fb4e99..943757dd30 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3597,7 +3597,7 @@
+ 	"managedRuns.hide": "Details von {{id}} ausblenden",
+ 	"managedRuns.decisions": "Offene Entscheidungen: {{n}}",
+ 	"managedRuns.hostWaits": "Warten auf Kapazität: {{n}}",
+-	"managedRuns.workerWaits": "Worker-Anfragen warten auf dich: {{n}}",
++	"managedRuns.workerWaits": "Worker, die dich brauchen könnten: {{n}}",
+ 	"managedRuns.phase.draft": "Entwurf",
+ 	"managedRuns.phase.awaiting_plan_approval": "Wartet auf Planfreigabe",
+ 	"managedRuns.phase.running": "Läuft",
+@@ -3651,14 +3651,15 @@
+ 	"managedRuns.running.both": "Wird validiert und geprüft",
+ 	"managedRuns.activities.title": "Läuft gerade",
+ 	"managedRuns.activities.since": "seit {{time}}",
+-	"managedRuns.workerWaits.title": "Worker warten auf deine Antwort",
+-	"managedRuns.workerWaits.hint": "Jeder Worker hat in seinem Zug angehalten, um dich zu fragen. Antworte in seiner Sitzung: Der Lauf geht weiter, wenn der Worker weitermacht.",
++	"managedRuns.workerWaits.title": "Worker, die dich brauchen könnten",
++	"managedRuns.workerWaits.hint": "Ein Worker hat in seinem Zug angehalten, um dich zu fragen, oder zeigt seit 10 Minuten nichts Neues. Öffne seine Sitzung, um zu antworten oder nachzusehen: Der Lauf geht weiter, wenn der Worker weitermacht.",
+ 	"managedRuns.workerWaits.kind.approval": "Freigabe",
+ 	"managedRuns.workerWaits.kind.user_input": "Frage",
++	"managedRuns.workerWaits.kind.quiet": "Keine Aktivität",
+ 	"managedRuns.workerWaits.kind.unknown": "Anfrage",
+ 	"managedRuns.workerWaits.since": "seit {{time}}",
+ 	"managedRuns.workerWaits.open": "Sitzung öffnen",
+-	"managedRuns.workerWaits.openLabel": "Sitzung von Aufgabe {{task}} öffnen, um zu antworten",
++	"managedRuns.workerWaits.openLabel": "Sitzung von Aufgabe {{task}} öffnen",
+ 	"managedRuns.activity.baseline": "Basisvalidierung",
+ 	"managedRuns.activity.candidate": "Kandidatenvalidierung",
+ 	"managedRuns.activity.integration": "Integrationsvalidierung",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 523dee3575..5f05b7b664 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3578,7 +3578,7 @@
+ 	"managedRuns.hide": "Hide details of {{id}}",
+ 	"managedRuns.decisions": "Decisions waiting: {{n}}",
+ 	"managedRuns.hostWaits": "Waiting for capacity: {{n}}",
+-	"managedRuns.workerWaits": "Worker requests waiting for you: {{n}}",
++	"managedRuns.workerWaits": "Workers that may need you: {{n}}",
+ 	"managedRuns.phase.draft": "Draft",
+ 	"managedRuns.phase.awaiting_plan_approval": "Awaiting plan approval",
+ 	"managedRuns.phase.running": "Running",
+@@ -3632,14 +3632,15 @@
+ 	"managedRuns.running.both": "Validating and reviewing",
+ 	"managedRuns.activities.title": "Running now",
+ 	"managedRuns.activities.since": "since {{time}}",
+-	"managedRuns.workerWaits.title": "Workers waiting for your answer",
+-	"managedRuns.workerWaits.hint": "Each worker stopped in its turn to ask you. Answer in its session: the run goes on when the worker does.",
++	"managedRuns.workerWaits.title": "Workers that may need you",
++	"managedRuns.workerWaits.hint": "A worker stopped in its turn to ask you, or has shown nothing new for 10 minutes. Open its session to answer or to see what it is doing: the run goes on when the worker does.",
+ 	"managedRuns.workerWaits.kind.approval": "Approval",
+ 	"managedRuns.workerWaits.kind.user_input": "Question",
++	"managedRuns.workerWaits.kind.quiet": "No activity",
+ 	"managedRuns.workerWaits.kind.unknown": "Request",
+ 	"managedRuns.workerWaits.since": "since {{time}}",
+ 	"managedRuns.workerWaits.open": "Open session",
+-	"managedRuns.workerWaits.openLabel": "Open the session of task {{task}} to answer",
++	"managedRuns.workerWaits.openLabel": "Open the session of task {{task}}",
+ 	"managedRuns.activity.baseline": "Baseline validation",
+ 	"managedRuns.activity.candidate": "Candidate validation",
+ 	"managedRuns.activity.integration": "Integration validation",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index be31cda1dc..9169bc0d60 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3666,7 +3666,7 @@
+ 	"managedRuns.hide": "Ocultar detalles de {{id}}",
+ 	"managedRuns.decisions": "Decisiones pendientes: {{n}}",
+ 	"managedRuns.hostWaits": "Esperando capacidad: {{n}}",
+-	"managedRuns.workerWaits": "Solicitudes de workers que esperan tu respuesta: {{n}}",
++	"managedRuns.workerWaits": "Workers que pueden necesitarte: {{n}}",
+ 	"managedRuns.phase.draft": "Borrador",
+ 	"managedRuns.phase.awaiting_plan_approval": "Esperando aprobación del plan",
+ 	"managedRuns.phase.running": "En ejecución",
+@@ -3720,14 +3720,15 @@
+ 	"managedRuns.running.both": "Validando y revisando",
+ 	"managedRuns.activities.title": "En curso ahora",
+ 	"managedRuns.activities.since": "desde {{time}}",
+-	"managedRuns.workerWaits.title": "Workers que esperan tu respuesta",
+-	"managedRuns.workerWaits.hint": "Cada worker se detuvo en su turno para preguntarte. Responde en su sesión: la ejecución sigue cuando el worker sigue.",
++	"managedRuns.workerWaits.title": "Workers que pueden necesitarte",
++	"managedRuns.workerWaits.hint": "Un worker se detuvo en su turno para preguntarte o no muestra nada nuevo desde hace 10 minutos. Abre su sesión para responder o ver qué hace: la ejecución sigue cuando el worker sigue.",
+ 	"managedRuns.workerWaits.kind.approval": "Aprobación",
+ 	"managedRuns.workerWaits.kind.user_input": "Pregunta",
++	"managedRuns.workerWaits.kind.quiet": "Sin actividad",
+ 	"managedRuns.workerWaits.kind.unknown": "Solicitud",
+ 	"managedRuns.workerWaits.since": "desde {{time}}",
+ 	"managedRuns.workerWaits.open": "Abrir sesión",
+-	"managedRuns.workerWaits.openLabel": "Abrir la sesión de la tarea {{task}} para responder",
++	"managedRuns.workerWaits.openLabel": "Abrir la sesión de la tarea {{task}}",
+ 	"managedRuns.activity.baseline": "Validación base",
+ 	"managedRuns.activity.candidate": "Validación del candidato",
+ 	"managedRuns.activity.integration": "Validación de integración",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 06b043c97a..14d4a46e0f 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3666,7 +3666,7 @@
+ 	"managedRuns.hide": "Masquer les détails de {{id}}",
+ 	"managedRuns.decisions": "Décisions en attente : {{n}}",
+ 	"managedRuns.hostWaits": "En attente de capacité : {{n}}",
+-	"managedRuns.workerWaits": "Demandes de workers en attente de votre réponse : {{n}}",
++	"managedRuns.workerWaits": "Workers qui ont peut-être besoin de vous : {{n}}",
+ 	"managedRuns.phase.draft": "Brouillon",
+ 	"managedRuns.phase.awaiting_plan_approval": "En attente d'approbation du plan",
+ 	"managedRuns.phase.running": "En cours",
+@@ -3720,14 +3720,15 @@
+ 	"managedRuns.running.both": "Validation et revue en cours",
+ 	"managedRuns.activities.title": "En cours",
+ 	"managedRuns.activities.since": "depuis {{time}}",
+-	"managedRuns.workerWaits.title": "Workers en attente de votre réponse",
+-	"managedRuns.workerWaits.hint": "Chaque worker s'est arrêté pendant son tour pour vous demander quelque chose. Répondez dans sa session : l'exécution reprend quand le worker reprend.",
++	"managedRuns.workerWaits.title": "Workers qui ont peut-être besoin de vous",
++	"managedRuns.workerWaits.hint": "Un worker s'est arrêté pendant son tour pour vous demander quelque chose, ou ne montre rien de nouveau depuis 10 minutes. Ouvrez sa session pour répondre ou voir ce qu'il fait : l'exécution reprend quand le worker reprend.",
+ 	"managedRuns.workerWaits.kind.approval": "Approbation",
+ 	"managedRuns.workerWaits.kind.user_input": "Question",
++	"managedRuns.workerWaits.kind.quiet": "Aucune activité",
+ 	"managedRuns.workerWaits.kind.unknown": "Demande",
+ 	"managedRuns.workerWaits.since": "depuis {{time}}",
+ 	"managedRuns.workerWaits.open": "Ouvrir la session",
+-	"managedRuns.workerWaits.openLabel": "Ouvrir la session de la tâche {{task}} pour répondre",
++	"managedRuns.workerWaits.openLabel": "Ouvrir la session de la tâche {{task}}",
+ 	"managedRuns.activity.baseline": "Validation de référence",
+ 	"managedRuns.activity.candidate": "Validation du candidat",
+ 	"managedRuns.activity.integration": "Validation d'intégration",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 7670853748..bc49740db0 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3597,7 +3597,7 @@
+ 	"managedRuns.hide": "{{id}} の詳細を隠す",
+ 	"managedRuns.decisions": "保留中の決定: {{n}}",
+ 	"managedRuns.hostWaits": "容量待ち: {{n}}",
+-	"managedRuns.workerWaits": "回答待ちのワーカー要求: {{n}}",
++	"managedRuns.workerWaits": "確認が必要なワーカー: {{n}}",
+ 	"managedRuns.phase.draft": "下書き",
+ 	"managedRuns.phase.awaiting_plan_approval": "計画の承認待ち",
+ 	"managedRuns.phase.running": "実行中",
+@@ -3651,14 +3651,15 @@
+ 	"managedRuns.running.both": "検証・レビュー中",
+ 	"managedRuns.activities.title": "実行中の処理",
+ 	"managedRuns.activities.since": "{{time}} から",
+-	"managedRuns.workerWaits.title": "回答を待っているワーカー",
+-	"managedRuns.workerWaits.hint": "各ワーカーはターンの途中で止まり、あなたに尋ねています。そのセッションで回答すると、ワーカーとランが続きます。",
++	"managedRuns.workerWaits.title": "確認が必要なワーカー",
++	"managedRuns.workerWaits.hint": "ワーカーがターンの途中で止まってあなたに尋ねているか、10 分以上新しい動きがありません。セッションを開いて回答するか、状況を確認してください。ワーカーが続くとランも続きます。",
+ 	"managedRuns.workerWaits.kind.approval": "承認",
+ 	"managedRuns.workerWaits.kind.user_input": "質問",
++	"managedRuns.workerWaits.kind.quiet": "動きなし",
+ 	"managedRuns.workerWaits.kind.unknown": "要求",
+ 	"managedRuns.workerWaits.since": "{{time}} から",
+ 	"managedRuns.workerWaits.open": "セッションを開く",
+-	"managedRuns.workerWaits.openLabel": "タスク {{task}} のセッションを開いて回答",
++	"managedRuns.workerWaits.openLabel": "タスク {{task}} のセッションを開く",
+ 	"managedRuns.activity.baseline": "ベースライン検証",
+ 	"managedRuns.activity.candidate": "候補検証",
+ 	"managedRuns.activity.integration": "統合検証",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index e91922ef3a..5ba0e54d4b 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3597,7 +3597,7 @@
+ 	"managedRuns.hide": "{{id}} 상세 숨기기",
+ 	"managedRuns.decisions": "결정 대기: {{n}}",
+ 	"managedRuns.hostWaits": "용량 대기: {{n}}",
+-	"managedRuns.workerWaits": "답을 기다리는 worker 요청: {{n}}",
++	"managedRuns.workerWaits": "살펴볼 worker: {{n}}",
+ 	"managedRuns.phase.draft": "초안",
+ 	"managedRuns.phase.awaiting_plan_approval": "계획 승인 대기",
+ 	"managedRuns.phase.running": "실행 중",
+@@ -3651,14 +3651,15 @@
+ 	"managedRuns.running.both": "검증·리뷰 중",
+ 	"managedRuns.activities.title": "지금 도는 일",
+ 	"managedRuns.activities.since": "{{time}}부터",
+-	"managedRuns.workerWaits.title": "답을 기다리는 worker",
+-	"managedRuns.workerWaits.hint": "worker가 turn 중에 멈추고 묻고 있습니다. 그 세션에서 답하면 worker가 이어 가고 Run도 이어집니다.",
++	"managedRuns.workerWaits.title": "살펴볼 worker",
++	"managedRuns.workerWaits.hint": "worker가 turn 중에 멈추고 묻고 있거나, 10분 넘게 새 움직임이 없습니다. 세션을 열어 답하거나 무엇을 하는지 살펴보세요. worker가 이어 가면 Run도 이어집니다.",
+ 	"managedRuns.workerWaits.kind.approval": "승인",
+ 	"managedRuns.workerWaits.kind.user_input": "질문",
++	"managedRuns.workerWaits.kind.quiet": "움직임 없음",
+ 	"managedRuns.workerWaits.kind.unknown": "요청",
+ 	"managedRuns.workerWaits.since": "{{time}}부터",
+ 	"managedRuns.workerWaits.open": "세션 열기",
+-	"managedRuns.workerWaits.openLabel": "{{task}} 태스크의 세션을 열어 답하기",
++	"managedRuns.workerWaits.openLabel": "{{task}} 태스크의 세션 열기",
+ 	"managedRuns.activity.baseline": "기준선 검증",
+ 	"managedRuns.activity.candidate": "후보 검증",
+ 	"managedRuns.activity.integration": "통합 검증",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index dad9d65677..e0e1982c08 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3666,7 +3666,7 @@
+ 	"managedRuns.hide": "Ocultar detalhes de {{id}}",
+ 	"managedRuns.decisions": "Decisões pendentes: {{n}}",
+ 	"managedRuns.hostWaits": "Aguardando capacidade: {{n}}",
+-	"managedRuns.workerWaits": "Pedidos de workers aguardando sua resposta: {{n}}",
++	"managedRuns.workerWaits": "Workers que podem precisar de você: {{n}}",
+ 	"managedRuns.phase.draft": "Rascunho",
+ 	"managedRuns.phase.awaiting_plan_approval": "Aguardando aprovação do plano",
+ 	"managedRuns.phase.running": "Em execução",
+@@ -3720,14 +3720,15 @@
+ 	"managedRuns.running.both": "Validando e revisando",
+ 	"managedRuns.activities.title": "Em andamento agora",
+ 	"managedRuns.activities.since": "desde {{time}}",
+-	"managedRuns.workerWaits.title": "Workers aguardando sua resposta",
+-	"managedRuns.workerWaits.hint": "Cada worker parou no seu turno para perguntar a você. Responda na sessão dele: a execução continua quando o worker continuar.",
++	"managedRuns.workerWaits.title": "Workers que podem precisar de você",
++	"managedRuns.workerWaits.hint": "Um worker parou no seu turno para perguntar a você ou não mostra nada novo há 10 minutos. Abra a sessão dele para responder ou ver o que está fazendo: a execução continua quando o worker continuar.",
+ 	"managedRuns.workerWaits.kind.approval": "Aprovação",
+ 	"managedRuns.workerWaits.kind.user_input": "Pergunta",
++	"managedRuns.workerWaits.kind.quiet": "Sem atividade",
+ 	"managedRuns.workerWaits.kind.unknown": "Pedido",
+ 	"managedRuns.workerWaits.since": "desde {{time}}",
+ 	"managedRuns.workerWaits.open": "Abrir sessão",
+-	"managedRuns.workerWaits.openLabel": "Abrir a sessão da tarefa {{task}} para responder",
++	"managedRuns.workerWaits.openLabel": "Abrir a sessão da tarefa {{task}}",
+ 	"managedRuns.activity.baseline": "Validação de base",
+ 	"managedRuns.activity.candidate": "Validação do candidato",
+ 	"managedRuns.activity.integration": "Validação de integração",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 0a1ea387f9..20fb883213 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3579,7 +3579,7 @@
+ 	"managedRuns.hide": "隐藏 {{id}} 的详情",
+ 	"managedRuns.decisions": "待决定: {{n}}",
+ 	"managedRuns.hostWaits": "等待容量: {{n}}",
+-	"managedRuns.workerWaits": "等待你回复的 worker 请求: {{n}}",
++	"managedRuns.workerWaits": "可能需要你的 worker: {{n}}",
+ 	"managedRuns.phase.draft": "草稿",
+ 	"managedRuns.phase.awaiting_plan_approval": "等待批准计划",
+ 	"managedRuns.phase.running": "运行中",
+@@ -3633,14 +3633,15 @@
+ 	"managedRuns.running.both": "验证和审查中",
+ 	"managedRuns.activities.title": "正在运行",
+ 	"managedRuns.activities.since": "自 {{time}} 起",
+-	"managedRuns.workerWaits.title": "等待你回复的 worker",
+-	"managedRuns.workerWaits.hint": "每个 worker 在其轮次中停下来向你提问。请在它的会话中回复：worker 继续后，运行也会继续。",
++	"managedRuns.workerWaits.title": "可能需要你的 worker",
++	"managedRuns.workerWaits.hint": "某个 worker 在其轮次中停下来向你提问，或已超过 10 分钟没有新动静。请打开它的会话回复或查看：worker 继续后，运行也会继续。",
+ 	"managedRuns.workerWaits.kind.approval": "批准",
+ 	"managedRuns.workerWaits.kind.user_input": "问题",
++	"managedRuns.workerWaits.kind.quiet": "没有动静",
+ 	"managedRuns.workerWaits.kind.unknown": "请求",
+ 	"managedRuns.workerWaits.since": "自 {{time}} 起",
+ 	"managedRuns.workerWaits.open": "打开会话",
+-	"managedRuns.workerWaits.openLabel": "打开任务 {{task}} 的会话以回复",
++	"managedRuns.workerWaits.openLabel": "打开任务 {{task}} 的会话",
+ 	"managedRuns.activity.baseline": "基线验证",
+ 	"managedRuns.activity.candidate": "候选验证",
+ 	"managedRuns.activity.integration": "集成验证",
+diff --git a/frontend/src/renderer/lib/api-client.ts b/frontend/src/renderer/lib/api-client.ts
+index d47cf77b99..977e0d0c64 100644
+--- a/frontend/src/renderer/lib/api-client.ts
++++ b/frontend/src/renderer/lib/api-client.ts
+@@ -2,6 +2,7 @@ import createClient from "openapi-fetch";
+ import type { components, paths } from "../../api/schema";
+ import type { DaemonStatus } from "../../shared/daemon-status";
+ import { daemonFailureMessage } from "./daemon-failure";
++import { OWNER_PROOF_HEADER, needsOwnerProof, ownerProof } from "./owner-proof";
+ import { captureRendererEvent } from "./telemetry";
+ import { captureApiErrorToSentry } from "./sentry";
+ 
+@@ -290,6 +291,11 @@ async function runtimeFetch(input: Request): Promise<Response> {
+ 	}
+ 
+ 	const send = async (): Promise<Response> => {
++		// Only these requests wait for the proof: others go out in the same tick.
++		if (needsOwnerProof(input.method, new URL(new URL(input.url).pathname, baseUrl || input.url))) {
++			const proof = await ownerProof();
++			if (proof) input.headers.set(OWNER_PROOF_HEADER, proof);
++		}
+ 		if (!baseUrl) {
+ 			return fetch(input);
+ 		}
+diff --git a/frontend/src/renderer/lib/bridge.ts b/frontend/src/renderer/lib/bridge.ts
+index c4c57cacfc..48577cce10 100644
+--- a/frontend/src/renderer/lib/bridge.ts
++++ b/frontend/src/renderer/lib/bridge.ts
+@@ -102,6 +102,8 @@ export const aoBridge: AoBridge =
+ 				state: "stopped",
+ 				message: "Electron preload is not available in browser preview.",
+ 			}),
++			// A page in an ordinary browser is not the owner's app: it reads managed runs only.
++			ownerProof: async () => null,
+ 			start: async () => ({ state: "starting" }),
+ 			stop: async () => ({ state: "stopped" }),
+ 			restart: async () => ({ state: "starting" }),
+diff --git a/frontend/src/renderer/lib/owner-proof.test.ts b/frontend/src/renderer/lib/owner-proof.test.ts
+new file mode 100644
+index 0000000000..a21871500b
+--- /dev/null
++++ b/frontend/src/renderer/lib/owner-proof.test.ts
+@@ -0,0 +1,67 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { apiClient, setApiBaseUrl } from "./api-client";
++import { aoBridge } from "./bridge";
++import { OWNER_PROOF_HEADER, needsOwnerProof } from "./owner-proof";
++
++vi.mock("./telemetry", () => ({ captureRendererEvent: vi.fn().mockResolvedValue(undefined) }));
++vi.mock("./sentry", () => ({ captureApiErrorToSentry: vi.fn() }));
++
++const command = { params: { path: { runId: "run-1" } }, body: { commandId: "c-1", type: "approve_apply" as const, payload: {} } };
++
++describe("the owner's proof on requests (B12 F41)", () => {
++	const sent: { url: string; proof: string | null }[] = [];
++	const ask = vi.spyOn(aoBridge.daemon, "ownerProof");
++
++	beforeEach(() => {
++		sent.length = 0;
++		vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
++			const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
++			sent.push({ url: input instanceof Request ? input.url : input.toString(), proof: headers.get(OWNER_PROOF_HEADER) });
++			return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
++		});
++		setApiBaseUrl("http://127.0.0.1:3037");
++	});
++	afterEach(() => {
++		vi.mocked(globalThis.fetch).mockRestore();
++		setApiBaseUrl("http://127.0.0.1:3001");
++	});
++
++	it("sends a command without one where there is none, and asks again next time", async () => {
++		ask.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("Untrusted owner proof request."));
++		await apiClient.POST("/api/v1/managed-runs/{runId}/commands", command);
++		await apiClient.POST("/api/v1/managed-runs/{runId}/commands", command);
++		expect(sent.map((s) => s.proof)).toEqual([null, null]);
++		expect(ask).toHaveBeenCalledTimes(2);
++	});
++
++	it("goes with what decides for the owner, to this machine's daemon only", async () => {
++		ask.mockClear();
++		ask.mockResolvedValue("the-proof");
++		await apiClient.POST("/api/v1/managed-runs/{runId}/commands", command);
++		await apiClient.GET("/api/v1/managed-runs/{runId}", { params: { path: { runId: "run-1" } } });
++		await apiClient.POST("/api/v1/notifications/read-all", { body: {} });
++		expect(sent.map((s) => s.proof)).toEqual(["the-proof", null, null]);
++		expect(sent[0].url).toBe("http://127.0.0.1:3037/api/v1/managed-runs/run-1/commands");
++		await apiClient.POST("/api/v1/managed-runs/{runId}/commands", { ...command, baseUrl: "http://127.0.0.1:3999" });
++		expect(sent[3].proof).toBe("the-proof");
++		expect(ask).toHaveBeenCalledTimes(1);
++		setApiBaseUrl("https://other-host.example");
++		await apiClient.POST("/api/v1/managed-runs/{runId}/commands", command);
++		expect(sent[4]).toEqual({ url: "https://other-host.example/api/v1/managed-runs/run-1/commands", proof: null });
++	});
++
++	it("knows the routes", () => {
++		const at = (path: string) => new URL(path, "http://127.0.0.1:3001");
++		for (const path of ["/api/v1/managed-runs", "/api/v1/managed-run-plans", "/api/v1/managed-run-plans/p-1/answers",
++			"/api/v1/sessions/s-1/conversation/approvals/r-1/resolve", "/api/v1/sessions/s-1/conversation/inputs/r-1/resolve",
++			"/api/v1/sessions/s-1/conversation/settings", "/api/v1/sessions/s-1/conversation/config-options/mode",
++			"/api/v1/sessions/s-1/provider-switch", "/api/v1/sessions/s-1/interface-transition"]) {
++			expect(needsOwnerProof("POST", at(path)), path).toBe(true);
++			expect(needsOwnerProof("GET", at(path)), path).toBe(false);
++		}
++		for (const path of ["/api/v1/sessions/s-1/conversation/messages", "/api/v1/sessions/s-1/activity", "/api/v1/managed-runs-other", "/api/v1/projects"]) {
++			expect(needsOwnerProof("POST", at(path)), path).toBe(false);
++		}
++		expect(needsOwnerProof("POST", new URL("http://192.168.0.7:3001/api/v1/managed-runs"))).toBe(false);
++	});
++});
+diff --git a/frontend/src/renderer/lib/owner-proof.ts b/frontend/src/renderer/lib/owner-proof.ts
+new file mode 100644
+index 0000000000..c5ea84074c
+--- /dev/null
++++ b/frontend/src/renderer/lib/owner-proof.ts
+@@ -0,0 +1,32 @@
++import { aoBridge } from "./bridge";
++
++/** The daemon's httpd.OwnerProofHeader. */
++export const OWNER_PROOF_HEADER = "X-AO-Owner-Proof";
++
++// The requests that decide for the owner: what changes a managed run, and in
++// a session the agent's requests and what it may do without asking (the daemon
++// asks for the proof there only when a managed run drives the session).
++const OWNER_ROUTES = [
++	/^\/api\/v1\/managed-runs(\/|$)/,
++	/^\/api\/v1\/managed-run-plans(\/|$)/,
++	/^\/api\/v1\/sessions\/[^/]+\/(conversation\/(approvals|inputs|settings|config-options|side-chats)|provider-switch|interface-transition)(\/|$)/,
++];
++const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
++
++let pending: Promise<string | null> | undefined;
++
++/**
++ * Whether a request needs the owner's proof (B12 F41). It goes to the daemon
++ * on this machine only: another host has an owner of its own.
++ */
++export function needsOwnerProof(method: string, target: URL): boolean {
++	return method !== "GET" && method !== "HEAD" && LOOPBACK_HOSTS.has(target.hostname) && OWNER_ROUTES.some((route) => route.test(target.pathname));
++}
++
++/** The owner's proof, or null where this is not AO's desktop app: the daemon then refuses and says why. */
++export async function ownerProof(): Promise<string | null> {
++	pending ??= aoBridge.daemon.ownerProof().catch(() => null);
++	const proof = await pending;
++	if (!proof) pending = undefined; // ask again next time
++	return proof;
++}
+diff --git a/frontend/src/renderer/test/setup.ts b/frontend/src/renderer/test/setup.ts
+index f8a84bf446..afe36eb12a 100644
+--- a/frontend/src/renderer/test/setup.ts
++++ b/frontend/src/renderer/test/setup.ts
+@@ -196,6 +196,7 @@ if (typeof window !== "undefined") {
+ 		},
+ 		daemon: {
+ 			getStatus: async () => ({ state: "stopped" }),
++			ownerProof: async () => null,
+ 			start: async () => ({ state: "starting" }),
+ 			stop: async () => ({ state: "stopped" }),
+ 			restart: async () => ({ state: "starting" }),

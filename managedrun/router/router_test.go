@@ -307,6 +307,21 @@ func TestBriefClarificationsAndDispute(t *testing.T) {
 	}
 }
 
+// TestBriefReopens: a repair of a task that was opened again still says why,
+// in whose words (B12 F39).
+func TestBriefReopens(t *testing.T) {
+	in := BriefInput{RunID: "r1", TaskID: "T02", AttemptID: "a2", Action: fact.ActRepair, Class: FRegression, Goal: "round money",
+		Reopens: []Reopen{{Reason: "contract defect reported by T03: api: no unit (m.py)"}, {Owner: true, Reason: "keep two decimals"}}}
+	text := BuildRepairBrief(in).Text
+	if !strings.Contains(text, "## 다시 연 이유\n") || !strings.Contains(text, "- 계약 결함 보고: contract defect reported by T03: api: no unit (m.py)\n- 소유자: keep two decimals\n") {
+		t.Fatalf("brief lacks why the task was opened again:\n%s", text)
+	}
+	in.Reopens = nil
+	if text := BuildRepairBrief(in).Text; strings.Contains(text, "다시 연 이유") {
+		t.Fatalf("a task never opened again says it was:\n%s", text)
+	}
+}
+
 // TestDecideMergeConflictMarkers: a resolving candidate that left conflict
 // markers is repaired in its attempt (repair budget); an integration conflict
 // goes to a resolving attempt until the run's integration budget is spent

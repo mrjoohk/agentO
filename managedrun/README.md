@@ -232,7 +232,8 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | 회전(AO) | 미커밋 상태 가운데 무시 규칙 밖의 파일만 새 작업 트리로 옮긴다. 빌드 출력 같은 무시된 파일은 옮기지 않는다. 작업 트리 경로가 바뀐다(`RepairSent.Workspace`) | — |
 | CLI 리뷰어 | `clireview`의 기본 명령(Claude `-p` 허용·거부 목록, Codex `exec --sandbox read-only`)가운데 Claude는 B12 실측에서 실제 `claude -p`로 리뷰했다(1차는 `rd/evaluation_plan.md` 6.7). Codex 리뷰어 명령은 가짜 CLI로만 시험했다. CLI가 쓰기를 막지 못해도 엔진이 리뷰 뒤 snapshot·설정을 비교해 리뷰를 무효로 한다 | Codex 리뷰어의 실측, 실제 리뷰어 오류에서의 재리뷰 확인 |
 | daemon 안의 관리 실행 | 서비스·API(B16), 계획 에이전트(B18: `engine.DraftPlan`, `/api/v1/managed-run-plans`), 화면(B10: Run 목록·상세, 승인·결정(적용 승인은 패키지의 방식이나 결과 브랜치만인 A3 중 고름: 2026-12-17, CL-141), 계획 요청, 변경 내용·근거·지침 보기 — `rd/b10_ui_design.md`), Run 단위 결정 알림(적용 승인·Run 보류), 세션 없는 결정(계획 승인·계획 새 버전 승인)의 알림(b51, CL-118: Run 목록의 `decisions`, 사이드바의 수, OS 알림), 계획 요청의 질문 알림(b60, CL-133), 답을 기다리는 worker 요청의 표시(b65, CL-138)가 있다. 화면은 관리 실행 변경 스트림(`GET /api/v1/managed-run-events`, b59·b60, CL-132·CL-133)의 신호를 받으면 바로 다시 읽고, 5초 폴링도 함께 둔다 | 실제 앱에서 OS 알림 확인, AO 알림 창의 이력(세션 없는 종류는 AO 표에 넣지 않는다) |
-| 시간 | 세션·검증 시간은 worker가 보고한 값과 측정값의 합. 실제 벽시계 대기 규칙(§11.3)은 adapter 몫 | — |
+| 시간 | 세션·검증 시간은 worker가 보고한 값과 측정값의 합. 도는 turn은 태스크의 남은 `agent_minutes`에서 멈춘다(`engine/turnlimit.go`, CL-166): turn 멈춤 → 1분 뒤 agent 멈춤 → 보류. 소유자의 답을 기다리는 시간은 세지 않는다 | 센 시간은 메모리에만 있다: daemon을 다시 띄우면 도는 turn을 처음부터 센다 |
+| 결정의 주체 | 엔진은 `Principal`을 그대로 믿는다. AO daemon은 소유자 증명이 있는 요청의 결정만 엔진에 넘긴다(`internal/ownerproof`, CL-167). 검사의 환경에서는 daemon의 위치 변수(`AO_DATA_DIR`, `AO_RUN_FILE`, `AO_PORT`)를 비운다 | 같은 OS 사용자의 프로그램이 키 파일·DB를 직접 읽고 고치는 것은 막지 못한다: worker와 검사를 다른 사용자나 sandbox로 돌리기 |
 
 ## 8. 실행 원칙
 

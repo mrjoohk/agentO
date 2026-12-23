@@ -96,6 +96,10 @@ type Brief struct {
 	// asked during the task. They are part of the requirement (B12 F9: a
 	// reviewer that saw only the goal flagged following an answer).
 	Clarifications []Clarification `json:"clarifications,omitempty"`
+	// Reopens are why the finished task was opened again, oldest first: the
+	// owner's words, or the contract defect a consumer reported. The worker
+	// was told to resolve them, so the review checks that it did.
+	Reopens []Reopen `json:"reopened_because,omitempty"`
 	// Guidance is the text of the project's guidance documents as the task's
 	// worker got it, and GuidanceDigest the digest of that snapshot; both are
 	// empty for a run without guidance. The worker was told to follow the
@@ -104,6 +108,13 @@ type Brief struct {
 	// not inside the JSON brief.
 	GuidanceDigest digest.Digest `json:"guidance_digest,omitempty"`
 	Guidance       string        `json:"-"`
+}
+
+// Reopen is why the task was opened again.
+type Reopen struct {
+	// By is "owner" or "contract_defect".
+	By     string `json:"by"`
+	Reason string `json:"reason"`
 }
 
 // Clarification is one answered question of the task.

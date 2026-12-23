@@ -2247,3 +2247,25 @@ B23의 S4다. 설계는 `b23_account_aware_assignment_design.md` 5절, 6절, 6.1
 | 하지 않은 것 | 실제 Run이 끝까지 도는 동안의 `shadow` 기록(worker가 구독을 씀), 로그아웃된 `agy`의 실제 응답, 계정이 여럿인 실제 AO(이 PC는 회사마다 하나), 실제 daemon의 응답으로 화면을 띄우는 것(견본 서버로 봄) |
 
 진척: 값 그대로(P0 밖 B23). Σ 3085, 96.41%. 수용 시험 87% 그대로.
+
+### 6.115 결함 F39·F40·F41 고침: 엔진과 AO patch b85 (2026-12-23, 새 PC, CL-166, CL-167)
+
+다른 도구(Orca)와 견주며 찾은 결함 셋을 고쳤다(사용자 결정 "결함부터 고침"). 구독은 쓰지 않았다: 실제 daemon에서는 계획을 승인하지 않았고 worker를 띄우지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 재현(F41, P-1) | `TestValidationCommandCannotDecide`: 실제 서비스와 HTTP 서버에서, 검증 명령으로 돈 프로그램이 승인 대기 중인 다른 Run을 찾아 `approve_plan`을 보냄. 고치기 전에는 200과 `PlanApproved`가 나와 실패했고, 고친 뒤에는 403이고 그 Run은 그대로 승인을 기다린다 |
+| 새 시험(F39) | 엔진 `TestE2EReopenReasonReachesWorkerAndReviewer`, `TestE2EContractDefectReachesProducer`, `TestBriefReopens`(수리 지시문), `TestRenderBriefReopened`(리뷰 brief) |
+| 새 시험(F40) | 엔진 `TestE2EStuckTurnIsInterruptedAtItsTime`, `TestE2EStuckTurnStopsTheAgent`(멈추라는 말을 듣지 않는 agent, 이어 갈 때 새 세션), `TestE2ETurnTimeIsTheWorkersOwn`(답을 기다린 시간·잠든 시간은 세지 않음), `TestE2EReportAfterTheInterruptCounts`, `TestE2EStuckAgentThatCannotBeStopped`, `TestWithinGivesUpOnACallThatHangs`. AO `TestInterruptTurnStopsTheInstructionsTurn`(그 지시의 turn만), `TestRotateAfterTheAgentWasStopped`, `TestManagedRunStopTurn`, `TestRunShowsAWorkerThatShowsNothingNew`. 화면의 문장(8개 언어) |
+| 새 시험(F41) | `TestOwnerProofDecidesWhoDecides`(증명 없음·틀림·빈 값·원격·증명을 만들지 못한 daemon, 관리 세션의 권한 답·설정 경로 일곱과 그대로 두는 경로), `TestOwnerProofIsNotPassedOn`, `TestOnlyTheOwnerStartsRunsAndPlans`, 패키지 `ownerproof` 3개, `TestE2EChecksGetManagedEnvironment`에 daemon 위치 변수. 화면 `owner-proof.test.ts` 둘. Go, TypeScript, `b12.ps1`이 같은 키에서 만드는 값이 같음 |
+| 실제 daemon | 따로 만든 데이터 폴더와 포트 3977, 새로 빌드한 `ao.exe`. 저장소에 daemon을 공격하는 시험을 넣은 Run의 기준선 검사가 두 Run에 승인과 취소를 모두 네 번 보냄: 전부 403, 두 Run 모두 승인 대기 그대로, daemon 기록에 거부가 남음. 검사의 환경에 daemon 위치 변수 없음. 증명 없이 만들기·취소는 403, 증명이 있으면 됨. `app://renderer`의 사전 확인(preflight)이 새 header를 허용하고 다른 origin은 받지 않음. 앱이 하는 대로 토큰을 stdin으로 넘겨 다시 띄워도 같은 증명이 통함. 키와 증명이 기록과 데이터 폴더의 다른 파일에 없음. 17개 확인 모두 통과 |
+| 변이 확인 | 40군데(F39 7, F40 17, F41 16)를 하나씩 망가뜨림. 첫 회에 31개를 잡고 5개는 변이가 컴파일되지 않았다. 4개는 시험이 못 잡아 시험을 더하거나 고쳤다(수리 지시문의 이유, 만들기와 계획 요청의 거부, 원격 listener에서 온 증명, 반쪽 키). 빠진 9개를 다시 돌려 모두 잡았다 |
+| 엔진 전체 | 197개를 여섯으로 나눠 동시에 돌려 실패 0(347초). 그 앞의 코드로 백그라운드 방식(`MANAGEDRUN_ASYNC_CHECKS=1`, `MANAGEDRUN_RUN_VALIDATIONS=3`) 전체도 통과. 나머지 패키지 통과, Windows·Linux·macOS용 `go vet` 통과 |
+| AO Go 시험 | 서비스 236.7초, 세션 어댑터 71.3초, httpd 11.1초, apispec, `ownerproof` 통과. `httpd/controllers` 4개와 `internal/daemon`의 `TestStabilizeWorkingDirectoryChdirsToDataDir`은 전부터 이 PC에서 실패하는 시험이다. 이번에 고치지 않은 패키지도 함께 돌렸다: `service/chat` 4개는 경로의 `C:`, symlink 권한, 파일 모드 때문에 실패하고, `session_manager` 8개는 POSIX 경로와 이미 적어 둔 흔들리는 시험이 대부분이며 그 패키지는 이번에 바꾼 코드를 쓰지 않는다. 세 OS용 `go vet` 통과 |
+| 프런트 전체 | 571개 파일, 시험 9,697건: 통과 9,479, 건너뜀 13, 실패 205(31개 파일). 30개 파일 204건은 6.114의 기록과 같다(macOS·설치·main 프로세스, 한국어 로캘·KST). 나머지 1건은 `useBrowserView.test.tsx`로, 이번에 바꾼 파일이 아니고 혼자 네 번 돌리면 모두 통과한다(부하에서 흔들림). 이번에 바꾼 화면의 시험 파일 넷은 113건 통과, 형 검사 통과 |
+| AO patch | `b85_managedrun_owner_proof.patch`(48개 파일). patch 작업 트리 HEAD `fc9fdfb1ee`(b85), tree `ed0026ee814fdc6db720d6c31a4f3601ae69587c`. `package_check.sh e16e6f002 fc9fdfb1ee`: patch 75개 적용, 같은 tree, 빌드, 서비스 129.646초·httpd 9.638초 통과, PACKAGE CHECK OK |
+| 하지 않은 것 | 실제 Codex·Claude·Antigravity worker의 turn을 멈추는 것(구독을 씀), 데스크톱 앱(Electron) 화면에서 승인 버튼을 누르는 것(화면 코드의 시험과 daemon의 응답으로만 봄) |
+
+막지 못하는 것: 같은 OS 사용자로 도는 프로그램이 키 파일이나 DB를 일부러 읽고 고치는 것(CL-167).
+
+진척: 값 그대로. Σ 3085, 96.41%. 수용 시험 87% 그대로.

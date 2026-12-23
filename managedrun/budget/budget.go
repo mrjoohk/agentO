@@ -41,6 +41,10 @@ const (
 
 const msPerMinute = 60_000
 
+// HoldReason is the reason of a hold on an exhausted bucket; a BudgetGranted
+// for that bucket releases it.
+func HoldReason(bucket string) string { return "budget_exhausted:" + bucket }
+
 func isRunBucket(b string) bool {
 	return b == Integration || b == Planning || b == ValidationMinutes
 }

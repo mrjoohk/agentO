@@ -48,6 +48,35 @@ type BriefInput struct {
 	// Clarifications are the requester's answers to the task's questions,
 	// oldest first.
 	Clarifications []Clarification
+	// Reopens are why the task was opened again, oldest first.
+	Reopens []Reopen
+}
+
+// Reopen is why a finished task was opened again: what the owner asked for
+// (reopen_task), or the contract defect a consumer of its artifact reported.
+type Reopen struct {
+	// Owner is true for the owner's words, false for a contract defect.
+	Owner  bool   `json:"owner"`
+	Reason string `json:"reason"`
+}
+
+// WriteReopens renders the reopen section of a worker instruction ("" when
+// the task was not opened again).
+func WriteReopens(rs []Reopen) string {
+	if len(rs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## 다시 연 이유\n끝났던 태스크를 아래 이유로 다시 열었다. 요구의 일부다. 변경 허용 범위 안에서 해결하고, 그럴 수 없으면 이유를 보고한다.\n")
+	for _, r := range rs {
+		who := "계약 결함 보고"
+		if r.Owner {
+			who = "소유자"
+		}
+		fmt.Fprintf(&b, "- %s: %s\n", who, r.Reason)
+	}
+	b.WriteString("\n")
+	return b.String()
 }
 
 // Clarification is one question a worker asked and the requester's answer
@@ -239,6 +268,7 @@ func renderBrief(in BriefInput, truncated bool) string {
 	w("- Run: %s · Task: %s · Attempt: %s · 라운드: %d\n", in.RunID, in.TaskID, in.AttemptID, in.Round)
 	w("- 분류: %s — %s\n\n", in.Class, in.Reason)
 	w("## 목표\n%s\n\n", in.Goal)
+	w("%s", WriteReopens(in.Reopens))
 	w("%s", WriteClarifications(in.Clarifications))
 	if len(in.Criteria) > 0 {
 		w("## 완료 조건\n")

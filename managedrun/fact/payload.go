@@ -266,7 +266,20 @@ type CompletionReportedPayload struct {
 	// The account breaker opens with this fact (no second fact to lose).
 	ResetAt *time.Time      `json:"reset_at,omitempty"`
 	Report  json.RawMessage `json:"report,omitempty"`
+	// Stopped says that the engine ended the turn because the task's agent
+	// time was used up, and how (StoppedTurn, StoppedAgent); empty: the turn
+	// ended by itself.
+	Stopped string `json:"stopped,omitempty"`
 }
+
+// How the engine ended a turn (CompletionReportedPayload.Stopped).
+const (
+	// StoppedTurn: the agent stopped the turn when asked; its session goes on.
+	StoppedTurn = "turn"
+	// StoppedAgent: the agent did not stop the turn and was itself stopped.
+	// Its session takes no more instructions: a new one carries on.
+	StoppedAgent = "agent"
+)
 
 // RepairSentPayload records a repair brief delivered to the worker.
 type RepairSentPayload struct {

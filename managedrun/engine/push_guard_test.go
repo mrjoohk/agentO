@@ -260,9 +260,13 @@ func TestE2EStartHoldsWhenRuleBeatsPushBlock(t *testing.T) {
 
 // Checks run code the workers wrote, so they get the managed environment:
 // provider keys are blank there too (paid API use stays impossible) and
-// pushes are blocked.
+// pushes are blocked. Nor are they told where the daemon that runs the engine
+// keeps its data and listens (B12 F41).
 func TestE2EChecksGetManagedEnvironment(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "sk-test-not-for-checks")
+	for _, v := range []string{"AO_DATA_DIR", "AO_RUN_FILE", "AO_PORT"} {
+		t.Setenv(v, "3001")
+	}
 	w := newWorld(t, 0, nil)
 	log := filepath.Join(t.TempDir(), "env.log")
 	p := profile(0)
@@ -282,7 +286,7 @@ func TestE2EChecksGetManagedEnvironment(t *testing.T) {
 		t.Fatalf("checks ran %d times: %s", len(lines), raw)
 	}
 	for _, l := range lines {
-		if !strings.HasPrefix(l, `OPENAI_API_KEY="" `) || strings.Contains(l, `GIT_CONFIG_COUNT=""`) {
+		if !strings.HasPrefix(l, `OPENAI_API_KEY="" `) || strings.Contains(l, `GIT_CONFIG_COUNT=""`) || !strings.HasSuffix(l, ` daemon=""`) {
 			t.Fatalf("check environment: %s", l)
 		}
 	}

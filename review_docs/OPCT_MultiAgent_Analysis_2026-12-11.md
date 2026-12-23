@@ -379,6 +379,8 @@ AgentO에 주는 의미는 두 가지다.
 
 **P-1 결정 명령의 주체 확인 (B15, B03, CL-59) — 우선**
 
+> 2026-12-23: 끝남(F41, CL-167, b85, `rd/evaluation_plan.md` 6.115). (a)의 길로 승인이 위조되는 것을 시험으로 확인하고 소유자 증명으로 막았다. 아래 안과 다른 점: 거부는 원장이 아니라 daemon 기록에만 남고, 키 파일을 일부러 읽는 같은 사용자 프로그램은 막지 못한다.
+
 - 근거
   - OPCT는 사람과 에이전트를 머리말 자기 신고와 같은 OS 사용자가 읽는 토큰 파일로 구분한다. 넓은 Bash 권한의 에이전트는 이 구분을 넘을 수 있다.
   - AgentO의 관리 실행 명령도 "loopback이면 `local-owner`"다(CL-59, `upstream/patches/b16_managedrun_daemon_api.patch`의 `Principal`, `refuseLAN`).

@@ -213,7 +213,7 @@ func (c *Controller) waitTurn(ctx context.Context, st *runState, tv *fact.TaskVi
 			return false, err
 		}
 		if !done {
-			return false, nil
+			return c.limitTurn(ctx, st, tv)
 		}
 	} else if rw, ok := c.d.Worker.(RequestWorker); ok && tv.TurnRequest != "" {
 		out, err = rw.WaitRequest(ctx, tv.Attempt, tv.TurnRequest)
@@ -222,6 +222,18 @@ func (c *Controller) waitTurn(ctx context.Context, st *runState, tv *fact.TaskVi
 	}
 	if err != nil {
 		return false, err
+	}
+	return c.reportTurn(ctx, st, tv, out, c.stoppedTurn(tv, out))
+}
+
+// reportTurn records how the worker's turn ended. stopped says how the engine
+// stopped it (fact.StoppedTurn, fact.StoppedAgent), empty when it ended by
+// itself: a stopped turn used at least the time the engine saw it run.
+func (c *Controller) reportTurn(ctx context.Context, st *runState, tv *fact.TaskView, out WorkerOutcome, stopped string) (bool, error) {
+	if stopped != "" {
+		worked := c.turnClock(tv).worked
+		out.DurationMS = max(out.DurationMS, worked.Milliseconds())
+		out.Summary = strings.TrimSpace(fmt.Sprintf("AO stopped the turn after %d min: the task's agent time was used up. %s", int(worked.Minutes()), out.Summary))
 	}
 	status := out.Status
 	if status == "" {
@@ -234,9 +246,12 @@ func (c *Controller) waitTurn(ctx context.Context, st *runState, tv *fact.TaskVi
 		resetAt = nil
 	}
 	// One fact: the report and, for a quota signal, the account breaker.
-	_, err = c.record(ctx, st.runID, fact.CompletionReported, tv.ID, tv.Attempt, "", fact.CompletionReportedPayload{
+	_, err := c.record(ctx, st.runID, fact.CompletionReported, tv.ID, tv.Attempt, "", fact.CompletionReportedPayload{
 		AttemptID: tv.Attempt, Status: status, Summary: out.Summary, ScopeExtension: out.ScopeExtension,
-		RulesDigest: out.RulesDigest, DurationMS: out.DurationMS, Signal: out.Signal, ResetAt: resetAt, Report: out.Report})
+		RulesDigest: out.RulesDigest, DurationMS: out.DurationMS, Signal: out.Signal, ResetAt: resetAt, Report: out.Report, Stopped: stopped})
+	if err == nil {
+		delete(c.turns, tv.Attempt)
+	}
 	return true, err
 }
 
@@ -860,7 +875,7 @@ func (c *Controller) route(ctx context.Context, st *runState, task string) (bool
 	// consumer back when it is integrated again (afterProducerChange).
 	if p := st.proj.Task(dec.Producer); dec.Action == fact.ActReopenProducer && p != nil && p.State == fact.StateIntegrated {
 		_, err = c.record(ctx, st.runID, fact.TaskReopened, dec.Producer, "", "", fact.TaskReopenedPayload{
-			Reason: "contract defect reported by " + task, Class: string(dec.Class), Bucket: budget.Reopen})
+			Reason: contractReopenReason(st, task, cause), Class: string(dec.Class), Bucket: budget.Reopen})
 	}
 	return true, err
 }

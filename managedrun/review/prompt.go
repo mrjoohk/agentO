@@ -44,6 +44,10 @@ func RenderBrief(b Brief) string {
 		w("where an answer settles something the goal leaves open or tells the worker to ask about, judge the change against the answer, ")
 		w("and do not report following an answer as a defect.\n\n")
 	}
+	if len(b.Reopens) > 0 && b.Mode != ModeDispute {
+		w("This task had been finished and was opened again (\"reopened_because\" in the brief). The reasons are part of the requirement: ")
+		w("check that the change resolves them, report one that is not resolved as a finding, and do not report following them as a defect.\n\n")
+	}
 	w("Use `git diff %s %s`, `git show`, `git log` and reading files to inspect the change.\n\n", b.Base, b.Commit)
 	w("## Brief\n\n```json\n%s\n```\n\n", brief)
 	if b.Guidance != "" {

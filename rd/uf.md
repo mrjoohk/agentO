@@ -190,7 +190,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
   - 소비: `RouteDecided.bucket`, `TaskReopened.bucket`(비어 있지 않을 때) 1건당 1, `PlanProposed` 1건당 planning 1(Run, 첫 제안 포함), `CompletionReported.duration_ms` 합 → agent 분, `ValidationCompleted`·`IntegrationValidated`·`BaselineCompleted`의 duration 합 → validation 분(Run). review 버킷은 이의에 따른 재리뷰(`RouteDecided{re_review}`)만 센다. 후보마다 따라오는 일반 리뷰는 repair 라운드가 묶는다(0.3.0, 이전에는 `ReviewCompleted`마다 셌다).
   - 상한: 태스크(repair=limits.repair_rounds 또는 2, reopen=limits.reopen 또는 1, review 3, infra_retry 2, rotation 2, handoff 1, analysis 1, agent_minutes=limits.agent_minutes 또는 60), Run(agent_minutes, validation_minutes, integration=max_integration_rounds, planning=max_planning_rounds).
   - `BudgetGranted{task?, bucket, delta}`는 상한에 더한다.
-  - 집행(engine, 0.3.0): validation_minutes는 검증(기준선 제외)을 시작하기 전에 Run 잔여가 0이면 Run을 `budget_exhausted:validation_minutes`로 보류한다. agent_minutes는 예약(UF-12)과 수리 전송 전에 본다(태스크 잔여 0 → 태스크 보류 `budget_exhausted:agent_minutes`). planning은 `ProposePlan`, 나머지는 경로 결정(UF-25)이 본다. 이 보류만 `GrantBudget`이 푼다.
+  - 집행(engine, 0.3.0): validation_minutes는 검증(기준선 제외)을 시작하기 전에 Run 잔여가 0이면 Run을 `budget_exhausted:validation_minutes`로 보류한다. agent_minutes는 예약(UF-12)과 수리 전송 전에 본다(태스크 잔여 0 → 태스크 보류 `budget_exhausted:agent_minutes`). 도는 turn도 태스크 잔여로 묶는다(CL-166, `engine/turnlimit.go`): 다 쓰면 turn을 멈추고, 1분 안에 끝나지 않으면 agent를 멈추고, `CompletionReported{stopped}`를 남긴다. 한 번 볼 때 더하는 시간은 1분까지, 소유자의 답을 기다리는 동안은 더하지 않는다. planning은 `ProposePlan`, 나머지는 경로 결정(UF-25)이 본다. 이 보류만 `GrantBudget`이 푼다.
 - 시험: `TestComputeFromFacts`, `TestComputeSurvivesRestart`, `TestGrantRaisesCap`, `TestDefaults`, `TestPlanningRounds`
 
 ## 부작용과 환경
@@ -316,7 +316,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 ### UF-24 실패 분류
 - 위치: `router.Classify(s Signal) Class`
 - 연결: IF-10 · REQ-027
-- 규칙: engine이 원인 사실을 신호로 바꾼다(`engine.signal`). 완료 보고가 done이 아니고 `contract_concerns`에 이 태스크가 contract 간선으로 쓰는 산출물이 있으면 계약 신호(생산자 포함)다. 분류: 게이트(blocked_secret·fail_integrity → F-INTEGRITY, fail_scope → F-SCOPE), 검증(무결성 → F-INTEGRITY, infra → F-INFRA, flaky → F-FLAKY, baseline → F-PREEXISTING, regression → F-REGRESSION), 통합 검증 → F-INTEG, 충돌 → F-MERGE, 리뷰 차단 → F-REVIEW, 리뷰 무효 → F-UNKNOWN, 이의 → F-DISPUTE, 계약 → F-CONTRACT, 요구 → F-SPEC, provider(quota/context/auth) → F-QUOTA/F-CONTEXT/F-AUTH, 보고 없음·무진행 → F-STALL, 그 밖 → F-UNKNOWN.
+- 규칙: engine이 원인 사실을 신호로 바꾼다(`engine.signal`). 완료 보고가 done이 아니고 `contract_concerns`에 이 태스크가 contract 간선으로 쓰는 산출물이 있으면 계약 신호(생산자 포함)다. 분류: 게이트(blocked_secret·fail_integrity → F-INTEGRITY, fail_scope → F-SCOPE), 검증(무결성 → F-INTEGRITY, infra → F-INFRA, flaky → F-FLAKY, baseline → F-PREEXISTING, regression → F-REGRESSION), 통합 검증 → F-INTEG, 충돌 → F-MERGE, 리뷰 차단 → F-REVIEW, 리뷰 무효 → F-UNKNOWN, 이의 → F-DISPUTE, 계약 → F-CONTRACT, 요구 → F-SPEC, provider(quota/context/auth) → F-QUOTA/F-CONTEXT/F-AUTH, 보고 없음·무진행·엔진이 멈춘 turn → F-STALL, 그 밖 → F-UNKNOWN.
 - 시험: `TestClassifyTable`
 
 ### UF-25 경로 결정
@@ -338,7 +338,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 | F-INTEG | reopen | repair | repair 잔여 0 |
 | F-QUOTA | wait_quota | — | UF-28 결정. 같은 태스크의 경로가 F-QUOTA로 세 번 연달아 나오면 hold(0.3.0: 예산을 쓰지 않는 반복 방지) |
 | F-CONTEXT | rotate | rotation | rotation 잔여 0 |
-| F-STALL | request_report(1회) | — | 두 번째부터 |
+| F-STALL | request_report(1회) | — | 두 번째부터. 엔진이 시간을 다 쓴 turn을 멈춘 것이면 바로 `budget_exhausted:agent_minutes`(CL-166) |
 
 - 결정성: 같은 입력 → 같은 결정. 결정에 서명과 이유를 담는다.
 - 시험: `TestDecideTable`, `TestDecideSameSignatureHolds`, `TestDecideBudgetExhaustedHolds`, `TestDecideStallOnce`, `TestDecideQuotaRepeatHolds`

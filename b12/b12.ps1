@@ -178,8 +178,27 @@ function Set-IsolatedEnv {
     Remove-Item env:AO_OWNER -ErrorAction SilentlyContinue
 }
 
+# The daemon takes decisions about managed runs only with the owner's proof (B12 F41,
+# backend/internal/ownerproof). The driver is a tool of the owner: it derives the proof from the
+# key file the daemon made in the data folder, and never prints or stores it.
+function Get-OwnerProof {
+    $file = Join-Path $DataDir 'browser-runtime.key'
+    if (-not (Test-Path $file)) { throw "소유자 증명 키가 없다($file). daemon을 먼저 start." }
+    $sign = {
+        param([byte[]]$Key, [string]$Label)
+        $h = New-Object System.Security.Cryptography.HMACSHA256 (, $Key)
+        try { [Convert]::ToBase64String($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($Label))).TrimEnd('=').Replace('+', '-').Replace('/', '_') } finally { $h.Dispose() }
+    }
+    $line = [IO.File]::ReadAllText($file) -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_-]{43}$' } | Select-Object -First 1
+    if (-not $line) { throw "소유자 증명 키를 읽지 못했다($file)" }
+    $key = [Convert]::FromBase64String($line.Replace('-', '+').Replace('_', '/') + '=')
+    $token = & $sign $key 'ao-browser-runtime-token-v1'
+    return & $sign ([Text.Encoding]::UTF8.GetBytes($token)) 'ao-owner-proof-v1'
+}
+
 function Invoke-Api([string]$Method, [string]$Path, $Body = $null) {
     $req = @{ Method = $Method; Uri = "$Base$Path"; ContentType = 'application/json; charset=utf-8' }
+    if ($Method -ne 'GET' -and $Path -like '/managed-run*') { $req.Headers = @{ 'X-AO-Owner-Proof' = Get-OwnerProof } }
     if ($null -ne $Body) { $req.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 30 -Compress)) }
     try { return Invoke-RestMethod @req }
     catch {

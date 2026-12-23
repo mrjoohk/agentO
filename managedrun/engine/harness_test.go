@@ -51,7 +51,8 @@ func TestHelperProcess(t *testing.T) {
 	if log := os.Getenv("CHECK_ENV_LOG"); log != "" {
 		// What a check can see of the orchestrator's environment.
 		if fh, err := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
-			fmt.Fprintf(fh, "OPENAI_API_KEY=%q GIT_CONFIG_COUNT=%q\n", os.Getenv("OPENAI_API_KEY"), os.Getenv("GIT_CONFIG_COUNT"))
+			fmt.Fprintf(fh, "OPENAI_API_KEY=%q GIT_CONFIG_COUNT=%q daemon=%q\n", os.Getenv("OPENAI_API_KEY"), os.Getenv("GIT_CONFIG_COUNT"),
+				os.Getenv("AO_DATA_DIR")+os.Getenv("AO_RUN_FILE")+os.Getenv("AO_PORT"))
 			fh.Close()
 		}
 	}

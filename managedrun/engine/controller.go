@@ -210,6 +210,8 @@ type Controller struct {
 	// checks are the validations and reviews that run in the background
 	// (AsyncChecks, AsyncReviews).
 	checks checkBook
+	// turns are the clocks of the open turns, by attempt (limitTurn).
+	turns map[string]*turnClock
 }
 
 // New validates the dependencies and fills defaults.

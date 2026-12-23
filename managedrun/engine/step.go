@@ -224,7 +224,7 @@ func (c *Controller) taskBudgetHold(ctx context.Context, st *runState, tv *fact.
 	return true, err
 }
 
-func budgetHoldReason(bucket string) string { return "budget_exhausted:" + bucket }
+func budgetHoldReason(bucket string) string { return budget.HoldReason(bucket) }
 
 // reopenWaitedProducers finishes a contract-defect route whose producer
 // reopen was not recorded (a crash between the two facts): a consumer held
@@ -242,8 +242,12 @@ func (c *Controller) reopenWaitedProducers(ctx context.Context, st *runState) (b
 		if _, done := st.last(fact.TaskReopened, func(f fact.Fact) bool { return f.TaskID == producer && f.Seq > routeSeq }); done {
 			continue
 		}
+		var cause fact.Fact
+		if rf, ok := st.factBySeq(routeSeq); ok {
+			cause, _ = st.factBySeq(rf.Cause)
+		}
 		_, err := c.record(ctx, st.runID, fact.TaskReopened, producer, "", "", fact.TaskReopenedPayload{
-			Reason: "contract defect reported by " + tv.ID, Class: string(router.FContract), Bucket: budget.Reopen})
+			Reason: contractReopenReason(st, tv.ID, cause), Class: string(router.FContract), Bucket: budget.Reopen})
 		return true, err
 	}
 	return false, nil
@@ -739,6 +743,10 @@ func (c *Controller) sessionEnv(ctx context.Context, st *runState, task, attempt
 	return env, pf, false, nil
 }
 
+// daemonVars say where the daemon that runs the engine keeps its data and
+// listens. The checks of a project have no use for them (B12 F41).
+var daemonVars = []string{"AO_DATA_DIR", "AO_RUN_FILE", "AO_PORT"}
+
 // runChecks runs a validation in the managed environment: checks run code
 // the workers wrote (Deps.ValidationEnv).
 func (c *Controller) runChecks(ctx context.Context, req validate.Request) (validate.Result, error) {
@@ -746,7 +754,13 @@ func (c *Controller) runChecks(ctx context.Context, req validate.Request) (valid
 	if err != nil {
 		return validate.Result{}, err
 	}
-	req.Env = guardedEnv(c.d.ValidationEnv, pf)
+	base := c.d.ValidationEnv
+	if base == nil {
+		base = os.Environ()
+	}
+	opt := pf.Options()
+	opt.ExtraBlank = append(opt.ExtraBlank, daemonVars...)
+	req.Env = envguard.WorkerEnv(base, opt)
 	if vs := envguard.Verify(req.Env); len(vs) > 0 {
 		return validate.Result{}, fmt.Errorf("engine: validation environment fails verification: %+v", vs)
 	}

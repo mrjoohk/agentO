@@ -71,6 +71,25 @@ func TestRenderBriefDisputeAndClarifications(t *testing.T) {
 	}
 }
 
+// A task that was opened again is judged against the reason; a dispute
+// re-review still judges only the disputed findings (B12 F39).
+func TestRenderBriefReopened(t *testing.T) {
+	b := Brief{Mode: ModeFull, TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb",
+		Reopens: []Reopen{{By: "owner", Reason: "round half to even"}}}
+	const rule = "check that the change resolves them"
+	if got := RenderBrief(b); !strings.Contains(got, rule) || !strings.Contains(got, "\"reason\": \"round half to even\"") {
+		t.Fatalf("the reason is not in the brief:\n%s", got)
+	}
+	b.Mode = ModeDispute
+	if strings.Contains(RenderBrief(b), rule) {
+		t.Fatal("a dispute re-review was asked to check the reason")
+	}
+	b.Mode, b.Reopens = ModeFull, nil
+	if got := RenderBrief(b); strings.Contains(got, rule) || strings.Contains(got, "reopened_because") {
+		t.Fatalf("a task that was not opened again:\n%s", got)
+	}
+}
+
 // TestRenderBriefGuidance: the reviewer reads the guidance documents the
 // worker was told to follow. The text is a section of its own (not escaped
 // into the JSON brief), the rules for findings and the output format come
