@@ -39,7 +39,9 @@ func (c *Controller) reviewerVendors() []string {
 // independent and has to be.
 func (c *Controller) pickReviewer(st *runState, pt *plan.Task, tv *fact.TaskView) fact.ReviewParties {
 	workers := c.workersOf(st, tv.Attempt)
-	made := func(r string) fact.ReviewParties { return fact.ReviewParties{Reviewer: c.party(r), Workers: workers} }
+	made := func(r string) fact.ReviewParties {
+		return fact.ReviewParties{Reviewer: c.reviewer(r), Workers: workers}
+	}
 	order := c.d.ReviewerOrder
 	if len(order) == 1 {
 		return made(order[0])
@@ -95,7 +97,7 @@ func (c *Controller) pickReviewer(st *runState, pt *plan.Task, tv *fact.TaskView
 		case why == "":
 			why = fact.PassedLessLeft
 		}
-		p.Passed = append(p.Passed, fact.PassedReviewer{Party: other.Reviewer, Why: why})
+		p.Passed = append(p.Passed, fact.PassedReviewer{Party: c.party(r), Why: why})
 	}
 	return p
 }

@@ -515,3 +515,32 @@ func TestDeriveResumeWaitsForSlot(t *testing.T) {
 		t.Fatalf("sent: %+v", tv)
 	}
 }
+
+// CL-184: what is said of a reviewer's model, and that facts and texts made
+// before it was recorded stay as they are.
+func TestPartyModel(t *testing.T) {
+	for _, tc := range []struct {
+		p          Party
+		text, json string
+	}{
+		{Party{Binding: "r", Vendor: "openai"}, "r (openai)", `{"binding":"r","vendor":"openai"}`},
+		{Party{Binding: "r"}, "r (unknown provider)", `{"binding":"r"}`},
+		{Party{Binding: "r", Vendor: "google", ModelUse: ModelUse{Model: "gemini-4-neon-high"}}, "r (google, gemini-4-neon-high)", `{"binding":"r","vendor":"google","model":"gemini-4-neon-high"}`},
+		{Party{Binding: "r", ModelUse: ModelUse{Model: "m", Effort: "low"}}, "r (unknown provider, m, effort low)", `{"binding":"r","model":"m","effort":"low"}`},
+		{Party{Binding: "r", Vendor: "openai", ModelUse: ModelUse{Model: "m", CLIDefault: true}}, "r (openai, m, effort: its CLI's own setting)", `{"binding":"r","vendor":"openai","model":"m","cli_default":true}`},
+		{Party{Binding: "r", Vendor: "openai", ModelUse: ModelUse{Effort: "low", CLIDefault: true}}, "r (openai, model: its CLI's own setting, effort low)", `{"binding":"r","vendor":"openai","effort":"low","cli_default":true}`},
+		{Party{Binding: "r", Vendor: "openai", ModelUse: ModelUse{CLIDefault: true}}, "r (openai, model and effort: its CLI's own setting)", `{"binding":"r","vendor":"openai","cli_default":true}`},
+	} {
+		raw, err := json.Marshal(tc.p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.p.String() != tc.text || string(raw) != tc.json {
+			t.Errorf("%+v: %q %s", tc.p, tc.p.String(), raw)
+		}
+		var back Party
+		if err := json.Unmarshal(raw, &back); err != nil || back != tc.p {
+			t.Errorf("read back %+v, %v", back, err)
+		}
+	}
+}

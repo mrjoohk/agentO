@@ -1,0 +1,666 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 3381133951..2f61a1c6cd 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18422,6 +18422,16 @@ components:
+           description: AO harness of the binding, or custom for a configured command
+             line.
+           type: string
++        cliDefault:
++          description: What is left out of model and effort is decided by the CLI's
++            own settings, which AO does not know.
++          type: boolean
++        effort:
++          description: The reasoning effort it is told to use.
++          type: string
++        model:
++          description: The model a reviewer or the planner is told to run.
++          type: string
+         paid:
+           description: The binding bills an API; a task is never handed off to it.
+           type: boolean
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 90fe86ec09..ca64fa4072 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4093,6 +4093,10 @@ type ManagedRunBindingReadiness struct {
+ 	State   string `json:"state" enum:"ready,not_ready,unknown"`
+ 	Reason  string `json:"reason,omitempty"`
+ 	Paid    bool   `json:"paid,omitempty" description:"The binding bills an API; a task is never handed off to it."`
++	// Model, Effort and CLIDefault are of reviewers and the planner.
++	Model      string `json:"model,omitempty" description:"The model a reviewer or the planner is told to run."`
++	Effort     string `json:"effort,omitempty" description:"The reasoning effort it is told to use."`
++	CLIDefault bool   `json:"cliDefault,omitempty" description:"What is left out of model and effort is decided by the CLI's own settings, which AO does not know."`
+ }
+ 
+ // ManagedRunReadinessResponse lists the bindings of a project.
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index d7a7dffd5d..57359103b4 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -14,8 +14,11 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"time"
++	"unicode"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/clireview"
++	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+ )
+@@ -240,10 +243,14 @@ type PlanDefaults struct {
+ type ReviewerConfig struct {
+ 	Kind string `json:"kind,omitempty"`
+ 	Bin  string `json:"bin,omitempty"`
+-	// Model is the model kind agy runs, as "agy models" lists it: Antigravity
+-	// has models of several companies, and which one it is decides whether
+-	// the review is independent. The other kinds run their CLI's default.
+-	Model      string   `json:"model,omitempty"`
++	// Model is the model the CLI runs. Kind agy needs it, as "agy models"
++	// lists it: Antigravity has models of several companies, and which one it
++	// is decides whether the review is independent. Without it kinds claude
++	// and codex run what the user's own settings of the CLI say (F66).
++	Model string `json:"model,omitempty"`
++	// Effort is the reasoning effort of kinds claude and codex, left to the
++	// CLI's settings when empty. Kind agy has it in the model's name.
++	Effort     string   `json:"effort,omitempty"`
+ 	Argv       []string `json:"argv,omitempty"`
+ 	TimeoutSec int      `json:"timeout_sec,omitempty"`
+ 	// Vendor is the company of the model an argv runs ("openai",
+@@ -292,21 +299,47 @@ func (p ProjectConfig) reviewers() []string {
+ 	return []string{p.ReviewerBinding}
+ }
+ 
++// reviewEfforts are the reasoning efforts each kind takes.
++var reviewEfforts = map[string][]string{"claude": clireview.ClaudeEfforts, "codex": efforts}
++
++// modelName says whether s can be given to a CLI as a model's name: one word
++// that is not read as an option.
++func modelName(s string) bool {
++	return s != "" && !strings.ContainsFunc(s, unicode.IsSpace) && !strings.HasPrefix(s, "-")
++}
++
++// modelUse is what the CLI is told to run with, for the record of its reviews
++// (engine.Deps.ReviewerModel). Of an argv nothing is known.
++func (r ReviewerConfig) modelUse() fact.ModelUse {
++	if len(r.Argv) > 0 {
++		return fact.ModelUse{}
++	}
++	return fact.ModelUse{Model: r.Model, Effort: r.Effort, CLIDefault: r.Kind != "agy" && (r.Model == "" || r.Effort == "")}
++}
++
+ // check says what is missing of a headless CLI: a kind it knows, or an argv.
+ func (r ReviewerConfig) check() error {
+ 	switch {
+ 	case len(r.Argv) > 0:
+-		if r.Model != "" {
+-			return errors.New("model is for kind agy; an argv says itself what it runs")
++		if r.Model != "" || r.Effort != "" {
++			return errors.New("model and effort are for a kind; an argv says itself what it runs")
+ 		}
+ 	case r.Kind == "claude", r.Kind == "codex":
+-		if r.Model != "" {
+-			return fmt.Errorf("model is for kind agy; kind %s runs its CLI's default", r.Kind)
++		if r.Model != "" && !modelName(r.Model) {
++			return fmt.Errorf("model %q is not a model's name", r.Model)
++		}
++		// Claude Code only warns about an effort it does not know, and runs
++		// on its default one.
++		if known := reviewEfforts[r.Kind]; r.Effort != "" && !slices.Contains(known, r.Effort) {
++			return fmt.Errorf("effort %q of kind %s is not one of %s", r.Effort, r.Kind, strings.Join(known, ", "))
+ 		}
+ 	case r.Kind == "agy":
+-		if r.Model == "" || r.Model != strings.TrimSpace(r.Model) || strings.HasPrefix(r.Model, "-") {
++		if !modelName(r.Model) {
+ 			return errors.New("kind agy needs model, a name that \"agy models\" lists")
+ 		}
++		if r.Effort != "" {
++			return errors.New("effort is for kinds claude and codex; kind agy has it in the model's name")
++		}
+ 	default:
+ 		return errors.New("needs kind claude, codex or agy, or an argv")
+ 	}
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+index cb5962594c..4af0bd2742 100644
+--- a/backend/internal/service/managedrun/pool_test.go
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -362,7 +362,7 @@ func TestRunOnACandidateOfThePool(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	pr = f.waitPhase(t, run, fact.PhaseAwaitingApplyApproval)
+-	if !strings.Contains(string(pr.Run.FinalPackage.Package), "different_provider: worker codex.gpt-6.3-astra.high (openai), reviewer review-cli (anthropic)") {
++	if !strings.Contains(string(pr.Run.FinalPackage.Package), "different_provider: worker codex.gpt-6.3-astra.high (openai), reviewer review-cli (anthropic, model and effort: its CLI's own setting)") {
+ 		t.Fatalf("package %s", pr.Run.FinalPackage.Package)
+ 	}
+ 	if lint := string(create("codex.gpt-6-luna.medium", true).Lint); !strings.Contains(lint, plan.CodeProvider) || !strings.Contains(lint, "the owner excluded it") {
+diff --git a/backend/internal/service/managedrun/readiness.go b/backend/internal/service/managedrun/readiness.go
+index 3049807702..de0742dd24 100644
+--- a/backend/internal/service/managedrun/readiness.go
++++ b/backend/internal/service/managedrun/readiness.go
+@@ -42,6 +42,19 @@ type BindingReadiness struct {
+ 	Reason string `json:"reason,omitempty"`
+ 	// Paid marks a worker binding that bills an API (never a handoff target).
+ 	Paid bool `json:"paid,omitempty"`
++	// Model and Effort are what a reviewer or the planner is told to run with;
++	// CLIDefault says that what is empty of them is left to the CLI's own
++	// settings.
++	Model      string `json:"model,omitempty"`
++	Effort     string `json:"effort,omitempty"`
++	CLIDefault bool   `json:"cliDefault,omitempty"`
++}
++
++// headless is the readiness of a reviewer or of the planner.
++func headless(binding, role string, r ReviewerConfig, states map[string]CLIReadiness) BindingReadiness {
++	cli, use := cliOf(r), r.modelUse()
++	state, reason := stateOf(states, cli)
++	return BindingReadiness{Binding: binding, Role: role, CLI: cli, State: state, Reason: reason, Model: use.Model, Effort: use.Effort, CLIDefault: use.CLIDefault}
+ }
+ 
+ // ProjectReadiness lists the bindings of a project: workers by name, then
+@@ -208,15 +221,11 @@ func (s *Service) Readiness(ctx context.Context, projectID string) (ProjectReadi
+ 	}
+ 	for _, b := range cfg.reviewers() {
+ 		if r, ok := cfg.Reviewers[b]; ok {
+-			cli := cliOf(r)
+-			state, reason := stateOf(states, cli)
+-			out.Bindings = append(out.Bindings, BindingReadiness{Binding: b, Role: "reviewer", CLI: cli, State: state, Reason: reason})
++			out.Bindings = append(out.Bindings, headless(b, "reviewer", r, states))
+ 		}
+ 	}
+ 	if cfg.Planner != nil {
+-		cli := cliOf(cfg.Planner.ReviewerConfig)
+-		state, reason := stateOf(states, cli)
+-		out.Bindings = append(out.Bindings, BindingReadiness{Binding: PlannerBinding, Role: "planner", CLI: cli, State: state, Reason: reason})
++		out.Bindings = append(out.Bindings, headless(PlannerBinding, "planner", cfg.Planner.ReviewerConfig, states))
+ 	}
+ 	out.Pool = s.poolReadiness(ctx, cfg, acc.remote)
+ 	out.Usage = s.usageReadiness(ctx, cfg, acc.remote)
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 0e59d8bcdd..4c16057995 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -454,7 +454,7 @@ func TestProjectReadinessListsTheBindings(t *testing.T) {
+ 		{Binding: "worker-b", Role: "worker", CLI: "claude-code", State: CLINotReady, Reason: "not signed in", Paid: true},
+ 		{Binding: "worker-c", Role: "worker", CLI: "cursor", State: CLIUnknown, Reason: "not checked yet"},
+ 		{Binding: "worker-cli", Role: "worker", CLI: "codex", State: CLIReady},
+-		{Binding: "review-cli", Role: "reviewer", CLI: "claude-code", State: CLINotReady, Reason: "not signed in"},
++		{Binding: "review-cli", Role: "reviewer", CLI: "claude-code", State: CLINotReady, Reason: "not signed in", CLIDefault: true},
+ 		{Binding: PlannerBinding, Role: "planner", CLI: "custom", State: CLIUnknown, Reason: "a configured command line; AO does not check it"},
+ 	}
+ 	if len(r.Bindings) != len(want) {
+diff --git a/backend/internal/service/managedrun/reviewers_test.go b/backend/internal/service/managedrun/reviewers_test.go
+index 29923815ac..a6296ce22e 100644
+--- a/backend/internal/service/managedrun/reviewers_test.go
++++ b/backend/internal/service/managedrun/reviewers_test.go
+@@ -10,6 +10,7 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/aoagents/agent-orchestrator/managedrun/clireview"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+@@ -33,10 +34,28 @@ func TestReviewerOrderSetting(t *testing.T) {
+ 		"twice":                func(p *ProjectConfig) { p.ReviewerOrder = []string{"review-codex", "review-agy", "review-codex"} },
+ 		"kind agy needs model": func(p *ProjectConfig) { p.Reviewers["review-agy"] = ReviewerConfig{Kind: "agy"} },
+ 		"\"agy models\" lists": func(p *ProjectConfig) { p.Reviewers["review-agy"] = ReviewerConfig{Kind: "agy", Model: "--sandbox"} },
+-		"model is for kind agy;": func(p *ProjectConfig) {
+-			p.Reviewers["review-codex"] = ReviewerConfig{Kind: "codex", Model: "gpt-6-luna"}
++		"model \"--search\" is not a model's name": func(p *ProjectConfig) {
++			p.Reviewers["review-codex"] = ReviewerConfig{Kind: "codex", Model: "--search"}
++		},
++		"model \"claude opus\" is not a model's name": func(p *ProjectConfig) {
++			p.Reviewers["review-claude"] = ReviewerConfig{Kind: "claude", Model: "claude opus"}
++		},
++		"effort \"ultra\" of kind claude is not one of low, medium, high, xhigh, max": func(p *ProjectConfig) {
++			p.Reviewers["review-claude"] = ReviewerConfig{Kind: "claude", Effort: "ultra"}
++		},
++		"effort \"High\" of kind codex": func(p *ProjectConfig) {
++			p.Reviewers["review-codex"] = ReviewerConfig{Kind: "codex", Effort: "High"}
++		},
++		"kind agy has it in the model's name": func(p *ProjectConfig) {
++			p.Reviewers["review-agy"] = ReviewerConfig{Kind: "agy", Model: "gemini-4-neon-high", Effort: "high"}
++		},
++		"argv says itself": func(p *ProjectConfig) { p.Reviewers["script"] = ReviewerConfig{Argv: []string{"x"}, Model: "m"} },
++		"an argv says itself": func(p *ProjectConfig) {
++			p.Reviewers["script"] = ReviewerConfig{Argv: []string{"x"}, Effort: "low"}
++		},
++		"planner: effort \"none\"": func(p *ProjectConfig) {
++			p.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "claude", Effort: "none"}}
+ 		},
+-		"argv says itself":     func(p *ProjectConfig) { p.Reviewers["script"] = ReviewerConfig{Argv: []string{"x"}, Model: "m"} },
+ 		"claude, codex or agy": func(p *ProjectConfig) { p.Reviewers["review-agy"] = ReviewerConfig{Kind: "gemini"} },
+ 		"not the one of kind": func(p *ProjectConfig) {
+ 			p.Reviewers["review-agy"] = ReviewerConfig{Kind: "agy", Model: "gemini-4-neon-high", Vendor: "openai"}
+@@ -74,6 +93,59 @@ func TestAntigravityReviewer(t *testing.T) {
+ 	}
+ }
+ 
++// F66: the owner sets the model and the effort of a Claude or Codex reviewer
++// or planner; both reach its command, and the record says what was set and
++// what was left to the CLI.
++func TestReviewerModelAndEffort(t *testing.T) {
++	for _, tc := range []struct {
++		json string
++		argv string
++		use  fact.ModelUse
++	}{
++		{`{"kind":"codex","model":"gpt-6.3-astra","effort":"medium"}`, "codex exec --model gpt-6.3-astra -c model_reasoning_effort=medium --sandbox", fact.ModelUse{Model: "gpt-6.3-astra", Effort: "medium"}},
++		{`{"kind":"codex","effort":"low"}`, "codex exec -c model_reasoning_effort=low --sandbox", fact.ModelUse{Effort: "low", CLIDefault: true}},
++		{`{"kind":"codex"}`, "codex exec --sandbox", fact.ModelUse{CLIDefault: true}},
++		{`{"kind":"claude","bin":"C:/c.exe","model":"claude-sonnet-5-6","effort":"high"}`, "C:/c.exe -p --output-format text --permission-mode default --model claude-sonnet-5-6 --effort high --allowedTools", fact.ModelUse{Model: "claude-sonnet-5-6", Effort: "high"}},
++		{`{"kind":"claude","model":"sonnet"}`, "claude -p --output-format text --permission-mode default --model sonnet --allowedTools", fact.ModelUse{Model: "sonnet", CLIDefault: true}},
++		{`{"kind":"agy","model":"gemini-4-neon-high"}`, "agy --model gemini-4-neon-high ", fact.ModelUse{Model: "gemini-4-neon-high"}},
++		{`{"argv":["review.exe","-m","x"]}`, "review.exe -m x", fact.ModelUse{}},
++	} {
++		var r ReviewerConfig
++		if err := json.Unmarshal([]byte(tc.json), &r); err != nil {
++			t.Fatal(err)
++		}
++		if err := r.check(); err != nil {
++			t.Errorf("%s: %v", tc.json, err)
++		}
++		if got := strings.Join(reviewCommand(r).Argv, " "); !strings.HasPrefix(got, tc.argv) {
++			t.Errorf("%s runs %q, want %q", tc.json, got, tc.argv)
++		}
++		if r.modelUse() != tc.use {
++			t.Errorf("%s is recorded as %+v, want %+v", tc.json, r.modelUse(), tc.use)
++		}
++		planner := CLIPlanner(ProjectConfig{Planner: &PlannerConfig{ReviewerConfig: r}}).(clireview.Planner)
++		if got := strings.Join(planner.Commands[PlannerBinding].Argv, " "); !strings.HasPrefix(got, tc.argv) {
++			t.Errorf("%s as the planner runs %q", tc.json, got)
++		}
++	}
++}
++
++// What a reviewer runs with is the owner's policy too; a project that sets
++// nothing keeps the digest its open runs have.
++func TestReviewerModelIsPolicy(t *testing.T) {
++	cfg := reviewersOf("review-codex")
++	was := policyRef(cfg).Digest
++	if raw, _ := json.Marshal(cfg.Reviewers); strings.Contains(string(raw), "effort") {
++		t.Errorf("settings without an effort are written as %s", raw)
++	}
++	for _, r := range []ReviewerConfig{{Kind: "codex", Model: "gpt-6.3-astra"}, {Kind: "codex", Effort: "low"}} {
++		cfg.Reviewers["review-codex"] = r
++		if policyRef(cfg).Digest == was {
++			t.Errorf("%+v did not move the policy", r)
++		}
++	}
++}
++
+ // The order is the owner's policy, for it decides who judges the work; a
+ // project without one keeps the digest its open runs have.
+ func TestReviewerOrderIsPolicy(t *testing.T) {
+@@ -91,7 +163,9 @@ func TestReviewerOrderIsPolicy(t *testing.T) {
+ }
+ 
+ func TestReadinessListsEveryReviewer(t *testing.T) {
+-	cfg := reviewersOf("review-agy", "script", "review-codex")
++	cfg := reviewersOf("review-agy", "script", "review-codex", "review-claude")
++	cfg.Reviewers["review-codex"] = ReviewerConfig{Kind: "codex", Model: "gpt-6.3-astra", Effort: "low"}
++	cfg.Planner = &PlannerConfig{ReviewerConfig: ReviewerConfig{Kind: "claude", Effort: "high"}}
+ 	s := &Service{d: Deps{Config: Config{Projects: map[string]ProjectConfig{"mer": cfg}}, CLIReady: func(context.Context) map[string]CLIReadiness {
+ 		return map[string]CLIReadiness{"codex": {State: CLIReady}, "agy": {State: CLINotReady, Reason: "signed out"}}
+ 	}}, usage: newUsageCache()}
+@@ -99,15 +173,19 @@ func TestReadinessListsEveryReviewer(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	var got []string
++	var got, models []string
+ 	for _, b := range r.Bindings {
+ 		if b.Role == "reviewer" {
+ 			got = append(got, fmt.Sprintf("%s %s %s %s", b.Binding, b.CLI, b.State, strconvBool(s.reviewerReady(cfg, b.Binding))))
+ 		}
++		models = append(models, fmt.Sprintf("%s|%s|%s|%s", b.Binding, b.Model, b.Effort, strconvBool(b.CLIDefault)))
+ 	}
+-	if want := []string{"review-agy agy not_ready no", "script custom unknown yes", "review-codex codex ready yes"}; !slices.Equal(got, want) {
++	if want := []string{"review-agy agy not_ready no", "script custom unknown yes", "review-codex codex ready yes", "review-claude claude-code unknown yes"}; !slices.Equal(got, want) {
+ 		t.Fatalf("reviewers %q, want %q", got, want)
+ 	}
++	if want := []string{"worker-cli|||no", "review-agy|gemini-4-neon-high||no", "script|||no", "review-codex|gpt-6.3-astra|low|no", "review-claude|||yes", "planner||high|yes"}; !slices.Equal(models, want) {
++		t.Fatalf("models %q, want %q", models, want)
++	}
+ }
+ 
+ func strconvBool(b bool) string {
+@@ -145,6 +223,14 @@ func TestUsageOfAReviewer(t *testing.T) {
+ 			t.Errorf("%s: %q, want %q", binding, got, want)
+ 		}
+ 	}
++	// A model that is set counts with the limits of its own (F66); without one
++	// nobody knows which the CLI runs.
++	for model, want := range map[string]int{"": 1, "claude-opus-5-5": 2, "opus": 2, "claude-sonnet-5-6": 1} {
++		cfg.Reviewers["review-claude"] = ReviewerConfig{Kind: "claude", Model: model}
++		if got := in.reviewer("review-claude").State.Windows; len(got) != want {
++			t.Errorf("model %q is judged by %+v, want %d limits", model, got, want)
++		}
++	}
+ 	// The key is the one a worker on that login has: a limit it hits holds for
+ 	// the reviewer too.
+ 	if w := in.pairs("worker-cli", plan.RiskLow); w[0].Key != in.reviewer("review-codex").Key {
+@@ -205,6 +291,7 @@ func TestServicePicksTheReviewer(t *testing.T) {
+ 			cfg := f.svc.d.Config.Projects["mer"]
+ 			order := reviewersOf("review-codex", "review-claude", "review-agy")
+ 			cfg.ReviewerBinding, cfg.ReviewerOrder, cfg.Reviewers = "", order.ReviewerOrder, order.Reviewers
++			cfg.Reviewers["review-claude"] = ReviewerConfig{Kind: "claude", Model: "claude-sonnet-5-6"}
+ 			cfg.Assignment.Mode = AssignQuotaPace
+ 			f.svc.d.Config.Projects["mer"] = cfg
+ 			f.svc.d.Registry = func(context.Context) (Registry, error) { return registered(), nil }
+@@ -239,6 +326,11 @@ func TestServicePicksTheReviewer(t *testing.T) {
+ 			if r == nil {
+ 				t.Fatal("the task does not say who reviewed it")
+ 			}
++			// What it was told to run with is in the record (F66).
++			use := map[string]string{"review-agy": "google, gemini-4-neon-high", "review-claude": "anthropic, claude-sonnet-5-6, effort: its CLI's own setting"}[r.Reviewer.Binding]
++			if s := r.Reviewer.String(); s != r.Reviewer.Binding+" ("+use+")" {
++				t.Errorf("recorded as %q", s)
++			}
+ 			got := r.Reviewer.Binding
+ 			for _, p := range r.Passed {
+ 				got += fmt.Sprintf(" [{%s %s} %s]", p.Binding, p.Vendor, p.Why)
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 2d85505357..a4cd0fcd7a 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -235,9 +235,9 @@ func reviewCommand(r ReviewerConfig) clireview.Command {
+ 	case len(r.Argv) > 0:
+ 		c = clireview.Command{Argv: append([]string{}, r.Argv...)}
+ 	case r.Kind == "claude":
+-		c = clireview.Claude(r.Bin)
++		c = clireview.Claude(r.Bin, r.Model, r.Effort)
+ 	case r.Kind == "codex":
+-		c = clireview.Codex(r.Bin)
++		c = clireview.Codex(r.Bin, r.Model, r.Effort)
+ 	case r.Kind == "agy":
+ 		c = clireview.Agy(r.Bin, r.Model)
+ 	}
+@@ -290,7 +290,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	c, err := engine.New(engine.Deps{
+ 		Facts: noticingFacts{Store: s.d.Facts, project: projectID, hub: &s.changes}, Effects: s.d.Effects, Receipts: s.d.Receipts, Git: s.d.Git, Repo: rec.Path, Guidance: guide, Unmanaged: s.unmanagedOf(projectID), UnmanagedEvery: s.d.UnmanagedEvery, Policy: policyRef(cfg),
+ 		DataDir: filepath.Join(s.d.DataDir, "managedrun", projectID), Workspaces: ws, Worker: worker, Reviewer: reviewer,
+-		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, ReviewerOrder: cfg.ReviewerOrder, Vendor: vendorOf(cfg), WorkerRules: s.workerRules(cfg), Assignment: s.assignment(cfg),
++		Profiles: cfg.ValidationProfiles, RulesDigest: cfg.RulesDigest, ReviewerBinding: cfg.ReviewerBinding, ReviewerOrder: cfg.ReviewerOrder, Vendor: vendorOf(cfg), ReviewerModel: func(b string) fact.ModelUse { return cfg.Reviewers[b].modelUse() }, WorkerRules: s.workerRules(cfg), Assignment: s.assignment(cfg),
+ 		IgnoreCase: cfg.IgnoreCase, Clock: s.d.Now, Host: s.gate,
+ 		// Validations and reviews run in the background of the controller: a
+ 		// command, or another run of the project, does not wait for checks
+diff --git a/backend/internal/service/managedrun/vendors_test.go b/backend/internal/service/managedrun/vendors_test.go
+index 9e7c637b8f..60639766b9 100644
+--- a/backend/internal/service/managedrun/vendors_test.go
++++ b/backend/internal/service/managedrun/vendors_test.go
+@@ -51,8 +51,8 @@ func TestReviewerVendorSetting(t *testing.T) {
+ // plan that asks for one is not approvable there.
+ func TestFinalPackageNamesTheVendorsOfTheSettings(t *testing.T) {
+ 	for harness, want := range map[string]string{
+-		"codex":       "T01: different_provider: worker worker-cli (openai), reviewer review-cli (anthropic)",
+-		"claude-code": "T01: independent_session: worker worker-cli (anthropic), reviewer review-cli (anthropic)",
++		"codex":       "T01: different_provider: worker worker-cli (openai), reviewer review-cli (anthropic, model and effort: its CLI's own setting)",
++		"claude-code": "T01: independent_session: worker worker-cli (anthropic), reviewer review-cli (anthropic, model and effort: its CLI's own setting)",
+ 	} {
+ 		t.Run(harness, func(t *testing.T) {
+ 			f := newFixture(t)
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index e0157bbb8a..7c9a4fabb1 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6355,6 +6355,12 @@ export interface components {
+             binding: string;
+             /** @description AO harness of the binding, or custom for a configured command line. */
+             cli: string;
++            /** @description What is left out of model and effort is decided by the CLI's own settings, which AO does not know. */
++            cliDefault?: boolean;
++            /** @description The reasoning effort it is told to use. */
++            effort?: string;
++            /** @description The model a reviewer or the planner is told to run. */
++            model?: string;
+             /** @description The binding bills an API; a task is never handed off to it. */
+             paid?: boolean;
+             reason?: string;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 2ec90007d4..a23c4b1892 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1137,12 +1137,18 @@ describe("ManagedRunsView", () => {
+ 			{ binding: "worker-codex", role: "worker", cli: "codex", state: "ready" },
+ 			{ binding: "worker-b", role: "worker", cli: "claude-code", state: "not_ready", reason: "not signed in", paid: true },
+ 			{ binding: "planner", role: "planner", cli: "custom", state: "unknown", reason: "a configured command line; AO does not check it" },
++			{ binding: "review-codex", role: "reviewer", cli: "codex", state: "ready", model: "gpt-6.3-astra", effort: "medium" },
++			{ binding: "review-claude", role: "reviewer", cli: "claude-code", state: "ready", cliDefault: true },
+ 		];
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
+ 		const section = await screen.findByRole("region", { name: "CLI readiness" });
+ 		const rows = within(section).getAllByRole("listitem");
+-		expect(rows).toHaveLength(3);
++		expect(rows).toHaveLength(5);
++		// What a reviewer is told to run with, and what its CLI decides (F66); of a worker or a configured command nothing is said.
++		expect(rows[3]).toHaveTextContent(/gpt-6\.3-astra, effort medium/);
++		expect(rows[4]).toHaveTextContent(/model and effort left to its CLI/);
++		for (const row of rows.slice(0, 3)) expect(row).not.toHaveTextContent(/left to its CLI|effort/);
+ 		expect(rows[0]).toHaveTextContent("worker-codex");
+ 		expect(rows[0]).toHaveTextContent("ready");
+ 		expect(rows[1]).toHaveTextContent("not ready");
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index c4807f1576..853b3964d2 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
+ import { ConfirmDialog } from "./ConfirmDialog";
+ import { ManagedRunPlanGraph } from "./ManagedRunPlanGraph";
+ import { choiceNowText, choiceRecordedText, usageAssigns, usageWindowName } from "./managedRunChoice";
+-import { reviewText } from "./managedRunReview";
++import { modelText, reviewText } from "./managedRunReview";
+ import { taskWorkers, taskWorkersText } from "./managedRunTaskWorkers";
+ import { PLAN_GRAPH_MAX_TASKS } from "./managedRunPlanLayout";
+ import { ManagedRunPlanRequestDialog, ManagedRunPlanRequests } from "./ManagedRunPlanRequests";
+@@ -966,6 +966,7 @@ function ReadinessSection({ projectId }: { projectId: string }) {
+ 					<li key={`${binding.role}-${binding.binding}`} className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+ 						<span className="font-mono">{binding.binding}</span>
+ 						<span className="font-mono text-muted-foreground">{binding.cli}</span>
++						{modelText(t, binding) ? <span className="text-muted-foreground">{modelText(t, binding)}</span> : null}
+ 						<span className={binding.state === "not_ready" ? "text-destructive" : "text-muted-foreground"}>{t(`managedRuns.readiness.state.${binding.state}`, { defaultValue: binding.state })}</span>
+ 						{binding.paid ? <span className="text-muted-foreground">{t("managedRuns.readiness.paid")}</span> : null}
+ 						{binding.reason ? <span className="min-w-0 basis-full text-muted-foreground lg:basis-auto">{binding.reason}</span> : null}
+diff --git a/frontend/src/renderer/components/managedRunReview.test.ts b/frontend/src/renderer/components/managedRunReview.test.ts
+index db9793f43f..25a8fb8d1c 100644
+--- a/frontend/src/renderer/components/managedRunReview.test.ts
++++ b/frontend/src/renderer/components/managedRunReview.test.ts
+@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
+ import type { ManagedRunReview } from "../hooks/useManagedRuns";
+ import { appI18n } from "../i18n";
+ import { APP_LOCALES } from "../i18n/locales";
+-import { reviewText } from "./managedRunReview";
++import { modelText, reviewText } from "./managedRunReview";
+ 
+ const t = appI18n.getFixedT("en");
+ const by = (binding: string, vendor?: string) => ({ binding, vendor });
+@@ -28,6 +28,25 @@ describe("reviewText", () => {
+ 		expect(reviewText(t, review({ despite: "failed" }))).toMatch(/No reviewer was free, so it was asked all the same \(its review of this version could not be used\)\.$/);
+ 	});
+ 
++	it("says what the reviewer was told to run with and what was left to its CLI (F66)", () => {
++		const said = (over: object) => reviewText(t, review({ reviewer: { ...by("review-b", "anthropic"), ...over } })).replace(", from another company than the worker.", "");
++		expect(said({ model: "claude-sonnet-5-6", effort: "medium" })).toBe("Reviewer: review-b (anthropic, claude-sonnet-5-6, effort medium)");
++		expect(said({ model: "claude-sonnet-5-6", cli_default: true })).toBe("Reviewer: review-b (anthropic, claude-sonnet-5-6, effort left to its CLI)");
++		expect(said({ effort: "low", cli_default: true })).toBe("Reviewer: review-b (anthropic, model left to its CLI, effort low)");
++		expect(said({ cli_default: true })).toBe("Reviewer: review-b (anthropic, model and effort left to its CLI)");
++		// Antigravity's model names its effort, so nothing is left open.
++		expect(said({ model: "gemini-4-neon-high" })).toBe("Reviewer: review-b (anthropic, gemini-4-neon-high)");
++		expect(reviewText(t, review({ reviewer: { binding: "review-x", model: "m" } }))).toMatch(/^Reviewer: review-x \(m\), in a session of its own\./);
++		expect(modelText(t, {})).toBe("");
++		for (const locale of APP_LOCALES) {
++			const local = appI18n.getFixedT(locale);
++			const texts = [{ effort: "low" }, { effort: "low", cliDefault: true }, { model: "m", cliDefault: true }, { cliDefault: true }].map((use) => modelText(local, use));
++			expect(new Set(texts).size, locale).toBe(4);
++			expect(texts[1], locale).toContain("low");
++			for (const text of texts) expect(text, locale).not.toMatch(/\{\{|managedRuns\./);
++		}
++	});
++
+ 	it("fills every value of the sentences in every language", () => {
+ 		for (const locale of APP_LOCALES) {
+ 			const local = appI18n.getFixedT(locale);
+diff --git a/frontend/src/renderer/components/managedRunReview.ts b/frontend/src/renderer/components/managedRunReview.ts
+index 8d97a71e47..62e686143d 100644
+--- a/frontend/src/renderer/components/managedRunReview.ts
++++ b/frontend/src/renderer/components/managedRunReview.ts
+@@ -17,10 +17,20 @@ function standing({ reviewer, workers }: ManagedRunReview) {
+ 	return reviewer.vendor && workers.length > 0 && workers.every((worker) => worker.vendor) ? "managedRuns.review.independent" : "managedRuns.review.unknownCompany";
+ }
+ 
++/** What a reviewer or the planning agent is told to run with, and what is left to its CLI's own settings; empty when neither is known. */
++export function modelText(t: TFunction, { model, effort, cliDefault }: { model?: string; effort?: string; cliDefault?: boolean }): string {
++	if (cliDefault && !model && !effort) return t("managedRuns.review.model.own");
++	return [
++		model || (cliDefault ? t("managedRuns.review.model.ownModel") : ""),
++		effort ? t("managedRuns.review.model.effort", { effort }) : cliDefault ? t("managedRuns.review.model.ownEffort") : "",
++	].filter(Boolean).join(", ");
++}
++
+ /** Who reviewed a task, whether that is another company than its worker's, and which reviewers were passed over. */
+ export function reviewText(t: TFunction, review: ManagedRunReview): string {
+-	const { binding, vendor } = review.reviewer;
+-	const reviewer = vendor ? `${binding} (${vendor})` : binding;
++	const { binding, vendor, model, effort, cli_default: cliDefault } = review.reviewer;
++	const about = [vendor, modelText(t, { model, effort, cliDefault })].filter(Boolean).join(", ");
++	const reviewer = about ? `${binding} (${about})` : binding;
+ 	const passed = (review.passed ?? []).map((item) => `${item.binding} (${whyText(t, item.why)})`);
+ 	return [
+ 		t(standing(review), { reviewer }),
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index e0b3d54088..86ca6411b4 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -42,7 +42,8 @@ export type ManagedRunTask = {
+  * why this one would have been left out too, had another been free.
+  */
+ export type ManagedRunReview = {
+-	reviewer: { binding: string; vendor?: string };
++	/** model and effort are what the reviewer was told to run with; cli_default: what is absent of them was left to its CLI's own settings. */
++	reviewer: { binding: string; vendor?: string; model?: string; effort?: string; cli_default?: boolean };
+ 	workers: Array<{ binding: string; vendor?: string }>;
+ 	passed?: Array<{ binding: string; vendor?: string; why: string }>;
+ 	despite?: string;
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index e8d6b02735..e774f53c74 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3879,6 +3879,10 @@
+ 	"managedRuns.review.out.sameProvider": "kein anderes Unternehmen als der Worker",
+ 	"managedRuns.review.out.failed": "sein Review dieser Version war nicht verwendbar",
+ 	"managedRuns.review.out.lessLeft": "von seinem Abo ist weniger übrig",
++	"managedRuns.review.model.effort": "Aufwand {{effort}}",
++	"managedRuns.review.model.ownModel": "Modell laut CLI-Einstellung",
++	"managedRuns.review.model.ownEffort": "Aufwand laut CLI-Einstellung",
++	"managedRuns.review.model.own": "Modell und Aufwand laut CLI-Einstellung",
+ 	"managedRuns.changes.title": "Änderungen",
+ 	"managedRuns.changes.final": "Das finale Paket gegenüber der Basis: Genau das wird beim Freigeben angewendet.",
+ 	"managedRuns.changes.soFar": "Bisher integriert, gegenüber der Basis. Das finale Paket kann noch abweichen.",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index f1c331c874..f6cc657ce9 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3860,6 +3860,10 @@
+ 	"managedRuns.review.out.sameProvider": "not another company than the worker",
+ 	"managedRuns.review.out.failed": "its review of this version could not be used",
+ 	"managedRuns.review.out.lessLeft": "less of its subscription is left",
++	"managedRuns.review.model.effort": "effort {{effort}}",
++	"managedRuns.review.model.ownModel": "model left to its CLI",
++	"managedRuns.review.model.ownEffort": "effort left to its CLI",
++	"managedRuns.review.model.own": "model and effort left to its CLI",
+ 	"managedRuns.changes.title": "Changes",
+ 	"managedRuns.changes.final": "The final package against the base: this is what approving the apply applies.",
+ 	"managedRuns.changes.soFar": "Integrated so far, against the base. The final package may still differ.",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index cf7a314263..af9506bcf1 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3948,6 +3948,10 @@
+ 	"managedRuns.review.out.sameProvider": "no es de otra empresa que el worker",
+ 	"managedRuns.review.out.failed": "no se pudo usar su revisión de esta versión",
+ 	"managedRuns.review.out.lessLeft": "le queda menos de su suscripción",
++	"managedRuns.review.model.effort": "esfuerzo {{effort}}",
++	"managedRuns.review.model.ownModel": "modelo según su CLI",
++	"managedRuns.review.model.ownEffort": "esfuerzo según su CLI",
++	"managedRuns.review.model.own": "modelo y esfuerzo según su CLI",
+ 	"managedRuns.changes.title": "Cambios",
+ 	"managedRuns.changes.final": "El paquete final frente a la base: esto es lo que se aplica al aprobar.",
+ 	"managedRuns.changes.soFar": "Integrado hasta ahora, frente a la base. El paquete final aún puede diferir.",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 38a8ef4716..c52e077490 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3948,6 +3948,10 @@
+ 	"managedRuns.review.out.sameProvider": "pas une autre entreprise que le worker",
+ 	"managedRuns.review.out.failed": "sa revue de cette version n’a pas pu être utilisée",
+ 	"managedRuns.review.out.lessLeft": "il lui reste moins de son abonnement",
++	"managedRuns.review.model.effort": "effort {{effort}}",
++	"managedRuns.review.model.ownModel": "modèle laissé à sa CLI",
++	"managedRuns.review.model.ownEffort": "effort laissé à sa CLI",
++	"managedRuns.review.model.own": "modèle et effort laissés à sa CLI",
+ 	"managedRuns.changes.title": "Modifications",
+ 	"managedRuns.changes.final": "Le paquet final par rapport à la base : c'est ce qu'applique l'approbation.",
+ 	"managedRuns.changes.soFar": "Intégré jusqu'ici, par rapport à la base. Le paquet final peut encore différer.",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 9b6d36b279..291905e5c3 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3879,6 +3879,10 @@
+ 	"managedRuns.review.out.sameProvider": "ワーカーと別の会社ではない",
+ 	"managedRuns.review.out.failed": "この版のレビューを使用できませんでした",
+ 	"managedRuns.review.out.lessLeft": "残りの使用量が少ない",
++	"managedRuns.review.model.effort": "推論量 {{effort}}",
++	"managedRuns.review.model.ownModel": "モデルはCLIの設定に従う",
++	"managedRuns.review.model.ownEffort": "推論量はCLIの設定に従う",
++	"managedRuns.review.model.own": "モデルと推論量はCLIの設定に従う",
+ 	"managedRuns.changes.title": "変更",
+ 	"managedRuns.changes.final": "ベースに対する最終パッケージです。適用を承認するとこの内容が適用されます。",
+ 	"managedRuns.changes.soFar": "これまでに統合された内容です。最終パッケージは変わる可能性があります。",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index b5f765ce9c..9d0775592a 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3879,6 +3879,10 @@
+ 	"managedRuns.review.out.sameProvider": "worker와 다른 회사가 아님",
+ 	"managedRuns.review.out.failed": "이 버전의 리뷰를 쓸 수 없었음",
+ 	"managedRuns.review.out.lessLeft": "남은 사용량이 더 적음",
++	"managedRuns.review.model.effort": "추론 수준 {{effort}}",
++	"managedRuns.review.model.ownModel": "모델은 CLI 설정을 따름",
++	"managedRuns.review.model.ownEffort": "추론 수준은 CLI 설정을 따름",
++	"managedRuns.review.model.own": "모델과 추론 수준은 CLI 설정을 따름",
+ 	"managedRuns.changes.title": "변경",
+ 	"managedRuns.changes.final": "기준 대비 최종 패키지입니다. 적용을 승인하면 이 내용이 적용됩니다.",
+ 	"managedRuns.changes.soFar": "지금까지 통합된 내용입니다. 최종 패키지는 달라질 수 있습니다.",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index a2a3da3a1b..228ff5f74c 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3948,6 +3948,10 @@
+ 	"managedRuns.review.out.sameProvider": "não é de outra empresa que não a do worker",
+ 	"managedRuns.review.out.failed": "não foi possível usar a revisão dele desta versão",
+ 	"managedRuns.review.out.lessLeft": "resta menos da assinatura dele",
++	"managedRuns.review.model.effort": "esforço {{effort}}",
++	"managedRuns.review.model.ownModel": "modelo definido pela CLI",
++	"managedRuns.review.model.ownEffort": "esforço definido pela CLI",
++	"managedRuns.review.model.own": "modelo e esforço definidos pela CLI",
+ 	"managedRuns.changes.title": "Alterações",
+ 	"managedRuns.changes.final": "O pacote final em relação à base: é isto que a aprovação aplica.",
+ 	"managedRuns.changes.soFar": "Integrado até agora, em relação à base. O pacote final ainda pode mudar.",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 1253380382..23c2724c52 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3861,6 +3861,10 @@
+ 	"managedRuns.review.out.sameProvider": "与执行者并非不同公司",
+ 	"managedRuns.review.out.failed": "其对此版本的审查无法使用",
+ 	"managedRuns.review.out.lessLeft": "剩余用量更少",
++	"managedRuns.review.model.effort": "推理强度 {{effort}}",
++	"managedRuns.review.model.ownModel": "模型由其 CLI 决定",
++	"managedRuns.review.model.ownEffort": "推理强度由其 CLI 决定",
++	"managedRuns.review.model.own": "模型和推理强度由其 CLI 决定",
+ 	"managedRuns.changes.title": "更改",
+ 	"managedRuns.changes.final": "最终包相对于基线的更改:批准应用后将应用这些内容。",
+ 	"managedRuns.changes.soFar": "目前已集成的内容(相对于基线)。最终包仍可能不同。",

@@ -123,6 +123,10 @@ type Deps struct {
 	// ReviewerReady says whether a reviewer's CLI is installed and signed in;
 	// it is asked when there are several. Nil: every one counts as ready.
 	ReviewerReady func(binding string) bool
+	// ReviewerModel is the model and the reasoning effort a reviewer's command
+	// is told to run with, for the record of its reviews (CL-184). Nil:
+	// nothing is recorded of them.
+	ReviewerModel func(binding string) fact.ModelUse
 	// Vendor is the company of a binding's model, for workers and reviewers
 	// ("openai", "anthropic"; "" when it is not known; nil: none is). A review
 	// counts as from a different

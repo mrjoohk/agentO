@@ -19,6 +19,15 @@ func (c *Controller) party(binding string) fact.Party {
 	return fact.Party{Binding: binding, Vendor: c.vendor(binding)}
 }
 
+// reviewer is a reviewer that is asked now, with what it is told to run with.
+func (c *Controller) reviewer(binding string) fact.Party {
+	p := c.party(binding)
+	if c.d.ReviewerModel != nil {
+		p.ModelUse = c.d.ReviewerModel(binding)
+	}
+	return p
+}
+
 func vendorsOf(ps []fact.Party) []string {
 	out := make([]string, 0, len(ps)+1)
 	for _, p := range ps {
@@ -64,6 +73,7 @@ func (c *Controller) workersOf(st *runState, attempt string) []fact.Party {
 // changes the reviewer and retries (the review is asked for again, not the
 // worker), or restarts or abandons the task.
 func (c *Controller) holdReviewer(ctx context.Context, st *runState, tv *fact.TaskView, p fact.ReviewParties) (bool, error) {
+	p.Reviewer.ModelUse = fact.ModelUse{} // it does not review
 	detail := p.String()
 	for _, r := range c.d.ReviewerOrder {
 		if r != p.Reviewer.Binding {

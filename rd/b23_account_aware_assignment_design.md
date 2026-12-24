@@ -172,8 +172,8 @@
   },
   "reviewer_order": ["review-claude", "review-codex", "review-agy"],
   "reviewers": {
-    "review-claude": { "kind": "claude" },
-    "review-codex": { "kind": "codex" },
+    "review-claude": { "kind": "claude", "model": "claude-sonnet-5-6", "effort": "high" },
+    "review-codex": { "kind": "codex", "effort": "medium" },
     "review-agy": { "kind": "agy", "model": "gemini-4-neon-high" }
   },
   "assignment": {
@@ -195,7 +195,8 @@
 | `pool.exclude` | 뺄 CLI, AO 계정 ID, 모델(`*` 가능) | 없음 |
 | `pool.default` | 설명이 없어도 오케스트레이터에게 주는 후보. 설명으로 정할 수 없을 때 시작할 수 있는 첫째를 쓰라고 한다 | 오케스트레이터에게 준 것 가운데 첫째 |
 | `reviewer_order` | 리뷰어 여럿을 소유자의 순서로(S6). `reviewer_binding`(하나)과 함께 적으면 설정 오류 | `reviewer_binding` 하나 |
-| `reviewers.<이름>.model` | `kind`가 `agy`일 때 돌릴 모델(`agy models`의 이름). 꼭 적는다: 모델이 회사를 정한다. 다른 `kind`에는 적을 수 없다(그 CLI의 기본 모델) | `agy`면 설정 오류 |
+| `reviewers.<이름>.model` | `kind`가 `agy`일 때 돌릴 모델(`agy models`의 이름). 꼭 적는다: 모델이 회사를 정한다. `claude`와 `codex`에는 적어도 되고 안 적어도 된다(CL-184). `argv`에는 적을 수 없다 | `agy`면 설정 오류, 나머지는 그 CLI의 설정 |
+| `reviewers.<이름>.effort` | `claude`(low, medium, high, xhigh, max)와 `codex`(none ~ ultra)의 추론 강도(CL-184). `agy`는 모델 이름에 들어 있어 적을 수 없다. `planner`에도 `model`과 `effort`를 같은 규칙으로 적는다 | 그 CLI의 설정 |
 | `assignment.mode` | `fixed`(첫 후보와 AO의 기본 계정), `shadow`(`fixed`로 배정하고 골랐을 곳을 기록), `quota_pace`(규칙으로 배정) | `fixed` |
 
 같은 모델이 두 CLI에 있으면(`claude-opus-5-5`는 Claude Code에도 Antigravity에도 있다) 이름이 다르므로(`claude-opus-5-5-high`) 설명도 따로 적는다. 설정은 저장소 밖에 있어 worker가 바꿀 수 없다(CL-58). 계정은 ID로만 적고 이메일은 적지 않는다.
@@ -437,7 +438,7 @@ choice { mode, fit, score, window, remaining, resets_at, read_at,
 | S3 | Antigravity worker 연결(띄우기, 준비 상태, 권한, 키). **끝남.** 실제 worker는 S7에서 봄 | 시험만 할 때는 없음 | T-AQ8~T-AQ10 |
 | S4 | 상태 읽기 셋, 화면, `shadow` 기록. **끝남** | 없음 | T-AQ11, T-AQ12 |
 | S5 | `quota_pace` 배정, 한도 묶음 회로, 인계 순위, 모델 때문에 시작하지 못한 때. **끝남**(실제 worker는 S7에서 봄) | 없음 | T-AQ13~T-AQ16, T-AQ24, T-AQ25 |
-| S6 | 리뷰어 고르기, Antigravity 리뷰어·계획 에이전트. **끝남**(Antigravity의 실제 리뷰는 한 번 시켜 보니 결과 없이 끝남: F65. 고침 CL-183, 다시 시킨 리뷰는 제대로 끝남: 6.135. 규칙이 고른 실제 Run과 실제 계획: 6.136. Codex·Claude 리뷰어의 모델과 강도를 정하지 못함: F66) | 시험은 없음. 실제 호출은 묻고 한다 | T-AQ17 |
+| S6 | 리뷰어 고르기, Antigravity 리뷰어·계획 에이전트. **끝남**(Antigravity의 실제 리뷰는 한 번 시켜 보니 결과 없이 끝남: F65. 고침 CL-183, 다시 시킨 리뷰는 제대로 끝남: 6.135. 규칙이 고른 실제 Run과 실제 계획: 6.136. Codex·Claude 리뷰어의 모델과 강도: F66, b94에서 고침, CL-184) | 시험은 없음. 실제 호출은 묻고 한다 | T-AQ17 |
 | S7 | 실측: 세 계정이 모두 후보인 Run 하나. **끝남**(6.118) | **있음. 묻고 한다** | T-AQ18, T-AQ26 |
 
 S2까지 하면 오케스트레이터가 고른 모델로 실제로 돈다(각 태스크의 첫 후보, AO의 기본 계정). Claude worker의 첫 실측(B12의 남은 일)은 S7이 겸했다.

@@ -394,7 +394,8 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F58 | 21차에서 봄. 기준선 항목에서 원래 있던 실패가 "New failures"로, 이유가 `regression`으로 보인다. 바로 위의 설명("What fails here already is not counted against a task")과 어긋난다. 원인: 기준선은 비교할 앞 결과가 없어 `validate`가 실패한 시험을 모두 `diff.new`에 넣고, 화면은 종류를 가리지 않고 그대로 보인다. 태스크의 판정은 맞았다(원래 있던 실패를 새 실패로 세지 않음) | **고침(2026-12-23, 화면 b93, CL-182, 6.132)**: 기준선의 실패는 "Already failing"("이미 있던 실패")으로 적고 이유 `regression`은 보이지 않는다. 기록과 API의 값은 그대로다. 실제 daemon의 기준선을 개발 서버 화면에서 확인 |
 | F59 | 21차의 정리에서 봄. Codex worker가 pytest를 돌린 작업 트리를 `cleanup`이 지우지 못한다(`git clean`: `.pytest_cache`를 열 수 없음). 정리는 멈추지 않고 그 작업 트리와 브랜치만 이유와 함께 남긴다. 원인: Python 3.15의 `mkdtemp`는 Windows에서 만든 계정·관리자·SYSTEM만 열 수 있는 폴더를 만들고, pytest는 `.pytest_cache`를 그것으로 만든다. Codex의 sandbox는 worker의 명령을 다른 Windows 계정으로 돌리므로, 관리자 권한이 아닌 사용자는 그 폴더를 지울 수 없다. 이 폴더는 엔진의 제외 목록(`**/.pytest_cache/**`)에 있어 결과에는 영향이 없었다 | **고침(2026-12-23, b93, CL-182, 6.132)**: Python 프로젝트의 worker 작업 트리에 `.pytest_cache`를 보통 폴더로 미리 만들어 둔다(Windows만). pytest는 있는 폴더를 그대로 쓰므로 정리가 지울 수 있다. 캐시를 끄는 방법은 `--lf`를 쓰는 프로젝트를 깨뜨려서 쓰지 않았다. 다른 계정이 닫은 폴더가 그래도 남으면 정리가 그 폴더와 이유를 적는다. 실제 Codex sandbox로 확인(모델 호출 없음). 21차에서 남은 폴더는 관리자만 지울 수 있다 |
 | F65 | Antigravity에게 실제 리뷰를 한 번 시키며(2026-12-23, 6.133) 봄. 리뷰가 결과 없이 끝난다: 종료 코드 0, 출력 0바이트. 헤드리스 `agy`는 허락이 필요한 명령을 거절하면서 턴 전체를 취소하는데, 리뷰 지시문은 `git diff`를 쓰라고 한다. 엔진은 쓸 수 없는 리뷰로 읽으므로 승인으로 새지는 않는다. 엔진은 같은 후보를 한 번 더 리뷰한다: 리뷰어가 여럿이면 다음 리뷰어가 하고, Antigravity 하나뿐이면 두 번째도 같게 끝나 태스크가 멈춘다(코드로 본 것) | **고침**(2026-12-24, CL-183, 6.134, 엔진만): 변경 내용을 지시문에 넣고 명령을 부르지 말라고 알린다. 계획 에이전트에도 같은 규칙을 붙인다. `--settings`로 git만 허용하는 길은 이어 쓴 명령에 통하는지 알 수 없어 쓰지 않았다. 실제 리뷰 한 번으로 확인함(2026-12-24, 6.135): 명령을 부르지 않고 끝까지 답했고 심은 결함 둘을 찾았다. 실제 Run의 리뷰 둘과 계획 하나도 제대로 끝남(12-24, 22차 6.136): `planner`에도 써도 된다 |
-| F66 | 22차에서 봄(2026-12-24, 6.136). 설정으로 Codex와 Claude 리뷰어의 모델과 추론 강도를 정할 수 없고(`model`은 `agy`에만 있음), 무엇으로 리뷰했는지 원장에도 남지 않는다. CLI의 기본값, 곧 사용자의 개인 설정을 따른다. 22차의 Codex 리뷰 둘은 `xhigh`로 돌았다. 판정에는 문제가 없었다 | 고치지 않음. 결정이 필요하다: 설정에 모델과 강도를 두고 사실에 남길지, CLI의 기본값을 따를지. Codex 리뷰를 많이 돌릴 때는 `~/.codex/config.toml`의 값을 먼저 본다 |
+| F66 | 22차에서 봄(2026-12-24, 6.136). 설정으로 Codex와 Claude 리뷰어의 모델과 추론 강도를 정할 수 없고(`model`은 `agy`에만 있음), 무엇으로 리뷰했는지 원장에도 남지 않는다. CLI의 기본값, 곧 사용자의 개인 설정을 따른다. 22차의 Codex 리뷰 둘은 `xhigh`로 돌았다. 판정에는 문제가 없었다 | 고침(2026-12-24, CL-184, b94, 6.137). `reviewers.<이름>`과 `planner`에 `model`과 `effort`를 적는다(예: `{"kind": "codex", "model": "gpt-6.3-astra", "effort": "medium"}`). 적지 않은 것은 전처럼 CLI의 설정을 따르고, 무엇으로 시켰는지는 사실·최종 패키지·화면에 남는다. 시험으로만 봤다: 실제 리뷰는 아직이다 |
+| F67 | F66을 확인하다 봄(2026-12-24, 6.137). `managedrun/config.json`이 틀리면(모르는 강도, 없는 리뷰어 이름, JSON 오류) daemon은 "managed runs disabled: settings unreadable"과 이유를 로그에만 적고 모든 프로젝트의 관리 실행을 끈다. API와 화면은 "관리 실행 설정이 없다"고만 해서 무엇이 틀렸는지 알 수 없다. b16부터 그랬다 | 고치지 않음. 그때는 daemon의 로그에서 `settings unreadable`을 찾는다. 고친다면 그 이유를 API의 답과 화면에 그대로 보인다 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -827,6 +828,6 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
 
 알아 둘 것:
 - 어느 리뷰어가 왜 뽑혔는지는 `ReviewCompleted`의 `parties`에 있다(`reviewer`, `workers`, `passed`의 `why`).
-- `codex exec`로 돈 리뷰의 모델과 강도는 `~/.codex/sessions`의 기록에만 있다(F66). Antigravity의 리뷰와 계획은 `~/.gemini/antigravity-cli/brain`에 남는다.
+- `codex exec`로 돈 리뷰가 실제로 쓴 모델과 강도는 `~/.codex/sessions`의 기록에 있다. b94부터는 설정에 적은 값이 `parties.reviewer`에도 남는다(F66). Antigravity의 리뷰와 계획은 `~/.gemini/antigravity-cli/brain`에 남는다.
 - 리뷰는 한 번에 하나만 돈다. 태스크가 작으면 리뷰가 시간의 대부분이다(이번에는 68%).
 - Codex worker의 세션 하나와 Codex 리뷰의 기록 둘이 `~/.codex`에 남아 있다. 보관은 사용자가 정한다.

@@ -31,6 +31,7 @@ func TestHelperProcess(t *testing.T) {
 		// Proof of what it got: the brief on stdin, the work tree, the env.
 		_ = os.WriteFile(filepath.Join(os.Getenv("CLIREVIEW_OUT"), "seen.txt"),
 			[]byte(fmt.Sprintf("%s\n%s\n%s", wd, os.Getenv("SECRET_KEY"), in)), 0o600)
+		_ = os.WriteFile(filepath.Join(os.Getenv("CLIREVIEW_OUT"), "effort.txt"), []byte(os.Getenv("CLAUDE_CODE_EFFORT_LEVEL")), 0o600)
 		fmt.Println("Looked at the diff. Tool output: {\"verdict\": \"changes\", \"findings\": []} was quoted.")
 		fmt.Println(`{"verdict": "approve", "per_req": {"REQ-1": "met"}, "findings": [{"id": "F1", "severity": "nit", "claim": "naming"}]}`)
 	case "empty":
@@ -189,10 +190,10 @@ func (g *countingGit) Run(ctx context.Context, c gitx.Cmd) (gitx.Result, error) 
 }
 
 func TestDefaultCommands(t *testing.T) {
-	if clireview.Claude("").NoCommands || clireview.Codex("").NoCommands {
+	if clireview.Claude("", "", "").NoCommands || clireview.Codex("", "", "").NoCommands {
 		t.Fatal("a reviewer that can read with git is kept from it")
 	}
-	c := clireview.Claude("")
+	c := clireview.Claude("", "", "")
 	joined := strings.Join(c.Argv, " ")
 	for _, want := range []string{"claude -p", "--permission-mode default", "--allowedTools Read,Grep,Glob,Bash(git diff:*)", "--disallowedTools Edit,Write"} {
 		if !strings.Contains(joined, want) {
@@ -202,9 +203,65 @@ func TestDefaultCommands(t *testing.T) {
 	if strings.Contains(joined, "bypass") {
 		t.Fatalf("claude argv bypasses permissions: %q", joined)
 	}
-	x := strings.Join(clireview.Codex("").Argv, " ")
+	x := strings.Join(clireview.Codex("", "", "").Argv, " ")
 	if !strings.Contains(x, "exec --sandbox read-only") || !strings.HasSuffix(x, " -") {
 		t.Fatalf("codex argv %q", x)
+	}
+}
+
+// CL-184: a model and an effort go into the command, each on its own; without
+// them the command is the one of before, and the user's settings decide.
+func TestCommandsWithModelAndEffort(t *testing.T) {
+	claude := " --allowedTools " + strings.Join(clireview.ReadTools, ",") + " --disallowedTools " + strings.Join(clireview.WriteTools, ",")
+	const codex = " --sandbox read-only --skip-git-repo-check --color never -"
+	for _, tc := range []struct {
+		make          func(bin, model, effort string) clireview.Command
+		model, effort string
+		want          string
+	}{
+		{clireview.Claude, "", "", "claude -p --output-format text --permission-mode default" + claude},
+		{clireview.Claude, "sonnet", "", "claude -p --output-format text --permission-mode default --model sonnet" + claude},
+		{clireview.Claude, "", "high", "claude -p --output-format text --permission-mode default --effort high" + claude},
+		{clireview.Claude, "sonnet", "high", "claude -p --output-format text --permission-mode default --model sonnet --effort high" + claude},
+		{clireview.Codex, "", "", "codex exec" + codex},
+		{clireview.Codex, "gpt-6.3-astra", "", "codex exec --model gpt-6.3-astra" + codex},
+		{clireview.Codex, "", "medium", "codex exec -c model_reasoning_effort=medium" + codex},
+		{clireview.Codex, "gpt-6.3-astra", "medium", "codex exec --model gpt-6.3-astra -c model_reasoning_effort=medium" + codex},
+	} {
+		if got := strings.Join(tc.make("", tc.model, tc.effort).Argv, " "); got != tc.want {
+			t.Errorf("%q %q:\n got %s\nwant %s", tc.model, tc.effort, got, tc.want)
+		}
+	}
+}
+
+// The variable that wins over --effort is kept from Claude Code when an
+// effort is set, and only then; the rest of the environment stays.
+func TestDroppedVariables(t *testing.T) {
+	if d := clireview.Claude("", "sonnet", "").DropEnv; len(d) != 0 {
+		t.Fatalf("without an effort the user's variable is dropped: %q", d)
+	}
+	r, out := helper(t, "ok", 0)
+	c := r.Commands["review-cli"]
+	c.DropEnv = clireview.Claude("", "", "low").DropEnv
+	r.Commands["review-cli"] = c
+	req := request(t, "ok", out)
+	req.Env = append(req.Env, "SECRET_KEY=kept", "claude_code_effort_level=max", "CLAUDE_CODE_EFFORT_LEVEL=max")
+	before := len(req.Env)
+	if _, err := r.Review(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	seen, err := os.ReadFile(filepath.Join(out, "seen.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.SplitN(string(seen), "\n", 3); lines[1] != "kept" {
+		t.Fatalf("the environment is not the given one: %q", lines[1])
+	}
+	if e, err := os.ReadFile(filepath.Join(out, "effort.txt")); err != nil || string(e) != "" {
+		t.Fatalf("the variable reached the program: %q, %v", e, err)
+	}
+	if len(req.Env) != before || req.Env[before-1] != "CLAUDE_CODE_EFFORT_LEVEL=max" {
+		t.Fatal("the request's environment was changed")
 	}
 }
 

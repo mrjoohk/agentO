@@ -1443,6 +1443,22 @@ CL-59의 "loopback이면 `local-owner`"를 고친다. 같은 PC의 어느 프로
 - 확인: `evaluation_plan.md` 6.134. 엔진(`review/inline.go`, `review/prompt.go`, `clireview/clireview.go`, `engine/ports.go`·`task.go`)만 바뀐다. AO patch는 없다.
 - 실제 Antigravity 리뷰 한 번으로 봄(2026-12-24, 6.135): 명령 없이 끝까지 답했다. 실제 계획도 한 번 봄(2026-12-24, 22차 6.136): 첫 시도에 쓸 수 있는 계획을 냈다. 이제 `planner`에도 쓸 수 있다.
 
+### CL-184 리뷰어의 모델과 추론 강도를 설정으로 정하고 기록에 남김 (F66, 2026-12-24)
+
+사용자 결정: "F66 고침"(리뷰어마다 적을 수 있게 하고, 적지 않으면 CLI의 기본값을 따르고, 무엇으로 리뷰했는지 Run 기록과 최종 패키지에 남긴다). 구독은 쓰지 않는다. 정한 것:
+
+1. `reviewers.<이름>`과 `planner`에 `model`과 `effort`를 적는다. `kind`가 `claude`나 `codex`면 둘 다 선택이고 하나만 적어도 된다. 적지 않은 것은 전처럼 그 CLI의 설정, 곧 사용자의 개인 설정을 따르고 명령도 전과 같다.
+2. `agy`는 전처럼 `model`이 있어야 하고 `effort`는 거절한다: 강도가 모델 이름에 들어 있다. `argv`에는 둘 다 적을 수 없다: 무엇을 돌리는지는 그 명령이 정한다.
+3. 강도의 이름은 설정을 읽을 때 확인한다(`claude`: low~max, `codex`: none~ultra). Claude Code는 모르는 이름을 경고만 하고 자기 기본값으로 돌기 때문이다. 모델 이름은 모양만 본다(빈칸이 없고 `-`로 시작하지 않음): 없는 모델이면 CLI가 실패하고, 쓸 수 없는 리뷰로 기록된다(CL-88. 리뷰어가 여럿이면 다음 리뷰어로 간다: CL-180).
+4. Claude에 강도를 적으면 환경 변수 `CLAUDE_CODE_EFFORT_LEVEL`을 빼고 부른다. 그 변수가 `--effort`보다 앞서기 때문이다(Claude Code 문서). 적지 않으면 건드리지 않는다.
+5. Codex의 강도는 `-c model_reasoning_effort=<강도>`로 준다. `exec`에 강도만의 옵션이 없다. 0.179.0의 도움말은 `-c`를 "Deprecated"라고 적지만 두 버전 모두 듣는다. 옵션이 없어지면 Codex가 명령을 거절해 리뷰가 실패하므로 소리 없이 달라지지는 않는다.
+6. 기록은 사실 `ReviewCompleted`의 `parties.reviewer`에 `model`, `effort`, `cli_default`(적지 않은 것이 있어 CLI의 설정에 맡김)로 남고, 태스크와 최종 패키지의 리뷰 독립성 줄에 나온다. **시킨 것**의 기록이다. CLI가 실제로 무엇을 썼는지, 맡긴 값이 무엇이었는지는 host가 읽지 않는다. 실제로 리뷰한 리뷰어에게만 적는다.
+7. 앞 버전이 남긴 사실과 그 최종 패키지의 글은 한 글자도 바뀌지 않는다: 새 칸은 비면 적지 않는다.
+8. 두 칸은 소유자 정책의 digest에 들어간다(리뷰어 설정은 전부터 들어갔다). 적은 프로젝트만 바뀌고, 그때 열려 있던 Run은 다른 리뷰어 설정처럼 정책 변경으로 다뤄진다(CL-96).
+9. 모델을 적은 Claude 리뷰어는 그 모델만의 한도도 함께 보고 견준다. 적지 않으면 전처럼 모두의 한도만 본다.
+
+- 확인: `evaluation_plan.md` 6.137. 엔진(`clireview`, `fact/payload.go`, `engine/independence.go`·`reviewer.go`·`controller.go`)과 AO patch b94.
+
 ## 2. 소스 확인으로 정리된 사항 (M0)
 
 근거 줄은 `m0_upstream_findings.md`에 있다.

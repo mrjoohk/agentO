@@ -337,6 +337,8 @@ type world struct {
 	// which can start.
 	reviewers     []string
 	reviewerReady func(binding string) bool
+	// models is what each reviewer is told to run with.
+	models map[string]fact.ModelUse
 }
 
 func newWorld(t *testing.T, limit int, files map[string]string) *world {
@@ -402,8 +404,13 @@ func (w *world) controllerWith(git gitx.Runner, facts fact.Store, extra map[stri
 	if w.receiptStore != nil {
 		receipts = w.receiptStore
 	}
+	var reviewerModel func(binding string) fact.ModelUse
+	if w.models != nil {
+		reviewerModel = func(b string) fact.ModelUse { return w.models[b] }
+	}
 	c, err := engine.New(engine.Deps{
-		Facts: facts, Effects: w.effects, Receipts: receipts, Git: git, Repo: w.repo.Dir, DataDir: w.dataDir, Workspaces: w.workspaces,
+		ReviewerModel: reviewerModel,
+		Facts:         facts, Effects: w.effects, Receipts: receipts, Git: git, Repo: w.repo.Dir, DataDir: w.dataDir, Workspaces: w.workspaces,
 		Worker: worker, Reviewer: reviewer, Profiles: profiles,
 		RulesDigest: rulesDigest, ReviewerBinding: "review-cli", ReviewerOrder: w.reviewers, ReviewerReady: w.reviewerReady, Clock: w.clock, Host: w.host,
 		AsyncChecks: w.async || asyncSuite, RunValidations: w.runValidationsOrSuite(), AsyncReviews: w.asyncReviews || asyncSuite, ChecksDone: w.checksDone, ChecksStarted: w.checksStarted, WaitsChanged: w.waitsChanged,

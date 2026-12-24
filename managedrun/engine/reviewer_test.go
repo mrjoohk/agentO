@@ -94,6 +94,38 @@ func TestE2EReviewerFollowsTheWorkersCompany(t *testing.T) {
 	}
 }
 
+// CL-184: the fact, the task and the final package say what the reviewer was
+// told to run with, and what was left to its CLI's own settings. It is said of
+// the one that reviewed only, and nothing is said where the host knows nothing.
+func TestE2EReviewerModelIsRecorded(t *testing.T) {
+	own := fact.ModelUse{CLIDefault: true}
+	for name, tc := range map[string]struct {
+		use fact.ModelUse
+		pkg string
+	}{
+		"model and effort": {fact.ModelUse{Model: "claude-sonnet-5-6", Effort: "medium"}, "review-b (anthropic, claude-sonnet-5-6, effort medium)"},
+		"left to the CLI":  {own, "review-b (anthropic, model and effort: its CLI's own setting)"},
+		"not known":        {fact.ModelUse{}, "review-b (anthropic)"},
+	} {
+		w := reviewed(t, "review-a", "review-b")
+		w.models = map[string]fact.ModelUse{"review-a": own, "review-b": tc.use}
+		w.c = w.controller(w.repo.Runner)
+		run := w.start(handoffPlan(w))
+		pr := w.settle(run)
+		wantReviews(t, w, run, "review-b -review-a:same_provider")
+		pl := payload[fact.ReviewCompletedPayload](t, w.factsOf(run, fact.ReviewCompleted)[0])
+		if pl.Parties.Reviewer.ModelUse != tc.use || pr.Task("T01").Review.Reviewer.ModelUse != tc.use {
+			t.Errorf("%s: recorded %+v, the task has %+v", name, pl.Parties.Reviewer, pr.Task("T01").Review.Reviewer)
+		}
+		if pl.Parties.Passed[0].ModelUse != (fact.ModelUse{}) || pl.Parties.Workers[0].ModelUse != (fact.ModelUse{}) {
+			t.Errorf("%s: a model is said of somebody who did not review: %+v", name, pl.Parties)
+		}
+		if got := independenceOf(t, w, run); got != "T01: different_provider: worker worker-cli (openai), reviewer "+tc.pkg {
+			t.Errorf("%s: package says %q", name, got)
+		}
+	}
+}
+
 // Without a reviewer of another company the review is made by one of the
 // worker's, in its own session, and the package says it is no more than that.
 func TestE2EReviewerOfTheSameCompany(t *testing.T) {
@@ -125,6 +157,7 @@ func TestE2EReviewerOfAnotherCompanyIsMissing(t *testing.T) {
 	// It reaches its review under other settings: it is held, the hold names
 	// every reviewer, and nobody reviews.
 	w.reviewers = []string{"review-a", "review-x"}
+	w.models = map[string]fact.ModelUse{"review-a": {Model: "m"}, "review-x": {Model: "m"}}
 	w.c = w.controller(w.repo.Runner)
 	if tv := w.settle(run).Task("T01"); tv.State != fact.StateHeld || !strings.HasPrefix(tv.HoldReason, fact.HoldReviewer) || len(w.reviewer.calls) != 0 {
 		t.Fatalf("task %+v", tv)

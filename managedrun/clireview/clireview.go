@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +42,9 @@ type Command struct {
 	// even to read: the change goes into a review's brief as text, and the
 	// brief says to run none.
 	NoCommands bool
+	// DropEnv are variables the program does not get: they would win over
+	// its arguments.
+	DropEnv []string
 }
 
 // ReadTools are the tools a Claude Code reviewer may use without asking.
@@ -52,22 +56,46 @@ var WriteTools = []string{"Edit", "Write", "NotebookEdit", "Bash(git push:*)", "
 
 // Claude is a headless Claude Code reviewer: print mode, the default
 // permission mode (so the lists are enforced and anything else is refused
-// without a prompt), read tools allowed, write tools denied.
-func Claude(bin string) Command {
+// without a prompt), read tools allowed, write tools denied. An empty model or
+// effort is left to the CLI's own settings.
+//
+// The CLI only warns about an effort it does not know and runs on its default
+// one: the caller has to check it (ClaudeEfforts).
+func Claude(bin, model, effort string) Command {
 	if bin == "" {
 		bin = "claude"
 	}
-	return Command{Argv: []string{bin, "-p", "--output-format", "text", "--permission-mode", "default",
-		"--allowedTools", strings.Join(ReadTools, ","), "--disallowedTools", strings.Join(WriteTools, ",")}}
+	c := Command{Argv: []string{bin, "-p", "--output-format", "text", "--permission-mode", "default"}}
+	if model != "" {
+		c.Argv = append(c.Argv, "--model", model)
+	}
+	if effort != "" {
+		c.Argv = append(c.Argv, "--effort", effort)
+		c.DropEnv = []string{"CLAUDE_CODE_EFFORT_LEVEL"}
+	}
+	c.Argv = append(c.Argv, "--allowedTools", strings.Join(ReadTools, ","), "--disallowedTools", strings.Join(WriteTools, ","))
+	return c
 }
 
+// ClaudeEfforts are the efforts Claude Code's --effort takes (2.1.346).
+var ClaudeEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+
 // Codex is a headless Codex reviewer in the read-only sandbox, reading the
-// brief from standard input.
-func Codex(bin string) Command {
+// brief from standard input. An empty model or effort is left to the CLI's own
+// settings. The effort has no flag of its own; it is not quoted because Codex
+// reads a value that is no TOML as the plain text.
+func Codex(bin, model, effort string) Command {
 	if bin == "" {
 		bin = "codex"
 	}
-	return Command{Argv: []string{bin, "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--color", "never", "-"}}
+	argv := []string{bin, "exec"}
+	if model != "" {
+		argv = append(argv, "--model", model)
+	}
+	if effort != "" {
+		argv = append(argv, "-c", "model_reasoning_effort="+effort)
+	}
+	return Command{Argv: append(argv, "--sandbox", "read-only", "--skip-git-repo-check", "--color", "never", "-")}
 }
 
 // Agy is a headless Antigravity reviewer on one of its models, in plan mode
@@ -178,7 +206,7 @@ func Exec(ctx context.Context, c Command, binding, dir string, env []string, std
 	defer cancel()
 	cmd := validate.Command(cctx, c.Argv[0], c.Argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = append([]string{}, env...)
+	cmd.Env = without(env, c.DropEnv)
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout headTail
 	var stderr tail
@@ -196,6 +224,14 @@ func Exec(ctx context.Context, c Command, binding, dir string, env []string, std
 		return stdout.String(), fmt.Errorf("clireview: %s: %w: %s", binding, err, stderr.String())
 	}
 	return stdout.String(), nil
+}
+
+// without is a copy of env less the named variables, whatever their case.
+func without(env, names []string) []string {
+	return slices.DeleteFunc(append([]string{}, env...), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, k) })
+	})
 }
 
 // headTail keeps the last maxOutput bytes written.

@@ -381,6 +381,34 @@ type ReviewCompletedPayload struct {
 type Party struct {
 	Binding string `json:"binding"`
 	Vendor  string `json:"vendor,omitempty"`
+	ModelUse
+}
+
+// ModelUse is what a reviewer was told to run with (CL-184). It is empty for a
+// worker, whose binding or session has it, for a reviewer the host knows
+// nothing of (a configured command), and in facts of earlier versions.
+type ModelUse struct {
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+	// CLIDefault: what is empty above was left to the CLI's own settings,
+	// which are the user's and which the host does not know.
+	CLIDefault bool `json:"cli_default,omitempty"`
+}
+
+// String is the model and the effort, "" when nothing is known of them.
+func (u ModelUse) String() string {
+	const own = "its CLI's own setting"
+	switch {
+	case u.CLIDefault && u.Model == "" && u.Effort == "":
+		return "model and effort: " + own
+	case u.CLIDefault && u.Model == "":
+		return "model: " + own + ", effort " + u.Effort
+	case u.CLIDefault && u.Effort == "":
+		return u.Model + ", effort: " + own
+	case u.Effort != "":
+		return u.Model + ", effort " + u.Effort
+	}
+	return u.Model
 }
 
 // ReviewParties says who reviewed whose work. An attempt that was handed off
@@ -428,12 +456,17 @@ func (p ReviewParties) Independent() bool {
 	return len(p.Workers) > 0
 }
 
-// String is the binding with its company: "codex-main (openai)".
+// String is the binding with its company and, for a reviewer, the model:
+// "codex-main (openai)", "review-codex (openai, gpt-6.3-astra, effort medium)".
 func (p Party) String() string {
-	if p.Vendor == "" {
-		return p.Binding + " (unknown provider)"
+	of := p.Vendor
+	if of == "" {
+		of = "unknown provider"
 	}
-	return p.Binding + " (" + p.Vendor + ")"
+	if m := p.ModelUse.String(); m != "" {
+		of += ", " + m
+	}
+	return p.Binding + " (" + of + ")"
 }
 
 // String names the parties: "worker codex-main (openai), reviewer
