@@ -58,7 +58,7 @@ B15b까지는 엔진을 daemon 안에서 만들 곳도, Run을 시작할 경로�
 }
 ```
 
-설정에 없는 프로젝트는 관리 실행을 쓸 수 없다(409 `MANAGED_RUN_NOT_CONFIGURED`). 파일은 Controller를 만들 때 읽는다(바꾸면 daemon 재시작 또는 해당 프로젝트의 다음 Controller 생성 때 반영 — P0는 재시작).
+설정에 없는 프로젝트는 관리 실행을 쓸 수 없다(409 `MANAGED_RUN_NOT_CONFIGURED`). 설정을 읽을 수 없으면 모든 프로젝트가 409 `MANAGED_RUN_SETTINGS_UNREADABLE`과 그 이유로 답한다(b95, CL-185). 파일은 Controller를 만들 때 읽는다(바꾸면 daemon 재시작 또는 해당 프로젝트의 다음 Controller 생성 때 반영 — P0는 재시작).
 
 ### 4.2 Controller와 실행 루프
 

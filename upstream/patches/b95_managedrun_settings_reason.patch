@@ -1,0 +1,757 @@
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 0e2e2f0369..978d30b91d 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -65,34 +65,35 @@ func managedRunStopTurn(chat turnStopper) func(context.Context, domain.SessionID
+ // SQLite ledger (B01), its git and its check and reviewer processes go
+ // through AO's process package (SEAM-09: no console windows on Windows), its
+ // workers are AO sessions (B15). Unreadable settings disable managed runs
+-// (logged) instead of stopping the daemon.
++// instead of stopping the daemon; the log, the API and the screen say why.
+ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, chat turnStopper, notifications managedrunsvc.Notifier, agents *agentsvc.Service, accounts *agentaccounts.Service, events *cdc.Broadcaster, log *slog.Logger) (*managedrunsvc.Service, error) {
+ 	mgr, ok := sessions.(managedrunsession.SessionManager)
+ 	if !ok {
+ 		return nil, errors.New("managed runs: session manager lacks spawn, semantic send or kill")
+ 	}
+ 	validate.SetCommandFactory(process.CommandContext)
+-	settings, err := managedrunsvc.LoadConfig(cfg.DataDir)
+-	if err != nil {
+-		log.Error("managed runs disabled: settings unreadable", "err", err)
++	settings, settingsErr := managedrunsvc.LoadConfig(cfg.DataDir)
++	if settingsErr != nil {
++		log.Error("managed runs disabled: settings unreadable", "err", settingsErr)
+ 		settings = managedrunsvc.Config{}
+ 	}
+ 	git := managedrunsession.ProcessGit{}
+ 	aoSessions := managedrunsession.AOSessions{Manager: mgr, Store: store, Stop: managedRunStopTurn(chat)}
+ 	return managedrunsvc.New(managedrunsvc.Deps{
+-		DataDir:  cfg.DataDir,
+-		Config:   settings,
+-		Facts:    store.ManagedRunFacts(time.Now),
+-		Effects:  store.ManagedRunEffects(time.Now),
+-		Receipts: store.ManagedRunReceipts(time.Now),
+-		Projects: store,
+-		Git:      git,
+-		Agents:   managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git, managedRunRegistry(store)),
+-		Notify:   notifications,
+-		Logger:   log,
+-		CLIReady: managedRunCLIReadiness(agents),
+-		Registry: managedRunRegistry(store),
+-		Usage:    managedRunUsage(accounts, readAgyUsage, log),
++		DataDir:   cfg.DataDir,
++		Config:    settings,
++		ConfigErr: settingsErr,
++		Facts:     store.ManagedRunFacts(time.Now),
++		Effects:   store.ManagedRunEffects(time.Now),
++		Receipts:  store.ManagedRunReceipts(time.Now),
++		Projects:  store,
++		Git:       git,
++		Agents:    managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git, managedRunRegistry(store)),
++		Notify:    notifications,
++		Logger:    log,
++		CLIReady:  managedRunCLIReadiness(agents),
++		Registry:  managedRunRegistry(store),
++		Usage:     managedRunUsage(accounts, readAgyUsage, log),
+ 		Sessions: func(ctx context.Context, projectID string) ([]managedrunsvc.ProjectSession, error) {
+ 			recs, err := store.ListSessions(ctx, domain.ProjectID(projectID))
+ 			if err != nil {
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index 1cd83f166a..9d24987eba 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -5,13 +5,17 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"log/slog"
++	"os"
++	"path/filepath"
+ 	"reflect"
+ 	"slices"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+ 	agyagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
+@@ -472,3 +476,45 @@ func TestManagedRunUsageReadsAOsAccountsAndAntigravity(t *testing.T) {
+ 		t.Fatalf("AO without an answer %+v", got)
+ 	}
+ }
++
++// managedRunSessions is a session manager that starts nothing: the wiring
++// asks only that it can.
++type managedRunSessions struct {
++	fakeSessionLifecycle
++	managedrunsession.SessionManager
++}
++
++func (m *managedRunSessions) Kill(context.Context, domain.SessionID) (bool, error) { return false, nil }
++
++// B12 F67: a daemon whose managed run settings cannot be read starts, and
++// says to who asks what is wrong with them, not only to its log.
++func TestManagedRunServiceSaysWhySettingsAreUnreadable(t *testing.T) {
++	ctx := context.Background()
++	dir := t.TempDir()
++	file := filepath.Join(dir, filepath.FromSlash(managedrunsvc.ConfigFile))
++	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	start := func(settings string) *managedrunsvc.Service {
++		t.Helper()
++		if err := os.WriteFile(file, []byte(settings), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		svc, err := newManagedRunService(config.Config{DataDir: dir}, sqlitetest.MustOpen(t), &managedRunSessions{}, nil, nil, nil, nil, nil, slog.New(slog.DiscardHandler))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return svc
++	}
++	svc := start(`{"projects":{"demo":{"worker_bindings":{"w":"codex"},"reviewer_binding":"r","reviewers":{"r":{"kind":"claude","effort":"hgh"}}}}}`)
++	h, err := svc.HostStatus(ctx)
++	if err != nil || !strings.Contains(h.SettingsError, file) || !strings.Contains(h.SettingsError, `project demo: reviewer "r": effort "hgh"`) {
++		t.Fatalf("wrong settings: %+v, %v", h, err)
++	}
++	if _, err := svc.Readiness(ctx, "demo"); err == nil || !strings.Contains(err.Error(), `effort "hgh"`) {
++		t.Fatalf("readiness with wrong settings: %v", err)
++	}
++	if h, err := start(`{"projects":{}}`).HostStatus(ctx); err != nil || h.SettingsError != "" {
++		t.Fatalf("right settings: %+v, %v", h, err)
++	}
++}
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 2f61a1c6cd..f624984af7 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18856,6 +18856,12 @@ components:
+           type:
+           - "null"
+           - string
++        settingsError:
++          description: 'Why the owner''s managed run settings could not be read when
++            the daemon started: managed runs are off until the file is corrected and
++            the daemon is restarted. A remote caller learns only that there is a reason.
++            Absent when the settings were read.'
++          type: string
+         unsettledMb:
+           format: int64
+           type: integer
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index ca64fa4072..3f642187ea 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4267,6 +4267,7 @@ type ManagedRunHostResponse struct {
+ 	Pressure         bool                    `json:"pressure"`
+ 	PressureAt       *time.Time              `json:"pressureAt,omitempty"`
+ 	Waiting          []ManagedRunHostWaiting `json:"waiting"`
++	SettingsError    string                  `json:"settingsError,omitempty" description:"Why the owner's managed run settings could not be read when the daemon started: managed runs are off until the file is corrected and the daemon is restarted. A remote caller learns only that there is a reason. Absent when the settings were read."`
+ }
+ 
+ // ManagedRunPlanIDParam identifies a plan request.
+diff --git a/backend/internal/httpd/controllers/managed_runs.go b/backend/internal/httpd/controllers/managed_runs.go
+index e75d9c8fa8..0390e586e1 100644
+--- a/backend/internal/httpd/controllers/managed_runs.go
++++ b/backend/internal/httpd/controllers/managed_runs.go
+@@ -335,7 +335,7 @@ func (c *ManagedRunsController) host(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	out := ManagedRunHostResponse{MaxWorkers: st.MaxWorkers, WorkersInUse: st.WorkersInUse, MaxValidations: st.MaxValidations,
+ 		ValidationsInUse: st.ValidationsInUse, MemoryGate: st.MemoryGate, MinAvailableMB: st.MinAvailableMB, MinCommitFreeMB: st.MinCommitFreeMB,
+-		UnsettledMB: st.UnsettledMB, Pressure: st.Pressure, PressureAt: st.PressureAt, Waiting: make([]ManagedRunHostWaiting, 0, len(st.Waiting))}
++		UnsettledMB: st.UnsettledMB, Pressure: st.Pressure, PressureAt: st.PressureAt, SettingsError: st.SettingsError, Waiting: make([]ManagedRunHostWaiting, 0, len(st.Waiting))}
+ 	if m := st.Memory; m != nil {
+ 		out.Memory = &ManagedRunHostMemory{AvailableMB: m.AvailableMB, TotalMB: m.TotalMB, CommitLimitMB: m.CommitLimitMB,
+ 			CommitFreeMB: m.CommitFreeMB, MeasuredAt: m.MeasuredAt, Probe: m.Probe, Error: m.Error}
+diff --git a/backend/internal/httpd/controllers/managed_runs_test.go b/backend/internal/httpd/controllers/managed_runs_test.go
+index 80a3bf3243..e4b2ee0311 100644
+--- a/backend/internal/httpd/controllers/managed_runs_test.go
++++ b/backend/internal/httpd/controllers/managed_runs_test.go
+@@ -88,8 +88,9 @@ func (f *fakeManagedRuns) Command(ctx context.Context, runID string, cmd managed
+ 
+ func (f *fakeManagedRuns) HostStatus(context.Context) (managedrunsvc.HostStatus, error) {
+ 	return managedrunsvc.HostStatus{MaxWorkers: 2, WorkersInUse: 2, MaxValidations: 1, MemoryGate: true, MinAvailableMB: 4096,
+-		Memory:  &hostcap.Snapshot{AvailableMB: 3000, TotalMB: 16000, CommitLimitMB: 20000, CommitFreeMB: 9000, Probe: hostcap.ProbeOK},
+-		Waiting: []managedrunsvc.HostWaiting{{RunID: "run-1", TaskID: "T02", Kind: "worker_start", Reason: "host_workers"}}}, nil
++		SettingsError: "config.json, line 4: invalid character",
++		Memory:        &hostcap.Snapshot{AvailableMB: 3000, TotalMB: 16000, CommitLimitMB: 20000, CommitFreeMB: 9000, Probe: hostcap.ProbeOK},
++		Waiting:       []managedrunsvc.HostWaiting{{RunID: "run-1", TaskID: "T02", Kind: "worker_start", Reason: "host_workers"}}}, nil
+ }
+ 
+ func (f *fakeManagedRuns) Changes(ctx context.Context, runID string, since int64) (managedrunsvc.Changes, error) {
+@@ -316,7 +317,8 @@ func TestManagedRunsRoutes(t *testing.T) {
+ 	w = serve(h, http.MethodGet, "/api/v1/managed-run-host", "", true)
+ 	var host ManagedRunHostResponse
+ 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &host) != nil || host.WorkersInUse != 2 || host.Memory == nil ||
+-		host.Memory.AvailableMB != 3000 || len(host.Waiting) != 1 || host.Waiting[0].Reason != "host_workers" {
++		host.Memory.AvailableMB != 3000 || len(host.Waiting) != 1 || host.Waiting[0].Reason != "host_workers" ||
++		!strings.Contains(w.Body.String(), `"settingsError":"config.json, line 4: invalid character"`) {
+ 		t.Fatalf("host: %d %s", w.Code, w.Body)
+ 	}
+ 	f.err = apierr.Conflict("MANAGED_RUN_PRECONDITION", "stale", nil)
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 2c59edc650..fb5468852d 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -385,6 +385,7 @@ func (s *Service) HostStatus(ctx context.Context) (HostStatus, error) {
+ 		return HostStatus{}, err
+ 	}
+ 	st := s.gate.status(ctx)
++	st.SettingsError = s.settingsError(ctx)
+ 	if !acc.remote {
+ 		return st, nil
+ 	}
+@@ -720,6 +721,29 @@ func errNotConfigured(projectID string) error {
+ 		fmt.Sprintf("project %s has no managed run settings (%s in the AO data folder)", projectID, ConfigFile), nil)
+ }
+ 
++// settingsError is why the owner's settings could not be read when the daemon
++// started, "" when they could. The reason names files, projects and programs
++// of this host: a remote caller learns only that there is one.
++func (s *Service) settingsError(ctx context.Context) string {
++	switch {
++	case s.d.ConfigErr == nil:
++		return ""
++	case IsRemoteCaller(ctx):
++		return "the managed run settings of this host cannot be read; its own desktop shows why"
++	}
++	return s.d.ConfigErr.Error()
++}
++
++// errNoSettings is the answer for a project without settings: the owner gave
++// it none, or none could be read (B12 F67).
++func (s *Service) errNoSettings(ctx context.Context, projectID string) error {
++	if reason := s.settingsError(ctx); reason != "" {
++		return apierr.Conflict("MANAGED_RUN_SETTINGS_UNREADABLE",
++			"managed runs are off until the settings are corrected and the daemon is restarted: "+reason, nil)
++	}
++	return errNotConfigured(projectID)
++}
++
+ func errProjectUnavailable(projectID string) error {
+ 	return apierr.Conflict("MANAGED_RUN_PROJECT_UNAVAILABLE", fmt.Sprintf("project %s is unknown, archived or has no folder", projectID), nil)
+ }
+diff --git a/backend/internal/service/managedrun/config.go b/backend/internal/service/managedrun/config.go
+index 57359103b4..43055f9894 100644
+--- a/backend/internal/service/managedrun/config.go
++++ b/backend/internal/service/managedrun/config.go
+@@ -6,9 +6,11 @@
+ package managedrun
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"maps"
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
+@@ -272,7 +274,7 @@ func LoadConfig(dataDir string) (Config, error) {
+ 	}
+ 	var c Config
+ 	if err := json.Unmarshal(raw, &c); err != nil {
+-		return Config{}, fmt.Errorf("managed run settings %s: %w", path, err)
++		return Config{}, fmt.Errorf("managed run settings %s%s: %w", path, jsonLine(raw, err), err)
+ 	}
+ 	if c.Projects == nil {
+ 		c.Projects = map[string]ProjectConfig{}
+@@ -283,14 +285,34 @@ func LoadConfig(dataDir string) (Config, error) {
+ 	if err := c.Remote.check(); err != nil {
+ 		return Config{}, fmt.Errorf("managed run settings %s: %w", path, err)
+ 	}
+-	for id, p := range c.Projects {
+-		if err := p.check(); err != nil {
++	// In order of the names: with two wrong projects every start names the
++	// same one until it is corrected.
++	for _, id := range slices.Sorted(maps.Keys(c.Projects)) {
++		if err := c.Projects[id].check(); err != nil {
+ 			return Config{}, fmt.Errorf("managed run settings %s, project %s: %w", path, id, err)
+ 		}
+ 	}
+ 	return c, nil
+ }
+ 
++// jsonLine is ", line N" for an error of encoding/json that says where it is.
++func jsonLine(raw []byte, err error) string {
++	var syntax *json.SyntaxError
++	var value *json.UnmarshalTypeError
++	var read int64
++	switch {
++	case errors.As(err, &syntax):
++		read = syntax.Offset
++	case errors.As(err, &value):
++		read = value.Offset
++	default:
++		return ""
++	}
++	// The last byte read is the one in question.
++	at := min(max(read-1, 0), int64(len(raw)))
++	return fmt.Sprintf(", line %d", bytes.Count(raw[:at], []byte("\n"))+1)
++}
++
+ // reviewers are the project's reviewer bindings, in the owner's order.
+ func (p ProjectConfig) reviewers() []string {
+ 	if len(p.ReviewerOrder) > 0 {
+diff --git a/backend/internal/service/managedrun/hostgate.go b/backend/internal/service/managedrun/hostgate.go
+index 4a61b21c2d..fe5b133c1f 100644
+--- a/backend/internal/service/managedrun/hostgate.go
++++ b/backend/internal/service/managedrun/hostgate.go
+@@ -348,6 +348,9 @@ type HostStatus struct {
+ 	Pressure         bool              `json:"pressure"`
+ 	PressureAt       *time.Time        `json:"pressureAt,omitempty"`
+ 	Waiting          []HostWaiting     `json:"waiting"`
++	// SettingsError is why the owner's settings could not be read; managed
++	// runs are then off, and the limits are the defaults.
++	SettingsError string `json:"settingsError,omitempty"`
+ }
+ 
+ // HostWaiting is a request the host gate refused and that is still asked.
+diff --git a/backend/internal/service/managedrun/readiness.go b/backend/internal/service/managedrun/readiness.go
+index de0742dd24..96c36c95b7 100644
+--- a/backend/internal/service/managedrun/readiness.go
++++ b/backend/internal/service/managedrun/readiness.go
+@@ -199,10 +199,13 @@ func (s *Service) Readiness(ctx context.Context, projectID string) (ProjectReadi
+ 	if projectID == "" {
+ 		return ProjectReadiness{}, apierr.Invalid("MANAGED_RUN_INVALID", "projectId is required", nil)
+ 	}
+-	cfg, ok := s.d.Config.Projects[projectID]
+-	if !ok || !acc.sees(projectID) {
++	if !acc.sees(projectID) {
+ 		return ProjectReadiness{}, errNotConfigured(projectID)
+ 	}
++	cfg, ok := s.d.Config.Projects[projectID]
++	if !ok {
++		return ProjectReadiness{}, s.errNoSettings(ctx, projectID)
++	}
+ 	states := s.cliStates(ctx)
+ 	paid := map[string]bool{}
+ 	for _, b := range cfg.PaidBindings {
+diff --git a/backend/internal/service/managedrun/remote.go b/backend/internal/service/managedrun/remote.go
+index 4fd1095d28..490b11b319 100644
+--- a/backend/internal/service/managedrun/remote.go
++++ b/backend/internal/service/managedrun/remote.go
+@@ -146,17 +146,21 @@ type access struct {
+ 	unproven bool
+ }
+ 
+-// grantNow reads the current grant. A grant that cannot be read is no grant.
+-func (s *Service) grantNow() RemoteConfig {
++// grantNow reads the current grant. A grant that cannot be read is no grant;
++// the error says that it is not one the owner withheld.
++func (s *Service) grantNow() (RemoteConfig, error) {
+ 	if s.d.RemoteGrant == nil {
+-		return s.d.Config.Remote
++		return s.d.Config.Remote, s.d.ConfigErr
+ 	}
+ 	g, err := s.d.RemoteGrant()
+-	if err != nil || g.check() != nil {
++	if err == nil {
++		err = g.check()
++	}
++	if err != nil {
+ 		s.d.Logger.Warn("managed run remote grant unreadable; remote access stays off", "err", err)
+-		return RemoteConfig{}
++		return RemoteConfig{}, err
+ 	}
+-	return g
++	return g, nil
+ }
+ 
+ // access resolves the caller. A remote caller without an enabled grant is
+@@ -165,7 +169,7 @@ func (s *Service) access(ctx context.Context) (access, error) {
+ 	if !IsRemoteCaller(ctx) {
+ 		return access{unproven: IsUnprovenCaller(ctx)}, nil
+ 	}
+-	g := s.grantNow()
++	g, _ := s.grantNow()
+ 	if !g.Enabled {
+ 		return access{}, apierr.Forbidden("MANAGED_RUN_REMOTE_DISABLED", "Remote access to managed runs is off on this host")
+ 	}
+@@ -247,9 +251,13 @@ func (s *Service) RemoteSession(ctx context.Context, projectID string, change bo
+ // RemoteStatus reports whether remote callers reach managed runs, and what
+ // they may do. It answers a remote caller even while access is off.
+ func (s *Service) RemoteStatus(_ context.Context) RemoteStatus {
+-	g := s.grantNow()
++	g, err := s.grantNow()
+ 	st := RemoteStatus{State: "disabled", Reason: "remote access to managed runs is not enabled in the managed run settings",
+ 		Projects: []string{}, Capabilities: []string{}, Approve: "unsupported", HostRef: HostRefLocal}
++	if err != nil {
++		// Any caller may ask this, so it does not say what is wrong with them.
++		st.Reason = "the managed run settings cannot be read; remote access to managed runs stays off"
++	}
+ 	if !g.Enabled {
+ 		return st
+ 	}
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index a4cd0fcd7a..f73ceaaea7 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -60,14 +60,19 @@ type SessionFinder interface {
+ // Deps wires a Service.
+ type Deps struct {
+ 	// DataDir is AO's data directory; engine data goes below managedrun/.
+-	DataDir  string
+-	Config   Config
+-	Facts    fact.Store
+-	Effects  effect.Store
+-	Receipts engine.ReceiptStore
+-	Projects Projects
+-	Git      gitx.Runner
+-	Agents   Agents
++	DataDir string
++	Config  Config
++	// ConfigErr is why the settings could not be read (LoadConfig); Config is
++	// then empty, so managed runs are off until the owner corrects the file
++	// and the daemon starts again. The service answers with it where it would
++	// say that a project has no settings (B12 F67).
++	ConfigErr error
++	Facts     fact.Store
++	Effects   effect.Store
++	Receipts  engine.ReceiptStore
++	Projects  Projects
++	Git       gitx.Runner
++	Agents    Agents
+ 	// Notify is optional.
+ 	Notify Notifier
+ 	Logger *slog.Logger
+@@ -266,7 +271,7 @@ func (s *Service) controller(ctx context.Context, projectID string) (*projectCon
+ 	}
+ 	cfg, ok := s.d.Config.Projects[projectID]
+ 	if !ok {
+-		return nil, errNotConfigured(projectID)
++		return nil, s.errNoSettings(ctx, projectID)
+ 	}
+ 	rec, found, err := s.d.Projects.GetProject(ctx, projectID)
+ 	if err != nil {
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index f103858d7d..2104d91099 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -654,6 +654,116 @@ func TestLoadConfig(t *testing.T) {
+ 	if _, err := LoadConfig(dir); err == nil {
+ 		t.Fatal("broken JSON accepted")
+ 	}
++	// Broken JSON names its line (F67): encoding/json says only what it met.
++	for body, want := range map[string]string{
++		"{\n \"projects\": {\n },\n}\n":                     "config.json, line 4: invalid character '}'",
++		"{\r\n \"host\": {\r\n  \"max_workers\": \"two\"}}": "config.json, line 3: json: cannot unmarshal string",
++		"{\n \"projects\": {\n":                             "config.json, line 2: unexpected end of JSON input",
++		"":                                                  "config.json, line 1: unexpected end of JSON input",
++		"x":                                                 "config.json, line 1: invalid character 'x'",
++		"{\"projects\":{\"b\":{},\"c\":{},\"a\":{},\"d\":{}}}": "config.json, project a: worker_bindings is empty",
++	} {
++		write(body)
++		if _, err := LoadConfig(dir); err == nil || !strings.Contains(err.Error(), want) {
++			t.Fatalf("%q: %v, want %q", body, err, want)
++		}
++	}
++}
++
++// B12 F67: settings that cannot be read turn managed runs off, and every
++// answer that would say "no settings" says why instead. A remote caller
++// learns only that there is a reason: it names files and projects here.
++func TestUnreadableSettingsAreNamed(t *testing.T) {
++	ctx := context.Background()
++	reason := `managed run settings C:\ao\managedrun\config.json, project mer: reviewer "review-cli": effort "hgh" is wrong`
++	// A run made before the file was broken: its project has no controller now.
++	st := memStores()
++	before := newFixtureWith(t, st)
++	run, err := before.svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: before.plan(t)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var fixed bool
++	deps := Deps{DataDir: t.TempDir(), ConfigErr: errors.New(reason), Facts: st.facts, Effects: st.effects, Receipts: st.receipts,
++		Projects: projects{path: before.repo}, Git: before.g, Probe: before.probe,
++		Agents: func(string, string, ProjectConfig) (engine.Workspace, engine.Worker, engine.Reviewer, error) {
++			return nil, nil, nil, errors.New("not reached")
++		},
++		RemoteGrant: func() (RemoteConfig, error) {
++			if fixed {
++				return RemoteConfig{Enabled: true, Projects: []string{"mer"}, Capabilities: []string{CapView, CapOperate}}, nil
++			}
++			return RemoteConfig{}, errors.New(reason)
++		}}
++	svc, err := New(deps)
++	if err != nil {
++		t.Fatal(err)
++	}
++	asks := func(ctx context.Context) map[string]error {
++		out := map[string]error{}
++		_, out["readiness"] = svc.Readiness(ctx, "mer")
++		_, out["create"] = svc.Create(ctx, CreateInput{ProjectID: "mer", Plan: before.plan(t)})
++		_, out["plan"] = svc.StartPlan(ctx, PlanInput{ProjectID: "mer", Request: planRequest()})
++		_, out["list"] = svc.List(ctx, "")
++		_, out["get"] = svc.Get(ctx, run.RunID)
++		_, out["command"] = svc.Command(ctx, run.RunID, Command{CommandID: "c-1", Type: CmdCancel})
++		return out
++	}
++	for what, err := range asks(ctx) {
++		if apiCode(err) != "MANAGED_RUN_SETTINGS_UNREADABLE" || !strings.Contains(err.Error(), reason) || !strings.Contains(err.Error(), "restarted") {
++			t.Fatalf("%s: %v", what, err)
++		}
++	}
++	if h, err := svc.HostStatus(ctx); err != nil || h.SettingsError != reason || h.MaxWorkers != DefaultHostMaxWorkers {
++		t.Fatalf("host: %+v, %v", h, err)
++	}
++	if r := svc.RemoteStatus(ctx); r.State != "disabled" || !strings.Contains(r.Reason, "cannot be read") || strings.Contains(r.Reason, "review-cli") {
++		t.Fatalf("remote status: %+v", r)
++	}
++
++	// The same without a grant that is read again.
++	deps.RemoteGrant = nil
++	if once, err := New(deps); err != nil || !strings.Contains(once.RemoteStatus(ctx).Reason, "cannot be read") {
++		t.Fatalf("remote status as loaded: %v", err)
++	}
++	// A grant that says what it may not is no grant either.
++	deps.ConfigErr = nil
++	deps.RemoteGrant = func() (RemoteConfig, error) {
++		return RemoteConfig{Enabled: true, Projects: []string{"mer"}, Capabilities: []string{"approve"}}, nil
++	}
++	if wrong, err := New(deps); err != nil || wrong.RemoteStatus(ctx).State != "disabled" || !strings.Contains(wrong.RemoteStatus(ctx).Reason, "cannot be read") {
++		t.Fatalf("remote status with a wrong grant: %v", err)
++	}
++
++	// The owner corrected the file but did not restart the daemon: the grant
++	// is read again, so a remote caller comes this far.
++	fixed = true
++	remote := WithRemoteCaller(ctx)
++	for what, err := range asks(remote) {
++		if apiCode(err) != "MANAGED_RUN_SETTINGS_UNREADABLE" || strings.Contains(err.Error(), "config.json") || strings.Contains(err.Error(), "review-cli") {
++			t.Fatalf("remote %s: %v", what, err)
++		}
++	}
++	if h, err := svc.HostStatus(remote); err != nil || h.SettingsError == "" || strings.Contains(h.SettingsError, "config.json") {
++		t.Fatalf("remote host: %+v, %v", h, err)
++	}
++	if _, err := svc.Readiness(remote, "oth"); apiCode(err) != "MANAGED_RUN_NOT_CONFIGURED" {
++		t.Fatalf("a project outside the grant: %v", err)
++	}
++	if r := svc.RemoteStatus(remote); r.State != "ready" {
++		t.Fatalf("remote status after the correction: %+v", r)
++	}
++
++	// Settings that were read say nothing of the kind.
++	if h, err := before.svc.HostStatus(ctx); err != nil || h.SettingsError != "" {
++		t.Fatalf("host with settings: %+v, %v", h, err)
++	}
++	if _, err := before.svc.Readiness(ctx, "nope"); apiCode(err) != "MANAGED_RUN_NOT_CONFIGURED" {
++		t.Fatalf("unknown project: %v", err)
++	}
++	if r := before.svc.RemoteStatus(ctx); r.State != "disabled" || !strings.Contains(r.Reason, "not enabled") {
++		t.Fatalf("remote status with settings: %+v", r)
++	}
+ }
+ 
+ func mustJSON(t *testing.T, v any) json.RawMessage {
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 7c9a4fabb1..97d0c39c08 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6535,6 +6535,8 @@ export interface components {
+             pressure: boolean;
+             /** Format: date-time */
+             pressureAt?: null | string;
++            /** @description Why the owner's managed run settings could not be read when the daemon started: managed runs are off until the file is corrected and the daemon is restarted. A remote caller learns only that there is a reason. Absent when the settings were read. */
++            settingsError?: string;
+             /** Format: int64 */
+             unsettledMb: number;
+             validationsInUse: number;
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index a23c4b1892..58c2eeafff 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -120,6 +120,35 @@ describe("ManagedRunsView", () => {
+ 		expect(await screen.findByRole("alert")).toHaveTextContent("daemon is not ready");
+ 	});
+ 
++	// B12 F67: the daemon starts with settings it cannot read, and managed runs are off.
++	it("says why managed runs are off when their settings cannot be read", async () => {
++		const reason = 'managed run settings C:\\ao\\managedrun\\config.json, project demo: reviewer "r": effort "hgh" of kind claude is not one of low, high';
++		mocks.host = { ...host, settingsError: reason };
++		const { client } = renderView();
++		const alert = await screen.findByTestId("managed-run-settings-error");
++		expect(alert).toHaveAttribute("role", "alert");
++		expect(alert).toHaveTextContent("Managed runs are off: their settings cannot be read");
++		expect(within(alert).getByText(reason)).toBeInTheDocument();
++		expect(alert).toHaveTextContent("Correct the file, then restart the AO daemon.");
++		expect(screen.queryByText("No managed runs yet")).not.toBeInTheDocument();
++		// Another failure of the list is still shown.
++		mocks.listError = "daemon is not ready";
++		await client.refetchQueries();
++		await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
++		expect(screen.getByText("daemon is not ready")).toBeInTheDocument();
++		// Runs made before are refused for the same reason: it is said once.
++		mocks.listError = `managed runs are off until the settings are corrected and the daemon is restarted: ${reason}`;
++		await client.refetchQueries();
++		await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(1));
++		expect(screen.getByTestId("managed-run-settings-error")).toBeInTheDocument();
++		// Corrected and restarted: nothing of it is left.
++		mocks.listError = null;
++		mocks.host = host;
++		await client.refetchQueries();
++		expect(await screen.findByText("No managed runs yet")).toBeInTheDocument();
++		expect(screen.queryByRole("alert")).not.toBeInTheDocument();
++	});
++
+ 	it("lists runs with their phase and what waits for the owner", async () => {
+ 		mocks.runs = [summary("run-a", "awaiting_plan_approval", { pendingDecisions: 1 }), summary("run-b", "running", { hostWaits: 2 }), summary("run-c", "some_new_phase")];
+ 		renderView();
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 853b3964d2..cc51edb34e 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -135,6 +135,10 @@ export function ManagedRunsView({ projectId, onProjectChange }: { projectId?: st
+ 	const [expanded, setExpanded] = useState<string | null>(null);
+ 	const [requestOpen, setRequestOpen] = useState(false);
+ 	const all = runs.data ?? [];
++	// Unreadable settings (F67): the runs cannot be listed for the same reason,
++	// which is said once.
++	const settingsError = host.data?.settingsError ?? "";
++	const listError = runs.error && !(settingsError && runs.error.message.includes(settingsError)) ? runs.error.message : "";
+ 	const items = project ? all.filter((item) => item.projectId === project) : all;
+ 	const projectName = (projectId: string) => workspaces.find((workspace) => workspace.id === projectId)?.name ?? projectId;
+ 
+@@ -167,13 +171,14 @@ export function ManagedRunsView({ projectId, onProjectChange }: { projectId?: st
+ 				<main className="relative min-h-0 flex-1 overflow-hidden">
+ 					<ScrollArea.Viewport className="h-full w-full overscroll-contain focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60" tabIndex={0}>
+ 						<div className="p-4">
++							{settingsError ? <SettingsError reason={settingsError} /> : null}
+ 							<ManagedRunPlanRequests projectName={projectName} />
+ 							{runs.isLoading ? <p role="status" className="px-3 py-8 text-center text-sm text-muted-foreground">{t("managedRuns.loading")}</p> : null}
+-							{runs.error ? <p role="alert" className="text-sm text-destructive">{runs.error.message}</p> : null}
++							{listError ? <p role="alert" className="text-sm text-destructive">{listError}</p> : null}
+ 							{!runs.isLoading && !runs.error && items.length === 0 && all.length > 0 ? (
+ 								<p role="status" className="px-3 py-8 text-center text-sm text-muted-foreground">{t("managedRuns.filter.none", { project: projectName(project ?? "") })}</p>
+ 							) : null}
+-							{!runs.isLoading && !runs.error && all.length === 0 ? (
++							{!runs.isLoading && !runs.error && !settingsError && all.length === 0 ? (
+ 								<div className="grid min-h-64 place-items-center rounded-xl border border-dashed border-border p-8 text-center">
+ 									<div>
+ 										<ListChecks className="mx-auto mb-3 size-8 text-muted-foreground" aria-hidden="true" />
+@@ -210,6 +215,18 @@ export function ManagedRunsView({ projectId, onProjectChange }: { projectId?: st
+ 	);
+ }
+ 
++/** Why managed runs are off: the daemon could not read the owner's settings. */
++function SettingsError({ reason }: { reason: string }) {
++	const { t } = useTranslation();
++	return (
++		<div role="alert" className="mb-4 rounded-md bg-destructive/10 px-3 py-2 text-xs leading-5" data-testid="managed-run-settings-error">
++			<p className="font-medium text-destructive">{t("managedRuns.settingsError.title")}</p>
++			<p className="mt-1 select-text font-mono [overflow-wrap:anywhere] text-foreground">{reason}</p>
++			<p className="mt-1 text-muted-foreground">{t("managedRuns.settingsError.hint")}</p>
++		</div>
++	);
++}
++
+ function HostStatus({ host }: { host: ManagedRunHost }) {
+ 	const { t } = useTranslation();
+ 	return (
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index e774f53c74..3b9e52e790 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3588,6 +3588,8 @@
+ 	"managedRuns.notice.planQuestions.title": "Der Planungsagent hat Fragen zu Ihrer Plananfrage",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Verwaltete Läufe werden geladen…",
++	"managedRuns.settingsError.title": "Verwaltete Läufe sind aus: Ihre Einstellungen sind nicht lesbar",
++	"managedRuns.settingsError.hint": "Korrigieren Sie die Datei und starten Sie dann den AO-Daemon neu. Bis dahin beginnt kein verwalteter Lauf und keiner läuft weiter.",
+ 	"managedRuns.empty.title": "Noch keine verwalteten Läufe",
+ 	"managedRuns.empty.description": "Ein Lauf erscheint hier, sobald für ein Projekt ein Plan angefordert wurde.",
+ 	"managedRuns.column.run": "Lauf",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index f6cc657ce9..6401af5b56 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3569,6 +3569,8 @@
+ 	"managedRuns.notice.planQuestions.title": "The planning agent has questions about your plan request",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Loading managed runs…",
++	"managedRuns.settingsError.title": "Managed runs are off: their settings cannot be read",
++	"managedRuns.settingsError.hint": "Correct the file, then restart the AO daemon. Until then no managed run starts or continues.",
+ 	"managedRuns.empty.title": "No managed runs yet",
+ 	"managedRuns.empty.description": "A run shows up here once a plan has been requested for a project.",
+ 	"managedRuns.column.run": "Run",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index af9506bcf1..1e6308c17c 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3657,6 +3657,8 @@
+ 	"managedRuns.notice.planQuestions.title": "El agente de planificación tiene preguntas sobre tu solicitud de plan",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Cargando ejecuciones gestionadas…",
++	"managedRuns.settingsError.title": "Las ejecuciones gestionadas están desactivadas: no se puede leer su configuración",
++	"managedRuns.settingsError.hint": "Corrige el archivo y reinicia el daemon de AO. Hasta entonces no empieza ni continúa ninguna ejecución gestionada.",
+ 	"managedRuns.empty.title": "Aún no hay ejecuciones gestionadas",
+ 	"managedRuns.empty.description": "Una ejecución aparece aquí cuando se solicita un plan para un proyecto.",
+ 	"managedRuns.column.run": "Ejecución",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index c52e077490..b54861112f 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3657,6 +3657,8 @@
+ 	"managedRuns.notice.planQuestions.title": "L’agent de planification a des questions sur votre demande de plan",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Chargement des exécutions gérées…",
++	"managedRuns.settingsError.title": "Les exécutions gérées sont désactivées : leurs réglages sont illisibles",
++	"managedRuns.settingsError.hint": "Corrigez le fichier, puis redémarrez le daemon AO. D'ici là, aucune exécution gérée ne démarre ni ne continue.",
+ 	"managedRuns.empty.title": "Aucune exécution gérée pour l'instant",
+ 	"managedRuns.empty.description": "Une exécution apparaît ici dès qu'un plan a été demandé pour un projet.",
+ 	"managedRuns.column.run": "Exécution",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 291905e5c3..5dd7ee61ed 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3588,6 +3588,8 @@
+ 	"managedRuns.notice.planQuestions.title": "計画エージェントが計画リクエストについて質問しています",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "管理実行を読み込んでいます…",
++	"managedRuns.settingsError.title": "管理実行は停止しています:設定を読み込めません",
++	"managedRuns.settingsError.hint": "ファイルを修正してから AO デーモンを再起動してください。それまで管理実行は開始も続行もされません。",
+ 	"managedRuns.empty.title": "管理実行はまだありません",
+ 	"managedRuns.empty.description": "プロジェクトに計画を依頼すると、ここに実行が表示されます。",
+ 	"managedRuns.column.run": "実行",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 9d0775592a..2192669d3c 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3588,6 +3588,8 @@
+ 	"managedRuns.notice.planQuestions.title": "계획 에이전트가 계획 요청에 대해 질문했습니다",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "관리 실행을 불러오는 중…",
++	"managedRuns.settingsError.title": "관리 실행이 꺼져 있습니다: 설정을 읽을 수 없습니다",
++	"managedRuns.settingsError.hint": "파일을 고친 뒤 AO 데몬을 다시 시작하세요. 그때까지 관리 실행은 시작되지도 이어지지도 않습니다.",
+ 	"managedRuns.empty.title": "아직 관리 실행이 없습니다",
+ 	"managedRuns.empty.description": "프로젝트에 계획을 요청하면 실행이 여기에 나타납니다.",
+ 	"managedRuns.column.run": "실행",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 228ff5f74c..de3e3b099a 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3657,6 +3657,8 @@
+ 	"managedRuns.notice.planQuestions.title": "O agente de planejamento tem perguntas sobre sua solicitação de plano",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "Carregando execuções gerenciadas…",
++	"managedRuns.settingsError.title": "As execuções gerenciadas estão desativadas: não foi possível ler suas configurações",
++	"managedRuns.settingsError.hint": "Corrija o arquivo e reinicie o daemon do AO. Até lá, nenhuma execução gerenciada começa nem continua.",
+ 	"managedRuns.empty.title": "Ainda não há execuções gerenciadas",
+ 	"managedRuns.empty.description": "Uma execução aparece aqui quando um plano é solicitado para um projeto.",
+ 	"managedRuns.column.run": "Execução",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 23c2724c52..185996bf29 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3570,6 +3570,8 @@
+ 	"managedRuns.notice.planQuestions.title": "规划代理对您的计划请求有疑问",
+ 	"managedRuns.notice.planQuestions.body": "{{request}}",
+ 	"managedRuns.loading": "正在加载托管运行…",
++	"managedRuns.settingsError.title": "托管运行已关闭:无法读取其设置",
++	"managedRuns.settingsError.hint": "请修正该文件,然后重启 AO 守护进程。在此之前,托管运行不会启动,也不会继续。",
+ 	"managedRuns.empty.title": "还没有托管运行",
+ 	"managedRuns.empty.description": "为项目请求计划后,运行会显示在这里。",
+ 	"managedRuns.column.run": "运行",
