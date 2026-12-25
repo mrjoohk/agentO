@@ -1,0 +1,366 @@
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 519d296d62..d11cf7c371 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1618,6 +1618,11 @@ describe("ManagedRunsView", () => {
+ 		value.projection.tasks = [
+ 			{ id: "T01", state: "integrated", attempt_n: 1 },
+ 			{ id: "T02", state: "integrated", attempt_n: 1, open_issues: [{ text: "no figure for ln(0)" }, { text: "the screen was not looked at", earlier: true }] },
++			{ id: "T03", state: "integrated", attempt_n: 1, open_issues: [{ text: "README.md is old", earlier: true, changed_since: [{ path: "README.md", tasks: ["T04", "T05"] }] }],
++				passed_on: [
++					{ from: "T01", by: "review", severity: "major", place: "src/a.js:62", text: "hangs" },
++					{ from: "T02", by: "worker", text: "src/a.js has no figure", changed_since: [{ path: "src/a.js", tasks: ["T01"] }] },
++				], passed_over: 2 },
+ 		] as unknown as typeof value.projection.tasks;
+ 		mocks.details["run-a"] = value;
+ 		mocks.details["run-b"] = detail("run-b", "running", ["cancel_run"], { final_package: { digest: "sha256:b", expected_target_sha: "abc123", package: { risk: { open_issues: ["T01: only this"] } } } });
+@@ -1629,6 +1634,7 @@ describe("ManagedRunsView", () => {
+ 		const outside = within(risk).getByRole("list", { name: "Defects in another task's files" });
+ 		expect(within(outside).getAllByRole("listitem")).toHaveLength(1);
+ 		expect(risk).toHaveTextContent('open the task that made it (named after "from") again');
++		expect(risk).toHaveTextContent('"changed since" names a file that later tasks changed');
+ 		// Said once: not again among the short flags.
+ 		expect(within(risk).getAllByRole("term").map((term) => term.textContent)).toEqual(["test_count_changes"]);
+ 
+@@ -1637,6 +1643,18 @@ describe("ManagedRunsView", () => {
+ 		expect(within(left).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["no figure for ln(0)", "the screen was not looked at (from an earlier report)"]);
+ 		expect(screen.getByRole("region", { name: "What this run's workers did outside the sandbox" })).toHaveTextContent("reached for the user's browser");
+ 
++		// What a later task changed, and what this one was told of (B12 F72, F73).
++		expect(screen.getByText("The worker left open (1)").closest("details")).toHaveTextContent("README.md is old (from an earlier report) (README.md changed since: T04, T05)");
++		const told = screen.getByText("Told what other tasks left (2)").closest("details") as HTMLElement;
++		expect(told).not.toHaveAttribute("open");
++		await user.click(within(told).getByText("Told what other tasks left (2)"));
++		expect(within(told).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
++			"T01's review [major] src/a.js:62: hangs",
++			"T02's worker: src/a.js has no figure (src/a.js changed since: T01)",
++			"2 more were not passed on",
++		]);
++		expect(screen.getAllByText(/^Told what other tasks left/)).toHaveLength(1);
++
+ 		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
+ 		await screen.findByText("T01: only this");
+ 		expect(screen.queryByText("Nothing flagged.")).not.toBeInTheDocument();
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 58deae5a9e..ef79649d6e 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -56,6 +56,8 @@ import {
+ 	type ManagedRunPlanTask,
+ 	type ManagedRunProjection,
+ 	type ManagedRunSummary,
++	type ManagedRunFileChange,
++	type ManagedRunPassedIssue,
+ 	type ManagedRunTask,
+ 	type ManagedRunTaskAction,
+ 	type ManagedRunWorkerWait,
+@@ -832,6 +834,7 @@ function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: stri
+ 			</div>
+ 			{task.choice && task.binding && !waits ? <p className="mt-1 break-words text-muted-foreground">{choiceRecordedText(t, task.choice, task.binding, i18n.language)}</p> : null}
+ 			{task.review ? <p className="mt-1 break-words text-muted-foreground">{reviewText(t, task.review)}</p> : null}
++			{task.passed_on?.length ? <PassedOn issues={task.passed_on} over={task.passed_over ?? 0} /> : null}
+ 			{task.open_issues?.length ? <OpenIssues issues={task.open_issues} /> : null}
+ 			{scope.length > 0 ? <p className="mt-1 text-muted-foreground">{t("managedRuns.task.scopeRequest", { paths: scope.join(", ") })}</p> : null}
+ 			{canResolve ? (
+@@ -871,6 +874,7 @@ function OpenIssues({ issues }: { issues: NonNullable<ManagedRunTask["open_issue
+ 					<li key={issue.text} className="break-words">
+ 						{issue.text}
+ 						{issue.earlier ? <span className="text-muted-foreground"> {t("managedRuns.task.openIssues.earlier")}</span> : null}
++						<ChangedSince changes={issue.changed_since} />
+ 					</li>
+ 				))}
+ 			</ul>
+@@ -878,6 +882,39 @@ function OpenIssues({ issues }: { issues: NonNullable<ManagedRunTask["open_issue
+ 	);
+ }
+ 
++// The files an issue names that tasks changed after it was written (B12 F73):
++// it may be settled, which the run cannot tell.
++function ChangedSince({ changes }: { changes?: ManagedRunFileChange[] }) {
++	const { t } = useTranslation();
++	return (changes ?? []).map((change) => (
++		<span key={change.path} className="text-muted-foreground"> {t("managedRuns.task.changedSince", { path: change.path, tasks: change.tasks.join(", ") })}</span>
++	));
++}
++
++// What the worker was told of other tasks' leftovers when it started (B12
++// F72). It explains the work, and asks nothing of the owner: always folded.
++function PassedOn({ issues, over }: { issues: ManagedRunPassedIssue[]; over: number }) {
++	const { t } = useTranslation();
++	return (
++		<details className="mt-1">
++			<summary className="cursor-pointer text-muted-foreground">{t("managedRuns.task.passedOn", { count: issues.length })}</summary>
++			<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
++				{issues.map((issue, index) => (
++					<li key={index} className="break-words">
++						<span className="text-muted-foreground">
++							{t(issue.by === "review" ? "managedRuns.task.passedOn.review" : "managedRuns.task.passedOn.worker", { task: issue.from })}
++							{issue.severity ? ` [${issue.severity}]` : ""}{issue.place ? ` ${issue.place}` : ""}:{" "}
++						</span>
++						{issue.text}
++						<ChangedSince changes={issue.changed_since} />
++					</li>
++				))}
++				{over > 0 ? <li className="text-muted-foreground">{t("managedRuns.task.passedOn.over", { count: over })}</li> : null}
++			</ul>
++		</details>
++	);
++}
++
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+@@ -1360,7 +1397,7 @@ function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undef
+ 			{told.map(({ key, label, values }) => (
+ 				<div key={key} className="mb-3">
+ 					<h4 id={`managed-run-risk-${key}`} className="font-medium">{t(label)}</h4>
+-					{key === "outside_findings" ? <p className="text-muted-foreground">{t("managedRuns.risk.outsideFindings.hint")}</p> : null}
++					<p className="text-muted-foreground">{t(key === "outside_findings" ? "managedRuns.risk.outsideFindings.hint" : "managedRuns.risk.openIssues.hint")}</p>
+ 					<ul aria-labelledby={`managed-run-risk-${key}`} className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
+ 						{values.map((value) => <li key={value} className="break-words">{value}</li>)}
+ 					</ul>
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 154c9f2db2..00dcc5cc10 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -12,6 +12,12 @@ export type ManagedRunHost = components["schemas"]["ManagedRunHostResponse"];
+ // for the owner's answer, or an open turn with nothing new. It is an
+ // observation beside the run's state.
+ export type ManagedRunWorkerWait = components["schemas"]["ControllersManagedRunWorkerWait"];
++/** A file and the tasks that changed it after the words it stands with were written (engine fact.FileChange). */
++export type ManagedRunFileChange = { path: string; tasks: string[] };
++
++/** Something another task's worker or review said about a file of this task (engine fact.PassedIssue). */
++export type ManagedRunPassedIssue = { from: string; by: "worker" | "review"; severity?: string; place?: string; text: string; changed_since?: ManagedRunFileChange[] };
++
+ export type ManagedRunCommandType = components["schemas"]["ManagedRunCommandRequest"]["type"];
+ 
+ // The daemon returns the engine's derived state as it is (snake_case). Only
+@@ -27,7 +33,10 @@ export type ManagedRunTask = {
+ 	/** Paths the worker asked to change beyond its write scope. */
+ 	scope_extension?: string[];
+ 	/** What the attempt's worker said it left open; `earlier` marks what its last report no longer says. */
+-	open_issues?: { text: string; earlier?: boolean }[];
++	open_issues?: { text: string; earlier?: boolean; changed_since?: ManagedRunFileChange[] }[];
++	/** What the attempt's worker was told at its start of what other tasks left in the files it may change; passed_over counts what there was more. */
++	passed_on?: ManagedRunPassedIssue[];
++	passed_over?: number;
+ 	last_seq?: number;
+ 	/** The worker of the current attempt. */
+ 	binding?: string;
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index ea1647c81f..d7ada63a46 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3678,8 +3678,9 @@
+ 	"managedRuns.risk.none": "Nichts markiert.",
+ 	"managedRuns.risk.guidance": "Unter dem Leitlinien-Snapshot {{digest}} erstellt.",
+ 	"managedRuns.risk.openIssues": "Von den Workern offen gelassen",
++	"managedRuns.risk.openIssues.hint": "Der Lauf bearbeitet diese Punkte nicht. \"changed since\" nennt eine Datei, die spätere Aufgaben danach geändert haben; der Punkt kann also erledigt sein.",
+ 	"managedRuns.risk.outsideFindings": "Fehler in Dateien einer anderen Aufgabe",
+-	"managedRuns.risk.outsideFindings.hint": "Reviews haben diese außerhalb der geprüften Aufgabe gefunden. Der Lauf behebt sie nicht: Öffne dafür die Aufgabe erneut, die den Teil erstellt hat (nach \"from\" genannt).",
++	"managedRuns.risk.outsideFindings.hint": "Reviews haben diese außerhalb der geprüften Aufgabe gefunden. Einer später gestarteten Aufgabe, die die Datei ändern darf, wurden sie mitgeteilt. Was noch vorhanden ist, behebt der Lauf nicht: Öffne dafür die Aufgabe erneut, die den Teil erstellt hat (nach \"from\" genannt).",
+ 	"managedRuns.confirm.approvePlan.title": "Diesen Plan freigeben?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker-Sitzungen starten und nutzen deine Agenten-Abos.",
+ 	"managedRuns.confirm.approveApply.title": "Diesen Lauf anwenden?",
+@@ -3706,6 +3707,11 @@
+ 	"managedRuns.task.scopeRequest": "Möchte ändern: {{paths}}",
+ 	"managedRuns.task.openIssues": "Vom Worker offen gelassen ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(aus einem früheren Bericht)",
++	"managedRuns.task.changedSince": "({{path}} seitdem geändert: {{tasks}})",
++	"managedRuns.task.passedOn": "Von anderen Aufgaben Hinterlassenes mitgeteilt ({{count}})",
++	"managedRuns.task.passedOn.worker": "Worker von {{task}}",
++	"managedRuns.task.passedOn.review": "Review von {{task}}",
++	"managedRuns.task.passedOn.over": "{{count}} weitere nicht mitgeteilt",
+ 	"managedRuns.task.answer.label": "Antwort für {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Antwort eingeben…",
+ 	"managedRuns.task.answer.send": "Antwort senden",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index c92e7e9fa0..a1464cf71e 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3659,8 +3659,9 @@
+ 	"managedRuns.risk.none": "Nothing flagged.",
+ 	"managedRuns.risk.guidance": "Made under guidance snapshot {{digest}}.",
+ 	"managedRuns.risk.openIssues": "Left open by the workers",
++	"managedRuns.risk.openIssues.hint": "The run does not act on these. \"changed since\" names a file that later tasks changed after the worker wrote this, so it may be settled.",
+ 	"managedRuns.risk.outsideFindings": "Defects in another task's files",
+-	"managedRuns.risk.outsideFindings.hint": "Reviews found these outside the task they reviewed. The run does not fix them: to have one fixed, open the task that made it (named after \"from\") again.",
++	"managedRuns.risk.outsideFindings.hint": "Reviews found these outside the task they reviewed. A task that started later and may change the file was told of them; what is still there is not fixed by the run: to have it fixed, open the task that made it (named after \"from\") again.",
+ 	"managedRuns.confirm.approvePlan.title": "Approve this plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker sessions start and use your agent subscriptions.",
+ 	"managedRuns.confirm.approveApply.title": "Apply this run?",
+@@ -3687,6 +3688,11 @@
+ 	"managedRuns.task.scopeRequest": "Asks to change: {{paths}}",
+ 	"managedRuns.task.openIssues": "The worker left open ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(from an earlier report)",
++	"managedRuns.task.changedSince": "({{path}} changed since: {{tasks}})",
++	"managedRuns.task.passedOn": "Told what other tasks left ({{count}})",
++	"managedRuns.task.passedOn.worker": "{{task}}'s worker",
++	"managedRuns.task.passedOn.review": "{{task}}'s review",
++	"managedRuns.task.passedOn.over": "{{count}} more were not passed on",
+ 	"managedRuns.task.answer.label": "Answer for {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Type the answer…",
+ 	"managedRuns.task.answer.send": "Send answer",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 92760f4e7c..a33487791a 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3747,8 +3747,9 @@
+ 	"managedRuns.risk.none": "Nada señalado.",
+ 	"managedRuns.risk.guidance": "Realizado con la instantánea de directrices {{digest}}.",
+ 	"managedRuns.risk.openIssues": "Pendiente según los workers",
++	"managedRuns.risk.openIssues.hint": "La ejecución no actúa sobre estos puntos. \"changed since\" indica un archivo que otras tareas cambiaron después, así que puede estar resuelto.",
+ 	"managedRuns.risk.outsideFindings": "Defectos en archivos de otra tarea",
+-	"managedRuns.risk.outsideFindings.hint": "Las revisiones los encontraron fuera de la tarea revisada. La ejecución no los corrige: para hacerlo, vuelve a abrir la tarea que creó esa parte (indicada tras \"from\").",
++	"managedRuns.risk.outsideFindings.hint": "Las revisiones los encontraron fuera de la tarea revisada. Se comunicaron a las tareas que empezaron después y pueden cambiar el archivo. La ejecución no corrige lo que aún queda: para hacerlo, vuelve a abrir la tarea que creó esa parte (indicada tras \"from\").",
+ 	"managedRuns.confirm.approvePlan.title": "¿Aprobar este plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Se inician sesiones de trabajo que usan tus suscripciones de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "¿Aplicar esta ejecución?",
+@@ -3775,6 +3776,11 @@
+ 	"managedRuns.task.scopeRequest": "Pide cambiar: {{paths}}",
+ 	"managedRuns.task.openIssues": "El worker dejó pendiente ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(de un informe anterior)",
++	"managedRuns.task.changedSince": "({{path}} cambiado después: {{tasks}})",
++	"managedRuns.task.passedOn": "Informado de lo que dejaron otras tareas ({{count}})",
++	"managedRuns.task.passedOn.worker": "worker de {{task}}",
++	"managedRuns.task.passedOn.review": "revisión de {{task}}",
++	"managedRuns.task.passedOn.over": "{{count}} más no se comunicaron",
+ 	"managedRuns.task.answer.label": "Respuesta para {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Escribe la respuesta…",
+ 	"managedRuns.task.answer.send": "Enviar respuesta",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 0fb97909d4..3622ae4a2b 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3747,8 +3747,9 @@
+ 	"managedRuns.risk.none": "Rien à signaler.",
+ 	"managedRuns.risk.guidance": "Réalisé avec l'instantané des consignes {{digest}}.",
+ 	"managedRuns.risk.openIssues": "Laissé en suspens par les workers",
++	"managedRuns.risk.openIssues.hint": "L'exécution ne traite pas ces points. \"changed since\" indique un fichier que des tâches ont modifié ensuite : le point est peut-être réglé.",
+ 	"managedRuns.risk.outsideFindings": "Défauts dans les fichiers d'une autre tâche",
+-	"managedRuns.risk.outsideFindings.hint": "Les revues les ont trouvés hors de la tâche examinée. L'exécution ne les corrige pas : pour cela, rouvrez la tâche qui a créé cette partie (indiquée après \"from\").",
++	"managedRuns.risk.outsideFindings.hint": "Les revues les ont trouvés hors de la tâche examinée. Une tâche démarrée plus tard et autorisée à modifier le fichier en a été informée. L'exécution ne corrige pas ce qui reste : pour cela, rouvrez la tâche qui a créé cette partie (indiquée après \"from\").",
+ 	"managedRuns.confirm.approvePlan.title": "Approuver ce plan ?",
+ 	"managedRuns.confirm.approvePlan.description": "Des sessions de travail démarrent et utilisent vos abonnements d'agents.",
+ 	"managedRuns.confirm.approveApply.title": "Appliquer cette exécution ?",
+@@ -3775,6 +3776,11 @@
+ 	"managedRuns.task.scopeRequest": "Demande à modifier : {{paths}}",
+ 	"managedRuns.task.openIssues": "Laissé en suspens par le worker ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(d'un rapport précédent)",
++	"managedRuns.task.changedSince": "({{path}} modifié depuis : {{tasks}})",
++	"managedRuns.task.passedOn": "Informé de ce que d'autres tâches ont laissé ({{count}})",
++	"managedRuns.task.passedOn.worker": "worker de {{task}}",
++	"managedRuns.task.passedOn.review": "revue de {{task}}",
++	"managedRuns.task.passedOn.over": "{{count}} de plus non transmis",
+ 	"managedRuns.task.answer.label": "Réponse pour {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Saisissez la réponse…",
+ 	"managedRuns.task.answer.send": "Envoyer la réponse",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 8c8b8cba22..ddc730dadc 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3678,8 +3678,9 @@
+ 	"managedRuns.risk.none": "指摘はありません。",
+ 	"managedRuns.risk.guidance": "指針のスナップショット {{digest}} のもとで行われた作業です。",
+ 	"managedRuns.risk.openIssues": "作業者が残した問題",
++	"managedRuns.risk.openIssues.hint": "実行はこれらを処理しません。\"changed since\" は、作業者が書いた後に別のタスクが変更したファイルを示します。すでに解決している可能性があります。",
+ 	"managedRuns.risk.outsideFindings": "別のタスクのファイルにある欠陥",
+-	"managedRuns.risk.outsideFindings.hint": "レビュー対象のタスクの外で見つかった欠陥です。実行は修正しません。修正するには、その部分を作ったタスク（\"from\" の後に示されたもの）を再開してください。",
++	"managedRuns.risk.outsideFindings.hint": "レビュー対象のタスクの外で見つかった欠陥です。後から始まり、そのファイルを変更できるタスクには伝えられます。残っているものを実行は修正しません。修正するには、その部分を作ったタスク（\"from\" の後に示されたもの）を再開してください。",
+ 	"managedRuns.confirm.approvePlan.title": "この計画を承認しますか?",
+ 	"managedRuns.confirm.approvePlan.description": "ワーカーセッションが開始され、エージェントのサブスクリプションを使用します。",
+ 	"managedRuns.confirm.approveApply.title": "この実行を適用しますか?",
+@@ -3706,6 +3707,11 @@
+ 	"managedRuns.task.scopeRequest": "変更を求めているパス: {{paths}}",
+ 	"managedRuns.task.openIssues": "作業者が残した問題 ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(以前の報告)",
++	"managedRuns.task.changedSince": "({{path}} はその後に変更: {{tasks}})",
++	"managedRuns.task.passedOn": "他のタスクが残した問題を伝達 ({{count}})",
++	"managedRuns.task.passedOn.worker": "{{task}} の作業者",
++	"managedRuns.task.passedOn.review": "{{task}} のレビュー",
++	"managedRuns.task.passedOn.over": "他 {{count}} 件は伝えていません",
+ 	"managedRuns.task.answer.label": "{{task}} への回答",
+ 	"managedRuns.task.answer.placeholder": "回答を入力…",
+ 	"managedRuns.task.answer.send": "回答を送信",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 718d451678..6846b9ab00 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3678,8 +3678,9 @@
+ 	"managedRuns.risk.none": "표시된 항목이 없습니다.",
+ 	"managedRuns.risk.guidance": "지침 스냅숏 {{digest}}로 한 작업입니다.",
+ 	"managedRuns.risk.openIssues": "작업자가 남긴 문제",
++	"managedRuns.risk.openIssues.hint": "실행은 이 문제들을 처리하지 않습니다. \"changed since\"는 작업자가 적은 뒤에 다른 태스크가 바꾼 파일이라는 뜻이므로, 이미 고쳐졌을 수 있습니다.",
+ 	"managedRuns.risk.outsideFindings": "다른 태스크 파일의 결함",
+-	"managedRuns.risk.outsideFindings.hint": "리뷰가 검토하던 태스크 밖에서 찾은 결함입니다. 실행이 고치지 않으므로, 고치려면 그 부분을 만든 태스크(\"from\" 뒤에 적힌 것)를 다시 여세요.",
++	"managedRuns.risk.outsideFindings.hint": "리뷰가 검토하던 태스크 밖에서 찾은 결함입니다. 뒤에 시작해 그 파일을 바꿀 수 있는 태스크에는 전달됩니다. 아직 남아 있는 것은 실행이 고치지 않으므로, 고치려면 그 부분을 만든 태스크(\"from\" 뒤에 적힌 것)를 다시 여세요.",
+ 	"managedRuns.confirm.approvePlan.title": "이 계획을 승인할까요?",
+ 	"managedRuns.confirm.approvePlan.description": "worker 세션이 시작되고 에이전트 구독 사용량을 씁니다.",
+ 	"managedRuns.confirm.approveApply.title": "이 실행을 적용할까요?",
+@@ -3706,6 +3707,11 @@
+ 	"managedRuns.task.scopeRequest": "변경을 요청한 경로: {{paths}}",
+ 	"managedRuns.task.openIssues": "작업자가 남긴 문제 ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(앞선 보고)",
++	"managedRuns.task.changedSince": "({{path}}이(가) 그 뒤에 바뀜: {{tasks}})",
++	"managedRuns.task.passedOn": "다른 태스크가 남긴 문제를 전달받음 ({{count}})",
++	"managedRuns.task.passedOn.worker": "{{task}} 작업자",
++	"managedRuns.task.passedOn.review": "{{task}} 리뷰",
++	"managedRuns.task.passedOn.over": "{{count}}개는 전달하지 않음",
+ 	"managedRuns.task.answer.label": "{{task}}에 대한 답",
+ 	"managedRuns.task.answer.placeholder": "답을 입력…",
+ 	"managedRuns.task.answer.send": "답 보내기",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 3b7184ce54..4237b601f1 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3747,8 +3747,9 @@
+ 	"managedRuns.risk.none": "Nada sinalizado.",
+ 	"managedRuns.risk.guidance": "Feito com o snapshot de diretrizes {{digest}}.",
+ 	"managedRuns.risk.openIssues": "Deixado em aberto pelos workers",
++	"managedRuns.risk.openIssues.hint": "A execução não trata estes pontos. \"changed since\" indica um arquivo que outras tarefas mudaram depois, portanto pode já estar resolvido.",
+ 	"managedRuns.risk.outsideFindings": "Defeitos em arquivos de outra tarefa",
+-	"managedRuns.risk.outsideFindings.hint": "As revisões os encontraram fora da tarefa revisada. A execução não os corrige: para isso, reabra a tarefa que criou essa parte (indicada após \"from\").",
++	"managedRuns.risk.outsideFindings.hint": "As revisões os encontraram fora da tarefa revisada. Foram informados às tarefas que começaram depois e podem alterar o arquivo. A execução não corrige o que ainda resta: para isso, reabra a tarefa que criou essa parte (indicada após \"from\").",
+ 	"managedRuns.confirm.approvePlan.title": "Aprovar este plano?",
+ 	"managedRuns.confirm.approvePlan.description": "As sessões de trabalho começam e usam suas assinaturas de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "Aplicar esta execução?",
+@@ -3775,6 +3776,11 @@
+ 	"managedRuns.task.scopeRequest": "Pede para alterar: {{paths}}",
+ 	"managedRuns.task.openIssues": "O worker deixou em aberto ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(de um relatório anterior)",
++	"managedRuns.task.changedSince": "({{path}} alterado depois: {{tasks}})",
++	"managedRuns.task.passedOn": "Informado do que outras tarefas deixaram ({{count}})",
++	"managedRuns.task.passedOn.worker": "worker de {{task}}",
++	"managedRuns.task.passedOn.review": "revisão de {{task}}",
++	"managedRuns.task.passedOn.over": "mais {{count}} não informados",
+ 	"managedRuns.task.answer.label": "Resposta para {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Digite a resposta…",
+ 	"managedRuns.task.answer.send": "Enviar resposta",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 6a3f90f865..b6c1f8ab72 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3660,8 +3660,9 @@
+ 	"managedRuns.risk.none": "没有标记的项目。",
+ 	"managedRuns.risk.guidance": "基于指引快照 {{digest}} 完成。",
+ 	"managedRuns.risk.openIssues": "工作者留下的问题",
++	"managedRuns.risk.openIssues.hint": "运行不会处理这些问题。\"changed since\" 表示写下之后有其他任务更改过该文件，因此问题可能已经解决。",
+ 	"managedRuns.risk.outsideFindings": "其他任务文件中的缺陷",
+-	"managedRuns.risk.outsideFindings.hint": "这些缺陷是评审在被评审任务之外发现的。运行不会修复它们；如需修复，请重新打开产生该部分的任务（\"from\" 之后所写的任务）。",
++	"managedRuns.risk.outsideFindings.hint": "这些缺陷是评审在被评审任务之外发现的。之后开始且可以更改该文件的任务会被告知。仍然存在的缺陷运行不会修复；如需修复，请重新打开产生该部分的任务（\"from\" 之后所写的任务）。",
+ 	"managedRuns.confirm.approvePlan.title": "批准此计划?",
+ 	"managedRuns.confirm.approvePlan.description": "工作会话将启动并使用你的代理订阅额度。",
+ 	"managedRuns.confirm.approveApply.title": "应用此运行?",
+@@ -3688,6 +3689,11 @@
+ 	"managedRuns.task.scopeRequest": "请求修改: {{paths}}",
+ 	"managedRuns.task.openIssues": "工作者留下的问题（{{count}}）",
+ 	"managedRuns.task.openIssues.earlier": "（来自更早的报告）",
++	"managedRuns.task.changedSince": "（{{path}} 之后被更改：{{tasks}}）",
++	"managedRuns.task.passedOn": "已被告知其他任务留下的问题（{{count}}）",
++	"managedRuns.task.passedOn.worker": "{{task}} 的工作者",
++	"managedRuns.task.passedOn.review": "{{task}} 的评审",
++	"managedRuns.task.passedOn.over": "另有 {{count}} 个未告知",
+ 	"managedRuns.task.answer.label": "给 {{task}} 的回答",
+ 	"managedRuns.task.answer.placeholder": "输入回答…",
+ 	"managedRuns.task.answer.send": "发送回答",

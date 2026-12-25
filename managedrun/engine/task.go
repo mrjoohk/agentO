@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -114,10 +115,7 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 	if done, ok, err := c.doneEffect(ctx, st.runID, "start:"+tv.Attempt); err != nil {
 		return false, err
 	} else if ok {
-		var guard fact.PushGuard
-		_ = json.Unmarshal([]byte(done.Meta["push_guard"]), &guard)
-		_, err := c.record(ctx, st.runID, fact.AttemptStarted, pt.ID, tv.Attempt, "", fact.AttemptStartedPayload{AttemptID: tv.Attempt,
-			Workspace: path, PushGuard: &guard})
+		_, err := c.record(ctx, st.runID, fact.AttemptStarted, pt.ID, tv.Attempt, "", startedWith(done, tv.Attempt, path))
 		return true, err
 	}
 	env, pf, held, err := c.sessionEnv(ctx, st, pt.ID, tv.Attempt, path, c.d.WorkerEnv)
@@ -133,9 +131,13 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 			return true, herr
 		}
 	}
-	instr := c.startInstruction(st, pt, tv, seed)
+	passed, over, err := c.passOn(ctx, st, pt, tv)
+	if err != nil {
+		return false, err
+	}
+	instr := c.startInstruction(st, pt, tv, seed, passed, over)
 	rec, err = c.runEffect(ctx, effect.Record{Kind: effect.KindWorkerStart, IdemKey: "start:" + tv.Attempt, RunID: st.runID,
-		TaskID: pt.ID, Target: tv.Attempt, Meta: map[string]string{"push_guard": string(mustJSON(guard))}}, func() error {
+		TaskID: pt.ID, Target: tv.Attempt, Meta: startMeta(guard, passed, over)}, func() error {
 		return c.d.Worker.Send(ctx, WorkerRequest{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Workspace: path,
 			Binding: tv.Binding, Account: tv.Account, Env: env, Kind: SendStart, Round: 0, RequestID: "start:" + tv.Attempt, Instruction: instr})
 	})
@@ -156,16 +158,35 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 		return true, herr
 	}
 	// A start repeated after a crash did not send again: the worker has the
-	// block of the first send, whose record the effect keeps.
-	if raw := rec.Meta["push_guard"]; raw != "" {
-		var sent fact.PushGuard
-		if json.Unmarshal([]byte(raw), &sent) == nil {
-			guard = sent
-		}
+	// block and the instruction of the first send, whose record the effect
+	// keeps.
+	pl := startedWith(rec, tv.Attempt, path)
+	if rec.Meta["push_guard"] == "" {
+		pl.PushGuard = &guard
 	}
-	_, err = c.record(ctx, st.runID, fact.AttemptStarted, pt.ID, tv.Attempt, "", fact.AttemptStartedPayload{AttemptID: tv.Attempt,
-		Workspace: path, PushGuard: &guard})
+	_, err = c.record(ctx, st.runID, fact.AttemptStarted, pt.ID, tv.Attempt, "", pl)
 	return true, err
+}
+
+// startMeta is what the effect of a start keeps for its fact: the push guard
+// of the session, and what the worker was told of other tasks' leftovers.
+func startMeta(guard fact.PushGuard, passed []fact.PassedIssue, over int) map[string]string {
+	m := map[string]string{"push_guard": string(mustJSON(guard))}
+	if len(passed) > 0 {
+		m["passed_on"], m["passed_over"] = string(mustJSON(passed)), strconv.Itoa(over)
+	}
+	return m
+}
+
+// startedWith is the fact of a start whose effect is recorded.
+func startedWith(rec effect.Record, attempt, path string) fact.AttemptStartedPayload {
+	var guard fact.PushGuard
+	_ = json.Unmarshal([]byte(rec.Meta["push_guard"]), &guard)
+	pl := fact.AttemptStartedPayload{AttemptID: attempt, Workspace: path, PushGuard: &guard}
+	if json.Unmarshal([]byte(rec.Meta["passed_on"]), &pl.PassedOn) == nil {
+		pl.PassedOver, _ = strconv.Atoi(rec.Meta["passed_over"])
+	}
+	return pl
 }
 
 // doneEffect finds the done effect with the idempotency key.

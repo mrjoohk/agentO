@@ -55,6 +55,13 @@ func RenderBrief(b Brief) string {
 		w("This task had been finished and was opened again (\"reopened_because\" in the brief). The reasons are part of the requirement: ")
 		w("check that the change resolves them, report one that is not resolved as a finding, and do not report following them as a defect.\n\n")
 	}
+	if len(b.Reported) > 0 && b.Mode != ModeDispute {
+		w("Other tasks of this run reported problems in files this task may change (\"reported_before\" in the brief). ")
+		w("The worker was told of them: to settle what touches this task's goal or criteria, and to leave the rest open in its report. ")
+		w("They are claims, not requirements, and may be settled or wrong: check them against the commit. ")
+		w("One that still holds and breaks the goal, a requirement or a criterion of this task is a finding like any other; ")
+		w("one that does not is no reason for %s. Do not report settling one as a change outside the task.\n\n", VerdictChanges)
+	}
 	if b.Inline == nil {
 		w("Use `git diff %s %s`, `git show`, `git log` and reading files to inspect the change.\n\n", b.Base, b.Commit)
 	} else {

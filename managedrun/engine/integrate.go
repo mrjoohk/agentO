@@ -524,6 +524,9 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 			if is.Earlier {
 				text = "said in an earlier report, not in the last one: " + text
 			}
+			if len(is.Since) > 0 {
+				text += " (changed since: " + fact.ChangedSince(is.Since) + ")"
+			}
 			ev.OpenIssues = append(ev.OpenIssues, text)
 		}
 		outside, err := c.outsideFindings(ctx, st, pt.ID, m.CurrentTip())
@@ -564,40 +567,19 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 }
 
 // outsideFindings are the defects the task's reviews found in what the task
-// may not change (review.StateOutside), one line each. All its reviews count:
-// a later one does not repeat them. A line says which task made the file, and
-// whether the quoted text is gone from the commit to be applied: the task may
-// have been opened again since.
+// may not change (outsideOf), one line each. A line says which task made the
+// file, and whether the quoted text is gone from the commit to be applied: the
+// task may have been opened again since, or another one have settled it.
 func (c *Controller) outsideFindings(ctx context.Context, st *runState, taskID, tip string) ([]string, error) {
-	var found []review.Finding
-	var names []string
-	seen := map[string]bool{}
-	for _, f := range st.facts {
-		if f.Type != fact.ReviewCompleted || f.TaskID != taskID {
-			continue
-		}
-		pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
-		var tri review.Triaged
-		if !pl.Valid || json.Unmarshal(pl.Triaged, &tri) != nil {
-			continue
-		}
-		for _, d := range tri.Outside() {
-			key := d.Path + "\x00" + strings.Join(strings.Fields(d.Quote), " ")
-			if d.Quote == "" {
-				key += "\x00" + d.Claim
-			}
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			found = append(found, d)
-			if d.Quote != "" {
-				names = append(names, tip+":"+d.Path)
-			}
-		}
-	}
+	found := outsideOf(st, taskID)
 	if len(found) == 0 {
 		return nil, nil
+	}
+	var names []string
+	for _, d := range found {
+		if d.Quote != "" {
+			names = append(names, tip+":"+d.Path)
+		}
 	}
 	blobs, err := gitx.ReadBlobs(ctx, c.d.Git, c.d.Repo, names)
 	if err != nil {
@@ -607,11 +589,7 @@ func (c *Controller) outsideFindings(ctx context.Context, st *runState, taskID, 
 	for _, d := range found {
 		place := "no place given"
 		if d.Path != "" {
-			place = d.Path
-			if d.Line > 0 {
-				place = fmt.Sprintf("%s:%d", d.Path, d.Line)
-			}
-			place += " (" + c.madeBy(st, d.Path) + ")"
+			place = placeOf(d) + " (" + c.madeBy(st, d.Path) + ")"
 		}
 		line := fmt.Sprintf("%s [%s] %s", place, d.Severity, d.Claim)
 		if d.Quote != "" && !review.Quoted(string(blobs[tip+":"+d.Path]), d.Quote) {

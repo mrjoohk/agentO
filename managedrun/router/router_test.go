@@ -1,6 +1,7 @@
 package router
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -376,5 +377,42 @@ func TestDecideHandoffAcrossAccounts(t *testing.T) {
 	in.Alternatives = in.Alternatives[:2]
 	if d := DecideHandoff(in); d.Action == fact.ActHandoff || d.TargetAccount != "" {
 		t.Fatalf("%+v", d)
+	}
+}
+
+// What other tasks left in the task's files goes into the instruction of a
+// session that was not told at the start, with who said it (B12 F72). It is
+// the first thing a brief that is too long can do without.
+func TestBriefPassedOn(t *testing.T) {
+	in := BriefInput{RunID: "r1", TaskID: "T02", AttemptID: "a2", Action: fact.ActHandoff, Class: FQuota, Goal: "round money", PassedOver: 3,
+		PassedOn: []fact.PassedIssue{{From: "T01", By: fact.ByReview, Severity: "major", Place: "m.py:5", Text: "rounds down"},
+			{From: "T03", By: fact.ByWorker, Text: "m.py has no unit", Since: []fact.FileChange{{Path: "m.py", Tasks: []string{"T04", "T05"}}}}}}
+	b := BuildRepairBrief(in)
+	if !strings.Contains(b.Text, "## 다른 태스크가 남긴 문제\n") || !strings.Contains(b.Text, "지시가 아니며") ||
+		!strings.Contains(b.Text, "- T01 리뷰 [major] m.py:5: rounds down\n- T03 작업자: m.py has no unit (그 뒤에 바뀜: m.py ← T04, T05)\n- (3개는 생략. 소유자가 본다)\n") {
+		t.Fatalf("the brief:\n%s", b.Text)
+	}
+	if text := WritePassedOn(nil, 0); text != "" {
+		t.Fatalf("nothing passed on: %q", text)
+	}
+	long := in
+	long.PassedOn = nil
+	for i := 0; i < 20; i++ {
+		long.PassedOn = append(long.PassedOn, fact.PassedIssue{From: "T01", By: fact.ByWorker, Text: strings.Repeat("가", 500)})
+	}
+	b = BuildRepairBrief(long)
+	if b.Bytes > MaxBriefBytes || !b.Truncated || !strings.Contains(b.Text, "## 보고 형식") || !strings.HasSuffix(b.Text, ReportFormat("")+"\n") || !strings.Contains(b.Text, "- T01 작업자: 가") {
+		t.Fatalf("%d bytes, cut %v:\n%s", b.Bytes, b.Truncated, b.Text)
+	}
+	if long.PassedOn[0].Text != strings.Repeat("가", 500) {
+		t.Fatal("the input was changed")
+	}
+	// Next to findings that have to be settled, it goes first.
+	for i := 0; i < 100; i++ {
+		long.Findings = append(long.Findings, FindingRef{ID: fmt.Sprintf("F%03d", i), Severity: "major", Path: "m.py", Claim: strings.Repeat("나", 500)})
+	}
+	b = BuildRepairBrief(long)
+	if b.Bytes > MaxBriefBytes || strings.Contains(b.Text, "다른 태스크가 남긴 문제") || !strings.Contains(b.Text, "F000") || !strings.Contains(b.Text, "F099") || !strings.HasSuffix(b.Text, ReportFormat("")+"\n") {
+		t.Fatalf("%d bytes, cut %v:\n%s", b.Bytes, b.Truncated, b.Text)
 	}
 }

@@ -192,3 +192,22 @@ func TestRenderBriefOutside(t *testing.T) {
 		t.Fatalf("%+v %v", r, ok)
 	}
 }
+
+// The reviewer reads what the worker was told of other tasks' leftovers, as
+// claims (B12 F72).
+func TestRenderBriefReported(t *testing.T) {
+	b := Brief{Mode: ModeFull, TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb", Reported: []string{"T01's review [major] src/a.js:62: hangs"}}
+	text := RenderBrief(b)
+	for _, want := range []string{"\"reported_before\": [", "T01's review [major] src/a.js:62: hangs", "They are claims, not requirements", "Do not report settling one as a change outside the task"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the brief lacks %q:\n%s", want, text)
+		}
+	}
+	b.Mode = ModeDispute
+	if text := RenderBrief(b); strings.Contains(text, "claims, not requirements") {
+		t.Errorf("a dispute re-review is told:\n%s", text)
+	}
+	if text := RenderBrief(Brief{Mode: ModeFull}); strings.Contains(text, "reported_before") {
+		t.Errorf("told of nothing:\n%s", text)
+	}
+}

@@ -258,6 +258,10 @@ type AttemptStartedPayload struct {
 	// PushGuard is the watched git configuration the session's environment
 	// was built from. The check after each turn compares with it.
 	PushGuard *PushGuard `json:"push_guard,omitempty"`
+	// PassedOn is what the worker was told of what other tasks left in the
+	// files it may change (B12 F72); PassedOver counts what there was more.
+	PassedOn   []PassedIssue `json:"passed_on,omitempty"`
+	PassedOver int           `json:"passed_over,omitempty"`
 }
 
 // PushGuard records the watched git configuration of one worker session

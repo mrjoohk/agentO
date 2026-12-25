@@ -110,6 +110,10 @@ type Brief struct {
 	// owner's words, or the contract defect a consumer reported. The worker
 	// was told to resolve them, so the review checks that it did.
 	Reopens []Reopen `json:"reopened_because,omitempty"`
+	// Reported are what other tasks' workers and reviews said about files this
+	// task may change, one line each, as its worker was told (B12 F72). They
+	// are claims, not requirements.
+	Reported []string `json:"reported_before,omitempty"`
 	// Guidance is the text of the project's guidance documents as the task's
 	// worker got it, and GuidanceDigest the digest of that snapshot; both are
 	// empty for a run without guidance. The worker was told to follow the
@@ -188,6 +192,9 @@ func (t Triaged) Outside() []Finding {
 	}
 	return out
 }
+
+// Rank orders severities: the graver, the higher.
+func Rank(severity string) int { return sevRank(normSeverity(severity)) }
 
 func sevRank(s string) int {
 	switch s {

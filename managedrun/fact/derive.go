@@ -144,6 +144,10 @@ type TaskView struct {
 	ScopeExtension []string `json:"scope_extension,omitempty"`
 	// OpenIssues are what the attempt's worker said it left open.
 	OpenIssues []OpenIssue `json:"open_issues,omitempty"`
+	// PassedOn is what the attempt's worker was told of what other tasks left
+	// in the files it may change, PassedOver how much more there was.
+	PassedOn   []PassedIssue `json:"passed_on,omitempty"`
+	PassedOver int           `json:"passed_over,omitempty"`
 	// ApprovedScope is the write scope the owner added (D11).
 	ApprovedScope []string `json:"approved_scope,omitempty"`
 
@@ -484,7 +488,7 @@ func (p Projection) Task(id string) *TaskView {
 // the latest PlanProposed fact (nil before a plan exists). The result is a
 // pure function of the inputs.
 func Derive(facts []Fact, pl *plan.Plan) Projection {
-	d := deriver{pl: pl, tasks: map[string]*TaskView{}}
+	d := deriver{pl: pl, tasks: map[string]*TaskView{}, began: map[string]int64{}, in: map[string]integrated{}, changed: map[string][]string{}}
 	d.p.Run.Breakers = map[string]string{}
 	d.p.Run.BreakerResetAt = map[string]time.Time{}
 	d.p.Run.UnknownEffects = []string{}
@@ -510,6 +514,7 @@ func Derive(facts []Fact, pl *plan.Plan) Projection {
 	}
 	d.resolve()
 	d.phase()
+	d.changedSince()
 	if d.p.Run.FinalPackage != nil {
 		d.p.Run.ResultBranch = ResultBranch(d.p.Run.ID)
 	}
@@ -537,6 +542,25 @@ type deriver struct {
 	p     Projection
 	tasks map[string]*TaskView
 	order []string
+	// For changedSince: when each task's attempt was reserved (its base is the
+	// tip of then), what is integrated of each task and since when, and what
+	// each candidate changed.
+	began   map[string]int64
+	in      map[string]integrated
+	changed map[string][]string
+}
+
+// integrated is the snapshot of a task the manifest holds.
+type integrated struct {
+	seq      int64
+	snapshot string
+}
+
+// integrate notes that the manifest holds the task's adopted snapshot.
+func (d *deriver) integrate(t *TaskView, seq int64) {
+	if t.Adopted != nil {
+		d.in[t.ID] = integrated{seq: seq, snapshot: t.Adopted.Snapshot}
+	}
 }
 
 // ResultBranch is the branch an A3 apply of run runID makes.
@@ -752,6 +776,7 @@ func (d *deriver) apply(f Fact) {
 		d.setManifest(pl)
 		if t := d.task(f); t != nil {
 			t.State, t.IntegratedVersion = StateIntegrated, pl.Version
+			d.integrate(t, f.Seq)
 		}
 	case ManifestRebuilt:
 		pl := decode[IntegrationPayload](f)
@@ -768,6 +793,7 @@ func (d *deriver) apply(f Fact) {
 		for _, id := range pl.Removed {
 			if t := d.tasks[id]; t != nil {
 				t.IntegratedVersion = 0
+				delete(d.in, id)
 				if t.State == StateIntegrated {
 					t.State = stateWaiting
 				}
@@ -776,6 +802,7 @@ func (d *deriver) apply(f Fact) {
 		for _, id := range pl.Replaced {
 			if t := d.tasks[id]; t != nil && t.State == StateAdopted {
 				t.State = StateIntegrated
+				d.integrate(t, f.Seq)
 			}
 		}
 	case TargetRebaseFailed:
@@ -893,6 +920,7 @@ func (d *deriver) applyTask(f Fact) {
 			Adopted: t.Adopted, IntegratedVersion: t.IntegratedVersion, LastSeq: f.Seq,
 			Attempt: firstNonEmpty(f.AttemptID, pl.AttemptID), AttemptN: pl.N, BaseSHA: pl.BaseSHA, Branch: pl.Branch, Binding: pl.Binding,
 			Account: pl.Account, QuotaKey: pl.QuotaKey, Choice: pl.Choice}
+		d.began[t.ID] = f.Seq
 	case ReservationReleased:
 		pl := decode[ReservationReleasedPayload](f)
 		if u := pl.Unusable; u != nil && !d.p.Run.CannotUse(u.Binding, u.Account) {
@@ -906,6 +934,7 @@ func (d *deriver) applyTask(f Fact) {
 		pl := decode[AttemptStartedPayload](f)
 		if current(t, f.AttemptID) {
 			t.State, t.Workspace, t.TurnOpen, t.TurnRequest = StateImplementing, pl.Workspace, true, "start:"+f.AttemptID
+			t.PassedOn, t.PassedOver = pl.PassedOn, pl.PassedOver
 		}
 	case RepairSent:
 		pl := decode[RepairSentPayload](f)
@@ -945,6 +974,7 @@ func (d *deriver) applyTask(f Fact) {
 		if !current(t, f.AttemptID) {
 			return
 		}
+		d.changed[pl.Commit] = pl.Changed
 		t.ReadyToFreeze, t.FreezeN = false, pl.N
 		t.Snapshot, t.SnapshotTree, t.SnapshotBase = pl.Commit, pl.Tree, pl.Base
 		t.ValidationID, t.ReviewID, t.ReviewOK, t.Review = "", "", false, nil

@@ -53,3 +53,41 @@ func TestMergeIssues(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestNamesFile(t *testing.T) {
+	for _, tt := range []struct {
+		text, path string
+		want       bool
+	}{
+		{"src/scientific.js:62의 power는 멈춘다", "src/scientific.js", true},
+		{"README.md:63,154의 설명", "README.md", true},
+		{"설명(README.md)은 옛것이다", "README.md", true},
+		{"see README.md.", "README.md", true},
+		{"README.md의 설명", "README.md", true},
+		{"readme.md is old", "README.md", true},
+		{`src\ui.js:14 keeps it`, "src/ui.js", true},
+		{"./src/ui.js:14 keeps it", "src/ui.js", true},
+		{"see ./src/ui.js:14", "src/ui.js", true},
+		{"see ../src/ui.js:14", "src/ui.js", false},
+		{"문서/설명서.md의 표", "문서/설명서.md", true},
+		{"first lib/src/a.js, then src/a.js", "src/a.js", true},
+		// Another file, whose path holds this one's.
+		{"lib/src/a.js:3 is wrong", "src/a.js", false},
+		{"src/a.json:3 is wrong", "src/a.js", false},
+		{"src/a.js.map is stale", "src/a.js", false},
+		{"src/a.js/b is odd", "src/a.js", false},
+		{"my-src/a.js is wrong", "src/a.js", false},
+		{"x./src/a.js", "src/a.js", false},
+		{"docs/README.md is old", "README.md", false},
+		// A word, not a file.
+		{"the run was not looked at", "run", false},
+		{"run:12 exits with 0", "run", true},
+		{"`run` exits with 0", "run", true},
+		{"note: run", "run", false},
+		{"nothing", "", false},
+	} {
+		if got := NamesFile(tt.text, tt.path); got != tt.want {
+			t.Errorf("%q names %q: %v", tt.text, tt.path, got)
+		}
+	}
+}

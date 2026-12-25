@@ -423,6 +423,10 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView)
 	in := router.BriefInput{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Round: repairRounds(tv), Action: tv.RepairAction,
 		Goal: pt.Goal, Criteria: criteriaText(pt), WriteScope: writeScope(pt, tv), Remaining: st.led.TaskRemaining(pt.ID), RulesDigest: c.rulesDigest(st),
 		Clarifications: clarificationsOf(st, pt.ID), Reopens: reopensOf(st, pt.ID)}
+	if startsSession[sendKinds[tv.RepairAction]] {
+		// The session that was told is not there any more.
+		in.PassedOn, in.PassedOver = tv.PassedOn, tv.PassedOver
+	}
 	if rf, ok := st.lastRouteFact(tv); ok {
 		pl, _ := fact.Decode[fact.RouteDecidedPayload](rf)
 		in.Class, in.Reason = router.Class(pl.Class), pl.Reason
@@ -451,8 +455,9 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView)
 	return router.BuildRepairBrief(in)
 }
 
-// startInstruction is the first instruction of an attempt.
-func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.TaskView, seed *conflictSeed) string {
+// startInstruction is the first instruction of an attempt. passed is what
+// other tasks left in the files it may change (passOn).
+func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.TaskView, seed *conflictSeed, passed []fact.PassedIssue, over int) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format, a...) }
 	w("# 작업 지시 (AO managed run)\n\n")
@@ -474,6 +479,9 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 	}
 	for _, s := range tv.ApprovedScope {
 		w("- `%s` (승인된 범위 확장)\n", s)
+	}
+	if text := router.WritePassedOn(passed, over); text != "" {
+		w("\n%s", strings.TrimSuffix(text, "\n"))
 	}
 	var deps []string
 	for _, d := range pt.DependsOn {
@@ -537,6 +545,9 @@ func (c *Controller) reviewBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 	}
 	for _, cl := range clarificationsOf(st, pt.ID) {
 		b.Clarifications = append(b.Clarifications, review.Clarification{Question: cl.Question, Answer: cl.Answer, RequestRevision: cl.RequestRevision})
+	}
+	for _, is := range tv.PassedOn {
+		b.Reported = append(b.Reported, is.String())
 	}
 	if f, ok := st.last(fact.CandidateFrozen, func(f fact.Fact) bool { return f.AttemptID == tv.Attempt }); ok {
 		pl, _ := fact.Decode[fact.CandidateFrozenPayload](f)
