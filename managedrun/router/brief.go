@@ -127,8 +127,14 @@ func ReportFormat(rulesDigest string) string {
 	return fmt.Sprintf(`작업을 마치면 아래 JSON 한 개로 완료 보고를 남겨라(코드 블록 없이 마지막 메시지로).
 {"status":"done|blocked|needs_input","summary":"무엇을 바꿨는지","self_checks":[],"open_issues":[],"contract_concerns":[{"artifact":"산출물 ID","problem":"맞지 않는 점","evidence":"근거(파일:줄, 실패 메시지)"}],"scope_extension":[]%s}%s
 범위 밖 경로가 꼭 필요하면 그 파일은 바꾸지 말고 status를 blocked로 하고 scope_extension에 경로를 적어라(소유자가 승인하면 이어서 하라는 지시가 온다). 요구가 모호하면 status를 needs_input으로 하고 질문을 summary에 적어라.
-사용하는 계약 산출물에 결함이 있으면 산출물을 고치지 말고 status를 blocked로 하고 contract_concerns에 근거와 함께 적어라. 결함이 없으면 contract_concerns는 빈 배열이다.`, digestField, digestRule)
+사용하는 계약 산출물에 결함이 있으면 산출물을 고치지 말고 status를 blocked로 하고 contract_concerns에 근거와 함께 적어라. 결함이 없으면 contract_concerns는 빈 배열이다.
+open_issues는 소유자가 최종 패키지에서 그대로 읽는다. 확인하지 못한 것, 고치지 않고 남긴 문제, 바꿀 수 없는 다른 파일에서 본 결함(파일:줄과 함께)을 한 항목에 한 문장씩 적고, 없으면 빈 배열로 둔다. 그런 결함을 문서에 알려진 제한으로 적거나 시험에서 피해 가는 것으로 끝내지 마라.`, digestField, digestRule)
 }
+
+// NoDesktopRule keeps a worker off what is open on the user's screen (B12
+// F71): a managed run works in its own work tree, and nobody sits there to
+// say which window it may use.
+const NoDesktopRule = "사용자의 브라우저와 데스크톱을 열거나 조작하지 마라(브라우저 스킬, Computer Use, Chrome 연결 포함). 화면은 저장소의 시험이나 창을 띄우지 않는 도구로 확인하고, 확인하지 못한 것은 open_issues에 적어라."
 
 // BuildRepairBrief writes the brief. Sections and list order are fixed; if
 // the text exceeds MaxBriefBytes, log tails shrink first, then messages,
@@ -281,7 +287,7 @@ func renderBrief(in BriefInput, truncated bool) string {
 	for _, s := range append(append([]string{}, in.WriteScope...), in.Extensions...) {
 		w("- `%s`\n", s)
 	}
-	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n\n")
+	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n%s\n\n", NoDesktopRule)
 	if len(in.NewFailures) > 0 {
 		w("## 새로 실패한 시험 (기준선 대비)\n")
 		for _, f := range in.NewFailures {

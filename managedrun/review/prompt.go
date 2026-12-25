@@ -36,7 +36,8 @@ func RenderBrief(b Brief) string {
 	switch b.Mode {
 	case ModeDelta:
 		w("This is a delta review: an earlier review of this task left the findings in \"prior\". ")
-		w("Check whether each was addressed and review what changed since; do not repeat resolved findings.\n\n")
+		w("Check whether each was addressed and review what changed since; do not repeat resolved findings. ")
+		w("One whose state is %s is noted for the owner already and is not this task's to fix: do not repeat it either.\n\n", StateOutside)
 	case ModeIntegration:
 		w("This is an integration review: the commit combines several tasks. Look for conflicts between them.\n\n")
 	case ModeDispute:
@@ -84,6 +85,13 @@ func RenderBrief(b Brief) string {
 		SevBlocker, SevMajor, SevMinor, SevNit)
 	w("- A %s or %s finding must cite path (relative, forward slashes), line, and quote: text copied exactly from that line of the file in this commit. ", SevBlocker, SevMajor)
 	w("Findings whose quote is not found near the line are discarded.\n")
+	if len(b.WriteScope) > 0 && b.Mode != ModeDispute {
+		w("- A defect, or a broken requirement, whose cause is in a file this task may not change (not matched by write_scope and not in changed) ")
+		w("is not this task's to fix, but it must not be lost: report it as a finding of its own with \"outside\": true added, ")
+		w("graded by its effect and with the same path, line and quote of the file that causes it. It does not hold this change back and is no reason for %s; ", VerdictChanges)
+		w("the owner reads it with the final package. This holds as well when the change writes such a defect down as a known limitation, or tests around it: ")
+		w("report the defect itself.\n")
+	}
 	w("- req_id names the requirement the finding is about, when there is one.\n")
 	w("- per_req gives each requirement in the brief one of met, partial, unmet, unknown.\n\n")
 	w("## Output\n\n")

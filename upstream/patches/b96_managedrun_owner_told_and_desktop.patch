@@ -1,0 +1,1696 @@
+diff --git a/backend/internal/adapters/chatdriver/claudeacp/driver.go b/backend/internal/adapters/chatdriver/claudeacp/driver.go
+index 4fa19c5608..582d866c38 100644
+--- a/backend/internal/adapters/chatdriver/claudeacp/driver.go
++++ b/backend/internal/adapters/chatdriver/claudeacp/driver.go
+@@ -17,6 +17,7 @@ import (
+ 	"path/filepath"
+ 	"regexp"
+ 	"runtime"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -29,6 +30,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
++	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
+ )
+ 
+ const minimumNodeMajor = 22
+@@ -395,6 +397,11 @@ func claudeSessionMeta(cfg acpdriver.LaunchConfig) map[string]any {
+ 	if window := cfg.Env[claudeAutoCompactWindowEnv]; window != "" {
+ 		options["env"] = map[string]string{claudeAutoCompactWindowEnv: window}
+ 	}
++	if cfg.NoEscalation {
++		// A managed worker gets nothing that reaches the user's browser or
++		// desktop, whatever the user's own settings allow (B12 F71).
++		options["disallowedTools"] = slices.Clone(desktop.ClaudeTools)
++	}
+ 	if cfg.DisableTools {
+ 		options["tools"] = []string{}
+ 		options["strictMcpConfig"] = true
+diff --git a/backend/internal/adapters/chatdriver/claudeacp/driver_test.go b/backend/internal/adapters/chatdriver/claudeacp/driver_test.go
+index e9abc0dcd5..8a925c0ddb 100644
+--- a/backend/internal/adapters/chatdriver/claudeacp/driver_test.go
++++ b/backend/internal/adapters/chatdriver/claudeacp/driver_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"os"
+ 	"reflect"
++	"slices"
+ 	"strings"
+ 	"testing"
+ 
+@@ -480,3 +481,24 @@ func TestClaudeAuthRejectionNotifiesDaemon(t *testing.T) {
+ 		t.Fatalf("daemon callback calls = %d, want 1", called)
+ 	}
+ }
++
++// B12 F71: a managed worker is denied what reaches the user's browser and
++// desktop; a person's own session is not.
++func TestClaudeSessionMetaKeepsManagedWorkersOffTheDesktop(t *testing.T) {
++	t.Setenv("CLAUDE_CODE_ENABLE_TODO_TOOLS", "0")
++	options := func(cfg acpdriver.LaunchConfig) map[string]any {
++		return claudeNestedMap(claudeNestedMap(claudeSessionMeta(cfg), "claudeCode"), "options")
++	}
++	denied, _ := options(acpdriver.LaunchConfig{NoEscalation: true})["disallowedTools"].([]string)
++	for _, want := range []string{"mcp__computer-use", "mcp__claude-in-chrome", "Skill(ego-browser)", "Bash(ego-browser:*)", "PowerShell(ego-browser:*)"} {
++		if !slices.Contains(denied, want) {
++			t.Errorf("%s is not denied: %v", want, denied)
++		}
++	}
++	if got := options(acpdriver.LaunchConfig{SystemPrompt: "x"})["disallowedTools"]; got != nil {
++		t.Errorf("an ordinary session is denied %v", got)
++	}
++	if got := options(acpdriver.LaunchConfig{NoEscalation: true, DisableTools: true})["disallowedTools"]; !reflect.DeepEqual(got, []string{"mcp__*"}) {
++		t.Errorf("a session without tools is denied %v", got)
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/claudeacp/offered.go b/backend/internal/adapters/chatdriver/claudeacp/offered.go
+new file mode 100644
+index 0000000000..374aa6dd78
+--- /dev/null
++++ b/backend/internal/adapters/chatdriver/claudeacp/offered.go
+@@ -0,0 +1,182 @@
++package claudeacp
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"runtime"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/processenv"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
++)
++
++// Which models a Chat session can be started on (B12 F68). AO's catalog holds
++// what the provider serves the account; the ACP bridge offers a session only
++// what the installed Claude Code lists in answer to "initialize", plus the one
++// custom model AO names for the session, when Claude Code lists that. It does
++// not list every model it would run: `claude -p --model` takes some that no
++// Chat session can have.
++
++// offeredTimeout bounds one start of the CLI, which takes a second or two.
++const offeredTimeout = 30 * time.Second
++
++// listedModel is one entry of the CLI's own model list. ResolvedModel is the
++// model an alias ("opus") stands for now.
++type listedModel struct {
++	Value         string `json:"value"`
++	ResolvedModel string `json:"resolvedModel"`
++}
++
++// OfferedModels reports which of the models a Chat session with the installed
++// Claude Code can be started on. It starts the CLI as the bridge does and asks
++// for its list, once for all and once more for each model the list lacks, and
++// sends no message: no model is called.
++func OfferedModels(ctx context.Context, binary, workingDir string, ids []string) (map[string]bool, error) {
++	if err := validateClaudeACPExecutable(binary, runtime.GOOS); err != nil {
++		return nil, err
++	}
++	return offeredModels(ctx, ids, func(ctx context.Context, selected string, models []ports.AgentModelInfo) ([]listedModel, error) {
++		return listClaudeModels(ctx, binary, workingDir, claudeACPLaunchEnv(nil, binary, selected, models))
++	})
++}
++
++func offeredModels(ctx context.Context, ids []string, list func(ctx context.Context, selected string, models []ports.AgentModelInfo) ([]listedModel, error)) (map[string]bool, error) {
++	models := make([]ports.AgentModelInfo, 0, len(ids))
++	for _, id := range ids {
++		models = append(models, ports.AgentModelInfo{ID: id})
++	}
++	plain, err := list(ctx, "", models)
++	if err != nil {
++		return nil, err
++	}
++	out := make(map[string]bool, len(ids))
++	var mu sync.Mutex
++	var wg sync.WaitGroup
++	var failed []error
++	two := make(chan struct{}, 2)
++	for _, id := range ids {
++		if isListed(plain, id) {
++			mu.Lock()
++			out[id] = true
++			mu.Unlock()
++			continue
++		}
++		wg.Go(func() {
++			two <- struct{}{}
++			defer func() { <-two }()
++			own, err := list(ctx, id, models)
++			mu.Lock()
++			defer mu.Unlock()
++			if err != nil {
++				failed = append(failed, fmt.Errorf("%s: %w", id, err))
++				return
++			}
++			out[id] = isListed(own, id)
++		})
++	}
++	wg.Wait()
++	if len(failed) > 0 {
++		return nil, errors.Join(failed...)
++	}
++	return out, nil
++}
++
++// isListed reports whether the list has the model, by its ID or as what one of
++// the aliases stands for: named as the session's custom model it then has an
++// entry of its own.
++func isListed(models []listedModel, id string) bool {
++	for _, m := range models {
++		if m.Value == id || m.ResolvedModel == id {
++			return true
++		}
++	}
++	return false
++}
++
++// listClaudeModels starts the CLI without the user's hooks and MCP servers,
++// which have no part in the answer, and saves no session.
++func listClaudeModels(ctx context.Context, binary, workingDir string, env map[string]string) ([]listedModel, error) {
++	settings := map[string]json.RawMessage{}
++	if raw := env["CLAUDE_MODEL_CONFIG"]; raw != "" {
++		if err := json.Unmarshal([]byte(raw), &settings); err != nil {
++			return nil, err
++		}
++	}
++	settings["disableAllHooks"] = json.RawMessage("true")
++	given, err := json.Marshal(settings)
++	if err != nil {
++		return nil, err
++	}
++	ctx, cancel := context.WithTimeout(ctx, offeredTimeout)
++	defer cancel()
++	cmd := aoprocess.CommandContext(ctx, binary, "--print", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
++		"--settings", string(given), "--strict-mcp-config", "--no-session-persistence")
++	aoprocess.ConfigureTreeCancellation(cmd)
++	cmd.Dir = workingDir
++	cmd.Env = processenv.Merge(env)
++	cmd.WaitDelay = 5 * time.Second
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		return nil, err
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		return nil, err
++	}
++	if err := cmd.Start(); err != nil {
++		return nil, err
++	}
++	_, werr := io.WriteString(stdin, `{"type":"control_request","request_id":"`+modelListRequest+`","request":{"subtype":"initialize"}}`+"\n")
++	models, rerr := readModelList(stdout)
++	// The end of its input ends the CLI: it was given nothing to do.
++	_ = stdin.Close()
++	_, _ = io.Copy(io.Discard, stdout)
++	_ = cmd.Wait()
++	if rerr == nil {
++		return models, nil
++	}
++	if ctx.Err() != nil {
++		return nil, fmt.Errorf("claude did not list its models: %w", ctx.Err())
++	}
++	return nil, errors.Join(rerr, werr)
++}
++
++const modelListRequest = "models"
++
++// readModelList reads the CLI's output up to its answer to modelListRequest.
++func readModelList(r io.Reader) ([]listedModel, error) {
++	br := bufio.NewReader(r)
++	for {
++		line, err := br.ReadBytes('\n')
++		var msg struct {
++			Type     string `json:"type"`
++			Response struct {
++				Subtype   string `json:"subtype"`
++				RequestID string `json:"request_id"`
++				Error     string `json:"error"`
++				Response  struct {
++					Models []listedModel `json:"models"`
++				} `json:"response"`
++			} `json:"response"`
++		}
++		if json.Unmarshal(line, &msg) == nil && msg.Type == "control_response" && msg.Response.RequestID == modelListRequest {
++			switch {
++			case msg.Response.Subtype != "success":
++				return nil, fmt.Errorf("claude did not list its models: %s", strings.TrimSpace(msg.Response.Error))
++			case len(msg.Response.Response.Models) == 0:
++				return nil, errors.New("claude listed no models")
++			}
++			return msg.Response.Response.Models, nil
++		}
++		if err != nil {
++			return nil, fmt.Errorf("claude ended without listing its models: %w", err)
++		}
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/claudeacp/offered_test.go b/backend/internal/adapters/chatdriver/claudeacp/offered_test.go
+new file mode 100644
+index 0000000000..5ea7c33ebe
+--- /dev/null
++++ b/backend/internal/adapters/chatdriver/claudeacp/offered_test.go
+@@ -0,0 +1,74 @@
++package claudeacp
++
++import (
++	"context"
++	"errors"
++	"maps"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// B12 F68: a model is offered when the CLI lists it, by its own ID or as what
++// an alias stands for, or lists it once AO names it as the session's custom
++// model. Only the ones the plain list lacks cost another start.
++func TestOfferedModels(t *testing.T) {
++	plain := []listedModel{{Value: "default", ResolvedModel: "claude-opus-5-5"}, {Value: "opus", ResolvedModel: "claude-opus-5-5"}, {Value: "claude-opus-5", ResolvedModel: "claude-opus-5"}}
++	var mu sync.Mutex
++	var asked []string
++	list := func(_ context.Context, selected string, models []ports.AgentModelInfo) ([]listedModel, error) {
++		if len(models) != 5 {
++			t.Errorf("the CLI is told of %d models", len(models))
++		}
++		mu.Lock()
++		asked = append(asked, selected)
++		mu.Unlock()
++		if selected == "gateway-model" {
++			return append(slices.Clone(plain), listedModel{Value: selected}), nil
++		}
++		return plain, nil // hidden, even when it is named
++	}
++	ids := []string{"claude-opus-5", "claude-opus-5-5", "claude-sonnet-5-6", "gateway-model", "claude-sonnet-4-6"}
++	got, err := offeredModels(context.Background(), ids, list)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := map[string]bool{"claude-opus-5": true, "claude-opus-5-5": true, "gateway-model": true, "claude-sonnet-5-6": false, "claude-sonnet-4-6": false}; !maps.Equal(got, want) {
++		t.Fatalf("offered %v, want %v", got, want)
++	}
++	slices.Sort(asked)
++	if want := []string{"", "claude-sonnet-4-6", "claude-sonnet-5-6", "gateway-model"}; !slices.Equal(asked, want) {
++		t.Fatalf("starts %q, want %q", asked, want)
++	}
++
++	// One start that fails leaves its model unknown, not refused: no answer.
++	broken := errors.New("timed out")
++	if got, err := offeredModels(context.Background(), ids, func(ctx context.Context, selected string, models []ports.AgentModelInfo) ([]listedModel, error) {
++		if selected == "claude-sonnet-5-6" {
++			return nil, broken
++		}
++		return list(ctx, selected, models)
++	}); !errors.Is(err, broken) || got != nil {
++		t.Fatalf("%v, %v", got, err)
++	}
++}
++
++func TestReadModelList(t *testing.T) {
++	const other = `{"type":"system","subtype":"init"}` + "\nnot JSON\n" + `{"type":"control_response","response":{"subtype":"success","request_id":"9","response":{"models":[{"value":"x"}]}}}` + "\n"
++	got, err := readModelList(strings.NewReader(other + `{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"commands":[],"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"}]}}}` + "\n"))
++	if err != nil || len(got) != 1 || got[0] != (listedModel{Value: "opus", ResolvedModel: "claude-opus-5-5"}) {
++		t.Fatalf("%+v %v", got, err)
++	}
++	for name, tt := range map[string]struct{ out, want string }{
++		"ended":   {other, "ended without"},
++		"refused": {`{"type":"control_response","response":{"subtype":"error","request_id":"models","error":"not logged in"}}` + "\n", "not logged in"},
++		"empty":   {`{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{}}}` + "\n", "no models"},
++	} {
++		if got, err := readModelList(strings.NewReader(tt.out)); err == nil || !strings.Contains(err.Error(), tt.want) {
++			t.Errorf("%s: %v %v", name, got, err)
++		}
++	}
++}
+diff --git a/backend/internal/adapters/chatdriver/codexappserver/driver.go b/backend/internal/adapters/chatdriver/codexappserver/driver.go
+index ca0f3b0fd1..2802db19be 100644
+--- a/backend/internal/adapters/chatdriver/codexappserver/driver.go
++++ b/backend/internal/adapters/chatdriver/codexappserver/driver.go
+@@ -11,6 +11,7 @@ import (
+ 	"os/exec"
+ 	"path/filepath"
+ 	"regexp"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -21,6 +22,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	aoprocess "github.com/aoagents/agent-orchestrator/backend/internal/process"
++	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
+ )
+ 
+ // clientName identifies AO to the provider. It shows up in the app-server's
+@@ -327,7 +329,7 @@ func (d *Driver) Start(ctx context.Context, cfg ports.ChatStartConfig) (ports.Ch
+ 	// thread/start has no top-level effort field either; carry the durable AO
+ 	// choice as a config override like thread/resume does, so a fresh thread
+ 	// does not silently fall back to the provider default.
+-	if config := threadConfig(cfg.Effort, cfg.MCPServers); len(config) > 0 {
++	if config := conv.sessionConfig(ctx, cfg.WorkspacePath, cfg.Effort, cfg.MCPServers, cfg.NoEscalation); len(config) > 0 {
+ 		params["config"] = config
+ 	}
+ 	if cfg.SystemPrompt != "" {
+@@ -416,7 +418,7 @@ func (d *Driver) Resume(ctx context.Context, cfg ports.ChatResumeConfig) (ports.
+ 	// thread/resume has no top-level effort field. Codex exposes persistent
+ 	// reasoning effort as a config override, so carry the durable AO choice into
+ 	// the resumed thread instead of silently falling back to the provider default.
+-	if config := threadConfig(cfg.Effort, cfg.MCPServers); len(config) > 0 {
++	if config := conv.sessionConfig(ctx, cfg.WorkspacePath, cfg.Effort, cfg.MCPServers, cfg.NoEscalation); len(config) > 0 {
+ 		params["config"] = config
+ 	}
+ 	// Developer instructions are launch context, not durable conversation
+@@ -523,6 +525,53 @@ func threadConfig(effort string, servers []ports.ChatMCPServerConfig) map[string
+ 	return config
+ }
+ 
++// sessionConfig is threadConfig, and for a session that may not leave its
++// sandbox also without the tools that reach the user's browser and desktop:
++// their servers do not run inside it (B12 F71).
++func (c *conversation) sessionConfig(ctx context.Context, workdir, effort string, servers []ports.ChatMCPServerConfig, confined bool) map[string]any {
++	config := threadConfig(effort, servers)
++	if !confined {
++		return config
++	}
++	off := map[string]any{"enabled": false}
++	plugins := make(map[string]any, len(desktop.CodexPlugins))
++	for _, name := range desktop.CodexPlugins {
++		plugins[name] = off
++	}
++	config["plugins"] = plugins
++	mcpServers, _ := config["mcp_servers"].(map[string]any)
++	for _, name := range c.configuredMCPServers(ctx, workdir, desktop.CodexServers) {
++		if mcpServers == nil {
++			mcpServers = map[string]any{}
++			config["mcp_servers"] = mcpServers
++		}
++		if _, given := mcpServers[name]; !given {
++			mcpServers[name] = off
++		}
++	}
++	return config
++}
++
++// configuredMCPServers are those of the named MCP servers that the user's
++// Codex configuration has, as seen from workdir.
++func (c *conversation) configuredMCPServers(ctx context.Context, workdir string, names []string) []string {
++	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
++	defer cancel()
++	var resp struct {
++		Config struct {
++			MCPServers map[string]json.RawMessage `json:"mcp_servers"`
++		} `json:"config"`
++	}
++	if err := c.conn.request(readCtx, "config/read", map[string]any{"cwd": workdir}, &resp); err != nil {
++		c.log.Warn("the Codex configuration could not be read: a browser server it may have stays on for this session", "err", err)
++		return nil
++	}
++	return slices.DeleteFunc(slices.Clone(names), func(name string) bool {
++		_, has := resp.Config.MCPServers[name]
++		return !has
++	})
++}
++
+ // connect spawns app-server and completes the initialize handshake.
+ func (d *Driver) connect(ctx context.Context, workdir string, env map[string]string, providerScopeID string) (*conversation, error) {
+ 	bin, err := d.plugin.ResolveBinary(ctx)
+@@ -865,7 +914,7 @@ func (d *Driver) ForkIntoHost(ctx context.Context, sourceProviderConversationID,
+ 	}
+ 	// Same overrides as thread/start and thread/resume: without the MCP servers
+ 	// a fresh fork has no AO tools until a restart resumes it.
+-	if config := threadConfig(cfg.Effort, cfg.MCPServers); len(config) > 0 {
++	if config := conv.sessionConfig(ctx, cfg.WorkspacePath, cfg.Effort, cfg.MCPServers, cfg.NoEscalation); len(config) > 0 {
+ 		params["config"] = config
+ 	}
+ 	if cfg.SystemPrompt != "" {
+diff --git a/backend/internal/adapters/chatdriver/codexappserver/driver_test.go b/backend/internal/adapters/chatdriver/codexappserver/driver_test.go
+index d845d07f1b..ba45355f95 100644
+--- a/backend/internal/adapters/chatdriver/codexappserver/driver_test.go
++++ b/backend/internal/adapters/chatdriver/codexappserver/driver_test.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/persistenthost"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
+ )
+ 
+ type fakePlugin struct {
+@@ -1928,3 +1929,65 @@ func TestCodexResumedThreadKeepsTheUsersConfiguredServiceTier(t *testing.T) {
+ 		t.Fatalf("serviceTier = %s, want it left to the user's config", tier)
+ 	}
+ }
++
++// B12 F71: the tools that reach the user's browser and desktop are off in a
++// session that may not leave its sandbox, however its thread is opened. The
++// browser server of the user's configuration is named only when it is there:
++// Codex refuses a thread that switches off one it does not have.
++func TestNoEscalationSessionsHaveNoDesktopTools(t *testing.T) {
++	const has, hasNot, unread = `{"config":{"mcp_servers":{"node_repl":{"command":"x"},"mine":{"command":"y"}}}}`, `{"config":{"mcp_servers":{"mine":{"command":"y"}}}}`, ""
++	open := map[string]func(d *Driver, ws string, confined bool) (ports.ChatConversation, error){
++		"thread/start": func(d *Driver, ws string, confined bool) (ports.ChatConversation, error) {
++			return d.Start(context.Background(), ports.ChatStartConfig{WorkspacePath: ws, Permissions: ports.PermissionModeAuto, NoEscalation: confined,
++				MCPServers: []ports.ChatMCPServerConfig{{Name: "ao", Command: "ao"}}})
++		},
++		"thread/resume": func(d *Driver, ws string, confined bool) (ports.ChatConversation, error) {
++			return d.Resume(context.Background(), ports.ChatResumeConfig{WorkspacePath: ws, Permissions: ports.PermissionModeAuto, NoEscalation: confined,
++				ProviderConversationID: "thread-1", MCPServers: []ports.ChatMCPServerConfig{{Name: "ao", Command: "ao"}}})
++		},
++	}
++	for method, start := range open {
++		for _, tt := range []struct {
++			name, config string
++			confined     bool
++			nodeRepl     bool
++		}{{"configured", has, true, true}, {"not configured", hasNot, true, false}, {"configuration not readable", unread, true, false}, {"a person's session", has, false, false}} {
++			t.Run(method+" "+tt.name, func(t *testing.T) {
++				d, srv := newTestDriver(t)
++				if tt.config == unread {
++					srv.mu.Lock()
++					srv.failures["config/read"] = `{"code":-32000,"message":"broken"}`
++					srv.mu.Unlock()
++				} else {
++					srv.respondTo("config/read", tt.config)
++				}
++				conv, err := start(d, t.TempDir(), tt.confined)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer func() { _ = conv.Close() }()
++				var params struct {
++					Config struct {
++						Plugins    map[string]map[string]any `json:"plugins"`
++						MCPServers map[string]map[string]any `json:"mcp_servers"`
++					} `json:"config"`
++				}
++				if err := json.Unmarshal(srv.awaitFrame(func(f frame) bool { return f.Method == method }).Params, &params); err != nil {
++					t.Fatal(err)
++				}
++				off := map[string]any{"enabled": false}
++				for _, name := range desktop.CodexPlugins {
++					if got := params.Config.Plugins[name]; tt.confined != reflect.DeepEqual(got, off) {
++						t.Errorf("plugin %s: %v", name, got)
++					}
++				}
++				if got := params.Config.MCPServers["node_repl"]; tt.nodeRepl != reflect.DeepEqual(got, off) || (!tt.nodeRepl && got != nil) {
++					t.Errorf("node_repl: %v", got)
++				}
++				if params.Config.MCPServers["ao"]["command"] != "ao" || params.Config.MCPServers["mine"] != nil {
++					t.Errorf("servers: %v", params.Config.MCPServers)
++				}
++			})
++		}
++	}
++}
+diff --git a/backend/internal/daemon/managedrun_models.go b/backend/internal/daemon/managedrun_models.go
+new file mode 100644
+index 0000000000..5e3f1accf8
+--- /dev/null
++++ b/backend/internal/daemon/managedrun_models.go
+@@ -0,0 +1,90 @@
++package daemon
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"maps"
++	"os"
++	"sync"
++	"time"
++)
++
++// How long an answer about the models a Chat session can have is used, and how
++// long after a failed try the next one is made. The CLI may offer other models
++// without a new version: its list is partly made elsewhere.
++const (
++	chatModelsFor   = time.Hour
++	chatModelsRetry = 5 * time.Minute
++	chatModelsLimit = 2 * time.Minute
++)
++
++// chatModels knows which of the models AO has for a CLI a managed worker, which
++// is a Chat session, can be started on (B12 F68). Asking takes seconds, so it
++// is done beside the reads: a read never waits, and says when it has no answer
++// yet.
++type chatModels struct {
++	binary func(context.Context) (string, error)
++	ask    func(ctx context.Context, binary string, ids []string) (map[string]bool, error)
++	now    func() time.Time
++	log    *slog.Logger
++
++	mu      sync.Mutex
++	cli     string          // the installed CLI the answers are about
++	offered map[string]bool // the answers, by model
++	at      time.Time       // when the last try ended
++	err     error           // why the last try failed
++	running bool
++}
++
++// read returns what is known of the models. checking is true while one of them
++// has never been asked about and an answer is on its way; err is why there is
++// none for one.
++func (m *chatModels) read(ctx context.Context, ids []string) (offered map[string]bool, checking bool, err error) {
++	binary, err := m.binary(ctx)
++	if err != nil {
++		return nil, false, nil // not installed: the CLI's readiness says so
++	}
++	cli := binary
++	if st, err := os.Stat(binary); err == nil {
++		cli = fmt.Sprintf("%s %d %d", binary, st.Size(), st.ModTime().UnixNano())
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.cli != cli {
++		m.cli, m.offered, m.err, m.at = cli, map[string]bool{}, nil, time.Time{}
++	}
++	missing := false
++	for _, id := range ids {
++		if _, known := m.offered[id]; !known {
++			missing = true
++		}
++	}
++	age := m.now().Sub(m.at)
++	if !m.running && (m.err == nil && missing || m.err != nil && age >= chatModelsRetry || m.err == nil && age >= chatModelsFor) {
++		m.running = true
++		go m.run(cli, binary, append([]string{}, ids...))
++	}
++	if missing {
++		return maps.Clone(m.offered), m.err == nil, m.err
++	}
++	return maps.Clone(m.offered), false, nil
++}
++
++func (m *chatModels) run(cli, binary string, ids []string) {
++	ctx, cancel := context.WithTimeout(context.Background(), chatModelsLimit)
++	defer cancel()
++	offered, err := m.ask(ctx, binary, ids)
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.running = false
++	if m.cli != cli {
++		return // another version was installed meanwhile
++	}
++	m.at, m.err = m.now(), err
++	if err != nil {
++		m.log.Warn("managed runs: which models a worker of this CLI can start on could not be found out", "cli", binary, "err", err)
++		return
++	}
++	m.offered = offered
++}
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 978d30b91d..139319216b 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -12,6 +12,8 @@ import (
+ 	"time"
+ 
+ 	agyagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
++	claudecodeagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/claudecode"
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/claudeacp"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/config"
+@@ -25,6 +27,7 @@ import (
+ 	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
+ 	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
++	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
+ )
+ 
+@@ -77,6 +80,12 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		log.Error("managed runs disabled: settings unreadable", "err", settingsErr)
+ 		settings = managedrunsvc.Config{}
+ 	}
++	claude := &chatModels{binary: claudecodeagent.New().ResolveBinary, now: time.Now, log: log,
++		ask: func(ctx context.Context, binary string, ids []string) (map[string]bool, error) {
++			// In AO's own folder: no project's settings have a say.
++			return claudeacp.OfferedModels(ctx, binary, cfg.DataDir, ids)
++		}}
++	registry := managedRunRegistry(store, claude.read)
+ 	git := managedrunsession.ProcessGit{}
+ 	aoSessions := managedrunsession.AOSessions{Manager: mgr, Store: store, Stop: managedRunStopTurn(chat)}
+ 	return managedrunsvc.New(managedrunsvc.Deps{
+@@ -88,11 +97,11 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 		Receipts:  store.ManagedRunReceipts(time.Now),
+ 		Projects:  store,
+ 		Git:       git,
+-		Agents:    managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git, managedRunRegistry(store)),
++		Agents:    managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git, registry),
+ 		Notify:    notifications,
+ 		Logger:    log,
+ 		CLIReady:  managedRunCLIReadiness(agents),
+-		Registry:  managedRunRegistry(store),
++		Registry:  registry,
+ 		Usage:     managedRunUsage(accounts, readAgyUsage, log),
+ 		Sessions: func(ctx context.Context, projectID string) ([]managedrunsvc.ProjectSession, error) {
+ 			recs, err := store.ListSessions(ctx, domain.ProjectID(projectID))
+@@ -107,6 +116,7 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 					ps.AttemptID, _ = managedrunsession.AttemptOfRequest(r.ClientRequestID)
+ 					ps.Confined = managedrunsvc.ConfinedHarness(ps.Harness)
+ 					ps.Approvals = managedRunSessionApprovals(store, r.ID)
++					ps.DesktopTools = managedRunSessionDesktopTools(store, r.ID)
+ 				}
+ 				out = append(out, ps)
+ 			}
+@@ -124,6 +134,9 @@ func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessi
+ 	})
+ }
+ 
++// notInChatSessions is said of a model of Claude Code that no worker can have.
++const notInChatSessions = "the installed Claude Code does not offer this model to a Chat session, which a worker is; a reviewer or the planning agent can still be set to it"
++
+ // managedRunRegistryStore is where AO keeps the model lists its CLIs reported
+ // and its accounts.
+ type managedRunRegistryStore interface {
+@@ -135,7 +148,10 @@ type managedRunRegistryStore interface {
+ // managedRunRegistry reads what AO has registered (B23) from its store. AO
+ // refreshes the model lists itself; this asks no CLI, so a plan check does not
+ // wait for one. Accounts are passed on by ID, never with their e-mail.
+-func managedRunRegistry(store managedRunRegistryStore) func(context.Context) (managedrunsvc.Registry, error) {
++//
++// claude tells which of Claude Code's models a worker can start on: AO's list
++// has more (B12 F68). A nil one leaves that to the start.
++func managedRunRegistry(store managedRunRegistryStore, claude func(context.Context, []string) (map[string]bool, bool, error)) func(context.Context) (managedrunsvc.Registry, error) {
+ 	return func(ctx context.Context) (managedrunsvc.Registry, error) {
+ 		rows, err := store.ListAgentModelCatalogs(ctx)
+ 		if err != nil {
+@@ -163,6 +179,22 @@ func managedRunRegistry(store managedRunRegistryStore) func(context.Context) (ma
+ 			for _, m := range catalog.Models {
+ 				c.Models = append(c.Models, managedrunsvc.RegisteredModel{ID: m.ID, Label: m.Label, Efforts: m.Efforts, DefaultEffort: m.DefaultEffort})
+ 			}
++			if row.AgentID == string(domain.HarnessClaudeCode) && claude != nil && len(c.Models) > 0 {
++				ids := make([]string, 0, len(c.Models))
++				for _, m := range c.Models {
++					ids = append(ids, m.ID)
++				}
++				offered, checking, err := claude(ctx, ids)
++				if err != nil {
++					c.Warning = "AO could not find out which of its models a worker can start on, so one of them may be refused when it starts; the daemon's log says why"
++				}
++				c.Checking = checking
++				for i, m := range c.Models {
++					if can, known := offered[m.ID]; known && !can {
++						c.Models[i].NoWorker = notInChatSessions
++					}
++				}
++			}
+ 			clis[row.AgentID] = c
+ 		}
+ 		out := managedrunsvc.Registry{}
+@@ -329,6 +361,19 @@ func managedRunSessionApprovals(store *sqlite.Store, session domain.SessionID) f
+ 	}
+ }
+ 
++// managedRunSessionDesktopTools reads by which tools a managed session reached
++// for the user's browser or desktop (B12 F71). The service asks it of every
++// worker every few seconds, so it reads only the calls that name one.
++func managedRunSessionDesktopTools(store *sqlite.Store, session domain.SessionID) func(context.Context) ([]string, error) {
++	return func(ctx context.Context) ([]string, error) {
++		calls, err := store.SessionToolCallsNaming(ctx, session, desktop.Words())
++		if err != nil {
++			return nil, err
++		}
++		return managedrunsvc.WorkerDesktopTools(calls), nil
++	}
++}
++
+ // managedRunRequestPage is how many messages of a worker's conversation, from
+ // its end, are read for the requests that wait: the agent waits on its open
+ // request, so it is at the end of its turn.
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index 9d24987eba..56da14578d 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"log/slog"
++	"maps"
+ 	"os"
+ 	"path/filepath"
+ 	"reflect"
+@@ -345,7 +346,7 @@ func TestSessionStatesPassOnlyChangesOfTheActivityState(t *testing.T) {
+ func TestManagedRunRegistryReadsModelsAndAccountsFromTheStore(t *testing.T) {
+ 	ctx := context.Background()
+ 	store := sqlitetest.MustOpen(t)
+-	read := managedRunRegistry(store)
++	read := managedRunRegistry(store, nil)
+ 	reg, err := read(ctx)
+ 	if err != nil || len(reg.CLIs) != 2 || reg.CLIs[0].CLI != "claude-code" || len(reg.CLIs[0].Models) != 0 ||
+ 		!slices.Equal(reg.CLIs[1].Accounts, []managedrunsvc.RegisteredAccount{{ID: "device-codex", Default: true}}) {
+@@ -400,6 +401,144 @@ func TestManagedRunRegistryReadsModelsAndAccountsFromTheStore(t *testing.T) {
+ 	}
+ }
+ 
++// B12 F68: a model of Claude Code that no Chat session can have is in the
++// registry with the reason. What AO does not know yet, and what it could not
++// find out, refuses nothing.
++func TestManagedRunRegistrySaysWhichClaudeModelsNoWorkerCanHave(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	for _, agent := range []string{"claude-code", "codex"} {
++		if err := store.UpsertAgentModelCatalog(ctx, ports.CachedAgentModelCatalog{AgentID: agent, FetchedAt: time.Now(),
++			CatalogJSON: `{"models":[{"id":"can","label":"a"},{"id":"cannot","label":"b"},{"id":"new","label":"c"}]}`}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var offered map[string]bool
++	var checking bool
++	var failed error
++	read := managedRunRegistry(store, func(_ context.Context, ids []string) (map[string]bool, bool, error) {
++		if !slices.Equal(ids, []string{"can", "cannot", "new"}) {
++			t.Errorf("asked about %v", ids)
++		}
++		return offered, checking, failed
++	})
++	look := func() (claude, codex managedrunsvc.RegisteredCLI) {
++		t.Helper()
++		reg, err := read(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return reg.CLIs[0], reg.CLIs[1]
++	}
++	offered, checking = map[string]bool{"can": true, "cannot": false}, true
++	claude, codex := look()
++	if !claude.Checking || claude.Models[0].NoWorker != "" || claude.Models[1].NoWorker != notInChatSessions || claude.Models[2].NoWorker != "" || claude.Warning != "" {
++		t.Fatalf("while one is asked about: %+v", claude)
++	}
++	if codex.Checking || codex.Models[1].NoWorker != "" {
++		t.Fatalf("another CLI: %+v", codex)
++	}
++	offered, checking, failed = nil, false, errors.New("timed out")
++	if claude, _ = look(); claude.Checking || claude.Models[1].NoWorker != "" || !strings.Contains(claude.Warning, "could not find out") {
++		t.Fatalf("no answer: %+v", claude)
++	}
++}
++
++// The answers are asked for beside the reads, once for the models at hand, and
++// again for a new model, a new version of the CLI, after a while, and some time
++// after a failure.
++func TestChatModels(t *testing.T) {
++	bin := filepath.Join(t.TempDir(), "claude.exe")
++	install := func(content string) {
++		t.Helper()
++		if err := os.WriteFile(bin, []byte(content), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	install("one")
++	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
++	type answer struct {
++		offered map[string]bool
++		err     error
++	}
++	asked, answers := make(chan []string, 1), make(chan answer)
++	m := &chatModels{binary: func(context.Context) (string, error) { return bin, nil }, now: func() time.Time { return now }, log: slog.New(slog.DiscardHandler),
++		ask: func(_ context.Context, binary string, ids []string) (map[string]bool, error) {
++			if binary != bin {
++				t.Errorf("asked %q", binary)
++			}
++			asked <- ids
++			a := <-answers
++			return a.offered, a.err
++		}}
++	read := func(what string, wantOffered map[string]bool, wantChecking bool, wantErr error, ids ...string) {
++		t.Helper()
++		offered, checking, err := m.read(context.Background(), ids)
++		if !maps.Equal(offered, wantOffered) || checking != wantChecking || !errors.Is(err, wantErr) {
++			t.Fatalf("%s: %v, checking %v, %v", what, offered, checking, err)
++		}
++	}
++	reply := func(offered map[string]bool, err error) {
++		t.Helper()
++		select {
++		case <-asked:
++		case <-time.After(5 * time.Second):
++			t.Fatal("the CLI was not asked")
++		}
++		answers <- answer{offered, err}
++		for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
++			m.mu.Lock()
++			running := m.running
++			m.mu.Unlock()
++			if !running {
++				return
++			}
++			if time.Now().After(end) {
++				t.Fatal("the answer was not taken")
++			}
++		}
++	}
++	quiet := func(what string) {
++		t.Helper()
++		m.mu.Lock()
++		defer m.mu.Unlock()
++		if m.running {
++			t.Fatalf("%s: the CLI is asked again", what)
++		}
++	}
++	read("the first time", nil, true, nil, "a", "b")
++	read("while it is asked", nil, true, nil, "a", "b")
++	reply(map[string]bool{"a": true, "b": false}, nil)
++	both := map[string]bool{"a": true, "b": false}
++	read("answered", both, false, nil, "a", "b")
++	quiet("answered")
++
++	read("a new model", both, true, nil, "a", "b", "c")
++	reply(map[string]bool{"a": true, "b": false, "c": true}, nil)
++	all := map[string]bool{"a": true, "b": false, "c": true}
++	read("after a new model", all, false, nil, "a", "b", "c")
++	quiet("after a new model")
++
++	// An old answer is used while a new one is made.
++	now = now.Add(chatModelsFor)
++	read("an old answer", all, false, nil, "a", "b", "c")
++	reply(nil, os.ErrDeadlineExceeded)
++	read("a refresh that failed", all, false, nil, "a", "b", "c")
++	quiet("right after a failure")
++	now = now.Add(chatModelsRetry)
++	read("some time after a failure", all, false, nil, "a", "b", "c")
++	reply(all, nil)
++
++	install("another version")
++	read("another version", nil, true, nil, "a")
++	reply(nil, os.ErrDeadlineExceeded)
++	read("a first try that failed", nil, false, os.ErrDeadlineExceeded, "a")
++	quiet("a first try that failed")
++
++	m.binary = func(context.Context) (string, error) { return "", errors.New("not installed") }
++	read("not installed", nil, false, nil, "a")
++}
++
+ type accountList struct {
+ 	views []agentaccounts.AccountView
+ 	err   error
+@@ -518,3 +657,65 @@ func TestManagedRunServiceSaysWhySettingsAreUnreadable(t *testing.T) {
+ 		t.Fatalf("right settings: %+v, %v", h, err)
+ 	}
+ }
++
++// B12 F71: a worker that reached for the user's browser or desktop is found in
++// its stored calls, once for each tool. Naming the skill, reading its files or
++// its guide is not reaching for it, and another session's calls are not its.
++func TestManagedRunSessionDesktopToolsReadsTheCallsFromTheStore(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	calls := func(attempt string, activities ...domain.ConversationActivity) domain.SessionID {
++		t.Helper()
++		session, err := store.CreateSession(ctx, domain.SessionRecord{
++			ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
++			Activity:        domain.Activity{State: domain.ActivityActive, LastActivityAt: now},
++			Metadata:        domain.SessionMetadata{Branch: "managedrun/" + attempt, WorkspacePath: "/ws"},
++			ClientRequestID: managedrunsession.ClientRequestKey(attempt),
++			CreatedAt:       now, UpdatedAt: now,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got, err := managedRunSessionDesktopTools(store, session.ID)(ctx); err != nil || len(got) != 0 {
++			t.Fatalf("without a conversation: %v %v", got, err)
++		}
++		conv, err := store.CreateConversation(ctx, "conv-"+attempt, domain.ConversationScopeSession, "mer", session.ID, now)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err := store.AppendUserMessage(ctx, conv.ID, session.ID, "gen-"+attempt, domain.ConversationMessage{
++			ID: "msg-" + attempt, Text: "do the task", Origin: domain.MessageOriginAutomation}, "turn-"+attempt, now); err != nil {
++			t.Fatal(err)
++		}
++		if err := store.BindTurnToProvider(ctx, "turn-"+attempt, "provider-"+attempt, now); err != nil {
++			t.Fatal(err)
++		}
++		for i, a := range activities {
++			a.ID = attempt + "-" + string(rune('a'+i))
++			a.ProviderItemID, a.Status = "item-"+a.ID, domain.ActivityStatusCompleted
++			if err := store.UpsertActivity(ctx, conv.ID, "provider-"+attempt, a, now); err != nil {
++				t.Fatal(err)
++			}
++		}
++		return session.ID
++	}
++	command := func(line string) domain.ConversationActivity {
++		detail, _ := json.Marshal(map[string]any{"command": line, "exitCode": 1})
++		return domain.ConversationActivity{Kind: domain.ActivityKindCommand, Summary: line[:min(len(line), 12)], Detail: detail}
++	}
++	tool := domain.ConversationActivity{Kind: domain.ActivityKindMCPTool, Summary: "Called cua_repl/js", Detail: []byte(`{"server":"cua_repl"}`)}
++	reached := calls("att-1", command(`powershell -Command 'cd web; ego-browser nodejs -e "x"'`), tool, tool, command("node --test"))
++	kept := calls("att-2", command(`Get-Content "$HOME/.agents/skills/ego-browser/SKILL.md"`), command("ego-browser skill"),
++		domain.ConversationActivity{Kind: domain.ActivityKindMCPTool, Summary: "Called node_repl/js"},
++		domain.ConversationActivity{Kind: domain.ActivityKindReasoning, Summary: "cua_repl could open it"})
++	if got, err := managedRunSessionDesktopTools(store, reached)(ctx); err != nil || !slices.Equal(got, []string{"ego-browser", "cua_repl"}) {
++		t.Fatalf("reached for: %v %v", got, err)
++	}
++	if got, err := managedRunSessionDesktopTools(store, kept)(ctx); err != nil || len(got) != 0 {
++		t.Fatalf("a worker that kept off: %v %v", got, err)
++	}
++}
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index f624984af7..7f20115f3f 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18668,7 +18668,8 @@ components:
+           type: string
+         state:
+           description: 'Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED,
+-            UNRESOLVED or RESOLVED.'
++            UNRESOLVED, RESOLVED, or OUTSIDE for a defect in what another task made:
++            it holds nothing back and is in the final package for the owner.'
+           type: string
+       required:
+       - id
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 3f642187ea..e6651d3942 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4053,7 +4053,7 @@ type ManagedRunEvidenceFinding struct {
+ 	Path     string `json:"path,omitempty"`
+ 	Line     int    `json:"line,omitempty"`
+ 	Claim    string `json:"claim"`
+-	State    string `json:"state" description:"Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED, UNRESOLVED or RESOLVED."`
++	State    string `json:"state" description:"Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED, UNRESOLVED, RESOLVED, or OUTSIDE for a defect in what another task made: it holds nothing back and is in the final package for the owner."`
+ 	Reason   string `json:"reason,omitempty"`
+ }
+ 
+diff --git a/backend/internal/ports/chat.go b/backend/internal/ports/chat.go
+index 005ec439ae..b10441cb98 100644
+--- a/backend/internal/ports/chat.go
++++ b/backend/internal/ports/chat.go
+@@ -331,6 +331,9 @@ type ChatStartConfig struct {
+ 	// sandboxed command fails reports that instead of leaving the sandbox (B12
+ 	// F14). It requires a sandboxed permission mode; drivers refuse it with a
+ 	// mode that has no sandbox. Drivers that cannot enforce it ignore it.
++	// It also takes away the tools that reach the user's browser and desktop
++	// (B12 F71): they act outside any sandbox. A driver whose agent has such
++	// tools switches them off.
+ 	NoEscalation bool
+ 	// DisableTools requests text-only generation for background tasks from
+ 	// providers that expose a native tool-selection option.
+diff --git a/backend/internal/service/managedrun/pool.go b/backend/internal/service/managedrun/pool.go
+index 72fc0ddcc8..ee7813bd1f 100644
+--- a/backend/internal/service/managedrun/pool.go
++++ b/backend/internal/service/managedrun/pool.go
+@@ -93,6 +93,11 @@ type RegisteredCLI struct {
+ 	Error    string
+ 	Models   []RegisteredModel
+ 	Accounts []RegisteredAccount
++	// Checking is true while AO finds out which of the models a worker of this
++	// CLI can start on, and has yet to learn it of one (B12 F68).
++	Checking bool
++	// Warning is said with the list, whether the CLI is ready or not.
++	Warning string
+ }
+ 
+ // RegisteredModel is one entry of a CLI's model list.
+@@ -100,6 +105,9 @@ type RegisteredModel struct {
+ 	ID, Label     string
+ 	Efforts       []string
+ 	DefaultEffort string
++	// NoWorker is why no worker can start on the model, though the CLI has it;
++	// "" when one can, or AO does not know.
++	NoWorker string
+ }
+ 
+ // RegisteredAccount is one of AO's accounts, by ID only.
+@@ -120,12 +128,13 @@ func (r Registry) cli(name string) RegisteredCLI {
+ 
+ // awaited reports whether AO has yet to read the model list of a CLI the
+ // project uses: it never has, and does not know the CLI to be not ready (one
+-// that is not installed is not asked).
++// that is not installed is not asked), or is still finding out which of the
++// models a worker can start on.
+ func (r Registry) awaited(cfg ProjectConfig, name string, states map[string]CLIReadiness) bool {
+ 	if cfg.Pool == nil || cfg.Pool.Exclude.cli(name) {
+ 		return false
+ 	}
+-	if c := r.cli(name); c.Listed || c.Error != "" || len(c.Models) > 0 {
++	if c := r.cli(name); !c.Checking && (c.Listed || c.Error != "" || len(c.Models) > 0) {
+ 		return false
+ 	}
+ 	state, _ := stateOf(states, name)
+@@ -271,6 +280,9 @@ func buildPool(cfg ProjectConfig, reg Registry, states map[string]CLIReadiness)
+ 			// Said before the names that then match nothing.
+ 			warn("%s: AO could not read the model list: %s", name, c.Error)
+ 		}
++		if c.Warning != "" {
++			warn("%s: %s", name, c.Warning)
++		}
+ 		if reg.awaited(cfg, name, states) {
+ 			out.Awaited = append(out.Awaited, name)
+ 			warn("%s: %s", name, awaitedReason)
+@@ -299,6 +311,9 @@ func buildPool(cfg ProjectConfig, reg Registry, states map[string]CLIReadiness)
+ 				}
+ 				cand := Candidate{ID: id, CLI: name, Model: m.ID, Effort: e, Label: m.Label, Vendor: modelVendor(name, m.ID),
+ 					Note: own.Note, MaxRisk: maxRisk, State: state, Reason: reason}
++				if m.NoWorker != "" && cand.State != CLINotReady {
++					cand.State, cand.Reason = CLINotReady, m.NoWorker
++				}
+ 				if slices.Contains(cfg.PaidBindings, id) {
+ 					cand.State, cand.Reason = CLINotReady, "it bills an API (paid_bindings)"
+ 				}
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+index 4af0bd2742..aab1422455 100644
+--- a/backend/internal/service/managedrun/pool_test.go
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -569,3 +569,42 @@ func TestAPlanRequestStopsWaitingForAModelList(t *testing.T) {
+ 		t.Fatalf("a registry that cannot be read: %+v", p)
+ 	}
+ }
++
++// B12 F68: a model no worker can start on is in the list with the reason, is
++// not offered, and a plan that names it is refused. While AO is finding that
++// out, plans wait as for a list it has yet to read.
++func TestAModelNoWorkerCanHaveIsNotACandidateToChoose(t *testing.T) {
++	cfg := poolConfig(PoolConfig{Offer: OfferAll, Exclude: PoolExclude{CLIs: []string{"agy", "codex"}}})
++	claude := RegisteredCLI{CLI: "claude-code", Listed: true, Models: []RegisteredModel{{ID: "claude-sonnet-5-5"}, {ID: "claude-sonnet-5-6", NoWorker: "not in a Chat session"}}}
++	pool := func(c RegisteredCLI, state CLIReadiness) (Pool, func(string) string) {
++		reg, states := Registry{CLIs: []RegisteredCLI{c}}, map[string]CLIReadiness{"claude-code": state}
++		s := &Service{d: Deps{Registry: func(context.Context) (Registry, error) { return reg, nil }, CLIReady: func(context.Context) map[string]CLIReadiness { return states }}}
++		return buildPool(cfg, reg, states), func(worker string) string { return s.workerRules(cfg)().Refuse(worker, "low") }
++	}
++	p, refuse := pool(claude, CLIReadiness{State: CLIReady})
++	if got := p.offered(); !slices.Equal(got, []string{"claude-code.claude-sonnet-5-5"}) || len(p.Awaited) != 0 {
++		t.Fatalf("offered %v, awaited %v", got, p.Awaited)
++	}
++	if c, ok := p.find("claude-code.claude-sonnet-5-6"); !ok || c.State != CLINotReady || c.Reason != "not in a Chat session" {
++		t.Fatalf("the model no worker can have: %+v", c)
++	}
++	if got := refuse("claude-code.claude-sonnet-5-6"); got != "it is not ready: not in a Chat session" {
++		t.Fatalf("a plan that names it: %q", got)
++	}
++	if got := refuse("claude-code.claude-sonnet-5-5"); got != "" {
++		t.Fatalf("a plan that names the other: %q", got)
++	}
++	// What keeps the whole CLI from starting is said first.
++	p, _ = pool(claude, CLIReadiness{State: CLINotReady, Reason: "signed out"})
++	if c, _ := p.find("claude-code.claude-sonnet-5-6"); c.Reason != "signed out" {
++		t.Fatalf("reason %q", c.Reason)
++	}
++
++	claude.Checking, claude.Warning = true, "a warning"
++	if p, _ = pool(claude, CLIReadiness{State: CLIReady}); !slices.Equal(p.Awaited, []string{"claude-code"}) || p.Warnings[0] != "claude-code: a warning" {
++		t.Fatalf("while AO finds out: %+v", p)
++	}
++	if p, _ = pool(claude, CLIReadiness{State: CLINotReady, Reason: "signed out"}); len(p.Awaited) != 0 {
++		t.Fatalf("a CLI that is not ready is awaited: %+v", p.Awaited)
++	}
++}
+diff --git a/backend/internal/service/managedrun/reviewers_test.go b/backend/internal/service/managedrun/reviewers_test.go
+index a6296ce22e..6367a86cf6 100644
+--- a/backend/internal/service/managedrun/reviewers_test.go
++++ b/backend/internal/service/managedrun/reviewers_test.go
+@@ -11,6 +11,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/managedrun/clireview"
++	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/finalpkg"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+@@ -97,14 +98,16 @@ func TestAntigravityReviewer(t *testing.T) {
+ // or planner; both reach its command, and the record says what was set and
+ // what was left to the CLI.
+ func TestReviewerModelAndEffort(t *testing.T) {
++	// A Codex reviewer or planner is kept off the user's desktop (B12 F71).
++	off := " -c " + desktop.CodexOff()
+ 	for _, tc := range []struct {
+ 		json string
+ 		argv string
+ 		use  fact.ModelUse
+ 	}{
+-		{`{"kind":"codex","model":"gpt-6.3-astra","effort":"medium"}`, "codex exec --model gpt-6.3-astra -c model_reasoning_effort=medium --sandbox", fact.ModelUse{Model: "gpt-6.3-astra", Effort: "medium"}},
+-		{`{"kind":"codex","effort":"low"}`, "codex exec -c model_reasoning_effort=low --sandbox", fact.ModelUse{Effort: "low", CLIDefault: true}},
+-		{`{"kind":"codex"}`, "codex exec --sandbox", fact.ModelUse{CLIDefault: true}},
++		{`{"kind":"codex","model":"gpt-6.3-astra","effort":"medium"}`, "codex exec --model gpt-6.3-astra -c model_reasoning_effort=medium" + off + " --sandbox", fact.ModelUse{Model: "gpt-6.3-astra", Effort: "medium"}},
++		{`{"kind":"codex","effort":"low"}`, "codex exec -c model_reasoning_effort=low" + off + " --sandbox", fact.ModelUse{Effort: "low", CLIDefault: true}},
++		{`{"kind":"codex"}`, "codex exec" + off + " --sandbox", fact.ModelUse{CLIDefault: true}},
+ 		{`{"kind":"claude","bin":"C:/c.exe","model":"claude-sonnet-5-6","effort":"high"}`, "C:/c.exe -p --output-format text --permission-mode default --model claude-sonnet-5-6 --effort high --allowedTools", fact.ModelUse{Model: "claude-sonnet-5-6", Effort: "high"}},
+ 		{`{"kind":"claude","model":"sonnet"}`, "claude -p --output-format text --permission-mode default --model sonnet --allowedTools", fact.ModelUse{Model: "sonnet", CLIDefault: true}},
+ 		{`{"kind":"agy","model":"gemini-4-neon-high"}`, "agy --model gemini-4-neon-high ", fact.ModelUse{Model: "gemini-4-neon-high"}},
+diff --git a/backend/internal/service/managedrun/unmanaged.go b/backend/internal/service/managedrun/unmanaged.go
+index 8e834b04ff..8797cea9e1 100644
+--- a/backend/internal/service/managedrun/unmanaged.go
++++ b/backend/internal/service/managedrun/unmanaged.go
+@@ -4,11 +4,13 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+ )
+@@ -21,7 +23,9 @@ import (
+ // The run's own workers (B12 F15). A worker session is meant to stay inside
+ // the workspace sandbox with no way to widen it (B12 F14). Where AO cannot
+ // hold that, the run says so: a harness AO does not confine, and every
+-// approval request such a session got an answer to.
++// approval request such a session got an answer to. Every worker is told to
++// keep off the user's browser and desktop and starts without the tools for
++// them; one that reached for them all the same is named too (B12 F71).
+ 
+ // ProjectSession is what the service reads of an AO session.
+ type ProjectSession struct {
+@@ -40,6 +44,9 @@ type ProjectSession struct {
+ 	// no longer pending. It is asked only for a session that is not Confined
+ 	// and belongs to the time the run is open; nil reads as none.
+ 	Approvals func(ctx context.Context) ([]SessionApproval, error)
++	// DesktopTools reads by which tools a managed session reached for the
++	// user's browser or desktop (WorkerDesktopTools); nil reads as none.
++	DesktopTools func(ctx context.Context) ([]string, error)
+ }
+ 
+ // SessionApproval is one approval request a session's agent made and how it
+@@ -87,6 +94,30 @@ func WorkerApprovals(activities []domain.ConversationActivity) []SessionApproval
+ 	return out
+ }
+ 
++// WorkerDesktopTools reads out of a session's tool calls by which tools it
++// reached for the user's browser or desktop, each once, in order.
++func WorkerDesktopTools(activities []domain.ConversationActivity) []string {
++	var out []string
++	for _, a := range activities {
++		text := a.Summary
++		if a.Kind == domain.ActivityKindCommand {
++			// The summary is cut; the detail holds the whole command.
++			var d struct {
++				Command string `json:"command"`
++			}
++			if json.Unmarshal(a.Detail, &d) == nil && d.Command != "" {
++				text = d.Command
++			}
++		} else if a.Kind != domain.ActivityKindMCPTool {
++			continue
++		}
++		if tool := desktop.Tool(a.Kind == domain.ActivityKindMCPTool, text); tool != "" && !slices.Contains(out, tool) {
++			out = append(out, tool)
++		}
++	}
++	return out
++}
++
+ // oneLine is a request's summary on one line, cut at maxApprovalSummary
+ // characters: the whole request is in the AO session.
+ func oneLine(text string) string {
+@@ -134,8 +165,9 @@ func approvalAnswer(a domain.ConversationActivity) string {
+ 
+ // unmanagedSince lists, by kind and ID, what the sessions tell an open run:
+ // the sessions that are not a managed run's and were created or active at or
+-// after since, and for the managed sessions of that time that AO does not
+-// confine, the harness and each approval request that got an answer.
++// after since, and for the managed sessions of that time the tools by which
++// they reached for the user's desktop and, where AO does not confine them, the
++// harness and each approval request that got an answer.
+ func unmanagedSince(ctx context.Context, sessions []ProjectSession, since time.Time) ([]engine.UnmanagedActivity, error) {
+ 	out := []engine.UnmanagedActivity{}
+ 	for _, s := range sessions {
+@@ -154,7 +186,21 @@ func unmanagedSince(ctx context.Context, sessions []ProjectSession, since time.T
+ 				Detail: what + " worked in this project while the run was open; it is not part of the run"})
+ 			continue
+ 		}
+-		if s.AttemptID == "" || s.Confined {
++		if s.AttemptID == "" {
++			continue
++		}
++		if s.DesktopTools != nil {
++			tools, err := s.DesktopTools(ctx)
++			if err != nil {
++				return nil, fmt.Errorf("tool calls of session %s: %w", s.ID, err)
++			}
++			for _, tool := range tools {
++				out = append(out, engine.UnmanagedActivity{Kind: fact.UnmanagedWorkerDesktop, ID: s.ID + "/" + tool, AttemptID: s.AttemptID,
++					Detail: fmt.Sprintf("worker session %s reached for the user's browser or desktop with %s, which it was told not to: "+
++						"what came of it is in the session", s.ID, tool)})
++			}
++		}
++		if s.Confined {
+ 			continue
+ 		}
+ 		harness := s.Harness
+diff --git a/backend/internal/service/managedrun/unmanaged_test.go b/backend/internal/service/managedrun/unmanaged_test.go
+index 3ff81176e1..48a6820c90 100644
+--- a/backend/internal/service/managedrun/unmanaged_test.go
++++ b/backend/internal/service/managedrun/unmanaged_test.go
+@@ -3,6 +3,7 @@ package managedrun
+ import (
+ 	"context"
+ 	"errors"
++	"slices"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -190,3 +191,39 @@ func TestUnmanagedSessionIsShownOnTheOpenRun(t *testing.T) {
+ 		t.Fatalf("a warning became a decision: %+v %v %v", d.PendingDecisions, pr.Run.BlockedReasons, err)
+ 	}
+ }
++
++// B12 F71: a worker that reached for the user's browser or desktop is on the
++// run, whether AO confines it or not.
++func TestUnmanagedSinceNamesWorkersThatReachedForTheDesktop(t *testing.T) {
++	since := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
++	after := since.Add(time.Minute)
++	tools := func(names ...string) func(context.Context) ([]string, error) {
++		return func(context.Context) ([]string, error) { return names, nil }
++	}
++	got, err := unmanagedSince(context.Background(), []ProjectSession{
++		{ID: "mer-1", Harness: "codex", ManagedRun: true, CreatedAt: after, AttemptID: "att-1", Confined: true, DesktopTools: tools("cua_repl", "ego-browser")},
++		{ID: "mer-2", Harness: "codex", ManagedRun: true, CreatedAt: after, AttemptID: "att-2", Confined: true, DesktopTools: tools()},
++		{ID: "mer-3", Harness: "claude-code", ManagedRun: true, CreatedAt: after, AttemptID: "att-3", DesktopTools: tools("ego-browser")},
++		{ID: "mer-4", Harness: "codex", CreatedAt: since.Add(-time.Hour), LastActivityAt: since.Add(-time.Hour), ManagedRun: true, AttemptID: "att-4", DesktopTools: tools("cua_repl")},
++	}, since)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var ids []string
++	for _, a := range got {
++		if a.Kind == fact.UnmanagedWorkerDesktop {
++			ids = append(ids, a.ID+" "+a.AttemptID)
++		}
++	}
++	if want := []string{"mer-1/cua_repl att-1", "mer-1/ego-browser att-1", "mer-3/ego-browser att-3"}; !slices.Equal(ids, want) {
++		t.Fatalf("%q, want %q", ids, want)
++	}
++	if len(got) != 4 { // the three, and the harness of mer-3 that AO does not confine
++		t.Fatalf("%+v", got)
++	}
++	broken := errors.New("busy")
++	if _, err := unmanagedSince(context.Background(), []ProjectSession{{ID: "mer-1", ManagedRun: true, CreatedAt: after, AttemptID: "att-1",
++		DesktopTools: func(context.Context) ([]string, error) { return nil, broken }}}, since); !errors.Is(err, broken) {
++		t.Fatalf("a session that cannot be read: %v", err)
++	}
++}
+diff --git a/backend/internal/storage/sqlite/store/managedrun_store.go b/backend/internal/storage/sqlite/store/managedrun_store.go
+index b3f52bcf76..0ef76222e3 100644
+--- a/backend/internal/storage/sqlite/store/managedrun_store.go
++++ b/backend/internal/storage/sqlite/store/managedrun_store.go
+@@ -11,6 +11,7 @@ import (
+ 	moderncsqlite "modernc.org/sqlite"
+ 	sqlite3 "modernc.org/sqlite/lib"
+ 
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/gen"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/effect"
+@@ -414,3 +415,43 @@ func (r *ManagedRunReceipts) Put(ctx context.Context, rc engine.Receipt) error {
+ 	}
+ 	return nil
+ }
++
++// sessionToolCallsNamingSQL is hand-written: sqlc has no way to give the words
++// as a list to instr.
++const sessionToolCallsNamingSQL = `
++SELECT activity.kind, activity.status, activity.summary, activity.detail_json
++FROM conversation_activities AS activity
++JOIN conversations AS conversation ON conversation.id = activity.conversation_id
++WHERE conversation.current_session_id = ?1
++  AND activity.kind IN ('command', 'mcp_tool')
++  AND EXISTS (
++      SELECT 1 FROM json_each(?2) AS word
++      WHERE instr(activity.summary, word.value) > 0 OR instr(activity.detail_json, word.value) > 0
++  )
++ORDER BY activity.sequence`
++
++// SessionToolCallsNaming returns, in order, the commands and MCP tool calls of
++// a session whose summary or detail holds one of the words: their kind,
++// status, summary and detail only. A session without a conversation has none.
++func (s *Store) SessionToolCallsNaming(ctx context.Context, session domain.SessionID, words []string) ([]domain.ConversationActivity, error) {
++	list, err := json.Marshal(words)
++	if err != nil {
++		return nil, err
++	}
++	rows, err := s.readDB.QueryContext(ctx, sessionToolCallsNamingSQL, string(session), string(list))
++	if err != nil {
++		return nil, fmt.Errorf("select tool calls of %s: %w", session, err)
++	}
++	defer func() { _ = rows.Close() }()
++	var out []domain.ConversationActivity
++	for rows.Next() {
++		var a domain.ConversationActivity
++		var detail sql.NullString
++		if err := rows.Scan(&a.Kind, &a.Status, &a.Summary, &detail); err != nil {
++			return nil, fmt.Errorf("scan tool call of %s: %w", session, err)
++		}
++		a.Detail = []byte(detail.String)
++		out = append(out, a)
++	}
++	return out, rows.Err()
++}
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index 97d0c39c08..f4183a0e11 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6456,7 +6456,7 @@ export interface components {
+             reason?: string;
+             /** @description blocker, major, minor or nit. */
+             severity: string;
+-            /** @description Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED, UNRESOLVED or RESOLVED. */
++            /** @description Triage state: ACCEPTED, REJECTED_MISQUOTE, UNVERIFIABLE, DISPUTED, UNRESOLVED, RESOLVED, or OUTSIDE for a defect in what another task made: it holds nothing back and is in the final package for the owner. */
+             state: string;
+         };
+         ManagedRunEvidenceResponse: {
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 58c2eeafff..519d296d62 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1604,6 +1604,45 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.queryByRole("button", { name: "Approve plan" })).not.toBeInTheDocument();
+ 	});
+ 
++	it("shows what the workers left open and the defects in another task's files (B12 F69, F70)", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "running")];
++		const value = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123", package: { risk: {
++				test_count_changes: ["executed tests 1 -> 6"],
++				open_issues: ["T02: the screen was not looked at, at any size", "T02: no figure for ln(0)"],
++				outside_findings: ["T02: src/core.js:12 (from T01) [major] rounds down"],
++			} } },
++			unmanaged: [{ kind: "worker_desktop", id: "demo-9/ego-browser", detail: "T02 att-2: worker session demo-9 reached for the user's browser or desktop with ego-browser" }],
++		});
++		value.projection.tasks = [
++			{ id: "T01", state: "integrated", attempt_n: 1 },
++			{ id: "T02", state: "integrated", attempt_n: 1, open_issues: [{ text: "no figure for ln(0)" }, { text: "the screen was not looked at", earlier: true }] },
++		] as unknown as typeof value.projection.tasks;
++		mocks.details["run-a"] = value;
++		mocks.details["run-b"] = detail("run-b", "running", ["cancel_run"], { final_package: { digest: "sha256:b", expected_target_sha: "abc123", package: { risk: { open_issues: ["T01: only this"] } } } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const risk = await screen.findByRole("region", { name: "Risk summary" });
++		const open = within(risk).getByRole("list", { name: "Left open by the workers" });
++		expect(within(open).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["T02: the screen was not looked at, at any size", "T02: no figure for ln(0)"]);
++		const outside = within(risk).getByRole("list", { name: "Defects in another task's files" });
++		expect(within(outside).getAllByRole("listitem")).toHaveLength(1);
++		expect(risk).toHaveTextContent('open the task that made it (named after "from") again');
++		// Said once: not again among the short flags.
++		expect(within(risk).getAllByRole("term").map((term) => term.textContent)).toEqual(["test_count_changes"]);
++
++		const left = screen.getByText("The worker left open (2)").closest("details") as HTMLElement;
++		expect(left).toHaveAttribute("open");
++		expect(within(left).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["no figure for ln(0)", "the screen was not looked at (from an earlier report)"]);
++		expect(screen.getByRole("region", { name: "What this run's workers did outside the sandbox" })).toHaveTextContent("reached for the user's browser");
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		await screen.findByText("T01: only this");
++		expect(screen.queryByText("Nothing flagged.")).not.toBeInTheDocument();
++		expect(screen.queryByText("Defects in another task's files")).not.toBeInTheDocument();
++	});
++
+ 	it("warns about activity in the project that the run did not do", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "running")];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index cc51edb34e..58deae5a9e 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -638,7 +638,7 @@ function PlanMigrationNotice({ runId, planDigest, migration, choices, busy, onWi
+ // in the project outside the run, and what the run's own workers did outside
+ // the sandbox the run keeps them in. They read differently, so each has its
+ // own heading; a kind this screen does not know stays with the first group.
+-const WORKER_NOTE_KINDS = new Set(["worker_approval", "worker_boundary"]);
++const WORKER_NOTE_KINDS = new Set(["worker_approval", "worker_boundary", "worker_desktop"]);
+ 
+ function UnmanagedNotes({ notes }: { notes: { kind: string; id: string; detail: string }[] }) {
+ 	const { t } = useTranslation();
+@@ -832,6 +832,7 @@ function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: stri
+ 			</div>
+ 			{task.choice && task.binding && !waits ? <p className="mt-1 break-words text-muted-foreground">{choiceRecordedText(t, task.choice, task.binding, i18n.language)}</p> : null}
+ 			{task.review ? <p className="mt-1 break-words text-muted-foreground">{reviewText(t, task.review)}</p> : null}
++			{task.open_issues?.length ? <OpenIssues issues={task.open_issues} /> : null}
+ 			{scope.length > 0 ? <p className="mt-1 text-muted-foreground">{t("managedRuns.task.scopeRequest", { paths: scope.join(", ") })}</p> : null}
+ 			{canResolve ? (
+ 				<div className="mt-2 flex flex-wrap items-center gap-2" role="group" aria-label={t("managedRuns.task.decide", { task: task.id })}>
+@@ -858,6 +859,25 @@ function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: stri
+ 	);
+ }
+ 
++// What the worker said it left open (B12 F69): nothing acts on it, so the
++// owner has to see it. A long list starts folded.
++function OpenIssues({ issues }: { issues: NonNullable<ManagedRunTask["open_issues"]> }) {
++	const { t } = useTranslation();
++	return (
++		<details className="mt-1" open={issues.length <= 3}>
++			<summary className="cursor-pointer text-muted-foreground">{t("managedRuns.task.openIssues", { count: issues.length })}</summary>
++			<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
++				{issues.map((issue) => (
++					<li key={issue.text} className="break-words">
++						{issue.text}
++						{issue.earlier ? <span className="text-muted-foreground"> {t("managedRuns.task.openIssues.earlier")}</span> : null}
++					</li>
++				))}
++			</ul>
++		</details>
++	);
++}
++
+ // The plan the run was proposed with: what "Approve plan" approves. Each
+ // task shows its goal, the paths it may change, what it waits for and when
+ // it counts as done.
+@@ -1327,11 +1347,26 @@ function ReviewRow({ review }: { review: ManagedRunEvidenceReview }) {
+ // was made by. A run without guidance has no such line.
+ function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undefined> | undefined; guidance?: string }) {
+ 	const { t } = useTranslation();
+-	const flagged = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
++	const all = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
++	// Sentences for the owner, which nothing in the run acts on (B12 F69, F70):
++	// one below the other, before the short flags.
++	const told = ([["outside_findings", "managedRuns.risk.outsideFindings"], ["open_issues", "managedRuns.risk.openIssues"]] as const)
++		.map(([key, label]) => ({ key, label, values: risk?.[key] ?? [] }))
++		.filter((entry) => entry.values.length > 0);
++	const flagged = all.filter(([key]) => !told.some((entry) => entry.key === key));
+ 	return (
+ 		<section aria-label={t("managedRuns.risk.title")}>
+ 			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.risk.title")}</h3>
+-			{flagged.length === 0 ? <p className="text-muted-foreground">{t("managedRuns.risk.none")}</p> : (
++			{told.map(({ key, label, values }) => (
++				<div key={key} className="mb-3">
++					<h4 id={`managed-run-risk-${key}`} className="font-medium">{t(label)}</h4>
++					{key === "outside_findings" ? <p className="text-muted-foreground">{t("managedRuns.risk.outsideFindings.hint")}</p> : null}
++					<ul aria-labelledby={`managed-run-risk-${key}`} className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
++						{values.map((value) => <li key={value} className="break-words">{value}</li>)}
++					</ul>
++				</div>
++			))}
++			{all.length === 0 ? <p className="text-muted-foreground">{t("managedRuns.risk.none")}</p> : flagged.length === 0 ? null : (
+ 				<dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1">
+ 					{flagged.map(([key, values]) => [
+ 						<dt key={`${key}-term`} className="font-mono text-muted-foreground">{key}</dt>,
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 86ca6411b4..154c9f2db2 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -26,6 +26,8 @@ export type ManagedRunTask = {
+ 	turn_open?: boolean;
+ 	/** Paths the worker asked to change beyond its write scope. */
+ 	scope_extension?: string[];
++	/** What the attempt's worker said it left open; `earlier` marks what its last report no longer says. */
++	open_issues?: { text: string; earlier?: boolean }[];
+ 	last_seq?: number;
+ 	/** The worker of the current attempt. */
+ 	binding?: string;
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 3b9e52e790..ea1647c81f 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3677,6 +3677,9 @@
+ 	"managedRuns.risk.title": "Risikoübersicht",
+ 	"managedRuns.risk.none": "Nichts markiert.",
+ 	"managedRuns.risk.guidance": "Unter dem Leitlinien-Snapshot {{digest}} erstellt.",
++	"managedRuns.risk.openIssues": "Von den Workern offen gelassen",
++	"managedRuns.risk.outsideFindings": "Fehler in Dateien einer anderen Aufgabe",
++	"managedRuns.risk.outsideFindings.hint": "Reviews haben diese außerhalb der geprüften Aufgabe gefunden. Der Lauf behebt sie nicht: Öffne dafür die Aufgabe erneut, die den Teil erstellt hat (nach \"from\" genannt).",
+ 	"managedRuns.confirm.approvePlan.title": "Diesen Plan freigeben?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker-Sitzungen starten und nutzen deine Agenten-Abos.",
+ 	"managedRuns.confirm.approveApply.title": "Diesen Lauf anwenden?",
+@@ -3701,6 +3704,8 @@
+ 	"managedRuns.task.abandon": "Aufgabe aufgeben",
+ 	"managedRuns.task.approveScope": "Umfang freigeben",
+ 	"managedRuns.task.scopeRequest": "Möchte ändern: {{paths}}",
++	"managedRuns.task.openIssues": "Vom Worker offen gelassen ({{count}})",
++	"managedRuns.task.openIssues.earlier": "(aus einem früheren Bericht)",
+ 	"managedRuns.task.answer.label": "Antwort für {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Antwort eingeben…",
+ 	"managedRuns.task.answer.send": "Antwort senden",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 6401af5b56..c92e7e9fa0 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3658,6 +3658,9 @@
+ 	"managedRuns.risk.title": "Risk summary",
+ 	"managedRuns.risk.none": "Nothing flagged.",
+ 	"managedRuns.risk.guidance": "Made under guidance snapshot {{digest}}.",
++	"managedRuns.risk.openIssues": "Left open by the workers",
++	"managedRuns.risk.outsideFindings": "Defects in another task's files",
++	"managedRuns.risk.outsideFindings.hint": "Reviews found these outside the task they reviewed. The run does not fix them: to have one fixed, open the task that made it (named after \"from\") again.",
+ 	"managedRuns.confirm.approvePlan.title": "Approve this plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker sessions start and use your agent subscriptions.",
+ 	"managedRuns.confirm.approveApply.title": "Apply this run?",
+@@ -3682,6 +3685,8 @@
+ 	"managedRuns.task.abandon": "Give up task",
+ 	"managedRuns.task.approveScope": "Approve scope",
+ 	"managedRuns.task.scopeRequest": "Asks to change: {{paths}}",
++	"managedRuns.task.openIssues": "The worker left open ({{count}})",
++	"managedRuns.task.openIssues.earlier": "(from an earlier report)",
+ 	"managedRuns.task.answer.label": "Answer for {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Type the answer…",
+ 	"managedRuns.task.answer.send": "Send answer",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 1e6308c17c..92760f4e7c 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3746,6 +3746,9 @@
+ 	"managedRuns.risk.title": "Resumen de riesgos",
+ 	"managedRuns.risk.none": "Nada señalado.",
+ 	"managedRuns.risk.guidance": "Realizado con la instantánea de directrices {{digest}}.",
++	"managedRuns.risk.openIssues": "Pendiente según los workers",
++	"managedRuns.risk.outsideFindings": "Defectos en archivos de otra tarea",
++	"managedRuns.risk.outsideFindings.hint": "Las revisiones los encontraron fuera de la tarea revisada. La ejecución no los corrige: para hacerlo, vuelve a abrir la tarea que creó esa parte (indicada tras \"from\").",
+ 	"managedRuns.confirm.approvePlan.title": "¿Aprobar este plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Se inician sesiones de trabajo que usan tus suscripciones de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "¿Aplicar esta ejecución?",
+@@ -3770,6 +3773,8 @@
+ 	"managedRuns.task.abandon": "Abandonar tarea",
+ 	"managedRuns.task.approveScope": "Aprobar alcance",
+ 	"managedRuns.task.scopeRequest": "Pide cambiar: {{paths}}",
++	"managedRuns.task.openIssues": "El worker dejó pendiente ({{count}})",
++	"managedRuns.task.openIssues.earlier": "(de un informe anterior)",
+ 	"managedRuns.task.answer.label": "Respuesta para {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Escribe la respuesta…",
+ 	"managedRuns.task.answer.send": "Enviar respuesta",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index b54861112f..0fb97909d4 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3746,6 +3746,9 @@
+ 	"managedRuns.risk.title": "Résumé des risques",
+ 	"managedRuns.risk.none": "Rien à signaler.",
+ 	"managedRuns.risk.guidance": "Réalisé avec l'instantané des consignes {{digest}}.",
++	"managedRuns.risk.openIssues": "Laissé en suspens par les workers",
++	"managedRuns.risk.outsideFindings": "Défauts dans les fichiers d'une autre tâche",
++	"managedRuns.risk.outsideFindings.hint": "Les revues les ont trouvés hors de la tâche examinée. L'exécution ne les corrige pas : pour cela, rouvrez la tâche qui a créé cette partie (indiquée après \"from\").",
+ 	"managedRuns.confirm.approvePlan.title": "Approuver ce plan ?",
+ 	"managedRuns.confirm.approvePlan.description": "Des sessions de travail démarrent et utilisent vos abonnements d'agents.",
+ 	"managedRuns.confirm.approveApply.title": "Appliquer cette exécution ?",
+@@ -3770,6 +3773,8 @@
+ 	"managedRuns.task.abandon": "Abandonner la tâche",
+ 	"managedRuns.task.approveScope": "Approuver le périmètre",
+ 	"managedRuns.task.scopeRequest": "Demande à modifier : {{paths}}",
++	"managedRuns.task.openIssues": "Laissé en suspens par le worker ({{count}})",
++	"managedRuns.task.openIssues.earlier": "(d'un rapport précédent)",
+ 	"managedRuns.task.answer.label": "Réponse pour {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Saisissez la réponse…",
+ 	"managedRuns.task.answer.send": "Envoyer la réponse",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 5dd7ee61ed..8c8b8cba22 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3677,6 +3677,9 @@
+ 	"managedRuns.risk.title": "リスクの要約",
+ 	"managedRuns.risk.none": "指摘はありません。",
+ 	"managedRuns.risk.guidance": "指針のスナップショット {{digest}} のもとで行われた作業です。",
++	"managedRuns.risk.openIssues": "作業者が残した問題",
++	"managedRuns.risk.outsideFindings": "別のタスクのファイルにある欠陥",
++	"managedRuns.risk.outsideFindings.hint": "レビュー対象のタスクの外で見つかった欠陥です。実行は修正しません。修正するには、その部分を作ったタスク（\"from\" の後に示されたもの）を再開してください。",
+ 	"managedRuns.confirm.approvePlan.title": "この計画を承認しますか?",
+ 	"managedRuns.confirm.approvePlan.description": "ワーカーセッションが開始され、エージェントのサブスクリプションを使用します。",
+ 	"managedRuns.confirm.approveApply.title": "この実行を適用しますか?",
+@@ -3701,6 +3704,8 @@
+ 	"managedRuns.task.abandon": "タスクを断念",
+ 	"managedRuns.task.approveScope": "範囲を承認",
+ 	"managedRuns.task.scopeRequest": "変更を求めているパス: {{paths}}",
++	"managedRuns.task.openIssues": "作業者が残した問題 ({{count}})",
++	"managedRuns.task.openIssues.earlier": "(以前の報告)",
+ 	"managedRuns.task.answer.label": "{{task}} への回答",
+ 	"managedRuns.task.answer.placeholder": "回答を入力…",
+ 	"managedRuns.task.answer.send": "回答を送信",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 2192669d3c..718d451678 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3677,6 +3677,9 @@
+ 	"managedRuns.risk.title": "위험 요약",
+ 	"managedRuns.risk.none": "표시된 항목이 없습니다.",
+ 	"managedRuns.risk.guidance": "지침 스냅숏 {{digest}}로 한 작업입니다.",
++	"managedRuns.risk.openIssues": "작업자가 남긴 문제",
++	"managedRuns.risk.outsideFindings": "다른 태스크 파일의 결함",
++	"managedRuns.risk.outsideFindings.hint": "리뷰가 검토하던 태스크 밖에서 찾은 결함입니다. 실행이 고치지 않으므로, 고치려면 그 부분을 만든 태스크(\"from\" 뒤에 적힌 것)를 다시 여세요.",
+ 	"managedRuns.confirm.approvePlan.title": "이 계획을 승인할까요?",
+ 	"managedRuns.confirm.approvePlan.description": "worker 세션이 시작되고 에이전트 구독 사용량을 씁니다.",
+ 	"managedRuns.confirm.approveApply.title": "이 실행을 적용할까요?",
+@@ -3701,6 +3704,8 @@
+ 	"managedRuns.task.abandon": "태스크 포기",
+ 	"managedRuns.task.approveScope": "범위 승인",
+ 	"managedRuns.task.scopeRequest": "변경을 요청한 경로: {{paths}}",
++	"managedRuns.task.openIssues": "작업자가 남긴 문제 ({{count}})",
++	"managedRuns.task.openIssues.earlier": "(앞선 보고)",
+ 	"managedRuns.task.answer.label": "{{task}}에 대한 답",
+ 	"managedRuns.task.answer.placeholder": "답을 입력…",
+ 	"managedRuns.task.answer.send": "답 보내기",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index de3e3b099a..3b7184ce54 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3746,6 +3746,9 @@
+ 	"managedRuns.risk.title": "Resumo de riscos",
+ 	"managedRuns.risk.none": "Nada sinalizado.",
+ 	"managedRuns.risk.guidance": "Feito com o snapshot de diretrizes {{digest}}.",
++	"managedRuns.risk.openIssues": "Deixado em aberto pelos workers",
++	"managedRuns.risk.outsideFindings": "Defeitos em arquivos de outra tarefa",
++	"managedRuns.risk.outsideFindings.hint": "As revisões os encontraram fora da tarefa revisada. A execução não os corrige: para isso, reabra a tarefa que criou essa parte (indicada após \"from\").",
+ 	"managedRuns.confirm.approvePlan.title": "Aprovar este plano?",
+ 	"managedRuns.confirm.approvePlan.description": "As sessões de trabalho começam e usam suas assinaturas de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "Aplicar esta execução?",
+@@ -3770,6 +3773,8 @@
+ 	"managedRuns.task.abandon": "Desistir da tarefa",
+ 	"managedRuns.task.approveScope": "Aprovar escopo",
+ 	"managedRuns.task.scopeRequest": "Pede para alterar: {{paths}}",
++	"managedRuns.task.openIssues": "O worker deixou em aberto ({{count}})",
++	"managedRuns.task.openIssues.earlier": "(de um relatório anterior)",
+ 	"managedRuns.task.answer.label": "Resposta para {{task}}",
+ 	"managedRuns.task.answer.placeholder": "Digite a resposta…",
+ 	"managedRuns.task.answer.send": "Enviar resposta",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 185996bf29..6a3f90f865 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3659,6 +3659,9 @@
+ 	"managedRuns.risk.title": "风险摘要",
+ 	"managedRuns.risk.none": "没有标记的项目。",
+ 	"managedRuns.risk.guidance": "基于指引快照 {{digest}} 完成。",
++	"managedRuns.risk.openIssues": "工作者留下的问题",
++	"managedRuns.risk.outsideFindings": "其他任务文件中的缺陷",
++	"managedRuns.risk.outsideFindings.hint": "这些缺陷是评审在被评审任务之外发现的。运行不会修复它们；如需修复，请重新打开产生该部分的任务（\"from\" 之后所写的任务）。",
+ 	"managedRuns.confirm.approvePlan.title": "批准此计划?",
+ 	"managedRuns.confirm.approvePlan.description": "工作会话将启动并使用你的代理订阅额度。",
+ 	"managedRuns.confirm.approveApply.title": "应用此运行?",
+@@ -3683,6 +3686,8 @@
+ 	"managedRuns.task.abandon": "放弃任务",
+ 	"managedRuns.task.approveScope": "批准范围",
+ 	"managedRuns.task.scopeRequest": "请求修改: {{paths}}",
++	"managedRuns.task.openIssues": "工作者留下的问题（{{count}}）",
++	"managedRuns.task.openIssues.earlier": "（来自更早的报告）",
+ 	"managedRuns.task.answer.label": "给 {{task}} 的回答",
+ 	"managedRuns.task.answer.placeholder": "输入回答…",
+ 	"managedRuns.task.answer.send": "发送回答",

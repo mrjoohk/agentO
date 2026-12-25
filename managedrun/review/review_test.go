@@ -24,7 +24,7 @@ func TestTriageMisquote(t *testing.T) {
 	tr, err := review.Triage(ctx, r.Runner, r.Dir, c, review.Result{Verdict: review.VerdictChanges, Findings: []review.Finding{
 		{ID: "F1", Severity: "major", Path: "src/calc.go", Line: 4, Quote: "return a * b", Claim: "wrong operator"},
 		{ID: "F2", Severity: "blocker", Path: "src/missing.go", Line: 1, Quote: "x", Claim: "?"},
-	}})
+	}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestTriageWhitespaceTolerant(t *testing.T) {
 	tr, err := review.Triage(ctx, r.Runner, r.Dir, c, review.Result{Findings: []review.Finding{
 		// Off by one line and with different spacing: still the same quote.
 		{ID: "F1", Severity: "Major", Path: "src/calc.go", Line: 5, Quote: "return   a - b", Claim: "Add subtracts"},
-	}})
+	}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestTriageUnverifiable(t *testing.T) {
 	tr, _ := review.Triage(ctx, r.Runner, r.Dir, c, review.Result{Findings: []review.Finding{
 		{ID: "F1", Severity: "blocker", Claim: "design is wrong"},
 		{ID: "F2", Severity: "nit", Claim: "naming"},
-	}})
+	}}, nil)
 	if tr.Blocking || tr.Dispositions[0].State != review.StateUnverifiable || tr.Dispositions[1].State != review.StateAccepted {
 		t.Fatalf("unverifiable: %+v", tr)
 	}
@@ -116,7 +116,7 @@ func TestTriageReviewerPaths(t *testing.T) {
 		{ID: "F4", Severity: review.SevMajor, Path: "src/a.go\nother", Line: 1, Quote: "x", Claim: "line break"},
 		{ID: "F5", Severity: review.SevMajor, Path: "C:/abs/a.go", Line: 1, Quote: "x", Claim: "absolute"},
 	}}
-	tri, err := review.Triage(ctx, r.Runner, r.Dir, commit, res)
+	tri, err := review.Triage(ctx, r.Runner, r.Dir, commit, res, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +124,46 @@ func TestTriageReviewerPaths(t *testing.T) {
 	for i, d := range tri.Dispositions {
 		if d.State != want[i] {
 			t.Errorf("%s: %s (%s)", d.Finding.ID, d.State, d.Reason)
+		}
+	}
+}
+
+// A defect in what the task may not change is noted for the owner and holds
+// nothing back (B12 F70). The mark helps only there: on the task's own file it
+// is ignored, or a reviewer could wave the task's defect through.
+func TestTriageOutside(t *testing.T) {
+	r := gittest.New(t)
+	r.Write("src/calc.go", "package calc\n\nfunc Add(a, b int) int {\n\treturn a - b\n}\n")
+	r.Write("src/own.go", "package calc\n\nvar X = 1\n")
+	c := r.Commit("c")
+	res := review.Result{Verdict: review.VerdictChanges, Findings: []review.Finding{
+		{ID: "F1", Severity: "major", Path: "src/calc.go", Line: 4, Quote: "return a - b", Claim: "Add subtracts", Outside: true},
+		{ID: "F2", Severity: "major", Path: "src/calc.go", Line: 4, Quote: "return a * b", Claim: "a misquote", Outside: true},
+		{ID: "F3", Severity: "major", Claim: "no place given", Outside: true},
+		{ID: "F4", Severity: "minor", Path: "src/calc.go", Line: 4, Quote: "return a - b", Claim: "not marked"},
+	}}
+	own := func(p string) bool { return p == "src/own.go" }
+	tr, err := review.Triage(ctx, r.Runner, r.Dir, c, res, own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{review.StateOutside, review.StateRejectedMisquote, review.StateOutside, review.StateAccepted}
+	for i, d := range tr.Dispositions {
+		if d.State != want[i] {
+			t.Errorf("%s: %s (%s), want %s", d.Finding.ID, d.State, d.Reason, want[i])
+		}
+	}
+	if tr.Blocking || len(tr.Outside()) != 2 || tr.Outside()[0].ID != "F1" {
+		t.Fatalf("blocking %v, outside %+v", tr.Blocking, tr.Outside())
+	}
+	mine := review.Finding{ID: "F5", Severity: "major", Path: "src/own.go", Line: 3, Quote: "var X = 1", Claim: "wrong value", Outside: true}
+	for name, o := range map[string]func(string) bool{"own file": own, "nobody says what is its own": nil} {
+		tr, err := review.Triage(ctx, r.Runner, r.Dir, c, review.Result{Findings: []review.Finding{mine}}, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !tr.Blocking || tr.Dispositions[0].State != review.StateAccepted || tr.Dispositions[0].Finding.Outside {
+			t.Errorf("%s: %+v", name, tr.Dispositions[0])
 		}
 	}
 }

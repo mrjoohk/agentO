@@ -97,11 +97,43 @@ func TestGuidanceDigestIsPartOfThePackage(t *testing.T) {
 func TestRenderShowsNone(t *testing.T) {
 	p, _ := Build(Input{RunID: "r1", Tip: "t", Items: []ItemRef{{TaskID: "T01", Commit: "c"}}})
 	txt := Render(p)
-	if strings.Count(txt, ": 없음") != 12 {
+	if strings.Count(txt, ": 없음") != 14 {
 		t.Fatalf("every empty risk item must read 없음:\n%s", txt)
 	}
 	b, _ := json.Marshal(p.Risk)
 	if strings.Contains(string(b), "null") {
 		t.Fatalf("empty lists must be [] not null: %s", b)
+	}
+}
+
+// What a worker left open and what a review found in another task's file are
+// part of what the owner approves (B12 F69, F70). A package without any is the
+// one it was before the fields existed, so an earlier one still verifies.
+func TestOpenIssuesAndOutsideFindings(t *testing.T) {
+	plain, _ := Build(input())
+	raw, _ := json.Marshal(plain)
+	if strings.Contains(string(raw), "open_issues") || strings.Contains(string(raw), "outside_findings") {
+		t.Fatalf("empty lists are in the package: %s", raw)
+	}
+	in := input()
+	in.Tasks[0].OpenIssues = []string{"the screen was not looked at"}
+	in.Tasks[0].OutsideFindings = []string{"src/a.js:3 (from T01) [major] rounds down"}
+	p, err := Build(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Digest == plain.Digest || !Verify(p) {
+		t.Fatalf("digest %s, plain %s", p.Digest, plain.Digest)
+	}
+	tampered := p
+	tampered.Risk.OpenIssues = nil
+	if Verify(tampered) {
+		t.Fatal("a package with its open issues taken out verified")
+	}
+	txt := Render(p)
+	for _, want := range []string{"T02: the screen was not looked at", "T02: src/a.js:3 (from T01) [major] rounds down"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("render lacks %q:\n%s", want, txt)
+		}
 	}
 }

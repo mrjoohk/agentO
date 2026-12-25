@@ -494,6 +494,7 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 	w("- AO 제어 명령(ao report, ao send, ao spawn 등)을 쓰지 마라. 보고는 이 턴의 마지막 메시지로만 한다.\n")
 	w("- 변경 허용 범위 밖 파일, 검증 스크립트·시험 등록·CI 설정 같은 보호 경로, 시험의 skip 표식을 바꾸지 마라.\n")
 	w("- 완료 판정은 관리 실행이 실제 검증과 독립 리뷰로 한다. 스스로 통과를 선언하지 마라.\n")
+	w("- %s\n", router.NoDesktopRule)
 	if text := st.guidanceText(); text != "" {
 		w("\n## 프로젝트 지침\n이 Run에 고정된 지침 문서다(digest `%s`). 위 규칙과 변경 허용 범위 안에서 따른다.\n\n%s", c.rulesDigest(st), text)
 	}
@@ -521,7 +522,7 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 func (c *Controller) reviewBrief(st *runState, pt *plan.Task, tv *fact.TaskView, mode string, prior []review.Disposition) review.Brief {
 	b := review.Brief{Mode: mode, RunID: st.runID, TaskID: pt.ID, Goal: pt.Goal, Criteria: criteriaText(pt),
 		Requirements: append([]string{}, pt.RequirementIDs...), Base: tv.SnapshotBase, Commit: tv.Snapshot,
-		Changed: []string{}, IntegrityFlags: []string{}, Prior: prior}
+		Changed: []string{}, WriteScope: writeScope(pt, tv), IntegrityFlags: []string{}, Prior: prior}
 	if g, text := st.proj.Run.Guidance, st.guidanceText(); g != nil && text != "" {
 		// What the worker of this attempt was given: a re-pin ends the attempts
 		// made under the earlier text, so none of them is reviewed under the new one.

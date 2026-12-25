@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/clireview"
+	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 	"github.com/aoagents/agent-orchestrator/managedrun/internal/gittest"
@@ -204,7 +205,7 @@ func TestDefaultCommands(t *testing.T) {
 		t.Fatalf("claude argv bypasses permissions: %q", joined)
 	}
 	x := strings.Join(clireview.Codex("", "", "").Argv, " ")
-	if !strings.Contains(x, "exec --sandbox read-only") || !strings.HasSuffix(x, " -") {
+	if !strings.Contains(x, " --sandbox read-only") || !strings.HasPrefix(x, "codex exec ") || !strings.HasSuffix(x, " -") {
 		t.Fatalf("codex argv %q", x)
 	}
 }
@@ -212,8 +213,9 @@ func TestDefaultCommands(t *testing.T) {
 // CL-184: a model and an effort go into the command, each on its own; without
 // them the command is the one of before, and the user's settings decide.
 func TestCommandsWithModelAndEffort(t *testing.T) {
-	claude := " --allowedTools " + strings.Join(clireview.ReadTools, ",") + " --disallowedTools " + strings.Join(clireview.WriteTools, ",")
-	const codex = " --sandbox read-only --skip-git-repo-check --color never -"
+	claude := " --allowedTools " + strings.Join(clireview.ReadTools, ",") + " --disallowedTools " + strings.Join(clireview.WriteTools, ",") +
+		"," + strings.Join(desktop.ClaudeTools, ",")
+	codex := " -c " + desktop.CodexOff() + " --sandbox read-only --skip-git-repo-check --color never -"
 	for _, tc := range []struct {
 		make          func(bin, model, effort string) clireview.Command
 		model, effort string

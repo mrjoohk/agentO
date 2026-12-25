@@ -142,6 +142,8 @@ type TaskView struct {
 
 	LastReport     string   `json:"last_report,omitempty"`
 	ScopeExtension []string `json:"scope_extension,omitempty"`
+	// OpenIssues are what the attempt's worker said it left open.
+	OpenIssues []OpenIssue `json:"open_issues,omitempty"`
 	// ApprovedScope is the write scope the owner added (D11).
 	ApprovedScope []string `json:"approved_scope,omitempty"`
 
@@ -924,6 +926,7 @@ func (d *deriver) applyTask(f Fact) {
 			return
 		}
 		t.TurnOpen, t.LastReport, t.ScopeExtension = false, pl.Status, pl.ScopeExtension
+		t.OpenIssues = mergeIssues(t.OpenIssues, ReportedIssues(pl.Status, pl.Report))
 		t.AgentStopped = pl.Stopped == StoppedAgent
 		if limit := t.LimitKey(); pl.Signal == "quota" && limit != "" {
 			d.p.Run.Breakers[limit] = BreakerLimited

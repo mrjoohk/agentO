@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/gate"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 	"github.com/aoagents/agent-orchestrator/managedrun/manifest"
+	"github.com/aoagents/agent-orchestrator/managedrun/pathglob"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/review"
 	"github.com/aoagents/agent-orchestrator/managedrun/router"
@@ -741,7 +743,7 @@ func (c *Controller) finishReview(ctx context.Context, st *runState, pt *plan.Ta
 			// Upheld findings stay as UNRESOLVED disagreements (shown in the
 			// final package, not repaired again); the others are dropped.
 			tri = review.SettleDisputes(prior, res)
-		} else if tri, err = review.Triage(ctx, c.d.Git, c.d.Repo, tv.Snapshot, res); err != nil {
+		} else if tri, err = review.Triage(ctx, c.d.Git, c.d.Repo, tv.Snapshot, res, c.ownPaths(st, pt, tv)); err != nil {
 			return false, err
 		} else {
 			review.CarrySettled(settledDisputes(st, pt.ID), &tri)
@@ -756,6 +758,35 @@ func (c *Controller) finishReview(ctx context.Context, st *runState, pt *plan.Ta
 	}
 	_, err = c.record(ctx, st.runID, fact.ReviewCompleted, pt.ID, tv.Attempt, "", pl)
 	return true, err
+}
+
+// ownPaths tells which paths are the task's own: those it may change, and
+// those its candidate changed.
+func (c *Controller) ownPaths(st *runState, pt *plan.Task, tv *fact.TaskView) func(string) bool {
+	scope := writeScope(pt, tv)
+	changed := changedBy(st, pt.ID, tv.Snapshot)
+	return func(p string) bool {
+		return pathglob.MatchAny(scope, p, c.d.IgnoreCase) || hasPath(changed, p, c.d.IgnoreCase)
+	}
+}
+
+// hasPath reports whether p is one of the paths (not patterns: a file's name
+// may hold characters that mean something in one).
+func hasPath(paths []string, p string, fold bool) bool {
+	return slices.ContainsFunc(paths, func(q string) bool { return q == p || fold && strings.EqualFold(q, p) })
+}
+
+// changedBy is what the task's candidate snapshot changed.
+func changedBy(st *runState, taskID, snapshot string) []string {
+	f, ok := st.last(fact.CandidateFrozen, func(f fact.Fact) bool {
+		pl, _ := fact.Decode[fact.CandidateFrozenPayload](f)
+		return f.TaskID == taskID && pl.Commit == snapshot
+	})
+	if !ok {
+		return nil
+	}
+	pl, _ := fact.Decode[fact.CandidateFrozenPayload](f)
+	return pl.Changed
 }
 
 // stopping says the caller is going away (the daemon stops, the request was

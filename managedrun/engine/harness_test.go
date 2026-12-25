@@ -343,6 +343,12 @@ type world struct {
 
 func newWorld(t *testing.T, limit int, files map[string]string) *world {
 	t.Helper()
+	// The suite's mode is read before the tests start, which Go's test cache
+	// does not see: without these reads it answers one mode's run with the
+	// result of the other's.
+	for _, mode := range []string{"MANAGEDRUN_ASYNC_CHECKS", "MANAGEDRUN_RUN_VALIDATIONS"} {
+		os.Getenv(mode)
+	}
 	r := gittest.New(t)
 	r.Write(".gitignore", "build/\n")
 	r.Write("src/base.txt", "1+1=2\n")

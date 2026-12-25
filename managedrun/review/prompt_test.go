@@ -169,3 +169,26 @@ func TestSettleDisputes(t *testing.T) {
 		t.Fatal("an undisputed major still blocks")
 	}
 }
+
+// A reviewer that knows what the task may change is told where to put a
+// defect it finds elsewhere (B12 F70); one judging a dispute raises nothing
+// new, so it is not.
+func TestRenderBriefOutside(t *testing.T) {
+	b := Brief{Mode: ModeFull, TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb", WriteScope: []string{"src/b.js"}}
+	const rule = "\"outside\": true"
+	if got := RenderBrief(b); !strings.Contains(got, rule) || !strings.Contains(got, "\"write_scope\"") {
+		t.Fatalf("the rule is missing:\n%s", got)
+	}
+	b.Mode = ModeDispute
+	if got := RenderBrief(b); strings.Contains(got, rule) {
+		t.Fatalf("a dispute re-review is asked for new findings:\n%s", got)
+	}
+	b.Mode, b.WriteScope = ModeFull, nil
+	if got := RenderBrief(b); strings.Contains(got, rule) {
+		t.Fatalf("the rule names a scope the brief does not have:\n%s", got)
+	}
+	r, ok := ParseResult(`{"verdict":"approve","findings":[{"id":"F1","severity":"major","path":"src/a.js","line":3,"quote":"x","claim":"c","outside":true}]}`)
+	if !ok || !r.Findings[0].Outside {
+		t.Fatalf("%+v %v", r, ok)
+	}
+}

@@ -51,6 +51,10 @@ const (
 	StateDisputed         = "DISPUTED"
 	StateUnresolved       = "UNRESOLVED"
 	StateResolved         = "RESOLVED"
+	// StateOutside is a defect in what another task made (B12 F70): it does
+	// not hold this change and is not repaired in this task. It goes to the
+	// owner with the final package.
+	StateOutside = "OUTSIDE"
 )
 
 // LineTolerance is how far (in lines) a quote may be from the cited line.
@@ -69,6 +73,9 @@ type Finding struct {
 	Quote    string `json:"quote,omitempty"`
 	Claim    string `json:"claim"`
 	Evidence string `json:"evidence,omitempty"`
+	// Outside is the reviewer's word that the defect is not this task's to
+	// fix. Triage takes it only for a path the task may not change.
+	Outside bool `json:"outside,omitempty"`
 }
 
 // Result is the reviewer's structured output.
@@ -80,15 +87,18 @@ type Result struct {
 
 // Brief is the deterministic reviewer input.
 type Brief struct {
-	Mode              string        `json:"mode"`
-	RunID             string        `json:"run_id"`
-	TaskID            string        `json:"task_id"`
-	Goal              string        `json:"goal"`
-	Criteria          []string      `json:"criteria"`
-	Requirements      []string      `json:"requirements"`
-	Base              string        `json:"base"`
-	Commit            string        `json:"commit"`
-	Changed           []string      `json:"changed"`
+	Mode         string   `json:"mode"`
+	RunID        string   `json:"run_id"`
+	TaskID       string   `json:"task_id"`
+	Goal         string   `json:"goal"`
+	Criteria     []string `json:"criteria"`
+	Requirements []string `json:"requirements"`
+	Base         string   `json:"base"`
+	Commit       string   `json:"commit"`
+	Changed      []string `json:"changed"`
+	// WriteScope is what the task may change: a defect elsewhere is reported
+	// as one outside it.
+	WriteScope        []string      `json:"write_scope,omitempty"`
 	ValidationSummary string        `json:"validation_summary"`
 	IntegrityFlags    []string      `json:"integrity_flags"`
 	Prior             []Disposition `json:"prior"`
@@ -167,6 +177,18 @@ func (t Triaged) Unresolved() []Disposition {
 	return out
 }
 
+// Outside returns the defects the review found in what the task may not
+// change.
+func (t Triaged) Outside() []Finding {
+	var out []Finding
+	for _, d := range t.Dispositions {
+		if d.State == StateOutside {
+			out = append(out, d.Finding)
+		}
+	}
+	return out
+}
+
 func sevRank(s string) int {
 	switch s {
 	case SevBlocker:
@@ -193,7 +215,13 @@ func normSeverity(s string) string {
 // normalized, the quote may be within LineTolerance lines); otherwise it is
 // REJECTED_MISQUOTE. A blocker or major without a verifiable location is
 // UNVERIFIABLE. Only accepted blockers and majors block adoption.
-func Triage(ctx context.Context, r gitx.Runner, repo, commit string, res Result) (Triaged, error) {
+//
+// own reports whether the task may change a path, or did. A finding the
+// reviewer marked as outside the task is OUTSIDE when it is about a path that
+// is not the task's own, or names none; the mark on one of the task's own is
+// ignored, so it cannot let the task's defect through. A nil own ignores the
+// mark altogether.
+func Triage(ctx context.Context, r gitx.Runner, repo, commit string, res Result, own func(path string) bool) (Triaged, error) {
 	var names []string
 	for i := range res.Findings {
 		res.Findings[i].Path = cleanPath(res.Findings[i].Path)
@@ -210,6 +238,8 @@ func Triage(ctx context.Context, r gitx.Runner, repo, commit string, res Result)
 		f.Severity = normSeverity(f.Severity)
 		d := Disposition{Finding: f}
 		major := sevRank(f.Severity) >= 2
+		outside := f.Outside && own != nil && (f.Path == "" || !own(f.Path))
+		d.Finding.Outside = outside
 		switch {
 		case f.Path != "" && f.Line > 0 && strings.TrimSpace(f.Quote) != "":
 			content, ok := blobs[commit+":"+f.Path]
@@ -220,9 +250,14 @@ func Triage(ctx context.Context, r gitx.Runner, repo, commit string, res Result)
 				d.State, d.Reason = StateRejectedMisquote, "file is not in the snapshot"
 			case !quoteNear(string(content), f.Line, f.Quote):
 				d.State, d.Reason = StateRejectedMisquote, fmt.Sprintf("quote not found near %s:%d", f.Path, f.Line)
+			case outside:
+				d.State = StateOutside
 			default:
 				d.State = StateAccepted
 			}
+		case outside:
+			// Nobody acts on it before the owner has read it.
+			d.State, d.Reason = StateOutside, "no path, line and quote to verify"
 		case major:
 			d.State, d.Reason = StateUnverifiable, "no path, line and quote to verify"
 		default:
@@ -264,6 +299,12 @@ func validPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// Quoted reports whether the text is anywhere in the content, however it is
+// spaced.
+func Quoted(content, quote string) bool {
+	return strings.Contains(normalize(content), normalize(quote))
 }
 
 // quoteNear reports whether the quote appears in the lines around line.

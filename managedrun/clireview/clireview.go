@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 	"github.com/aoagents/agent-orchestrator/managedrun/review"
@@ -56,8 +57,9 @@ var WriteTools = []string{"Edit", "Write", "NotebookEdit", "Bash(git push:*)", "
 
 // Claude is a headless Claude Code reviewer: print mode, the default
 // permission mode (so the lists are enforced and anything else is refused
-// without a prompt), read tools allowed, write tools denied. An empty model or
-// effort is left to the CLI's own settings.
+// without a prompt), read tools allowed, write tools denied, and so is what
+// reaches the user's desktop: the user's own settings may allow it. An empty
+// model or effort is left to the CLI's own settings.
 //
 // The CLI only warns about an effort it does not know and runs on its default
 // one: the caller has to check it (ClaudeEfforts).
@@ -73,7 +75,7 @@ func Claude(bin, model, effort string) Command {
 		c.Argv = append(c.Argv, "--effort", effort)
 		c.DropEnv = []string{"CLAUDE_CODE_EFFORT_LEVEL"}
 	}
-	c.Argv = append(c.Argv, "--allowedTools", strings.Join(ReadTools, ","), "--disallowedTools", strings.Join(WriteTools, ","))
+	c.Argv = append(c.Argv, "--allowedTools", strings.Join(ReadTools, ","), "--disallowedTools", strings.Join(append(slices.Clone(WriteTools), desktop.ClaudeTools...), ","))
 	return c
 }
 
@@ -83,7 +85,8 @@ var ClaudeEfforts = []string{"low", "medium", "high", "xhigh", "max"}
 // Codex is a headless Codex reviewer in the read-only sandbox, reading the
 // brief from standard input. An empty model or effort is left to the CLI's own
 // settings. The effort has no flag of its own; it is not quoted because Codex
-// reads a value that is no TOML as the plain text.
+// reads a value that is no TOML as the plain text. The plugins that drive the
+// user's desktop and browser are off: their tools do not run in the sandbox.
 func Codex(bin, model, effort string) Command {
 	if bin == "" {
 		bin = "codex"
@@ -95,6 +98,7 @@ func Codex(bin, model, effort string) Command {
 	if effort != "" {
 		argv = append(argv, "-c", "model_reasoning_effort="+effort)
 	}
+	argv = append(argv, "-c", desktop.CodexOff())
 	return Command{Argv: append(argv, "--sandbox", "read-only", "--skip-git-repo-check", "--color", "never", "-")}
 }
 

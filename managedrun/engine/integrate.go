@@ -427,7 +427,7 @@ func (c *Controller) finalize(ctx context.Context, st *runState) (bool, error) {
 	if r.FinalPackage != nil && r.FinalPackage.Tip == m.CurrentTip() {
 		return false, nil
 	}
-	pkg, err := c.buildPackage(st, pid)
+	pkg, err := c.buildPackage(ctx, st, pid)
 	if err != nil {
 		return false, err
 	}
@@ -436,7 +436,7 @@ func (c *Controller) finalize(ctx context.Context, st *runState) (bool, error) {
 	return true, err
 }
 
-func (c *Controller) buildPackage(st *runState, finalPID string) (finalpkg.Package, error) {
+func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID string) (finalpkg.Package, error) {
 	m := st.manifest
 	in := finalpkg.Input{RunID: st.runID, PlanDigest: st.proj.Run.PlanDigest, TargetRef: st.plan.Base.TargetRef,
 		ExpectedTargetSHA: m.Base, Mode: st.plan.ApplyMode(), Base: m.Base, Tip: m.CurrentTip(),
@@ -519,6 +519,18 @@ func (c *Controller) buildPackage(st *runState, finalPID string) (finalpkg.Packa
 				}
 			}
 		}
+		for _, is := range tv.OpenIssues {
+			text := is.Text
+			if is.Earlier {
+				text = "said in an earlier report, not in the last one: " + text
+			}
+			ev.OpenIssues = append(ev.OpenIssues, text)
+		}
+		outside, err := c.outsideFindings(ctx, st, pt.ID, m.CurrentTip())
+		if err != nil {
+			return finalpkg.Package{}, err
+		}
+		ev.OutsideFindings = outside
 		ev.ScopeExtensions = append(ev.ScopeExtensions, tv.ApprovedScope...)
 		for _, cr := range pt.CompletionCriteria {
 			if cr.Verify.Kind == plan.VerifyManual {
@@ -549,6 +561,76 @@ func (c *Controller) buildPackage(st *runState, finalPID string) (finalpkg.Packa
 		in.BaselineTests = b.TestCount
 	}
 	return finalpkg.Build(in)
+}
+
+// outsideFindings are the defects the task's reviews found in what the task
+// may not change (review.StateOutside), one line each. All its reviews count:
+// a later one does not repeat them. A line says which task made the file, and
+// whether the quoted text is gone from the commit to be applied: the task may
+// have been opened again since.
+func (c *Controller) outsideFindings(ctx context.Context, st *runState, taskID, tip string) ([]string, error) {
+	var found []review.Finding
+	var names []string
+	seen := map[string]bool{}
+	for _, f := range st.facts {
+		if f.Type != fact.ReviewCompleted || f.TaskID != taskID {
+			continue
+		}
+		pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
+		var tri review.Triaged
+		if !pl.Valid || json.Unmarshal(pl.Triaged, &tri) != nil {
+			continue
+		}
+		for _, d := range tri.Outside() {
+			key := d.Path + "\x00" + strings.Join(strings.Fields(d.Quote), " ")
+			if d.Quote == "" {
+				key += "\x00" + d.Claim
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			found = append(found, d)
+			if d.Quote != "" {
+				names = append(names, tip+":"+d.Path)
+			}
+		}
+	}
+	if len(found) == 0 {
+		return nil, nil
+	}
+	blobs, err := gitx.ReadBlobs(ctx, c.d.Git, c.d.Repo, names)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, d := range found {
+		place := "no place given"
+		if d.Path != "" {
+			place = d.Path
+			if d.Line > 0 {
+				place = fmt.Sprintf("%s:%d", d.Path, d.Line)
+			}
+			place += " (" + c.madeBy(st, d.Path) + ")"
+		}
+		line := fmt.Sprintf("%s [%s] %s", place, d.Severity, d.Claim)
+		if d.Quote != "" && !review.Quoted(string(blobs[tip+":"+d.Path]), d.Quote) {
+			line += " (the quoted text is not there any more)"
+		}
+		out = append(out, line)
+	}
+	return out, nil
+}
+
+// madeBy names the task whose integrated change touched the path last.
+func (c *Controller) madeBy(st *runState, path string) string {
+	by := "not changed by this run"
+	for _, it := range st.manifest.Items {
+		if hasPath(changedBy(st, it.TaskID, it.Snapshot), path, c.d.IgnoreCase) {
+			by = "from " + it.TaskID
+		}
+	}
+	return by
 }
 
 // apply puts the approved final package onto the target (REQ-040/041).

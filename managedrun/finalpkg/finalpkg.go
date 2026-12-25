@@ -46,6 +46,11 @@ type TaskEvidence struct {
 	Preexisting        []string
 	ManualCriteria     []string
 	ReusedValidations  []string
+	// OpenIssues are what the worker said it left open, in its order.
+	OpenIssues []string
+	// OutsideFindings are defects the task's reviews found in what another
+	// task made: "<path>:<line> (<task>) [<severity>] <claim>".
+	OutsideFindings []string
 }
 
 // Input is everything the package is built from.
@@ -88,6 +93,11 @@ type Risk struct {
 	// Abandoned lists tasks the owner gave up (or that depended on one),
 	// with their requirement IDs: what this package does not deliver.
 	Abandoned []string `json:"abandoned_tasks"`
+	// OpenIssues and OutsideFindings came later (B12 F69, F70). Without any
+	// they are left out, so that a package without them, and every one built
+	// before, has the digest it had.
+	OpenIssues      []string `json:"open_issues,omitempty"`
+	OutsideFindings []string `json:"outside_findings,omitempty"`
 }
 
 // Package is the approval target.
@@ -147,6 +157,8 @@ func Build(in Input) (Package, error) {
 		r.ManualCriteria = append(r.ManualCriteria, prefixed(t.TaskID, t.ManualCriteria)...)
 		r.ScopeExtensions = append(r.ScopeExtensions, prefixed(t.TaskID, t.ScopeExtensions)...)
 		r.ReusedValidations = append(r.ReusedValidations, prefixed(t.TaskID, t.ReusedValidations)...)
+		r.OpenIssues = append(r.OpenIssues, prefixed(t.TaskID, t.OpenIssues)...)
+		r.OutsideFindings = append(r.OutsideFindings, prefixed(t.TaskID, t.OutsideFindings)...)
 		if t.ReviewIndependence != "" {
 			r.ReviewIndependence = append(r.ReviewIndependence, t.TaskID+": "+t.ReviewIndependence)
 		}
@@ -168,6 +180,8 @@ func Build(in Input) (Package, error) {
 	r.ReusedValidations = sortedOrEmpty(r.ReusedValidations)
 	r.ReviewIndependence = sortedOrEmpty(r.ReviewIndependence)
 	r.Abandoned = sortedOrEmpty(r.Abandoned)
+	sort.Strings(r.OpenIssues)
+	sort.Strings(r.OutsideFindings)
 	p.Risk = r
 	sort.Slice(p.Evidence, func(i, j int) bool { return p.Evidence[i].TaskID < p.Evidence[j].TaskID })
 	d, err := digest.Of(p)
@@ -207,6 +221,8 @@ func Render(p Package) string {
 		title string
 		items []string
 	}{
+		{"작업자가 남긴 문제(확인하지 못한 것 포함)", p.Risk.OpenIssues},
+		{"다른 태스크의 결함(리뷰가 찾음)", p.Risk.OutsideFindings},
 		{"보호 경로 변경", p.Risk.ProtectedPathChanges},
 		{"시험 수 변화", p.Risk.TestCountChanges},
 		{"skip 표식", p.Risk.SkipMarkers},

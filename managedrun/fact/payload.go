@@ -95,6 +95,9 @@ const (
 	// UnmanagedWorkerBoundary: one of the run's own worker sessions ran on
 	// a harness that the host cannot keep inside the workspace sandbox.
 	UnmanagedWorkerBoundary = "worker_boundary"
+	// UnmanagedWorkerDesktop: one of the run's own worker sessions reached for
+	// the user's browser or desktop, whatever came of it (B12 F71).
+	UnmanagedWorkerDesktop = "worker_desktop"
 )
 
 // UnmanagedObservedPayload records activity in the run's project that the
