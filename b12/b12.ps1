@@ -25,6 +25,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
   .\b12.ps1 resolve-hold [-Task T01] [-Decision retry|restart|abandon]
   .\b12.ps1 clarify -Task T02 -Text '<답>'          # needs_input 질문에 답
   .\b12.ps1 approve-scope -Task T03 -Paths a,b      # 쓰기 범위 확장 승인
+  .\b12.ps1 grant-budget -Task T03 -Bucket repair   # 다 쓴 예산을 1 늘리고 멈춘 태스크를 이어 감
   .\b12.ps1 reports                    # 완료 보고·라우팅·보류 사실(logs\reports-<run>.txt)
   .\b12.ps1 approve-apply [-ApplyMode A3]   # 최종 승인 → sample 저장소 main에 적용(A3: 결과 브랜치만, main은 그대로)
   .\b12.ps1 sessions                   # 관리 세션 목록(attempt별 AO 세션)
@@ -41,7 +42,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
 #>
 param(
     [Parameter(Position = 0, Mandatory = $true)]
-    [ValidateSet('setup', 'start', 'register', 'plan-request', 'plan-status', 'plan-answer', 'create', 'status', 'approve-plan', 'plan-export', 'propose-migration', 'approve-migration', 'withdraw-migration', 'watch', 'host', 'host-summary', 'resolve-hold', 'clarify', 'approve-scope', 'reports', 'approve-apply', 'sessions', 'pending', 'answer', 'cancel', 'cleanup', 'stop', 'reset', 'isolation-check')]
+    [ValidateSet('setup', 'start', 'register', 'plan-request', 'plan-status', 'plan-answer', 'create', 'status', 'approve-plan', 'plan-export', 'propose-migration', 'approve-migration', 'withdraw-migration', 'watch', 'host', 'host-summary', 'resolve-hold', 'clarify', 'approve-scope', 'grant-budget', 'reports', 'approve-apply', 'sessions', 'pending', 'answer', 'cancel', 'cleanup', 'stop', 'reset', 'isolation-check')]
     [string]$Command,
     [ValidateRange(0, 16)][int]$MaxWorkers = 2,
     [ValidateSet('smoke', 'three', 'fail', 'nine', 'nine-v2', 'ten')][string]$Plan = 'smoke',
@@ -50,6 +51,8 @@ param(
     [ValidateSet('worker-codex', 'worker-claude')][string]$Binding = 'worker-codex',
     [string]$Task = '',
     [ValidateSet('retry', 'restart', 'abandon')][string]$Decision = 'retry',
+    [string]$Bucket = '',
+    [ValidateRange(1, 60)][int]$Delta = 1,
     [switch]$DryRun,
     [switch]$Preserve,
     [switch]$Guidance,
@@ -639,6 +642,13 @@ switch ($Command) {
         $r = (Get-Run).projection
         $t = $r.tasks | Where-Object { $_.id -eq $Task }
         Send-Command 'approve_scope_extension' @{ task_id = $Task; paths = @($Paths); plan_digest = $r.run.plan_digest; expected_seq = $t.last_seq }
+    }
+    'grant-budget' {
+        # An exhausted budget (repair, review, agent_minutes, ...): raised by -Delta; the engine
+        # releases a task held on it.
+        if (-not ($Task -and $Bucket)) { throw '-Task와 -Bucket이 필요하다' }
+        $r = (Get-Run).projection
+        Send-Command 'grant_budget' @{ task_id = $Task; bucket = $Bucket; delta = $Delta; plan_digest = $r.run.plan_digest }
     }
     'reports' {
         # Worker completion reports and routing decisions of the run, from the ledger.
