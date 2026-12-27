@@ -71,6 +71,49 @@ func TestRenderBriefDisputeAndClarifications(t *testing.T) {
 	}
 }
 
+// The review of a new candidate judges what the worker disputed when it settled
+// the rest (B12 F76), and is told of it only then.
+func TestRenderBriefDeltaWithADispute(t *testing.T) {
+	b := Brief{Mode: ModeDelta, TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb", Prior: []Disposition{
+		{Finding: Finding{ID: "F1", Severity: SevMajor, Claim: "one"}, State: StateDisputed, WorkerResponse: "the owner allowed it"},
+		{Finding: Finding{ID: "F2", Severity: SevMajor, Claim: "two"}, State: StateAccepted}}}
+	text := RenderBrief(b)
+	for _, want := range []string{"This is a delta review", "whose state is DISPUTED", "Judge each of them, once", "same id, path and quote",
+		"an id that is not in \"prior\"", "Nor one whose state is UNRESOLVED", "the owner allowed it"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("brief lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "Do not raise new findings") {
+		t.Errorf("a delta review may raise findings:\n%s", text)
+	}
+	b.Prior = b.Prior[1:]
+	if text := RenderBrief(b); strings.Contains(text, "DISPUTED") {
+		t.Errorf("nothing is disputed:\n%s", text)
+	}
+}
+
+// The reviewer is told what the owner opened to the task while it ran, in a
+// dispute re-review too (B12 F75).
+func TestRenderBriefExtended(t *testing.T) {
+	b := Brief{TaskID: "T02", Goal: "change the README only", Base: "aaa", Commit: "bbb",
+		Extended: []Extension{{Paths: []string{"tests/timing.js"}, Asked: "the limit is wrong"}, {Paths: []string{"docs/a.md"}}}}
+	for _, mode := range []string{ModeFull, ModeDelta, ModeDispute} {
+		b.Mode = mode
+		text := RenderBrief(b)
+		for _, want := range []string{"The owner widened what this task may change", "changing them is no defect in itself", "not the owner's",
+			"\"scope_extended\": [", "\"tests/timing.js\"", "\"worker_said\": \"the limit is wrong\""} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: brief lacks %q:\n%s", mode, want, text)
+			}
+		}
+	}
+	b.Extended = nil
+	if text := RenderBrief(b); strings.Contains(text, "scope_extended") || strings.Contains(text, "widened") {
+		t.Errorf("nothing was widened:\n%s", text)
+	}
+}
+
 // A task that was opened again is judged against the reason; a dispute
 // re-review still judges only the disputed findings (B12 F39).
 func TestRenderBriefReopened(t *testing.T) {

@@ -131,7 +131,7 @@ func (c *Controller) start(ctx context.Context, st *runState, pt *plan.Task, tv 
 			return true, herr
 		}
 	}
-	passed, over, err := c.passOn(ctx, st, pt, tv)
+	passed, over, err := c.passOn(ctx, st, pt, tv, writeScope(pt, tv))
 	if err != nil {
 		return false, err
 	}
@@ -324,11 +324,18 @@ func (c *Controller) sendRepair(ctx context.Context, st *runState, pt *plan.Task
 	if kind == "" {
 		kind = SendRepair
 	}
-	brief := c.repairBrief(st, pt, tv)
+	passed, over, err := c.passOnWidened(ctx, st, pt, tv)
+	if err != nil {
+		return false, err
+	}
+	brief := c.repairBrief(st, pt, tv, passed, over)
 	req := WorkerRequest{RunID: st.runID, TaskID: tv.ID, AttemptID: tv.Attempt, Workspace: tv.Workspace,
 		Binding: tv.Binding, Account: tv.Account, Kind: kind, Round: repairRounds(tv), RequestID: fmt.Sprintf("%s:%d", tv.Attempt, tv.LastSeq),
 		Instruction: brief.Text}
 	pl := fact.RepairSentPayload{AttemptID: tv.Attempt, BriefDigest: brief.Digest, Round: repairRounds(tv), RequestID: req.RequestID}
+	if !brief.Short {
+		pl.PassedOn, pl.PassedOver, pl.OpenTold = passed, over, len(tv.OpenIssues) > 0
+	}
 	if startsSession[kind] {
 		rotated := false
 		if rot, ok := c.d.Worker.(SessionRotator); ok {
@@ -407,63 +414,14 @@ func toGate(cs []gitx.Change) []gate.Change {
 	return out
 }
 
-// freeze captures the candidate and runs the gate (IF-06). First it checks
-// the git configuration the work tree shares with the repository against
-// the session's baseline: a remote, rewrite rule, filter or driver the
-// worker added could push past the block or run in the orchestrator's own
-// git (the freeze's diff and hashing run clean filters). Any added line
-// holds the task before any git command touches the work tree.
+// freeze records the candidate of the attempt's work tree and what the gate
+// says of it (IF-06).
 func (c *Controller) freeze(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (bool, error) {
-	cur, err := envguard.RunPreflight(ctx, c.d.Git, tv.Workspace)
-	if err != nil {
-		return false, err
-	}
-	hold := func(reason, detail string) (bool, error) {
-		_, err := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
-			Reason: reason, Detail: detail, Class: string(router.FIntegrity)})
-		return true, err
-	}
-	g, ok := sessionGuard(st, tv.Attempt)
-	if !ok {
-		return hold(holdGuardMissing, "")
-	}
-	if held, err := c.checkAdded(ctx, st, pt.ID, tv.Attempt, tv.Workspace, g, cur, holdGuardChanged); held || err != nil {
-		return held, err
-	}
-	// Unchanged (or only removed): the worker's environment was built from
-	// this configuration, so this is the block it has.
-	env := guardedEnv(c.d.WorkerEnv, cur)
-	if held, err := c.checkPushBlock(ctx, st, pt.ID, tv.Attempt, tv.Workspace, env, holdGuardIneffective); held || err != nil {
+	fr, gres, held, err := c.capture(ctx, st, pt, tv)
+	if held || err != nil {
 		return held, err
 	}
 	n := tv.FreezeN + 1
-	tmp, err := c.dir("tmp")
-	if err != nil {
-		return false, err
-	}
-	pol := c.gatePolicy(st.plan, pt.ID)
-	scope := gate.Scope{WriteScope: writeScope(pt, tv), ProtectedAllowed: pt.ProtectedPathsAllowed, Fold: c.d.IgnoreCase,
-		ConflictMarkers: resolvesConflict(st, tv)}
-	var gres gate.Result
-	msg := fmt.Sprintf("candidate %s #%d\n\nAO-Run: %s\nAO-Task: %s\nAO-Attempt: %s\n", pt.ID, n, st.runID, pt.ID, tv.Attempt)
-	// The commit time is the time of the report that closed the turn, so
-	// freezing the same work tree again (after a crash) makes the same
-	// commit.
-	when := c.now()
-	if f, ok := st.last(fact.CompletionReported, func(f fact.Fact) bool { return f.AttemptID == tv.Attempt }); ok {
-		when = f.At
-	}
-	fr, err := gitx.FreezeCandidate(ctx, c.d.Git, gitx.FreezeInput{
-		Workspace: tv.Workspace, Base: tv.BaseSHA, Message: msg, TempDir: tmp, Env: env,
-		Author: gitx.Ident{Name: "AO managed run", Email: "managed-run@ao.local", When: when},
-		Evaluate: func(cs []gitx.Change) gitx.Decision {
-			gres = gate.Evaluate(toGate(cs), pol, scope)
-			return gitx.Decision{Include: gres.Included, Blocked: gres.Outcome == gate.OutcomeBlockedSecret}
-		},
-	})
-	if err != nil {
-		return false, err
-	}
 	pl := fact.CandidateFrozenPayload{AttemptID: tv.Attempt, N: n, Base: tv.BaseSHA, Outcome: gres.Outcome, Gate: mustJSON(gres)}
 	for _, ch := range fr.Changes {
 		pl.Changed = append(pl.Changed, ch.Path)
@@ -499,6 +457,72 @@ func (c *Controller) freeze(ctx context.Context, st *runState, pt *plan.Task, tv
 	}
 	_, err = c.record(ctx, st.runID, fact.CandidateFrozen, pt.ID, tv.Attempt, "", pl)
 	return true, err
+}
+
+// changedSinceFreeze reports whether the attempt's work tree is not the last
+// frozen candidate any more. held is true when the task was held instead, as
+// freeze would hold it.
+func (c *Controller) changedSinceFreeze(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (changed, held bool, err error) {
+	fr, _, held, err := c.capture(ctx, st, pt, tv)
+	return fr.Blocked || fr.Tree != tv.SnapshotTree, held, err
+}
+
+// capture makes the commit of the attempt's next candidate and runs the gate
+// on it, without recording either: the same work tree after the same report
+// makes the same commit. First it checks the git configuration the work tree
+// shares with the repository against the session's baseline: a remote, rewrite
+// rule, filter or driver the worker added could push past the block or run in
+// the orchestrator's own git (the freeze's diff and hashing run clean
+// filters). Any added line holds the task (held) before any git command
+// touches the work tree.
+func (c *Controller) capture(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (fr gitx.FreezeResult, gres gate.Result, held bool, err error) {
+	fail := func(held bool, err error) (gitx.FreezeResult, gate.Result, bool, error) {
+		return gitx.FreezeResult{}, gate.Result{}, held, err
+	}
+	cur, err := envguard.RunPreflight(ctx, c.d.Git, tv.Workspace)
+	if err != nil {
+		return fail(false, err)
+	}
+	g, ok := sessionGuard(st, tv.Attempt)
+	if !ok {
+		_, err := c.record(ctx, st.runID, fact.HoldRaised, pt.ID, tv.Attempt, "", fact.HoldRaisedPayload{
+			Reason: holdGuardMissing, Class: string(router.FIntegrity)})
+		return fail(true, err)
+	}
+	if held, err := c.checkAdded(ctx, st, pt.ID, tv.Attempt, tv.Workspace, g, cur, holdGuardChanged); held || err != nil {
+		return fail(held, err)
+	}
+	// Unchanged (or only removed): the worker's environment was built from
+	// this configuration, so this is the block it has.
+	env := guardedEnv(c.d.WorkerEnv, cur)
+	if held, err := c.checkPushBlock(ctx, st, pt.ID, tv.Attempt, tv.Workspace, env, holdGuardIneffective); held || err != nil {
+		return fail(held, err)
+	}
+	n := tv.FreezeN + 1
+	tmp, err := c.dir("tmp")
+	if err != nil {
+		return fail(false, err)
+	}
+	pol := c.gatePolicy(st.plan, pt.ID)
+	scope := gate.Scope{WriteScope: writeScope(pt, tv), ProtectedAllowed: pt.ProtectedPathsAllowed, Fold: c.d.IgnoreCase,
+		ConflictMarkers: resolvesConflict(st, tv)}
+	msg := fmt.Sprintf("candidate %s #%d\n\nAO-Run: %s\nAO-Task: %s\nAO-Attempt: %s\n", pt.ID, n, st.runID, pt.ID, tv.Attempt)
+	// The commit time is the time of the report that closed the turn, so
+	// freezing the same work tree again (after a crash) makes the same
+	// commit.
+	when := c.now()
+	if f, ok := st.last(fact.CompletionReported, func(f fact.Fact) bool { return f.AttemptID == tv.Attempt }); ok {
+		when = f.At
+	}
+	fr, err = gitx.FreezeCandidate(ctx, c.d.Git, gitx.FreezeInput{
+		Workspace: tv.Workspace, Base: tv.BaseSHA, Message: msg, TempDir: tmp, Env: env,
+		Author: gitx.Ident{Name: "AO managed run", Email: "managed-run@ao.local", When: when},
+		Evaluate: func(cs []gitx.Change) gitx.Decision {
+			gres = gate.Evaluate(toGate(cs), pol, scope)
+			return gitx.Decision{Include: gres.Included, Blocked: gres.Outcome == gate.OutcomeBlockedSecret}
+		},
+	})
+	return fr, gres, false, err
 }
 
 func (c *Controller) baselineResult(st *runState, profileID string) *validate.Result {
@@ -717,15 +741,12 @@ func (c *Controller) prepareReview(ctx context.Context, st *runState, pt *plan.T
 		if json.Unmarshal(pl.Triaged, &tri) == nil {
 			prior = tri.Dispositions
 		}
-	}
-	// A route to re-review comes from a worker's dispute: the same candidate
-	// is reviewed once more, on the disputed findings only (REQ-026).
-	if rf, ok := st.lastRouteFact(tv); ok {
-		rp, _ := fact.Decode[fact.RouteDecidedPayload](rf)
-		if cause, ok := st.factBySeq(rf.Cause); ok && rp.Action == fact.ActReReview && cause.Type == fact.CompletionReported {
-			cp, _ := fact.Decode[fact.CompletionReportedPayload](cause)
-			if disputed, ok := disputesOf(st, tv, cp.Report); ok {
-				mode, prior = review.ModeDispute, disputed
+		if disputed, ok := disputedSince(st, tv, f.Seq, prior); ok && pl.AttemptID == tv.Attempt {
+			prior = disputed
+			if pl.Snapshot == tv.Snapshot {
+				// Nothing but the dispute is new: the same candidate is reviewed
+				// once more, on the disputed findings only (REQ-026).
+				mode = review.ModeDispute
 			}
 		}
 	}
@@ -764,10 +785,18 @@ func (c *Controller) finishReview(ctx context.Context, st *runState, pt *plan.Ta
 			// Upheld findings stay as UNRESOLVED disagreements (shown in the
 			// final package, not repaired again); the others are dropped.
 			tri = review.SettleDisputes(prior, res)
-		} else if tri, err = review.Triage(ctx, c.d.Git, c.d.Repo, tv.Snapshot, res, c.ownPaths(st, pt, tv)); err != nil {
-			return false, err
 		} else {
-			review.CarrySettled(settledDisputes(st, pt.ID), &tri)
+			// What the worker disputed when it settled the rest is judged with
+			// the new candidate (B12 F76).
+			judged, rest := review.JudgeDisputed(prior, res)
+			if tri, err = review.Triage(ctx, c.d.Git, c.d.Repo, tv.Snapshot, rest, c.ownPaths(st, pt, tv)); err != nil {
+				return false, err
+			}
+			tri.Dispositions = append(judged, tri.Dispositions...)
+			review.CarrySettled(append(settledDisputes(st, pt.ID), judged...), &tri)
+			if err = review.KeepUnresolved(ctx, c.d.Git, c.d.Repo, tv.Snapshot, prior, &tri); err != nil {
+				return false, err
+			}
 		}
 		if ierr := review.CheckIntegrity(ctx, c.d.Git, ws, tv.Snapshot); ierr != nil {
 			pl.Valid = false
@@ -928,6 +957,16 @@ func (c *Controller) route(ctx context.Context, st *runState, task string) (bool
 		return false, fmt.Errorf("engine: routing cause %d of %s not found", tv.RoutingCause, task)
 	}
 	sig := c.signal(st, pt, tv, cause)
+	if sig.Kind == router.KindDispute {
+		changed, held, err := c.changedSinceFreeze(ctx, st, pt, tv)
+		switch {
+		case held || err != nil && (ctx.Err() != nil || errors.Is(err, errStore)):
+			return held, err
+		case err != nil:
+			return c.hold(ctx, st, task, "the work of a disputing worker could not be read", err)
+		}
+		sig.Changed = changed
+	}
 	cls := router.Classify(sig)
 	dec := router.Decide(sig, cls, st.led, tv.Routes)
 	pl := fact.RouteDecidedPayload{}
@@ -942,6 +981,7 @@ func (c *Controller) route(ctx context.Context, st *runState, task string) (bool
 	}
 	pl.AttemptID, pl.Class, pl.Action, pl.Bucket = tv.Attempt, string(dec.Class), dec.Action, dec.Bucket
 	pl.Signature, pl.Escalate, pl.Reason, pl.Producer = dec.Signature, dec.Escalate, dec.Reason, dec.Producer
+	pl.Refreeze = dec.Refreeze
 	f, err := fact.New(st.runID, fact.RouteDecided, pl)
 	if err != nil {
 		return false, err

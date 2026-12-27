@@ -17,7 +17,9 @@ type OpenIssue struct {
 	Text string `json:"text"`
 	// Earlier is true for one of an earlier report of the attempt that the
 	// last report does not repeat: it may have been settled since, and the
-	// worker did not say so.
+	// worker did not say so. A worker that was asked for the whole list
+	// (RepairSentPayload.OpenTold) says it by leaving the issue out, and there
+	// is no such issue.
 	Earlier bool `json:"earlier,omitempty"`
 	// Since are the files the text names that tasks of the run changed after
 	// the attempt began (B12 F73). It says that the owner may read about
@@ -90,8 +92,10 @@ const (
 // ReportedIssues reads the open issues of a completion report: its
 // open_issues, and, when the work is reported done, its contract_concerns.
 // Those of a blocked report are a contract defect or a dispute, which the run
-// decides on; a finished task's nobody would see.
-func ReportedIssues(status string, report json.RawMessage) []string {
+// decides on; a finished task's nobody would see. Those about one of the
+// review findings that hold the task (findings, by ID) are a dispute in either
+// report, which the next review judges.
+func ReportedIssues(status string, report json.RawMessage, findings map[string]bool) []string {
 	var rep struct {
 		Open     json.RawMessage `json:"open_issues"`
 		Concerns json.RawMessage `json:"contract_concerns"`
@@ -101,7 +105,14 @@ func ReportedIssues(status string, report json.RawMessage) []string {
 	}
 	items := listed(rep.Open)
 	if status == ReportDone {
-		items = append(items, listed(rep.Concerns)...)
+		for _, raw := range listed(rep.Concerns) {
+			var about struct {
+				Artifact string `json:"artifact"`
+			}
+			if json.Unmarshal(raw, &about) != nil || !findings[about.Artifact] {
+				items = append(items, raw)
+			}
+		}
 	}
 	var out []string
 	for _, raw := range items {
@@ -110,6 +121,41 @@ func ReportedIssues(status string, report json.RawMessage) []string {
 		}
 	}
 	return out
+}
+
+// listsIssues reports whether a completion report has a list of open issues,
+// were it an empty one: a report that is not in the format says nothing about
+// what is still open.
+func listsIssues(report json.RawMessage) bool {
+	var rep struct {
+		Open json.RawMessage `json:"open_issues"`
+	}
+	return json.Unmarshal(report, &rep) == nil && len(rep.Open) > 0 && string(rep.Open) != "null"
+}
+
+// blockingFindings are the IDs of the findings of a review that hold the task
+// (review.Triaged, which this package does not know): a worker's
+// contract_concerns may dispute them.
+func blockingFindings(triaged json.RawMessage) map[string]bool {
+	var tri struct {
+		Dispositions []struct {
+			Finding struct {
+				ID       string `json:"id"`
+				Severity string `json:"severity"`
+			} `json:"finding"`
+			State string `json:"state"`
+		} `json:"dispositions"`
+	}
+	if len(triaged) == 0 || json.Unmarshal(triaged, &tri) != nil {
+		return nil
+	}
+	ids := map[string]bool{}
+	for _, d := range tri.Dispositions {
+		if s := d.Finding.Severity; d.State == "ACCEPTED" && (s == "blocker" || s == "major") {
+			ids[d.Finding.ID] = true
+		}
+	}
+	return ids
 }
 
 // listed is the entries of a JSON list; a worker that has one thing to say may
@@ -153,10 +199,13 @@ func issueText(raw json.RawMessage) string {
 }
 
 // OneLine is a text on one line, cut where an open issue is.
-func OneLine(text string) string {
+func OneLine(text string) string { return CutLine(text, maxOpenIssueText) }
+
+// CutLine is a text on one line of at most limit characters and an ellipsis.
+func CutLine(text string, limit int) string {
 	text = strings.Join(strings.Fields(text), " ")
-	if r := []rune(text); len(r) > maxOpenIssueText {
-		text = string(r[:maxOpenIssueText]) + "…"
+	if r := []rune(text); len(r) > limit {
+		text = string(r[:limit]) + "…"
 	}
 	return text
 }
@@ -245,7 +294,7 @@ func addChange(cs []FileChange, path, task string) []FileChange {
 }
 
 // mergeIssues is the attempt's open issues after another report: what it says,
-// then what earlier reports said and it does not repeat.
+// then what earlier reports said and it does not repeat (before).
 func mergeIssues(before []OpenIssue, now []string) []OpenIssue {
 	var out []OpenIssue
 	for _, text := range now {

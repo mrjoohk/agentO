@@ -380,6 +380,53 @@ func TestDecideHandoffAcrossAccounts(t *testing.T) {
 	}
 }
 
+// A dispute is reviewed once more on the same candidate, or, when the worker
+// changed files with it, on a new one (B12 F76). Either takes one review.
+func TestDecideDisputeWithChanges(t *testing.T) {
+	s := Signal{Kind: KindDispute, TaskID: "T01", Findings: []FindingRef{{ID: "F1", Severity: "major", Claim: "c"}}}
+	d := Decide(s, Classify(s), ledger(t), nil)
+	if d.Action != fact.ActReReview || d.Bucket != budget.Review || d.Refreeze || d.Reason != "worker disputes a finding" {
+		t.Fatalf("a dispute alone: %+v", d)
+	}
+	s.Changed = true
+	d = Decide(s, Classify(s), ledger(t), nil)
+	if d.Action != fact.ActReReview || d.Bucket != budget.Review || !d.Refreeze || !strings.Contains(d.Reason, "changed files") {
+		t.Fatalf("a dispute with changes: %+v", d)
+	}
+	spent := ledger(t, route(t, "T01", budget.Review), route(t, "T01", budget.Review), route(t, "T01", budget.Review))
+	if d := Decide(s, Classify(s), spent, nil); d.Action != fact.ActHold || d.Refreeze {
+		t.Fatalf("no review left: %+v", d)
+	}
+}
+
+// The worker is shown what it left open so far, and that its next list stands
+// for all of it, with a repair as with a request for a report (B12 F78). A
+// brief that is too long goes without, and says so to the engine.
+func TestBriefOpenIssues(t *testing.T) {
+	in := BriefInput{RunID: "r1", TaskID: "T02", AttemptID: "a2", Action: fact.ActRepair, Class: FReview, Goal: "round money",
+		OpenIssues: []string{"not looked at in a browser", "m.py:5 is slow"}}
+	for _, action := range []string{fact.ActRepair, fact.ActRequestReport} {
+		in.Action = action
+		b := BuildRepairBrief(in)
+		if !strings.Contains(b.Text, "이번 보고의 open_issues가 이 목록을 통째로 대신한다") || !strings.Contains(b.Text, "\n- not looked at in a browser\n- m.py:5 is slow\n\n## 보고 형식\n") || b.Short {
+			t.Fatalf("%s, short %v:\n%s", action, b.Short, b.Text)
+		}
+	}
+	in.Action = fact.ActRepair
+	for i := 0; i < 100; i++ {
+		in.Findings = append(in.Findings, FindingRef{ID: fmt.Sprintf("F%03d", i), Severity: "major", Path: "m.py", Claim: strings.Repeat("나", 500)})
+		in.OpenIssues = append(in.OpenIssues, strings.Repeat("다", 500))
+	}
+	b := BuildRepairBrief(in)
+	if !b.Short || b.Bytes > MaxBriefBytes || strings.Contains(b.Text, "open_issues에 적은 것") || in.OpenIssues[2] != strings.Repeat("다", 500) {
+		t.Fatalf("short %v:\n%s", b.Short, b.Text)
+	}
+	in.Findings, in.OpenIssues = nil, nil
+	if b := BuildRepairBrief(in); strings.Contains(b.Text, "open_issues에 적은 것") {
+		t.Fatalf("nothing left open:\n%s", b.Text)
+	}
+}
+
 // What other tasks left in the task's files goes into the instruction of a
 // session that was not told at the start, with who said it (B12 F72). It is
 // the first thing a brief that is too long can do without.

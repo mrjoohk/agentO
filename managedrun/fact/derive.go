@@ -488,7 +488,8 @@ func (p Projection) Task(id string) *TaskView {
 // the latest PlanProposed fact (nil before a plan exists). The result is a
 // pure function of the inputs.
 func Derive(facts []Fact, pl *plan.Plan) Projection {
-	d := deriver{pl: pl, tasks: map[string]*TaskView{}, began: map[string]int64{}, in: map[string]integrated{}, changed: map[string][]string{}}
+	d := deriver{pl: pl, tasks: map[string]*TaskView{}, began: map[string]int64{}, in: map[string]integrated{}, changed: map[string][]string{},
+		openTold: map[string]bool{}, blocking: map[string]map[string]bool{}}
 	d.p.Run.Breakers = map[string]string{}
 	d.p.Run.BreakerResetAt = map[string]time.Time{}
 	d.p.Run.UnknownEffects = []string{}
@@ -548,6 +549,11 @@ type deriver struct {
 	began   map[string]int64
 	in      map[string]integrated
 	changed map[string][]string
+	// For the open issues of a task's attempt: whether its last instruction
+	// asked for the whole list (RepairSentPayload.OpenTold), and which findings
+	// of its last review its worker may dispute (blockingFindings).
+	openTold map[string]bool
+	blocking map[string]map[string]bool
 }
 
 // integrated is the snapshot of a task the manifest holds.
@@ -921,6 +927,8 @@ func (d *deriver) applyTask(f Fact) {
 			Attempt: firstNonEmpty(f.AttemptID, pl.AttemptID), AttemptN: pl.N, BaseSHA: pl.BaseSHA, Branch: pl.Branch, Binding: pl.Binding,
 			Account: pl.Account, QuotaKey: pl.QuotaKey, Choice: pl.Choice}
 		d.began[t.ID] = f.Seq
+		delete(d.openTold, t.ID)
+		delete(d.blocking, t.ID)
 	case ReservationReleased:
 		pl := decode[ReservationReleasedPayload](f)
 		if u := pl.Unusable; u != nil && !d.p.Run.CannotUse(u.Binding, u.Account) {
@@ -944,6 +952,8 @@ func (d *deriver) applyTask(f Fact) {
 			if pl.Workspace != "" {
 				t.Workspace = pl.Workspace
 			}
+			t.PassedOn, t.PassedOver = append(t.PassedOn, pl.PassedOn...), t.PassedOver+pl.PassedOver
+			d.openTold[t.ID] = pl.OpenTold
 		}
 	case RepairDeferred:
 		if current(t, f.AttemptID) {
@@ -955,7 +965,13 @@ func (d *deriver) applyTask(f Fact) {
 			return
 		}
 		t.TurnOpen, t.LastReport, t.ScopeExtension = false, pl.Status, pl.ScopeExtension
-		t.OpenIssues = mergeIssues(t.OpenIssues, ReportedIssues(pl.Status, pl.Report))
+		said := ReportedIssues(pl.Status, pl.Report, d.blocking[t.ID])
+		if d.openTold[t.ID] && listsIssues(pl.Report) {
+			t.OpenIssues = mergeIssues(nil, said)
+		} else {
+			t.OpenIssues = mergeIssues(t.OpenIssues, said)
+		}
+		delete(d.openTold, t.ID)
 		t.AgentStopped = pl.Stopped == StoppedAgent
 		if limit := t.LimitKey(); pl.Signal == "quota" && limit != "" {
 			d.p.Run.Breakers[limit] = BreakerLimited
@@ -1000,6 +1016,9 @@ func (d *deriver) applyTask(f Fact) {
 			return
 		}
 		t.ReviewID, t.Review = pl.ReviewID, pl.Parties
+		if pl.Valid {
+			d.blocking[t.ID] = blockingFindings(pl.Triaged)
+		}
 		if pl.Valid && !pl.Blocking {
 			t.State, t.ReviewOK = StateReviewing, true
 		} else {
@@ -1035,6 +1054,9 @@ func (d *deriver) applyTask(f Fact) {
 			t.State = StateValidating
 		case ActReReview:
 			t.State, t.ReviewOK = StateReviewing, false
+			if pl.Refreeze {
+				t.State, t.ReadyToFreeze = StateImplementing, true
+			}
 		case ActClarify:
 			t.State, t.HoldReason = StateWaitingInput, "clarification"
 		case ActReopen:

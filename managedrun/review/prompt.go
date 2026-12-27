@@ -3,6 +3,7 @@ package review
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -37,7 +38,14 @@ func RenderBrief(b Brief) string {
 	case ModeDelta:
 		w("This is a delta review: an earlier review of this task left the findings in \"prior\". ")
 		w("Check whether each was addressed and review what changed since; do not repeat resolved findings. ")
-		w("One whose state is %s is noted for the owner already and is not this task's to fix: do not repeat it either.\n\n", StateOutside)
+		w("One whose state is %s is noted for the owner already and is not this task's to fix: do not repeat it either. ", StateOutside)
+		w("Nor one whose state is %s: it was judged in a dispute, and the owner reads it.\n\n", StateUnresolved)
+		if disputed(b.Prior) {
+			w("The worker rejected the findings in \"prior\" whose state is %s; worker_response holds its argument and evidence. ", StateDisputed)
+			w("Judge each of them, once, against the commit and that evidence. If it still stands, repeat it in findings with the same id, path and quote ")
+			w("(the line as it is now) and severity %s or %s; if the argument or the change settles it, leave it out. ", SevBlocker, SevMajor)
+			w("Give a new finding an id that is not in \"prior\".\n\n")
+		}
 	case ModeIntegration:
 		w("This is an integration review: the commit combines several tasks. Look for conflicts between them.\n\n")
 	case ModeDispute:
@@ -55,9 +63,15 @@ func RenderBrief(b Brief) string {
 		w("This task had been finished and was opened again (\"reopened_because\" in the brief). The reasons are part of the requirement: ")
 		w("check that the change resolves them, report one that is not resolved as a finding, and do not report following them as a defect.\n\n")
 	}
+	if len(b.Extended) > 0 {
+		w("The owner widened what this task may change while it ran (\"scope_extended\" in the brief: the paths, and what the worker said when it asked for them). ")
+		w("That came after the goal and the criteria were written: where they say that such files are not to be changed, it does not hold for these paths, ")
+		w("and changing them is no defect in itself. What the worker said is its own account, not the owner's. ")
+		w("Judge the change in them like any other: whether it is right, goes no further than what they were opened for, and breaks nothing the task is to keep.\n\n")
+	}
 	if len(b.Reported) > 0 && b.Mode != ModeDispute {
 		w("Other tasks of this run reported problems in files this task may change (\"reported_before\" in the brief). ")
-		w("The worker was told of them: to settle what touches this task's goal or criteria, and to leave the rest open in its report. ")
+		w("The worker was told of them: to settle what touches this task's goal or criteria, and to leave the rest as it is. ")
 		w("They are claims, not requirements, and may be settled or wrong: check them against the commit. ")
 		w("One that still holds and breaks the goal, a requirement or a criterion of this task is a finding like any other; ")
 		w("one that does not is no reason for %s. Do not report settling one as a change outside the task.\n\n", VerdictChanges)
@@ -107,6 +121,11 @@ func RenderBrief(b Brief) string {
 		VerdictApprove, VerdictChanges)
 	w("\nUse \"findings\": [] when there are none.\n")
 	return sb.String()
+}
+
+// disputed reports whether the worker rejected one of the findings.
+func disputed(prior []Disposition) bool {
+	return slices.ContainsFunc(prior, func(d Disposition) bool { return d.State == StateDisputed })
 }
 
 // ParseResult reads the reviewer's result from its output: the last JSON

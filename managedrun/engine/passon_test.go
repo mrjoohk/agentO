@@ -106,6 +106,140 @@ func TestE2EWhatATaskLeavesReachesTheTaskOfTheFile(t *testing.T) {
 	}
 }
 
+// What an approving review says all the same reaches the worker of a later task
+// that may change the file, but for the nits, and the owner reads all of it
+// with the final package (B12 F77).
+func TestE2EWhatAnApprovingReviewSaysIsNotLost(t *testing.T) {
+	w := newWorld(t, 0, map[string]string{"src/t02.txt": "x\n"})
+	w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\nslow for a long list\n"}))
+	w.worker.scripts["T02"] = done(writes(map[string]string{"src/t02.txt": "1+1=2\n"}))
+	w.worker.scripts["T03"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\nfast for a long list\n", "src/t03.txt": "3+3=6\n"}))
+	w.reviewer.fn = func(_ int, req engine.ReviewRequest) review.Result {
+		r := review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}}
+		if req.TaskID == "T01" {
+			r.Findings = []review.Finding{{ID: "F1", Severity: review.SevNit, Path: "src/t01.txt", Line: 1, Quote: "2+2=4", Claim: "no space"},
+				{ID: "F2", Severity: review.SevMinor, Path: "src/t01.txt", Line: 2, Quote: "slow for a long list", Claim: "slow"},
+				{ID: "F3", Severity: review.SevMinor, Claim: "no example"}}
+		}
+		return r
+	}
+	run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt"), after(task("T02", "add 1+1", "src/t02.txt"), "T01"),
+		after(task("T03", "add 3+3", "src/t01.txt", "src/t03.txt"), "T02")))
+	pr := w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	if two, three := lines(pr.Task("T02").PassedOn), lines(pr.Task("T03").PassedOn); two != "" || three != "T01's review [minor] src/t01.txt:2: slow" {
+		t.Errorf("T02 is told %q, T03 %q", two, three)
+	}
+	if got := w.worker.sends("T03")[0].Instruction; !strings.Contains(got, "\n- T01 리뷰 [minor] src/t01.txt:2: slow\n") || !strings.Contains(got, "open_issues에 다시 옮겨 적지 말고") {
+		t.Errorf("T03's instruction:\n%s", got)
+	}
+	if got, want := strings.Join(packageRisk(t, w, run)["review_notes"], "|"),
+		"T01: no place given [minor] no example|T01: src/t01.txt:1 [nit] no space|T01: src/t01.txt:2 [minor] slow (the quoted text is not there any more)"; got != want {
+		t.Errorf("review notes:\n%s\nwant\n%s", got, want)
+	}
+}
+
+// The review of a task whose scope the owner widened is told of it, in the
+// words of the worker that asked (B12 F75), and the worker is told what others
+// had said of the file it may change from then on (B12 F77).
+func TestE2EAWidenedScopeIsToldToWorkerAndReviewer(t *testing.T) {
+	w := newWorld(t, 0, map[string]string{"src/t02.txt": "x\n"})
+	w.worker.scripts["T01"] = reported(map[string]string{"src/t01.txt": "2+2=4\nslow for a long list\n"}, "src/t02.txt says x, not so src/t01.txt", "src/t01.txt has no title")
+	w.worker.scripts["T02"] = turns(func(int, engine.WorkerRequest) engine.WorkerOutcome {
+		return engine.WorkerOutcome{Status: fact.ReportBlocked, Summary: "src/t01.txt is\nslow, " + strings.Repeat("가", 2000), RulesDigest: rulesDigest, DurationMS: 1000,
+			ScopeExtension: []string{"src/t01.txt"}}
+	}, done(writes(map[string]string{"src/t02.txt": "1+1=2\n", "src/t01.txt": "2+2=4\nfast\n"})), done(writes(map[string]string{"src/t02.txt": "1+1=2\nwhy\n"})))
+	told := map[string][]review.Brief{}
+	w.reviewer.fn = func(_ int, req engine.ReviewRequest) review.Result {
+		told[req.TaskID] = append(told[req.TaskID], req.Brief)
+		r := review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}}
+		switch {
+		case req.TaskID == "T01":
+			r.Findings = append(r.Findings, review.Finding{ID: "F1", Severity: review.SevMinor, Path: "src/t01.txt", Line: 2, Quote: "slow for a long list", Claim: "slow"})
+		case len(told["T02"]) == 1:
+			r.Verdict = review.VerdictChanges
+			r.Findings = append(r.Findings, review.Finding{ID: "F1", Severity: review.SevMajor, Path: "src/t02.txt", Line: 1, Quote: "1+1=2", Claim: "say why"})
+		}
+		return r
+	}
+	w.worker.scripts["T03"] = done(writes(map[string]string{"src/t03.txt": "3+3=6\n"}))
+	run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt"), after(task("T02", "add 1+1, change nothing else", "src/t02.txt"), "T01"),
+		after(task("T03", "add 3+3", "src/t03.txt"), "T02")))
+	pr := w.settle(run)
+	tv := pr.Task("T02")
+	if got := lines(tv.PassedOn); tv.HoldReason != fact.ActRequestScopeExtension || got != "T01's worker: src/t02.txt says x, not so src/t01.txt" {
+		t.Fatalf("T02 %s, told %q", tv.HoldReason, got)
+	}
+	if _, err := w.c.ApproveScopeExtension(ctx, "owner", engine.ApproveScopeExtensionCmd{ID: "x", RunID: run, TaskID: "T02",
+		Paths: []string{"src/t01.txt"}, PlanDigest: pr.Run.PlanDigest, ExpectedSeq: tv.LastSeq}); err != nil {
+		t.Fatal(err)
+	}
+	if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	const added = "- T01 리뷰 [minor] src/t01.txt:2: slow\n- T01 작업자: src/t01.txt has no title\n"
+	sends := w.worker.sends("T02")
+	if len(sends) != 3 || !strings.Contains(sends[1].Instruction, added) || strings.Contains(sends[1].Instruction, "src/t02.txt says x") || strings.Contains(sends[2].Instruction, added) {
+		t.Fatalf("the instruction after the approval, and the one after that:\n%s\n%s", sends[1].Instruction, sends[2].Instruction)
+	}
+	all := "T01's worker: src/t02.txt says x, not so src/t01.txt|T01's review [minor] src/t01.txt:2: slow|T01's worker: src/t01.txt has no title"
+	if got := lines(pr.Task("T02").PassedOn); got != all {
+		t.Errorf("T02 was told %q", got)
+	}
+	if len(told["T01"]) != 1 || len(told["T01"][0].Extended) != 0 || len(told["T02"]) != 2 || len(told["T03"]) != 1 || len(told["T03"][0].Extended) != 0 {
+		t.Fatalf("reviews: %+v", told)
+	}
+	for _, b := range told["T02"] {
+		if len(b.Extended) != 1 || strings.Join(b.Extended[0].Paths, ",") != "src/t01.txt" || !strings.HasPrefix(b.Extended[0].Asked, "src/t01.txt is slow, 가") ||
+			len([]rune(b.Extended[0].Asked)) != 1501 || strings.Join(b.Reported, "|") != all || !strings.Contains(review.RenderBrief(b), "The owner widened what this task may change") {
+			t.Errorf("the reviewer is told: %+v, %q", b.Extended, b.Reported)
+		}
+	}
+}
+
+// The widening adds what was said of the files it opens, once: not what others
+// said since of the files the worker had, and not again with every repair.
+func TestE2EAWidenedScopeAddsOnlyWhatItOpens(t *testing.T) {
+	w := newWorld(t, 0, map[string]string{"src/t02.txt": "x\n"})
+	var many []string
+	for i := 0; i < 20; i++ {
+		many = append(many, fmt.Sprintf("src/t01.txt lacks case %d", i))
+	}
+	w.worker.scripts["T01"] = reported(map[string]string{"src/t01.txt": "2+2=4\nslow\n"}, many...)
+	w.worker.scripts["T02"] = turns(func(int, engine.WorkerRequest) engine.WorkerOutcome {
+		return engine.WorkerOutcome{Status: fact.ReportBlocked, Summary: "needs it", RulesDigest: rulesDigest, DurationMS: 1000, ScopeExtension: []string{"src/t01.txt"}}
+	}, done(writes(map[string]string{"src/t02.txt": "1+1=3\n"})), done(writes(map[string]string{"src/t02.txt": "1+1=2\n"})))
+	w.worker.scripts["T03"] = reported(map[string]string{"src/t03.txt": "3+3=6\n"}, "src/t02.txt has no end")
+	w.reviewer.fn = func(_ int, req engine.ReviewRequest) review.Result {
+		r := review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}}
+		if req.TaskID == "T01" {
+			r.Findings = append(r.Findings, review.Finding{ID: "F1", Severity: review.SevMinor, Path: "src/t01.txt", Line: 2, Quote: "slow", Claim: "slow"})
+		}
+		return r
+	}
+	run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt"), after(task("T02", "add 1+1", "src/t02.txt"), "T01"), after(task("T03", "add 3+3", "src/t03.txt"), "T01")))
+	pr := w.settle(run)
+	tv := pr.Task("T02")
+	if tv.HoldReason != fact.ActRequestScopeExtension || len(tv.PassedOn) != 0 || pr.Task("T03").State != fact.StateIntegrated {
+		t.Fatalf("T02 %s, told %q, T03 %s", tv.HoldReason, lines(tv.PassedOn), pr.Task("T03").State)
+	}
+	if _, err := w.c.ApproveScopeExtension(ctx, "owner", engine.ApproveScopeExtensionCmd{ID: "x", RunID: run, TaskID: "T02",
+		Paths: []string{"src/t01.txt"}, PlanDigest: pr.Run.PlanDigest, ExpectedSeq: tv.LastSeq}); err != nil {
+		t.Fatal(err)
+	}
+	if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	if n := len(w.worker.sends("T02")); n != 3 {
+		t.Fatalf("%d turns", n)
+	}
+	if tv = pr.Task("T02"); len(tv.PassedOn) != 20 || tv.PassedOver != 1 || strings.Contains(lines(tv.PassedOn), "has no end") {
+		t.Fatalf("T02 was told %d, %d more: %s", len(tv.PassedOn), tv.PassedOver, lines(tv.PassedOn))
+	}
+}
+
 // Tasks that do not wait for each other: what one says about the other's file
 // reaches the other only if that has not started yet. The owner sees in both
 // that the file was changed after the words were written.

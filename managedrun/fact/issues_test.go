@@ -19,12 +19,14 @@ func TestReportedIssues(t *testing.T) {
 			[]string{"src/a.js:3: rounds down (0.29*100)", `{"note":"n"}`}},
 		{"a concern of finished work", ReportDone, `{"open_issues":[],"contract_concerns":[{"artifact":"A1","problem":"odd"}]}`, []string{"A1: odd"}},
 		{"a dispute is the run's to decide", ReportBlocked, `{"open_issues":["o"],"contract_concerns":[{"artifact":"F1","problem":"wrong"}]}`, []string{"o"}},
+		{"a dispute along with finished work", ReportDone, `{"open_issues":["o"],"contract_concerns":[{"artifact":"F2","problem":"wrong"},{"artifact":"A1","problem":"odd"},"loose"]}`,
+			[]string{"o", "A1: odd", "loose"}},
 		{"nothing", ReportDone, `{"open_issues":[],"contract_concerns":[]}`, nil},
 		{"empty object", ReportDone, `{"open_issues":[{}]}`, nil},
 		{"no report", ReportDone, ``, nil},
 		{"not JSON", ReportDone, `oops`, nil},
 	} {
-		if got := ReportedIssues(tt.status, json.RawMessage(tt.report)); !reflect.DeepEqual(got, tt.want) {
+		if got := ReportedIssues(tt.status, json.RawMessage(tt.report), map[string]bool{"F2": true}); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
 		}
 	}
@@ -33,9 +35,64 @@ func TestReportedIssues(t *testing.T) {
 		many = append(many, strings.Repeat("가", 600)+string(rune('a'+i)), strings.Repeat("x", i+1))
 	}
 	raw, _ := json.Marshal(map[string]any{"open_issues": many})
-	got := ReportedIssues(ReportDone, raw)
+	got := ReportedIssues(ReportDone, raw, nil)
 	if len(got) != maxOpenIssues || len([]rune(got[0])) != maxOpenIssueText+1 {
 		t.Fatalf("%d issues, the first of %d characters", len(got), len([]rune(got[0])))
+	}
+}
+
+// A report says what is left open only when it has the list, were it empty.
+func TestListsIssues(t *testing.T) {
+	for report, want := range map[string]bool{`{"open_issues":[]}`: true, `{"open_issues":["a"]}`: true, `{"open_issues":"a"}`: true,
+		`{"open_issues":null}`: false, `{"summary":"s"}`: false, `oops`: false, ``: false} {
+		if got := listsIssues(json.RawMessage(report)); got != want {
+			t.Errorf("%q: %v", report, got)
+		}
+	}
+}
+
+// The next report's list stands for all that was open only when the
+// instruction said so (B12 F78); the reports of an earlier ledger, and of one
+// whose instruction was too long to say it, are put together as they were.
+func TestDeriveOpenIssuesAfterAnInstruction(t *testing.T) {
+	report := func(text string) CompletionReportedPayload {
+		return CompletionReportedPayload{Status: ReportDone, Report: json.RawMessage(text)}
+	}
+	for _, tt := range []struct {
+		name, report string
+		told         bool
+		want         []OpenIssue
+	}{
+		{"told", `{"open_issues":["b is still open"]}`, true, []OpenIssue{{Text: "b is still open"}}},
+		{"told, nothing left", `{"open_issues":[]}`, true, nil},
+		{"told, no list", `{"summary":"s"}`, true, []OpenIssue{{Text: "a", Earlier: true}, {Text: "b", Earlier: true}}},
+		{"not told", `{"open_issues":["b is still open"]}`, false, []OpenIssue{{Text: "b is still open"}, {Text: "a", Earlier: true}, {Text: "b", Earlier: true}}},
+	} {
+		p, l := onePlan(), newLedger(t)
+		l.start(p)
+		l.add(DispatchReserved, "T01", "a1", DispatchReservedPayload{N: 1})
+		l.add(AttemptStarted, "T01", "a1", AttemptStartedPayload{Workspace: "/ws"})
+		l.add(CompletionReported, "T01", "a1", report(`{"open_issues":["a","b"]}`))
+		l.add(CandidateFrozen, "T01", "a1", CandidateFrozenPayload{N: 1, Commit: "c1", Outcome: GatePass})
+		l.add(ValidationCompleted, "T01", "a1", ValidationPayload{Commit: "c1", Outcome: "fail"})
+		l.add(RouteDecided, "T01", "a1", RouteDecidedPayload{Class: "F-REGRESSION", Action: ActRepair, Bucket: "repair", Signature: "sha256:s"})
+		l.add(RepairSent, "T01", "a1", RepairSentPayload{Round: 1, OpenTold: tt.told})
+		l.add(CompletionReported, "T01", "a1", report(tt.report))
+		if got := l.derive(p).Tasks[0].OpenIssues; !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: %+v, want %+v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestBlockingFindings(t *testing.T) {
+	got := blockingFindings(json.RawMessage(`{"dispositions":[{"finding":{"id":"F1","severity":"major"},"state":"ACCEPTED"},
+		{"finding":{"id":"F2","severity":"minor"},"state":"ACCEPTED"},{"finding":{"id":"F3","severity":"blocker"},"state":"UNRESOLVED"},
+		{"finding":{"id":"F4","severity":"blocker"},"state":"ACCEPTED"}]}`))
+	if want := map[string]bool{"F1": true, "F4": true}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v, want %v", got, want)
+	}
+	if got := blockingFindings(nil); len(got) != 0 {
+		t.Fatalf("no review: %v", got)
 	}
 }
 

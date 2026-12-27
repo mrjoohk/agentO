@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -124,12 +125,18 @@ type WorkerInfo struct {
 	MaxRisk string
 	// Sandboxed is true when what it runs stays in the workspace sandbox.
 	Sandboxed bool
+	// NoCommands is true when its session cannot run commands at all, only
+	// read and edit files (B12 F74).
+	NoCommands bool
 	// Note is the owner's line on what it is good for.
 	Note string
 	// Supply says in one word how much of its subscription was left when it
 	// was last read (quota.Supply), "" when the host does not say.
 	Supply string
 }
+
+// noCommands stands in the brief where another worker's sandbox does.
+const noCommands = "cannot run commands"
 
 // ReviewerInfo is one binding that may review: the host picks among them, not
 // the agent.
@@ -354,6 +361,12 @@ func RenderBrief(b Brief) string {
 		p("## Workers")
 		p("You decide which of these does each task. One line each: the worker id, the company of its model, the highest")
 		p("task risk it may take, whether what it runs stays in a sandbox, and what the owner says it is good for.")
+		if slices.ContainsFunc(d.Workers, func(w WorkerInfo) bool { return w.NoCommands }) {
+			p("One that %s only reads and edits files: no test, no build, no program, so it can neither try its work", noCommands)
+			p("out nor measure or look at anything. The validation profile checks its work only after it is done. Do not name it for")
+			p("a task that has to run something to find out what to change, or whose goal or criteria ask for more to be run than the")
+			p("validation profile runs.")
+		}
 		if d.AnyWorker {
 			at := "never read yet"
 			if d.SupplyReadAt != nil {
@@ -367,7 +380,10 @@ func RenderBrief(b Brief) string {
 			if risk == "" {
 				risk = plan.RiskHigh
 			}
-			if w.Sandboxed {
+			switch {
+			case w.NoCommands:
+				box = noCommands
+			case w.Sandboxed:
 				box = "sandbox"
 			}
 			if note == "" {

@@ -93,6 +93,9 @@ type Signal struct {
 	ConflictPaths []string `json:"conflict_paths,omitempty"`
 	// Provider: quota | context | auth
 	Provider string `json:"provider,omitempty"`
+	// Changed is true for a dispute when the worker's work tree is not the
+	// reviewed candidate any more: it settled other findings along with it.
+	Changed bool `json:"changed,omitempty"`
 	// Report status when the worker ended without "done"
 	ReportStatus string `json:"report_status,omitempty"`
 	// Contract: the producer task to reopen
@@ -180,6 +183,9 @@ type Decision struct {
 	Escalate  bool          `json:"escalate"`
 	Reason    string        `json:"reason"`
 	Producer  string        `json:"producer,omitempty"`
+	// Refreeze is for a re-review whose candidate is to be frozen anew
+	// (fact.RouteDecidedPayload).
+	Refreeze bool `json:"refreeze,omitempty"`
 }
 
 // Decide applies the routing table. history is the task's earlier routes
@@ -246,6 +252,10 @@ func Decide(s Signal, c Class, led budget.Ledger, history []fact.Route) Decision
 			return hold("review budget exhausted for the dispute")
 		}
 		d.Action, d.Bucket, d.Reason = fact.ActReReview, budget.Review, "worker disputes a finding"
+		if s.Changed {
+			d.Refreeze = true
+			d.Reason += " and changed files: the new candidate is validated and reviewed together with the dispute"
+		}
 		return d
 	case FContract:
 		if led.Remaining(s.Producer, budget.Reopen) <= 0 {

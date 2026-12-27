@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -33,7 +34,9 @@ const (
 	ModeDelta       = "delta"
 	ModeIntegration = "integration"
 	// ModeDispute is the single re-review of findings the worker disputed
-	// (REQ-026): only the DISPUTED findings in prior are judged.
+	// (REQ-026): only the DISPUTED findings in prior are judged. It is for a
+	// candidate that was reviewed already; when the worker also changed files,
+	// the delta review of its new candidate judges them (JudgeDisputed).
 	ModeDispute = "dispute"
 )
 
@@ -110,6 +113,10 @@ type Brief struct {
 	// owner's words, or the contract defect a consumer reported. The worker
 	// was told to resolve them, so the review checks that it did.
 	Reopens []Reopen `json:"reopened_because,omitempty"`
+	// Extended is what the owner added to the write scope while the task ran,
+	// oldest first (B12 F75). The goal was written before that, so it may
+	// still say that such files are not to be changed.
+	Extended []Extension `json:"scope_extended,omitempty"`
 	// Reported are what other tasks' workers and reviews said about files this
 	// task may change, one line each, as its worker was told (B12 F72). They
 	// are claims, not requirements.
@@ -133,6 +140,14 @@ type Reopen struct {
 	// By is "owner" or "contract_defect".
 	By     string `json:"by"`
 	Reason string `json:"reason"`
+}
+
+// Extension is one widening of the task's write scope.
+type Extension struct {
+	Paths []string `json:"paths"`
+	// Asked is what the worker said when it asked for the paths; empty when
+	// the owner added them unasked.
+	Asked string `json:"worker_said,omitempty"`
 }
 
 // Clarification is one answered question of the task.
@@ -414,6 +429,87 @@ func SettleDisputes(prior []Disposition, res Result) Triaged {
 	}
 	t.Recompute()
 	return t
+}
+
+// JudgeDisputed reads out of a review of a new candidate its judgement of the
+// findings the worker had disputed before it (B12 F76). It counts as their one
+// re-review: a finding the review repeats as a blocker or major stands and is
+// UNRESOLVED, any other is RESOLVED. rest is the result without the repeated
+// ones; what is lighter stays in it as a finding of its own.
+func JudgeDisputed(prior []Disposition, res Result) (judged []Disposition, rest Result) {
+	upheld := map[int]bool{}
+	rest = res
+	rest.Findings = []Finding{}
+	for _, f := range res.Findings {
+		at := slices.IndexFunc(prior, func(d Disposition) bool { return d.State == StateDisputed && repeats(f, d.Finding) })
+		if at < 0 || sevRank(normSeverity(f.Severity)) < 2 {
+			rest.Findings = append(rest.Findings, f)
+			continue
+		}
+		upheld[at] = true
+	}
+	for i, d := range prior {
+		if d.State == StateDisputed {
+			_ = Rereview(&d, upheld[i])
+			judged = append(judged, d)
+		}
+	}
+	return judged, rest
+}
+
+// repeats reports whether a review's finding is an earlier one: it quotes the
+// same text of the same file, or says the same under the same ID. The ID alone
+// is not enough: a reviewer that numbers its findings from F1 again would hide
+// a new defect behind a disputed one.
+func repeats(f, earlier Finding) bool {
+	path := cleanPath(f.Path)
+	if path == "" {
+		// Nothing to verify, so it could not hold the task as a finding of its own.
+		return f.ID == earlier.ID
+	}
+	if path != earlier.Path {
+		return false
+	}
+	return sameQuote(normalize(f.Quote), normalize(earlier.Quote)) || f.ID == earlier.ID && normalize(f.Claim) == normalize(earlier.Claim)
+}
+
+// sameQuote reports whether two quotes are of the same text: equal, or one a
+// part of the other that is long enough to say something.
+func sameQuote(a, b string) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return a != "" && (a == b || len(a) >= minQuotePart && strings.Contains(b, a))
+}
+
+// minQuotePart is the shortest part of a quote that tells which text is meant.
+const minQuotePart = 16
+
+// KeepUnresolved adds to a review of a new candidate the disagreements earlier
+// ones left: the reviewer is told not to repeat them, so its silence does not
+// settle them. One whose quoted text is gone from the commit is not kept.
+func KeepUnresolved(ctx context.Context, r gitx.Runner, repo, commit string, prior []Disposition, t *Triaged) error {
+	var kept []Disposition
+	var names []string
+	for _, d := range prior {
+		if d.State == StateUnresolved && !slices.ContainsFunc(t.Dispositions, func(o Disposition) bool { return repeats(o.Finding, d.Finding) }) {
+			kept = append(kept, d)
+			names = append(names, commit+":"+d.Finding.Path)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	blobs, err := gitx.ReadBlobs(ctx, r, repo, names)
+	if err != nil {
+		return err
+	}
+	for i, d := range kept {
+		if blob, ok := blobs[names[i]]; ok && Quoted(string(blob), d.Finding.Quote) {
+			t.Dispositions = append(t.Dispositions, d)
+		}
+	}
+	return nil
 }
 
 // CarrySettled keeps a settled dispute settled. A finding of a later review

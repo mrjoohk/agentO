@@ -1,0 +1,227 @@
+diff --git a/backend/internal/service/managedrun/planning.go b/backend/internal/service/managedrun/planning.go
+index 0925b9a171..877a87aeb3 100644
+--- a/backend/internal/service/managedrun/planning.go
++++ b/backend/internal/service/managedrun/planning.go
+@@ -510,12 +510,14 @@ func planDefaults(projectID string, cfg ProjectConfig, pool Pool) planner.Defaul
+ 	vendor := vendorOf(cfg)
+ 	for _, c := range pool.Candidates {
+ 		if slices.Contains(out.WorkerBindings, c.ID) {
+-			out.Workers = append(out.Workers, planner.WorkerInfo{ID: c.ID, Vendor: c.Vendor, MaxRisk: c.MaxRisk, Sandboxed: ConfinedHarness(c.CLI), Note: c.Note})
++			out.Workers = append(out.Workers, planner.WorkerInfo{ID: c.ID, Vendor: c.Vendor, MaxRisk: c.MaxRisk, Sandboxed: ConfinedHarness(c.CLI),
++				NoCommands: commandlessHarness(c.CLI), Note: c.Note})
+ 		}
+ 	}
+ 	if len(out.Workers) > 0 {
+ 		for _, b := range slices.Sorted(maps.Keys(cfg.WorkerBindings)) {
+-			out.Workers = append(out.Workers, planner.WorkerInfo{ID: b, Vendor: vendor(b), Sandboxed: ConfinedHarness(cfg.WorkerBindings[b])})
++			out.Workers = append(out.Workers, planner.WorkerInfo{ID: b, Vendor: vendor(b), Sandboxed: ConfinedHarness(cfg.WorkerBindings[b]),
++				NoCommands: commandlessHarness(cfg.WorkerBindings[b])})
+ 		}
+ 	}
+ 	return out
+diff --git a/backend/internal/service/managedrun/pool_test.go b/backend/internal/service/managedrun/pool_test.go
+index aab1422455..b55591933c 100644
+--- a/backend/internal/service/managedrun/pool_test.go
++++ b/backend/internal/service/managedrun/pool_test.go
+@@ -255,8 +255,22 @@ func TestPlannerIsOfferedThePool(t *testing.T) {
+ 		{ID: "mine", Vendor: "openai", Sandboxed: true}}) || d.WorkerBinding != "codex.gpt-6.3-astra.medium" {
+ 		t.Fatalf("workers %+v, default %s", d.Workers, d.WorkerBinding)
+ 	}
++	// The agent has to know which of them cannot run commands (F74): the
++	// candidate of the pool and the binding alike.
++	cfg.Pool.Models["gemini-4-neon-high"], cfg.WorkerBindings["yours"] = PoolModel{Note: "small edits"}, "agy"
++	pool := buildPool(cfg, registered(), map[string]CLIReadiness{})
++	for _, w := range planDefaults("mer", cfg, pool).Workers {
++		if want := strings.HasPrefix(w.ID, "agy.") || w.ID == "yours"; w.NoCommands != want {
++			t.Errorf("%s without commands: %v", w.ID, w.NoCommands)
++		}
++	}
++	if d := planDefaults("mer", cfg, pool); !slices.ContainsFunc(d.Workers, func(w planner.WorkerInfo) bool { return strings.HasPrefix(w.ID, "agy.") }) {
++		t.Errorf("no candidate of Antigravity: %+v", d.Workers)
++	}
++	delete(cfg.Pool.Models, "gemini-4-neon-high")
+ 	// Without anything of the pool to offer the named binding is given to
+ 	// tasks, as before.
++	cfg.WorkerBindings = map[string]string{"mine": "codex"}
+ 	if d = planDefaults("mer", cfg, Pool{}); len(d.Workers) != 0 || !slices.Equal(d.WorkerBindings, []string{"mine"}) {
+ 		t.Fatalf("nothing to offer: %+v", d)
+ 	}
+diff --git a/backend/internal/service/managedrun/unmanaged.go b/backend/internal/service/managedrun/unmanaged.go
+index 8797cea9e1..4817e0c5ab 100644
+--- a/backend/internal/service/managedrun/unmanaged.go
++++ b/backend/internal/service/managedrun/unmanaged.go
+@@ -70,6 +70,13 @@ func ConfinedHarness(harness string) bool {
+ 	return harness == string(domain.HarnessCodex)
+ }
+ 
++// commandlessHarness reports whether a managed worker of this harness cannot
++// run terminal commands. Antigravity asks before each one, the driver declines
++// every request of a managed worker, and that ends its turn (F51, F74).
++func commandlessHarness(harness string) bool {
++	return harness == string(domain.HarnessAgy)
++}
++
+ // maxApprovalSummary bounds what one request contributes to a note or a
+ // worker wait.
+ const maxApprovalSummary = 200
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index d11cf7c371..08a0e7817c 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1604,7 +1604,7 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.queryByRole("button", { name: "Approve plan" })).not.toBeInTheDocument();
+ 	});
+ 
+-	it("shows what the workers left open and the defects in another task's files (B12 F69, F70)", async () => {
++	it("shows what the workers and the reviews left open and the defects in another task's files (B12 F69, F70, F77)", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "running")];
+ 		const value = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
+@@ -1612,6 +1612,7 @@ describe("ManagedRunsView", () => {
+ 				test_count_changes: ["executed tests 1 -> 6"],
+ 				open_issues: ["T02: the screen was not looked at, at any size", "T02: no figure for ln(0)"],
+ 				outside_findings: ["T02: src/core.js:12 (from T01) [major] rounds down"],
++				review_notes: ["T01: src/core.js:30 [minor] slow for long input", "T02: README.md:3 [nit] a typo (the quoted text is not there any more)"],
+ 			} } },
+ 			unmanaged: [{ kind: "worker_desktop", id: "demo-9/ego-browser", detail: "T02 att-2: worker session demo-9 reached for the user's browser or desktop with ego-browser" }],
+ 		});
+@@ -1635,6 +1636,9 @@ describe("ManagedRunsView", () => {
+ 		expect(within(outside).getAllByRole("listitem")).toHaveLength(1);
+ 		expect(risk).toHaveTextContent('open the task that made it (named after "from") again');
+ 		expect(risk).toHaveTextContent('"changed since" names a file that later tasks changed');
++		const notes = within(risk).getByRole("list", { name: "Minor points of approving reviews" });
++		expect(within(notes).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["T01: src/core.js:30 [minor] slow for long input", "T02: README.md:3 [nit] a typo (the quoted text is not there any more)"]);
++		expect(risk).toHaveTextContent("These did not hold the change back");
+ 		// Said once: not again among the short flags.
+ 		expect(within(risk).getAllByRole("term").map((term) => term.textContent)).toEqual(["test_count_changes"]);
+ 
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index ef79649d6e..621c1b78fa 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -1385,9 +1385,10 @@ function ReviewRow({ review }: { review: ManagedRunEvidenceReview }) {
+ function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undefined> | undefined; guidance?: string }) {
+ 	const { t } = useTranslation();
+ 	const all = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+-	// Sentences for the owner, which nothing in the run acts on (B12 F69, F70):
++	// Sentences for the owner, which nothing in the run acts on (B12 F69, F70, F77):
+ 	// one below the other, before the short flags.
+-	const told = ([["outside_findings", "managedRuns.risk.outsideFindings"], ["open_issues", "managedRuns.risk.openIssues"]] as const)
++	const told = ([["outside_findings", "managedRuns.risk.outsideFindings"], ["open_issues", "managedRuns.risk.openIssues"],
++		["review_notes", "managedRuns.risk.reviewNotes"]] as const)
+ 		.map(([key, label]) => ({ key, label, values: risk?.[key] ?? [] }))
+ 		.filter((entry) => entry.values.length > 0);
+ 	const flagged = all.filter(([key]) => !told.some((entry) => entry.key === key));
+@@ -1397,7 +1398,7 @@ function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undef
+ 			{told.map(({ key, label, values }) => (
+ 				<div key={key} className="mb-3">
+ 					<h4 id={`managed-run-risk-${key}`} className="font-medium">{t(label)}</h4>
+-					<p className="text-muted-foreground">{t(key === "outside_findings" ? "managedRuns.risk.outsideFindings.hint" : "managedRuns.risk.openIssues.hint")}</p>
++					<p className="text-muted-foreground">{t(`${label}.hint`)}</p>
+ 					<ul aria-labelledby={`managed-run-risk-${key}`} className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
+ 						{values.map((value) => <li key={value} className="break-words">{value}</li>)}
+ 					</ul>
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index d7ada63a46..107b139cea 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3681,6 +3681,8 @@
+ 	"managedRuns.risk.openIssues.hint": "Der Lauf bearbeitet diese Punkte nicht. \"changed since\" nennt eine Datei, die spätere Aufgaben danach geändert haben; der Punkt kann also erledigt sein.",
+ 	"managedRuns.risk.outsideFindings": "Fehler in Dateien einer anderen Aufgabe",
+ 	"managedRuns.risk.outsideFindings.hint": "Reviews haben diese außerhalb der geprüften Aufgabe gefunden. Einer später gestarteten Aufgabe, die die Datei ändern darf, wurden sie mitgeteilt. Was noch vorhanden ist, behebt der Lauf nicht: Öffne dafür die Aufgabe erneut, die den Teil erstellt hat (nach \"from\" genannt).",
++	"managedRuns.risk.reviewNotes": "Kleinere Punkte aus zustimmenden Reviews",
++	"managedRuns.risk.reviewNotes.hint": "Diese Punkte haben die Änderung nicht aufgehalten, und der Lauf behebt sie nicht. Einer später gestarteten Aufgabe, die die Datei ändern darf, wurden die mit \"minor\" markierten mitgeteilt. Um einen Punkt beheben zu lassen, öffne die genannte Aufgabe erneut.",
+ 	"managedRuns.confirm.approvePlan.title": "Diesen Plan freigeben?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker-Sitzungen starten und nutzen deine Agenten-Abos.",
+ 	"managedRuns.confirm.approveApply.title": "Diesen Lauf anwenden?",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index a1464cf71e..a7a7c1c742 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3662,6 +3662,8 @@
+ 	"managedRuns.risk.openIssues.hint": "The run does not act on these. \"changed since\" names a file that later tasks changed after the worker wrote this, so it may be settled.",
+ 	"managedRuns.risk.outsideFindings": "Defects in another task's files",
+ 	"managedRuns.risk.outsideFindings.hint": "Reviews found these outside the task they reviewed. A task that started later and may change the file was told of them; what is still there is not fixed by the run: to have it fixed, open the task that made it (named after \"from\") again.",
++	"managedRuns.risk.reviewNotes": "Minor points of approving reviews",
++	"managedRuns.risk.reviewNotes.hint": "These did not hold the change back, and the run does not fix them. A task that started later and may change the file was told of the ones marked \"minor\". To have one fixed, open the task it names again.",
+ 	"managedRuns.confirm.approvePlan.title": "Approve this plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Worker sessions start and use your agent subscriptions.",
+ 	"managedRuns.confirm.approveApply.title": "Apply this run?",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index a33487791a..df4bc85cb5 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3750,6 +3750,8 @@
+ 	"managedRuns.risk.openIssues.hint": "La ejecución no actúa sobre estos puntos. \"changed since\" indica un archivo que otras tareas cambiaron después, así que puede estar resuelto.",
+ 	"managedRuns.risk.outsideFindings": "Defectos en archivos de otra tarea",
+ 	"managedRuns.risk.outsideFindings.hint": "Las revisiones los encontraron fuera de la tarea revisada. Se comunicaron a las tareas que empezaron después y pueden cambiar el archivo. La ejecución no corrige lo que aún queda: para hacerlo, vuelve a abrir la tarea que creó esa parte (indicada tras \"from\").",
++	"managedRuns.risk.reviewNotes": "Observaciones menores de revisiones aprobadas",
++	"managedRuns.risk.reviewNotes.hint": "No impidieron el cambio y la ejecución no las corrige. Las marcadas como \"minor\" se comunicaron a las tareas que empezaron después y pueden cambiar el archivo. Para corregir una, vuelve a abrir la tarea indicada.",
+ 	"managedRuns.confirm.approvePlan.title": "¿Aprobar este plan?",
+ 	"managedRuns.confirm.approvePlan.description": "Se inician sesiones de trabajo que usan tus suscripciones de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "¿Aplicar esta ejecución?",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index 3622ae4a2b..fd7d5c0c7f 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3750,6 +3750,8 @@
+ 	"managedRuns.risk.openIssues.hint": "L'exécution ne traite pas ces points. \"changed since\" indique un fichier que des tâches ont modifié ensuite : le point est peut-être réglé.",
+ 	"managedRuns.risk.outsideFindings": "Défauts dans les fichiers d'une autre tâche",
+ 	"managedRuns.risk.outsideFindings.hint": "Les revues les ont trouvés hors de la tâche examinée. Une tâche démarrée plus tard et autorisée à modifier le fichier en a été informée. L'exécution ne corrige pas ce qui reste : pour cela, rouvrez la tâche qui a créé cette partie (indiquée après \"from\").",
++	"managedRuns.risk.reviewNotes": "Remarques mineures des revues favorables",
++	"managedRuns.risk.reviewNotes.hint": "Elles n'ont pas bloqué la modification et l'exécution ne les corrige pas. Celles marquées \"minor\" ont été signalées aux tâches démarrées plus tard et autorisées à modifier le fichier. Pour en faire corriger une, rouvrez la tâche indiquée.",
+ 	"managedRuns.confirm.approvePlan.title": "Approuver ce plan ?",
+ 	"managedRuns.confirm.approvePlan.description": "Des sessions de travail démarrent et utilisent vos abonnements d'agents.",
+ 	"managedRuns.confirm.approveApply.title": "Appliquer cette exécution ?",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index ddc730dadc..ad1eceebeb 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3681,6 +3681,8 @@
+ 	"managedRuns.risk.openIssues.hint": "実行はこれらを処理しません。\"changed since\" は、作業者が書いた後に別のタスクが変更したファイルを示します。すでに解決している可能性があります。",
+ 	"managedRuns.risk.outsideFindings": "別のタスクのファイルにある欠陥",
+ 	"managedRuns.risk.outsideFindings.hint": "レビュー対象のタスクの外で見つかった欠陥です。後から始まり、そのファイルを変更できるタスクには伝えられます。残っているものを実行は修正しません。修正するには、その部分を作ったタスク（\"from\" の後に示されたもの）を再開してください。",
++	"managedRuns.risk.reviewNotes": "承認したレビューの軽い指摘",
++	"managedRuns.risk.reviewNotes.hint": "変更を止めなかった指摘で、実行は修正しません。\"minor\" と示されたものは、後から始まり、そのファイルを変更できるタスクに伝えられます。修正するには、先頭に示されたタスクを再開してください。",
+ 	"managedRuns.confirm.approvePlan.title": "この計画を承認しますか?",
+ 	"managedRuns.confirm.approvePlan.description": "ワーカーセッションが開始され、エージェントのサブスクリプションを使用します。",
+ 	"managedRuns.confirm.approveApply.title": "この実行を適用しますか?",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index 6846b9ab00..caef2b579a 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3681,6 +3681,8 @@
+ 	"managedRuns.risk.openIssues.hint": "실행은 이 문제들을 처리하지 않습니다. \"changed since\"는 작업자가 적은 뒤에 다른 태스크가 바꾼 파일이라는 뜻이므로, 이미 고쳐졌을 수 있습니다.",
+ 	"managedRuns.risk.outsideFindings": "다른 태스크 파일의 결함",
+ 	"managedRuns.risk.outsideFindings.hint": "리뷰가 검토하던 태스크 밖에서 찾은 결함입니다. 뒤에 시작해 그 파일을 바꿀 수 있는 태스크에는 전달됩니다. 아직 남아 있는 것은 실행이 고치지 않으므로, 고치려면 그 부분을 만든 태스크(\"from\" 뒤에 적힌 것)를 다시 여세요.",
++	"managedRuns.risk.reviewNotes": "승인한 리뷰의 가벼운 지적",
++	"managedRuns.risk.reviewNotes.hint": "변경을 막지 않은 지적이며, 실행은 고치지 않습니다. \"minor\"로 표시된 것은 뒤에 시작해 그 파일을 바꿀 수 있는 태스크에 전달됩니다. 고치려면 앞에 적힌 태스크를 다시 여세요.",
+ 	"managedRuns.confirm.approvePlan.title": "이 계획을 승인할까요?",
+ 	"managedRuns.confirm.approvePlan.description": "worker 세션이 시작되고 에이전트 구독 사용량을 씁니다.",
+ 	"managedRuns.confirm.approveApply.title": "이 실행을 적용할까요?",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 4237b601f1..10bee74fc4 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3750,6 +3750,8 @@
+ 	"managedRuns.risk.openIssues.hint": "A execução não trata estes pontos. \"changed since\" indica um arquivo que outras tarefas mudaram depois, portanto pode já estar resolvido.",
+ 	"managedRuns.risk.outsideFindings": "Defeitos em arquivos de outra tarefa",
+ 	"managedRuns.risk.outsideFindings.hint": "As revisões os encontraram fora da tarefa revisada. Foram informados às tarefas que começaram depois e podem alterar o arquivo. A execução não corrige o que ainda resta: para isso, reabra a tarefa que criou essa parte (indicada após \"from\").",
++	"managedRuns.risk.reviewNotes": "Observações menores de revisões aprovadas",
++	"managedRuns.risk.reviewNotes.hint": "Não impediram a alteração e a execução não as corrige. As marcadas como \"minor\" foram informadas às tarefas que começaram depois e podem alterar o arquivo. Para corrigir uma, reabra a tarefa indicada.",
+ 	"managedRuns.confirm.approvePlan.title": "Aprovar este plano?",
+ 	"managedRuns.confirm.approvePlan.description": "As sessões de trabalho começam e usam suas assinaturas de agentes.",
+ 	"managedRuns.confirm.approveApply.title": "Aplicar esta execução?",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index b6c1f8ab72..1f6f1fc486 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3663,6 +3663,8 @@
+ 	"managedRuns.risk.openIssues.hint": "运行不会处理这些问题。\"changed since\" 表示写下之后有其他任务更改过该文件，因此问题可能已经解决。",
+ 	"managedRuns.risk.outsideFindings": "其他任务文件中的缺陷",
+ 	"managedRuns.risk.outsideFindings.hint": "这些缺陷是评审在被评审任务之外发现的。之后开始且可以更改该文件的任务会被告知。仍然存在的缺陷运行不会修复；如需修复，请重新打开产生该部分的任务（\"from\" 之后所写的任务）。",
++	"managedRuns.risk.reviewNotes": "已批准评审中的次要意见",
++	"managedRuns.risk.reviewNotes.hint": "这些意见没有阻止更改，运行也不会修复。标记为 \"minor\" 的意见会告知之后开始且可以更改该文件的任务。如需修复，请重新打开所写的任务。",
+ 	"managedRuns.confirm.approvePlan.title": "批准此计划?",
+ 	"managedRuns.confirm.approvePlan.description": "工作会话将启动并使用你的代理订阅额度。",
+ 	"managedRuns.confirm.approveApply.title": "应用此运行?",

@@ -17,21 +17,24 @@ import (
 
 // What one task leaves in the files of another (B12 F72). A worker may change
 // only its own task's files, so it reports what it sees in others, and a
-// review does the same (review.StateOutside). The owner reads both with the
-// final package; the worker that may change the file is told when it starts,
-// so that the run does not leave to the owner what it can still settle.
+// review does the same (review.StateOutside). A review that lets a change
+// through may still have something minor to say about it, which nobody has to
+// act on then (B12 F77). The owner reads all of it with the final package; the
+// worker that may change the file is told when it starts, or when the owner
+// opens the file to it, so that the run does not leave to the owner what it
+// can still settle.
 
 // maxPassedOn bounds what one worker is told; the owner sees the rest.
 const maxPassedOn = 20
 
-// passOn lists what the other tasks' reviews and workers said about files the
-// task may change: the reviews' defects first, the graver before the lighter,
-// then the workers' words in the order of the plan. A defect whose quoted
+// passOn lists what the other tasks' reviews and workers said about the files
+// of scope, which the task may change: the reviews' defects first, the graver
+// before the lighter and without the nits, then the workers' words in the
+// order of the plan. A defect whose quoted
 // text is gone from the attempt's base is settled and left out. A sentence of
 // a worker that names no file of the task is the owner's only: nobody can
 // tell whom it concerns. over is how many there were more than are listed.
-func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) (out []fact.PassedIssue, over int, err error) {
-	scope := writeScope(pt, tv)
+func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView, scope []string) (out []fact.PassedIssue, over int, err error) {
 	mine := func(path string) bool { return pathglob.MatchAny(scope, path, c.d.IgnoreCase) }
 	type found struct {
 		from string
@@ -49,8 +52,12 @@ func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv
 		if other.ID == pt.ID || ov == nil {
 			continue
 		}
-		for _, d := range outsideOf(st, other.ID) {
-			if d.Path != "" && mine(d.Path) {
+		left := outsideOf(st, other.ID)
+		if ov.State != fact.StateCancelled {
+			left = append(left, minorOf(st, ov)...)
+		}
+		for _, d := range left {
+			if d.Path != "" && mine(d.Path) && review.Rank(d.Severity) > 0 {
 				defects = append(defects, found{other.ID, d})
 				names = append(names, tv.BaseSHA+":"+d.Path)
 			}
@@ -111,6 +118,54 @@ func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv
 		out, over = out[:maxPassedOn], len(out)-maxPassedOn
 	}
 	return out, over, nil
+}
+
+// passOnWidened is passOn for what the owner added to the write scope since
+// the attempt's worker got its last instruction, without what it was told.
+func (c *Controller) passOnWidened(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView) ([]fact.PassedIssue, int, error) {
+	var added []string
+	for _, f := range st.facts {
+		switch {
+		case f.TaskID != tv.ID:
+		case f.Type == fact.AttemptStarted || f.Type == fact.RepairSent:
+			added = nil
+		case f.Type == fact.ScopeExtensionApproved:
+			pl, _ := fact.Decode[fact.ScopeExtensionApprovedPayload](f)
+			added = append(added, pl.Paths...)
+		}
+	}
+	if len(added) == 0 {
+		return nil, 0, nil
+	}
+	is, over, err := c.passOn(ctx, st, pt, tv, added)
+	told := map[string]bool{}
+	for _, i := range tv.PassedOn {
+		told[i.String()] = true
+	}
+	return slices.DeleteFunc(is, func(i fact.PassedIssue) bool { return told[i.String()] }), over, err
+}
+
+// minorOf are the findings the review that let the task's adopted change
+// through made of it all the same: minor ones and nits. An earlier review's
+// are not among them: the worker was told of those with the repair, and the
+// review after it says what is left.
+func minorOf(st *runState, tv *fact.TaskView) []review.Finding {
+	if tv.Adopted == nil {
+		return nil
+	}
+	f, ok := st.last(fact.ReviewCompleted, func(f fact.Fact) bool {
+		pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
+		return f.TaskID == tv.ID && pl.Valid && pl.Snapshot == tv.Adopted.Snapshot
+	})
+	if !ok {
+		return nil
+	}
+	pl, _ := fact.Decode[fact.ReviewCompletedPayload](f)
+	var tri review.Triaged
+	if json.Unmarshal(pl.Triaged, &tri) != nil {
+		return nil
+	}
+	return tri.Accepted()
 }
 
 // tasksIn are the tasks whose items the commit of the integration holds.

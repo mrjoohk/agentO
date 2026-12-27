@@ -3,6 +3,8 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -197,17 +199,39 @@ func (st *runState) lastReviewOf(tv *fact.TaskView) (review.Triaged, bool) {
 // so). It returns that review's dispositions with the disputed findings
 // marked DISPUTED and the worker's argument as their response (B12 F10).
 func disputesOf(st *runState, tv *fact.TaskView, raw json.RawMessage) ([]review.Disposition, bool) {
-	var rep struct {
-		ContractConcerns []json.RawMessage `json:"contract_concerns"`
-	}
-	if len(raw) == 0 || json.Unmarshal(raw, &rep) != nil || len(rep.ContractConcerns) == 0 {
-		return nil, false
-	}
 	tri, ok := st.lastReviewOf(tv)
 	if !ok {
 		return nil, false
 	}
+	return markDisputed(tri.Dispositions, concernsOf(raw))
+}
+
+// disputedSince marks in the dispositions of the attempt's review at seq what
+// its worker has disputed since: in the report that led to the review now
+// asked for, or in one before it whose dispute no review has judged yet. It
+// may be a report of finished work, which settles the other findings (B12
+// F76). The last words on a finding count.
+func disputedSince(st *runState, tv *fact.TaskView, seq int64, ds []review.Disposition) ([]review.Disposition, bool) {
 	responses := map[string]string{}
+	for _, f := range st.facts {
+		if f.Seq > seq && f.Type == fact.CompletionReported && f.AttemptID == tv.Attempt {
+			pl, _ := fact.Decode[fact.CompletionReportedPayload](f)
+			maps.Copy(responses, concernsOf(pl.Report))
+		}
+	}
+	return markDisputed(ds, responses)
+}
+
+// concernsOf are the contract_concerns of a report by the artifact, or the
+// finding, they are about.
+func concernsOf(raw json.RawMessage) map[string]string {
+	var rep struct {
+		ContractConcerns []json.RawMessage `json:"contract_concerns"`
+	}
+	responses := map[string]string{}
+	if len(raw) == 0 || json.Unmarshal(raw, &rep) != nil {
+		return responses
+	}
 	for _, item := range rep.ContractConcerns {
 		var cc contractConcern
 		if json.Unmarshal(item, &cc) != nil || cc.Artifact == "" {
@@ -222,9 +246,15 @@ func disputesOf(st *runState, tv *fact.TaskView, raw json.RawMessage) ([]review.
 		}
 		responses[cc.Artifact] = r
 	}
-	out := make([]review.Disposition, 0, len(tri.Dispositions))
+	return responses
+}
+
+// markDisputed marks the findings that hold the task and have a response as
+// DISPUTED; ok is false when there is none.
+func markDisputed(ds []review.Disposition, responses map[string]string) ([]review.Disposition, bool) {
+	out := make([]review.Disposition, 0, len(ds))
 	found := false
-	for _, d := range tri.Dispositions {
+	for _, d := range ds {
 		blocking := d.Finding.Severity == review.SevBlocker || d.Finding.Severity == review.SevMajor
 		if r, ok := responses[d.Finding.ID]; ok && blocking && d.State == review.StateAccepted {
 			if review.Dispute(&d, r) == nil {
@@ -283,6 +313,32 @@ func reopensOf(st *runState, task string) []router.Reopen {
 		pl, _ := fact.Decode[fact.TaskReopenedPayload](f)
 		if reason := strings.TrimSpace(pl.Reason); pl.Bucket == budget.Reopen && reason != "" {
 			out = append(out, router.Reopen{Owner: f.Principal != "", Reason: reason})
+		}
+	}
+	return out
+}
+
+// maxAsked bounds what the reviewer reads of a worker's request for paths.
+const maxAsked = 1500
+
+// extensionsOf lists what the owner added to the task's write scope, oldest
+// first, with the words of the report that asked for it.
+func extensionsOf(st *runState, task string) []review.Extension {
+	var out []review.Extension
+	asked := ""
+	for _, f := range st.facts {
+		if f.TaskID != task {
+			continue
+		}
+		switch f.Type {
+		case fact.CompletionReported:
+			if pl, _ := fact.Decode[fact.CompletionReportedPayload](f); len(pl.ScopeExtension) > 0 {
+				asked = fact.CutLine(pl.Summary, maxAsked)
+			}
+		case fact.ScopeExtensionApproved:
+			pl, _ := fact.Decode[fact.ScopeExtensionApprovedPayload](f)
+			out = append(out, review.Extension{Paths: pl.Paths, Asked: asked})
+			asked = ""
 		}
 	}
 	return out
@@ -418,14 +474,19 @@ func (st *runState) lastRouteFact(tv *fact.TaskView) (fact.Fact, bool) {
 	return st.factBySeq(tv.Routes[len(tv.Routes)-1].Seq)
 }
 
-// repairBrief builds the brief for the pending repair-type action.
-func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView) router.Brief {
+// repairBrief builds the brief for the pending repair-type action. passed is
+// what the last instruction could not tell yet of other tasks' leftovers
+// (passOnWidened).
+func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView, passed []fact.PassedIssue, over int) router.Brief {
 	in := router.BriefInput{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Round: repairRounds(tv), Action: tv.RepairAction,
 		Goal: pt.Goal, Criteria: criteriaText(pt), WriteScope: writeScope(pt, tv), Remaining: st.led.TaskRemaining(pt.ID), RulesDigest: c.rulesDigest(st),
-		Clarifications: clarificationsOf(st, pt.ID), Reopens: reopensOf(st, pt.ID)}
+		Clarifications: clarificationsOf(st, pt.ID), Reopens: reopensOf(st, pt.ID), PassedOn: passed, PassedOver: over}
 	if startsSession[sendKinds[tv.RepairAction]] {
 		// The session that was told is not there any more.
-		in.PassedOn, in.PassedOver = tv.PassedOn, tv.PassedOver
+		in.PassedOn, in.PassedOver = append(slices.Clone(tv.PassedOn), passed...), tv.PassedOver+over
+	}
+	for _, is := range tv.OpenIssues {
+		in.OpenIssues = append(in.OpenIssues, is.Text)
 	}
 	if rf, ok := st.lastRouteFact(tv); ok {
 		pl, _ := fact.Decode[fact.RouteDecidedPayload](rf)
@@ -546,6 +607,7 @@ func (c *Controller) reviewBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 	for _, cl := range clarificationsOf(st, pt.ID) {
 		b.Clarifications = append(b.Clarifications, review.Clarification{Question: cl.Question, Answer: cl.Answer, RequestRevision: cl.RequestRevision})
 	}
+	b.Extended = extensionsOf(st, pt.ID)
 	for _, is := range tv.PassedOn {
 		b.Reported = append(b.Reported, is.String())
 	}

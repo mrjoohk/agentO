@@ -191,6 +191,28 @@ func assigning() planner.Defaults {
 	return d
 }
 
+// The agent is told which worker cannot run commands, and what not to give it
+// (B12 F74). Without such a worker the brief does not speak of it.
+func TestBriefTellsWhoCannotRunCommands(t *testing.T) {
+	r, _ := request().Normalize()
+	d, err := assigning().Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text := planner.RenderBrief(planner.Brief{Request: r, Defaults: d}); strings.Contains(text, "cannot run commands") {
+		t.Fatalf("no worker is without commands:\n%s", text)
+	}
+	d.Workers[2].NoCommands, d.Workers[2].Sandboxed = true, true
+	text := planner.RenderBrief(planner.Brief{Request: r, Defaults: d})
+	for _, want := range []string{"- agy.other | company unknown | up to high risk | cannot run commands | (no note)\n",
+		"- codex.gpt-6.3-astra.high | openai | up to high risk | sandbox | hard changes\n",
+		"One that cannot run commands only reads and edits files: no test, no build, no program", "Do not name it for\na task that has to run something"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("brief lacks %q:\n%s", want, text)
+		}
+	}
+}
+
 // With several reviewers the agent learns who they are, that the host picks,
 // and that one of another company is enough; the plan allows them all.
 func TestBriefNamesSeveralReviewers(t *testing.T) {

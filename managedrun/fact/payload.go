@@ -337,6 +337,15 @@ type RepairSentPayload struct {
 	// the attempt to one (engine.SessionRotator: an AO session cannot share
 	// its branch, so a rotation gets a new work tree). Empty: unchanged.
 	Workspace string `json:"workspace,omitempty"`
+	// PassedOn is what the instruction told of what other tasks left in the
+	// files the owner added to the write scope since the last one (B12 F77);
+	// PassedOver counts what there was more.
+	PassedOn   []PassedIssue `json:"passed_on,omitempty"`
+	PassedOver int           `json:"passed_over,omitempty"`
+	// OpenTold is true when the instruction listed what the attempt's worker
+	// had left open and said that the list of the next report stands for all
+	// of it (B12 F78).
+	OpenTold bool `json:"open_told,omitempty"`
 }
 
 // RepairDeferredPayload records a brief held back (session waiting for input).
@@ -520,6 +529,10 @@ type RouteDecidedPayload struct {
 	Escalate  bool          `json:"escalate,omitempty"`
 	Reason    string        `json:"reason"`
 	Producer  string        `json:"producer,omitempty"` // for reopen_producer
+	// Refreeze is set for a re_review when the worker changed files along with
+	// its dispute: the work is frozen as a new candidate, validated, and the
+	// review of that judges the dispute with the change (B12 F76).
+	Refreeze bool `json:"refreeze,omitempty"`
 	// Target is the CLI binding a handoff moves the attempt to.
 	Target string `json:"target,omitempty"`
 	// TargetAccount, TargetQuotaKey and Choice are, for a handoff the rule

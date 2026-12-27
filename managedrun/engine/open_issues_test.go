@@ -13,7 +13,7 @@ import (
 
 // What a worker leaves open and what a review finds in an earlier task's file
 // reach the owner with the final package (B12 F69, F70). Neither holds the
-// task, and neither is lost when a later report or review does not repeat it.
+// task. What a review found is not lost when a later one does not repeat it.
 func TestE2EOpenIssuesAndOutsideFindingsReachTheOwner(t *testing.T) {
 	w := newWorld(t, 0, nil)
 	report := func(text string, issues ...string) script {
@@ -63,11 +63,16 @@ func TestE2EOpenIssuesAndOutsideFindingsReachTheOwner(t *testing.T) {
 	if again := w.worker.sends("T02")[1].Instruction; strings.Contains(again, "T01 rounds down") || !strings.Contains(again, "5+5 is missing") {
 		t.Fatalf("the repair:\n%s", again)
 	}
-	if got := pr.Task("T02").OpenIssues; len(got) != 2 || got[0].Earlier || !got[1].Earlier {
+	// The repair showed T02 what it had left open and asked for the whole
+	// list, so what it leaves out is settled (B12 F78).
+	if again := w.worker.sends("T02")[1].Instruction; !strings.Contains(again, "\n- the screen was not looked at\n- src/t01.txt:1 rounds down\n") {
+		t.Fatalf("the repair does not show what was left open:\n%s", again)
+	}
+	if got := pr.Task("T02").OpenIssues; len(got) != 1 || got[0].Earlier || got[0].Text != "the screen was not looked at" {
 		t.Fatalf("the task's open issues: %+v", got)
 	}
 	risk := packageRisk(t, w, run)
-	if got := strings.Join(risk["open_issues"], "|"); got != "T02: said in an earlier report, not in the last one: src/t01.txt:1 rounds down|T02: the screen was not looked at" {
+	if got := strings.Join(risk["open_issues"], "|"); got != "T02: the screen was not looked at" {
 		t.Errorf("open issues: %q", got)
 	}
 	if got := strings.Join(risk["outside_findings"], "|"); got != "T02: src/t01.txt:1 (from T01) [major] T01 rounds down" {
@@ -84,6 +89,52 @@ func TestE2EOpenIssuesAndOutsideFindingsReachTheOwner(t *testing.T) {
 	}
 	if got := strings.Join(packageRisk(t, w, run)["outside_findings"], "|"); !strings.HasSuffix(got, "T01 rounds down (the quoted text is not there any more)") {
 		t.Errorf("outside findings after the reopen: %q", got)
+	}
+}
+
+// Only a report that has the list settles what it leaves out. A turn that ends
+// without one leaves everything open, marked, and is asked with the list again.
+func TestE2EOpenIssuesOutliveAReportWithoutThem(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	w.worker.scripts["T01"] = turns(reported(map[string]string{"src/t01.txt": "2+2=4\n"}, "one is open", "two is open"),
+		func(_ int, req engine.WorkerRequest) engine.WorkerOutcome {
+			writes(map[string]string{"src/t01.txt": "2+2=4\nwhy\n"})(req)
+			return engine.WorkerOutcome{Status: fact.ReportNone, DurationMS: 1000}
+		}, reported(nil, "two is still open"))
+	w.reviewer.fn = says([]review.Finding{{ID: "F1", Severity: review.SevMajor, Path: "src/t01.txt", Line: 1, Quote: "2+2=4", Claim: "say why"}}, nil)
+	run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt")))
+	open := func(pr fact.Projection) string {
+		var out []string
+		for _, is := range pr.Task("T01").OpenIssues {
+			if is.Earlier {
+				is.Text = "(earlier) " + is.Text
+			}
+			out = append(out, is.Text)
+		}
+		return strings.Join(out, "|")
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 400; i++ {
+		progressed, err := w.step(ctx, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr, _ := w.c.Projection(ctx, run)
+		seen[open(pr)] = true
+		if !progressed {
+			break
+		}
+	}
+	pr, _ := w.c.Projection(ctx, run)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	if len(seen) != 4 || !seen[""] || !seen["one is open|two is open"] || !seen["(earlier) one is open|(earlier) two is open"] || open(pr) != "two is still open" {
+		t.Errorf("open issues on the way %v, at the end %q", seen, open(pr))
+	}
+	sends := w.worker.sends("T01")
+	if len(sends) != 3 || sends[2].Kind != engine.SendReportRequest || !strings.Contains(sends[2].Instruction, "\n- one is open\n- two is open\n") {
+		t.Fatalf("the request for a report: %+v", sends)
 	}
 }
 

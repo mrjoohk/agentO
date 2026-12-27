@@ -529,11 +529,15 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 			}
 			ev.OpenIssues = append(ev.OpenIssues, text)
 		}
-		outside, err := c.outsideFindings(ctx, st, pt.ID, m.CurrentTip())
-		if err != nil {
+		var err error
+		if ev.OutsideFindings, err = c.findingLines(ctx, outsideOf(st, pt.ID), m.CurrentTip(), func(d review.Finding) string {
+			return " (" + c.madeBy(st, d.Path) + ")"
+		}); err != nil {
 			return finalpkg.Package{}, err
 		}
-		ev.OutsideFindings = outside
+		if ev.ReviewNotes, err = c.findingLines(ctx, minorOf(st, tv), m.CurrentTip(), nil); err != nil {
+			return finalpkg.Package{}, err
+		}
 		ev.ScopeExtensions = append(ev.ScopeExtensions, tv.ApprovedScope...)
 		for _, cr := range pt.CompletionCriteria {
 			if cr.Verify.Kind == plan.VerifyManual {
@@ -566,12 +570,12 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 	return finalpkg.Build(in)
 }
 
-// outsideFindings are the defects the task's reviews found in what the task
-// may not change (outsideOf), one line each. A line says which task made the
-// file, and whether the quoted text is gone from the commit to be applied: the
-// task may have been opened again since, or another one have settled it.
-func (c *Controller) outsideFindings(ctx context.Context, st *runState, taskID, tip string) ([]string, error) {
-	found := outsideOf(st, taskID)
+// findingLines are review findings for the owner, one line each: what the
+// task's reviews found in what it may not change (outsideOf) or left in its
+// own (minorOf). after says something of a finding's file behind its place. A
+// line says whether the quoted text is gone from the commit to be applied: the
+// task may have been opened again since, or another one have changed it.
+func (c *Controller) findingLines(ctx context.Context, found []review.Finding, tip string, after func(review.Finding) string) ([]string, error) {
 	if len(found) == 0 {
 		return nil, nil
 	}
@@ -589,7 +593,10 @@ func (c *Controller) outsideFindings(ctx context.Context, st *runState, taskID, 
 	for _, d := range found {
 		place := "no place given"
 		if d.Path != "" {
-			place = placeOf(d) + " (" + c.madeBy(st, d.Path) + ")"
+			place = placeOf(d)
+			if after != nil {
+				place += after(d)
+			}
 		}
 		line := fmt.Sprintf("%s [%s] %s", place, d.Severity, d.Claim)
 		if d.Quote != "" && !review.Quoted(string(blobs[tip+":"+d.Path]), d.Quote) {
