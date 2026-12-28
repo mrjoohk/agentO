@@ -1906,7 +1906,7 @@ index 42e14335dead2b1307a8d9fa4aa3a78c259dbc09..3c408335606fa625a0305d5c0f66f9d4
          parameters: {
              query?: never;
 diff --git a/frontend/src/main.ts b/frontend/src/main.ts
-index 8b4f49ec2942f177ae5a839c4ae7ecb91f8beeee..5fee39f400ec803157e2306f92b15c1de4620962 100644
+index 8b4f49ec2942f177ae5a839c4ae7ecb91f8beeee..604ede409e20e68d3473507caef2cc49bd77d5e6 100644
 --- a/frontend/src/main.ts
 +++ b/frontend/src/main.ts
 @@ -113,7 +113,8 @@ import { type DaemonLaunchSpec, bundledDaemonIdentityError, bundledDaemonMissing
@@ -2099,7 +2099,7 @@ index 8b4f49ec2942f177ae5a839c4ae7ecb91f8beeee..5fee39f400ec803157e2306f92b15c1d
  ipcMain.handle("daemon:getStatus", () => refreshDaemonStatus());
 +// Only AO's own screen gets the proof: never a page in the agent browser.
 +ipcMain.handle("daemon:ownerProof", (event) => {
-+	if (trustedShellWebContents.get(event.sender.id) !== event.sender) throw new Error("Untrusted owner proof request.");
++	if (trustedShellWebContents.get(event.sender.id) !== event.sender) throw new AoError("OWNER_PROOF_UNTRUSTED_IPC", "Untrusted owner proof request.");
 +	return ownerProof(browserRuntimeToken);
 +});
  ipcMain.handle("daemon:start", () => {
@@ -2136,6 +2136,27 @@ index 8b4f49ec2942f177ae5a839c4ae7ecb91f8beeee..5fee39f400ec803157e2306f92b15c1d
  		void appStateWritten
  			.then(ensureShellEnv)
  			.then(retryFailedEarlyShellEnvProbe)
+diff --git a/frontend/src/main/daemon-auto-restart.integration.test.ts b/frontend/src/main/daemon-auto-restart.integration.test.ts
+index 189dfeb398722e5eb228a0e3d05b967d93fa82ed..fda486f8dd90f03197e3c0e1df643c903cf19729 100644
+--- a/frontend/src/main/daemon-auto-restart.integration.test.ts
++++ b/frontend/src/main/daemon-auto-restart.integration.test.ts
+@@ -7,6 +7,7 @@ import ts from "typescript";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { daemonExitWasUngraceful, planDaemonAutoRestart } from "./daemon-auto-restart";
+ import { keepDaemonAlive } from "./daemon-owner";
++import { APP_VARIANT } from "../shared/app-variant";
+ import { createListenPortScanner, parseRunFile } from "../shared/daemon-discovery";
+ import { resolveDaemonFromPort, type DaemonProbe, type DaemonProber } from "../shared/daemon-attach";
+ import { daemonExitReason } from "../shared/daemon-exit-reason";
+@@ -92,7 +93,7 @@ function setup(platform: "linux" | "win32" = "linux") {
+ 	const quitTelemetry = { begin: vi.fn(), finish: vi.fn((_result: string) => quitEventHeld) };
+ 	const shutdownDaemonForDesktopQuit = vi.fn(async () => undefined);
+ 	const context = vm.createContext({
+-		lifecycleLog, planDaemonSpawnIsolation, applyDaemonOomScoreAdj,
++		APP_VARIANT, lifecycleLog, planDaemonSpawnIsolation, applyDaemonOomScoreAdj,
+ 		console, Date, AbortSignal, fetch, setTimeout, clearTimeout, setInterval, clearInterval, Buffer, path,
+ 		openSync, closeSync: vi.fn(),
+ 		process: { env, platform, resourcesPath: "/owned/lab", kill },
 diff --git a/frontend/src/main/owner-proof.test.ts b/frontend/src/main/owner-proof.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..0718ed733f72c9beebd2d87f6421ed61a1236693
@@ -2784,7 +2805,7 @@ index 0000000000000000000000000000000000000000..31a519a7feeff8365373bb1dfa3c9a02
 +});
 diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74a6c8f253
+index 0000000000000000000000000000000000000000..71220b7af8175c2b895d84ed786a602bdfb650a4
 --- /dev/null
 +++ b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
 @@ -0,0 +1,608 @@
@@ -2913,7 +2934,7 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +	const Icon = error ? X : TriangleAlert;
 +	return (
 +		<span className={cn("inline-flex items-center gap-1 font-mono", error ? "text-status-needs-you" : "text-status-in-review")}>
-+			<Icon className="size-3 shrink-0" aria-label={t(error ? "managedRuns.plan.check.error" : "managedRuns.plan.check.warning")} />
++			<Icon className="size-icon-xs shrink-0" aria-label={t(error ? "managedRuns.plan.check.error" : "managedRuns.plan.check.warning")} />
 +			{issue.code}
 +		</span>
 +	);
@@ -3095,7 +3116,7 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +		<div>
 +			<div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
 +				{title}
-+				<span className="text-[11px] text-muted-foreground" data-testid="plan-graph-shape">
++				<span className="text-caption text-muted-foreground" data-testid="plan-graph-shape">
 +					{t("managedRuns.plan.graph.shape", { tasks: layout.ids.length, steps: layout.cols.length, wide: Math.max(0, ...layout.cols.map((column) => column.length)) })}
 +				</span>
 +				<span className="flex-1" />
@@ -3192,7 +3213,7 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +										<button key={id} type="button" ref={(element) => { if (element) nodeRefs.current.set(id, element); else nodeRefs.current.delete(id); }}
 +											data-task={id} data-live={live} aria-label={name} aria-pressed={id === selected} title={task.goal}
 +											className={cn(
-+												"absolute block cursor-pointer rounded-md border bg-card p-0 text-left text-xs text-foreground outline-none transition-opacity duration-[120ms] ease-out motion-reduce:transition-none",
++												"absolute block rounded-md border bg-card p-0 text-left text-xs text-foreground outline-none transition-opacity duration-[120ms] ease-out motion-reduce:transition-none",
 +												"border-[color-mix(in_oklch,var(--foreground)_14%,transparent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
 +												kind === "added" && "border-dashed border-[var(--chart-2)]",
 +												live && cn("plan-graph-node--live", LIVE[live].node),
@@ -3207,22 +3228,22 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +											{ins.map((pin, row) => (pin.unknown ? null : <span key={`in-${row}`} className={cn(pinClass, "-left-[5px]")} style={{ top: pinTop(row) }} />))}
 +											{outs.map((_, row) => <span key={`out-${row}`} className={cn(pinClass, "-right-[5px]")} style={{ top: pinTop(row) }} />)}
 +											<span className={cn("flex items-center gap-1.5 px-2.5", far ? "h-[62px]" : "h-7")}>
-+												{group ? <StateGlyph group={group} className={far ? "size-5" : "size-3"} /> : null}
-+												<span className={cn("font-mono font-semibold", far && "text-[22px]", state?.state === "cancelled" && "text-muted-foreground line-through")}>{id}</span>
-+												<span className={cn("ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap", far ? "text-[15px]" : "text-[11px]")}>
-+													{errors ? <span className="inline-flex items-center gap-0.5 text-status-needs-you"><X className={far ? "size-4" : "size-3"} aria-hidden="true" />{errors}</span>
-+														: warnings ? <span className="inline-flex items-center gap-0.5 text-status-in-review"><TriangleAlert className={far ? "size-4" : "size-3"} aria-hidden="true" />{warnings}</span>
++												{group ? <StateGlyph group={group} className={far ? "size-icon-lg" : "size-icon-xs"} /> : null}
++												<span className={cn("font-mono font-semibold", far && "text-heading", state?.state === "cancelled" && "text-muted-foreground line-through")}>{id}</span>
++												<span className={cn("ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap", far ? "text-subtitle" : "text-caption")}>
++													{errors ? <span className="inline-flex items-center gap-0.5 text-status-needs-you"><X className={far ? "size-icon-md" : "size-icon-xs"} aria-hidden="true" />{errors}</span>
++														: warnings ? <span className="inline-flex items-center gap-0.5 text-status-in-review"><TriangleAlert className={far ? "size-icon-md" : "size-icon-xs"} aria-hidden="true" />{warnings}</span>
 +														: kind ? <span>{versionText(kind)}</span>
 +														: needsYou ? <span className="text-status-needs-you">{t("managedRuns.plan.graph.needsYou")}</span>
 +														: null}
 +												</span>
 +											</span>
 +											<span className={cn("h-[18px] truncate px-2.5 leading-[18px]", far ? "hidden" : "block", state?.state === "cancelled" && "text-muted-foreground line-through")}>{task.goal}</span>
-+											<span className={cn("h-4 truncate px-2.5 text-[11px] leading-4 text-muted-foreground", far ? "hidden" : "block")}>{meta.filter(Boolean).join(" · ")}</span>
++											<span className={cn("h-4 truncate px-2.5 text-caption leading-4 text-muted-foreground", far ? "hidden" : "block")}>{meta.filter(Boolean).join(" · ")}</span>
 +											{rows > 0 ? (
 +												<span className="mt-1 block">
 +													{Array.from({ length: rows }, (_, row) => (
-+														<span key={row} className={cn("flex h-[18px] justify-between gap-2.5 px-2.5 text-[11px] leading-[18px] text-muted-foreground", far && "invisible")}>
++														<span key={row} className={cn("flex h-[18px] justify-between gap-2.5 px-2.5 text-caption leading-[18px] text-muted-foreground", far && "invisible")}>
 +															<span className={cn("min-w-0 truncate", ins[row]?.unknown && "text-status-needs-you")}>{ins[row] ? `${ins[row].unknown ? "? " : ""}${ins[row].label}` : ""}</span>
 +															<span className="min-w-0 truncate">{outs[row] ?? ""}</span>
 +														</span>
@@ -3280,7 +3301,7 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +				<span>{t("managedRuns.plan.legend.running")}</span>
 +			</li>
 +			<li className="flex flex-wrap items-center gap-x-3 gap-y-1">
-+				{groups.map((group) => <span key={group} className="inline-flex items-center gap-1"><StateGlyph group={group} className="size-3" />{t(`managedRuns.plan.legend.group.${group}`)}</span>)}
++				{groups.map((group) => <span key={group} className="inline-flex items-center gap-1"><StateGlyph group={group} className="size-icon-xs" />{t(`managedRuns.plan.legend.group.${group}`)}</span>)}
 +			</li>
 +		</ul>
 +	);
@@ -3305,7 +3326,7 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +	const { t, i18n } = useTranslation();
 +	if (!task) return <p className="mt-3 min-h-[150px] text-muted-foreground">{t("managedRuns.plan.detail.empty")}</p>;
 +	const pick = (id: string) => (
-+		<button type="button" className="cursor-pointer border-0 bg-transparent p-0 font-mono text-xs text-foreground underline decoration-dotted" aria-label={t("managedRuns.plan.detail.select", { task: id })} onClick={() => onPick(id)}>{id}</button>
++		<button type="button" className="border-0 bg-transparent p-0 font-mono text-xs text-foreground underline decoration-dotted" aria-label={t("managedRuns.plan.detail.select", { task: id })} onClick={() => onPick(id)}>{id}</button>
 +	);
 +	const edgeNote = (kind: string, artifact?: string) => <span className="text-muted-foreground">{[kind, artifact].filter(Boolean).join(" · ")}</span>;
 +	const neededBy = edges.filter((edge) => edge.from === task.id);
@@ -3313,7 +3334,7 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +	// The attempts a version ends are listed as "<task>/<attempt>"; the other lists name tasks.
 +	const versionLists = VERSION_LISTS.filter(([name]) => preview?.[name]?.some((entry) => (name === "stop" ? planStoppedTask(entry) : entry) === task.id));
 +	const decides = Boolean(onShowTask && state?.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification"));
-+	const heading = "mb-1 text-[11px] font-medium text-muted-foreground";
++	const heading = "mb-1 text-caption font-medium text-muted-foreground";
 +	const pairs = "m-0 grid grid-cols-[max-content_1fr] gap-x-2.5 gap-y-0.5 [&_dd]:m-0 [&_dd]:min-w-0 [&_dd]:break-words [&_dt]:text-muted-foreground";
 +	const list = "m-0 grid list-none gap-0.5 p-0";
 +	return (
@@ -3398,17 +3419,16 @@ index 0000000000000000000000000000000000000000..4f0fb3c34c96f6610c38150291fb8f74
 +}
 diff --git a/frontend/src/renderer/components/ManagedRunPlanRequests.tsx b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5846a13d81cf282240822f488ae186fc5428f0b
+index 0000000000000000000000000000000000000000..5516d0b983febc5bb71eac1f72db4e2d9c4281c9
 --- /dev/null
 +++ b/frontend/src/renderer/components/ManagedRunPlanRequests.tsx
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,169 @@
 +import { useEffect, useState, type FormEvent } from "react";
 +import { useTranslation } from "react-i18next";
-+import { X } from "lucide-react";
 +import { Badge } from "./ui/badge";
 +import { Button } from "./ui/button";
 +import { Checkbox } from "./ui/checkbox";
-+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
++import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 +import { Input } from "./ui/input";
 +import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 +import {
@@ -3427,7 +3447,7 @@ index 0000000000000000000000000000000000000000..b5846a13d81cf282240822f488ae186f
 +} from "../lib/onboarding-ui";
 +import { cn } from "../lib/utils";
 +
-+const textareaClass = "w-full resize-y rounded-md border border-transparent bg-input/50 px-3 py-2 text-[13px] leading-5 outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 aria-invalid:border-destructive";
++const textareaClass = "w-full resize-y rounded-md border border-transparent bg-input/50 px-3 py-2 text-control leading-5 outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 aria-invalid:border-destructive";
 +
 +type ProjectOption = { id: string; name: string };
 +
@@ -3472,13 +3492,8 @@ index 0000000000000000000000000000000000000000..b5846a13d81cf282240822f488ae186f
 +	return (
 +		<Dialog open={open} onOpenChange={(next) => { if (start.isPending && !next) return; onOpenChange(next); }}>
 +			<DialogContent showCloseButton={false} className={centeredOnboardingDialogClass}>
-+				<DialogClose asChild>
-+					<button type="button" disabled={start.isPending} className="settings-dialog-close-button settings-close-button" aria-label={t("managedRuns.requests.form.close")}>
-+						<X className="size-4" aria-hidden="true" />
-+					</button>
-+				</DialogClose>
-+				<DialogTitle className="settings-dialog-title px-4 pr-12 pt-3">{t("managedRuns.requests.form.title")}</DialogTitle>
-+				<DialogDescription className="px-4 pr-12 pt-1 text-[13px] leading-5 text-muted-foreground">{t("managedRuns.requests.form.description")}</DialogDescription>
++				<DialogTitle className="settings-dialog-title px-4 pt-3">{t("managedRuns.requests.form.title")}</DialogTitle>
++				<DialogDescription className="px-4 pt-1 text-control leading-5 text-muted-foreground">{t("managedRuns.requests.form.description")}</DialogDescription>
 +				<form className="flex min-h-0 flex-1 flex-col" noValidate onSubmit={submit}>
 +					<div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-1 pt-4">
 +						<div className="flex flex-col gap-2">
@@ -3516,7 +3531,7 @@ index 0000000000000000000000000000000000000000..b5846a13d81cf282240822f488ae186f
 +						{start.error ? <p role="alert" className={onboardingFieldErrorClass}>{start.error.message}</p> : null}
 +					</div>
 +					<div className={cn(onboardingFooterActionsEndClass, "px-4 pb-4")}>
-+						<Button type="button" variant="outline" disabled={start.isPending} onClick={() => onOpenChange(false)}>{t("managedRuns.requests.form.cancel")}</Button>
++						<Button type="button" variant="secondary" disabled={start.isPending} onClick={() => onOpenChange(false)}>{t("managedRuns.requests.form.cancel")}</Button>
 +						<Button type="submit" variant="primary" disabled={start.isPending}>{t("managedRuns.requests.form.submit")}</Button>
 +					</div>
 +				</form>
@@ -3556,10 +3571,10 @@ index 0000000000000000000000000000000000000000..b5846a13d81cf282240822f488ae186f
 +	return (
 +		<article className="px-4 py-3 text-xs">
 +			<div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-+				<h3 className="min-w-0 truncate text-[13px] font-medium text-foreground">{job.request.title || job.id}</h3>
-+				<span className="text-[11px] text-muted-foreground">{projectName}</span>
++				<h3 className="min-w-0 truncate text-control font-medium text-foreground">{job.request.title || job.id}</h3>
++				<span className="text-caption text-muted-foreground">{projectName}</span>
 +				<Badge variant={job.state === "needs_input" ? "warning" : job.state === "failed" ? "error" : "neutral"}>{state}</Badge>
-+				{job.attempts > 0 ? <span className="tabular-nums text-[11px] text-muted-foreground">{t("managedRuns.requests.attempts", { n: job.attempts })}</span> : null}
++				{job.attempts > 0 ? <span className="tabular-nums text-caption text-muted-foreground">{t("managedRuns.requests.attempts", { n: job.attempts })}</span> : null}
 +			</div>
 +			{job.error ? <p role="alert" className="mt-2 text-destructive">{job.error}</p> : null}
 +			{questions.length > 0 ? (
@@ -5585,7 +5600,7 @@ index 0000000000000000000000000000000000000000..08d5c28ce75614b76bcdc462df2f9318
 +});
 diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5bf406dbd6
+index 0000000000000000000000000000000000000000..8411afc72a28b6055b8b5cad242da520e87a20de
 --- /dev/null
 +++ b/frontend/src/renderer/components/ManagedRunsView.tsx
 @@ -0,0 +1,1446 @@
@@ -5737,7 +5752,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			<PageTopbar
 +				lead={<>
 +					<PageTopbarTitle as="h1" icon={<ListChecks className="size-icon-sm" aria-hidden="true" />}>{t("managedRuns.title")}</PageTopbarTitle>
-+					<p className="truncate text-xs text-muted-foreground">{t("managedRuns.description")}</p>
++					<p className="min-w-0 flex-1 basis-0 truncate text-xs text-muted-foreground">{t("managedRuns.description")}</p>
 +				</>}
 +				actions={<div className="flex shrink-0 items-center gap-3">
 +					{workspaces.length > 1 || project ? (
@@ -5752,7 +5767,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +							</SelectContent>
 +						</Select>
 +					) : null}
-+					{remote.data ? <span className="shrink-0 text-[11px] text-muted-foreground" data-testid="managed-run-remote">{remote.data.state === "ready" ? t("managedRuns.remote.on", { capabilities: remote.data.capabilities.join(", ") }) : t("managedRuns.remote.off")}</span> : null}
++					{remote.data ? <span className="shrink-0 text-caption text-muted-foreground" data-testid="managed-run-remote">{remote.data.state === "ready" ? t("managedRuns.remote.on", { capabilities: remote.data.capabilities.join(", ") }) : t("managedRuns.remote.off")}</span> : null}
 +					{host.data ? <HostStatus host={host.data} /> : null}
 +					<Button size="sm" onClick={() => setRequestOpen(true)}><Plus aria-hidden="true" />{t("managedRuns.requests.new")}</Button>
 +				</div>}
@@ -5771,7 +5786,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +							{!runs.isLoading && !runs.error && !settingsError && all.length === 0 ? (
 +								<div className="grid min-h-64 place-items-center rounded-xl border border-dashed border-border p-8 text-center">
 +									<div>
-+										<ListChecks className="mx-auto mb-3 size-8 text-muted-foreground" aria-hidden="true" />
++										<ListChecks className="mx-auto mb-3 size-icon-display text-muted-foreground" aria-hidden="true" />
 +										<h2 className="font-medium">{t("managedRuns.empty.title")}</h2>
 +										<p className="mt-1 text-sm text-muted-foreground">{t("managedRuns.empty.description")}</p>
 +									</div>
@@ -5779,7 +5794,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +							) : null}
 +							{items.length > 0 ? (
 +								<div className="overflow-hidden rounded-lg border border-border bg-background">
-+									<div className="hidden grid-cols-[minmax(0,1fr)_220px_160px] items-center gap-4 border-b border-border bg-muted/20 px-4 py-2 text-[11px] text-muted-foreground lg:grid" aria-hidden="true">
++									<div className="hidden grid-cols-[minmax(0,1fr)_220px_160px] items-center gap-4 border-b border-border bg-muted/20 px-4 py-2 text-caption text-muted-foreground lg:grid" aria-hidden="true">
 +										<span>{t("managedRuns.column.run")}</span><span>{t("managedRuns.column.phase")}</span><span className="text-right">{t("managedRuns.column.attention")}</span>
 +									</div>
 +									{items.map((item) => (
@@ -5820,7 +5835,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +function HostStatus({ host }: { host: ManagedRunHost }) {
 +	const { t } = useTranslation();
 +	return (
-+		<div className="flex shrink-0 items-center gap-3 pr-2 text-[11px] tabular-nums text-muted-foreground" data-testid="managed-run-host">
++		<div className="flex shrink-0 items-center gap-3 pr-2 text-caption tabular-nums text-muted-foreground" data-testid="managed-run-host">
 +			<span>{t("managedRuns.host.summary", { workers: host.workersInUse, maxWorkers: host.maxWorkers, validations: host.validationsInUse, maxValidations: host.maxValidations })}</span>
 +			{host.memory?.probe === "ok" ? <span>{t("managedRuns.host.memory", { available: host.memory.availableMb })}</span> : null}
 +			{host.waiting.length > 0 ? <span>{t("managedRuns.host.waiting", { n: host.waiting.length })}</span> : null}
@@ -5839,14 +5854,14 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +		<article className="border-b border-border last:border-b-0">
 +			<div className={cn("grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors motion-reduce:transition-none lg:grid-cols-[minmax(0,1fr)_220px_160px]", expanded ? "bg-muted/30" : "hover:bg-muted/20")}>
 +				<button type="button" className="flex min-w-0 items-center gap-2.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60" aria-label={t(expanded ? "managedRuns.hide" : "managedRuns.show", { id: item.id })} aria-expanded={expanded} aria-controls={detailId} onClick={onExpand}>
-+					<ChevronRight aria-hidden="true" className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none", expanded && "rotate-90")} />
++					<ChevronRight aria-hidden="true" className={cn("size-icon-sm shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none", expanded && "rotate-90")} />
 +					<div className="min-w-0">
-+						<h2 className="truncate font-mono text-[13px] font-medium leading-5 text-foreground">{item.id}</h2>
-+						<p className="truncate text-[11px] leading-5 text-muted-foreground">{projectName}</p>
++						<h2 className="truncate font-mono text-control font-medium leading-5 text-foreground">{item.id}</h2>
++						<p className="truncate text-caption leading-5 text-muted-foreground">{projectName}</p>
 +					</div>
 +				</button>
 +				<div className="col-start-1 pl-6 lg:col-start-auto lg:pl-0"><Badge variant={phaseVariant(item.phase)}>{phase}</Badge></div>
-+				<div className="col-start-2 row-start-1 flex flex-col items-end gap-0.5 text-[11px] tabular-nums text-muted-foreground lg:col-start-auto lg:row-start-auto">
++				<div className="col-start-2 row-start-1 flex flex-col items-end gap-0.5 text-caption tabular-nums text-muted-foreground lg:col-start-auto lg:row-start-auto">
 +					{item.pendingDecisions > 0 ? <span className="text-foreground">{t("managedRuns.decisions", { n: item.pendingDecisions })}</span> : null}
 +					{item.workerWaits > 0 ? <span className="text-foreground">{t("managedRuns.workerWaits", { n: item.workerWaits })}</span> : null}
 +					{item.hostWaits > 0 ? <span>{t("managedRuns.hostWaits", { n: item.hostWaits })}</span> : null}
@@ -5947,7 +5962,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +
 +	return (
 +		<div className="flex flex-col gap-4 text-xs">
-+			<div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
++			<div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-muted-foreground">
 +				{run.target_ref ? <span>{t("managedRuns.detail.target", { ref: run.target_ref })}</span> : null}
 +				{run.wait_reason ? <span>{t("managedRuns.detail.waitReason", { reason: run.wait_reason })}</span> : null}
 +				{run.hold_reason ? <span className="text-foreground">{t("managedRuns.detail.holdReason", { reason: run.hold_reason })}</span> : null}
@@ -5980,7 +5995,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			<UnmanagedNotes notes={run.unmanaged ?? []} />
 +			{run.blocked_reasons?.length ? (
 +				<div>
-+					<h3 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.detail.blocked")}</h3>
++					<h3 className="mb-1 text-caption font-medium text-muted-foreground">{t("managedRuns.detail.blocked")}</h3>
 +					<ul className="list-none space-y-0.5 p-0">{run.blocked_reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
 +				</div>
 +			) : null}
@@ -6003,7 +6018,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +					<ul className="list-none space-y-1 p-0">
 +						{taskDecisions.map((decision) => <li key={`${decision.taskId}-${decision.kind}`}>{t("managedRuns.taskDecisions.item", { task: decision.taskId ?? "", kind: decision.kind, reason: decision.reason ?? "" })}</li>)}
 +					</ul>
-+					<p className="mt-1 text-[11px] text-muted-foreground">{t("managedRuns.taskDecisions.hint")}</p>
++					<p className="mt-1 text-caption text-muted-foreground">{t("managedRuns.taskDecisions.hint")}</p>
 +				</section>
 +			) : null}
 +
@@ -6129,7 +6144,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	return (
 +		<section aria-label={t("managedRuns.workerWaits.title")} className="rounded-md bg-muted/40 px-3 py-2">
 +			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.workerWaits.title")}</h3>
-+			<p className="mb-2 text-[11px] text-muted-foreground">{t("managedRuns.workerWaits.hint")}</p>
++			<p className="mb-2 text-caption text-muted-foreground">{t("managedRuns.workerWaits.hint")}</p>
 +			<ul className="list-none space-y-1.5 p-0">
 +				{waits.map((wait) => (
 +					<li key={`${wait.sessionId}-${wait.requestId ?? ""}`} className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -6197,7 +6212,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	return (
 +		<section role="status" aria-label={t(repin ? "managedRuns.repin.title" : "managedRuns.migration.title")} className="rounded-md bg-muted/40 px-3 py-2">
 +			<h3 className="mb-1 text-xs font-medium">{t(repin ? "managedRuns.repin.inProgress" : proposed ? "managedRuns.migration.proposed" : "managedRuns.migration.approved")}</h3>
-+			<p className="mb-1 text-[11px] text-muted-foreground">{t(repin ? "managedRuns.repin.inProgressHint" : proposed ? "managedRuns.migration.proposedHint" : "managedRuns.migration.approvedHint")}</p>
++			<p className="mb-1 text-caption text-muted-foreground">{t(repin ? "managedRuns.repin.inProgressHint" : proposed ? "managedRuns.migration.proposedHint" : "managedRuns.migration.approvedHint")}</p>
 +			{proposed && !migration.approvable ? <p className="mb-1">{t("managedRuns.migration.notApprovable")}</p> : null}
 +			{migration.waiting?.length ? <p className="mb-1">{t("managedRuns.migration.waiting", { tasks: migration.waiting.join(", ") })}</p> : null}
 +			{lists.length > 0 ? (
@@ -6213,13 +6228,13 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			{drawn ? (
 +				<div className="mt-2" role="group" aria-label={t("managedRuns.plan.version.graph")}>
 +					<ManagedRunPlanGraph plan={versionPlan} base={inForce.data?.plan} preview={preview} choices={choices}
-+						title={<h4 className="text-[11px] font-medium text-muted-foreground">{t("managedRuns.plan.version.graph")}</h4>} />
++						title={<h4 className="text-caption font-medium text-muted-foreground">{t("managedRuns.plan.version.graph")}</h4>} />
 +				</div>
 +			) : null}
 +			{kinds.size === 0 && version.error ? <p role="alert" className="mt-2 text-destructive">{version.error.message}</p> : null}
 +			{kinds.size > 0 ? (
 +				<div className="mt-2" role="group" aria-label={t("managedRuns.migration.definitions")}>
-+					<h4 className="text-[11px] font-medium text-muted-foreground">{t("managedRuns.migration.definitions")}</h4>
++					<h4 className="text-caption font-medium text-muted-foreground">{t("managedRuns.migration.definitions")}</h4>
 +					{version.isLoading ? <p className="text-muted-foreground">{t("managedRuns.plan.loading")}</p> : null}
 +					{version.error ? <p role="alert" className="text-destructive">{version.error.message}</p> : null}
 +					{defined.length > 0 ? (
@@ -6259,7 +6274,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +				group.notes.length ? (
 +					<section key={group.key} aria-label={t(`managedRuns.${group.key}.title`)} className="rounded-md bg-muted/40 px-3 py-2">
 +						<h3 className="mb-1 text-xs font-medium">{t(`managedRuns.${group.key}.title`)}</h3>
-+						<p className="mb-1 text-[11px] text-muted-foreground">{t(`managedRuns.${group.key}.hint`)}</p>
++						<p className="mb-1 text-caption text-muted-foreground">{t(`managedRuns.${group.key}.hint`)}</p>
 +						<ul className="list-none space-y-0.5 p-0">
 +							{group.notes.map((note) => (
 +								<li key={`${note.kind}-${note.id}`}>{note.detail}</li>
@@ -6289,11 +6304,11 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +				tree.action === "removed" ? (
 +					<p key={tree.path}>{t("managedRuns.cleanup.validationRemoved")}</p>
 +				) : tree.action === "kept" ? (
-+					<p key={tree.path}>{t("managedRuns.cleanup.validationKept", { reason: tree.reason ?? "" })}<span className="block break-all font-mono text-[11px]">{tree.path}</span></p>
++					<p key={tree.path}>{t("managedRuns.cleanup.validationKept", { reason: tree.reason ?? "" })}<span className="block break-all font-mono text-caption">{tree.path}</span></p>
 +				) : null,
 +			)}
 +			{/* The record of a cleanup, not the work trees as they are now: say when it was. */}
-+			{report.at ? <p className="text-[11px]"><time dateTime={report.at}>{t("managedRuns.cleanup.recordedAt", { time: new Date(report.at).toLocaleString() })}</time></p> : null}
++			{report.at ? <p className="text-caption"><time dateTime={report.at}>{t("managedRuns.cleanup.recordedAt", { time: new Date(report.at).toLocaleString() })}</time></p> : null}
 +			{kept.length > 0 ? (
 +				<ul className="mt-1 list-none space-y-1 p-0" aria-label={t("managedRuns.cleanup.keptTitle")}>
 +					{kept.map((entry) => (
@@ -6303,7 +6318,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +							{/* The kept work tree's session stays; its agent is stopped, unless it still works (B12 F27). */}
 +							{entry.agent === "stopped" ? <span className="block">{t("managedRuns.cleanup.agentStopped")}</span> : null}
 +							{entry.agent === "kept" ? <span className="block text-foreground">{t("managedRuns.cleanup.agentRunning", { reason: entry.agent_reason ?? "" })}</span> : null}
-+							<span className="block break-all font-mono text-[11px]">{entry.path}</span>
++							<span className="block break-all font-mono text-caption">{entry.path}</span>
 +						</li>
 +					))}
 +				</ul>
@@ -6314,7 +6329,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +						<li key={`${entry.task_id}-${entry.attempt_id}`}>
 +							<span className="font-mono text-foreground">{entry.task_id}</span>{" "}<span className="font-mono">{entry.attempt_id}</span>
 +							{entry.branch_reason ? <span className="text-foreground">{` — ${entry.branch_reason}`}</span> : null}
-+							<span className="block break-all font-mono text-[11px]">{entry.branch}</span>
++							<span className="block break-all font-mono text-caption">{entry.branch}</span>
 +						</li>
 +					))}
 +				</ul>
@@ -6485,7 +6500,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	const { t } = useTranslation();
 +	return (
 +		<details className="mt-1" open={decisions || issues.length <= 3}>
-+			<summary className={cn("cursor-pointer", decisions ? "text-warning" : "text-muted-foreground")}>{t(decisions ? "managedRuns.task.ownerDecisions" : "managedRuns.task.openIssues", { count: issues.length })}</summary>
++			<summary className={cn("", decisions ? "text-warning" : "text-muted-foreground")}>{t(decisions ? "managedRuns.task.ownerDecisions" : "managedRuns.task.openIssues", { count: issues.length })}</summary>
 +			<ul className={cn("mt-1 list-none space-y-1 py-0 pl-3 pr-0", decisions ? "border-l-2 border-warning" : "border-l border-border")}>
 +				{issues.map((issue) => (
 +					<li key={issue.text} className="break-words">
@@ -6514,7 +6529,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	const { t } = useTranslation();
 +	return (
 +		<details className="mt-1">
-+			<summary className="cursor-pointer text-muted-foreground">{t("managedRuns.task.passedOn", { count: issues.length })}</summary>
++			<summary className="text-muted-foreground">{t("managedRuns.task.passedOn", { count: issues.length })}</summary>
 +			<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
 +				{issues.map((issue, index) => (
 +					<li key={index} className="break-words">
@@ -6592,7 +6607,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	const head = (
 +		<>
 +			<h3 className="text-xs font-medium">{t("managedRuns.plan.title")}</h3>
-+			{plan.data?.planDigest ? <span className="font-mono text-[11px] text-muted-foreground" title={plan.data.planDigest}>{plan.data.planDigest.slice(0, 19)}</span> : null}
++			{plan.data?.planDigest ? <span className="font-mono text-caption text-muted-foreground" title={plan.data.planDigest}>{plan.data.planDigest.slice(0, 19)}</span> : null}
 +		</>
 +	);
 +	const views = tasks.length > 0 && !tooMany ? (
@@ -6620,7 +6635,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +					) : null}
 +				</>
 +			)}
-+			{byUsage || tasks.some((task) => taskWorkers(task).length > 1) ? <p className="mt-2 text-[11px] text-muted-foreground">{t(byUsage ? "managedRuns.plan.workers.startsByUsage" : "managedRuns.plan.workers.starts")}</p> : null}
++			{byUsage || tasks.some((task) => taskWorkers(task).length > 1) ? <p className="mt-2 text-caption text-muted-foreground">{t(byUsage ? "managedRuns.plan.workers.startsByUsage" : "managedRuns.plan.workers.starts")}</p> : null}
 +			{(awaitingApproval || working) && job && noRounds ? (
 +				<p role="status" className="mt-3 text-muted-foreground">{t(`managedRuns.plan.${texts}.noRounds`)}</p>
 +			) : null}
@@ -6630,7 +6645,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +						<Input aria-label={t(`managedRuns.plan.${texts}.label`)} placeholder={t(`managedRuns.plan.${texts}.label`)} value={feedback} onChange={(event) => { setFeedback(event.target.value); setSentAt(null); }} />
 +						<Button type="submit" size="sm" variant="outline" disabled={revise.isPending || feedback.trim() === ""}>{t(`managedRuns.plan.${texts}.send`)}</Button>
 +					</form>
-+					{texts === "version" ? <p className="mt-1 text-[11px] text-muted-foreground">{t("managedRuns.plan.version.hint")}</p> : null}
++					{texts === "version" ? <p className="mt-1 text-caption text-muted-foreground">{t("managedRuns.plan.version.hint")}</p> : null}
 +				</>
 +			) : null}
 +			{revise.error ? <p role="alert" className="mt-2 text-destructive">{revise.error.message}</p> : null}
@@ -6754,7 +6769,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			) : null}
 +			{others.length > 0 || pool.accounts.length > 0 ? (
 +				<details className="mt-2">
-+					<summary className="cursor-pointer text-muted-foreground">{t("managedRuns.pool.others", { count: others.length })}</summary>
++					<summary className="text-muted-foreground">{t("managedRuns.pool.others", { count: others.length })}</summary>
 +					<ul className="mt-1 list-none space-y-0.5 p-0">
 +						{others.map((model) => (
 +							<li key={`${model.cli}/${model.model}`} className="flex flex-wrap items-center gap-x-3">
@@ -6789,7 +6804,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	return (
 +		<section aria-label={t("managedRuns.changes.title")}>
 +			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.changes.title")}</h3>
-+			<p className="mb-2 text-[11px] text-muted-foreground">{t(data.final ? "managedRuns.changes.final" : "managedRuns.changes.soFar")}</p>
++			<p className="mb-2 text-caption text-muted-foreground">{t(data.final ? "managedRuns.changes.final" : "managedRuns.changes.soFar")}</p>
 +			<ul className="list-none space-y-0.5 p-0">
 +				{data.files.map((file) => (
 +					<li key={file.path} className="flex items-baseline gap-3">
@@ -6803,8 +6818,8 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			</div>
 +			{open ? (
 +				<div id={patchId} className="mt-2">
-+					{data.truncated ? <p className="mb-1 text-[11px] text-muted-foreground">{t("managedRuns.changes.truncated")}</p> : null}
-+					<pre className="max-h-96 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-[11px] leading-4" tabIndex={0}>{data.patch}</pre>
++					{data.truncated ? <p className="mb-1 text-caption text-muted-foreground">{t("managedRuns.changes.truncated")}</p> : null}
++					<pre className="max-h-96 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-caption leading-4" tabIndex={0}>{data.patch}</pre>
 +				</div>
 +			) : null}
 +		</section>
@@ -6831,17 +6846,17 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	return (
 +		<section aria-label={t("managedRuns.guidance.title")}>
 +			<h3 className="mb-1 text-xs font-medium">{t("managedRuns.guidance.title")}</h3>
-+			<p className="mb-2 text-[11px] text-muted-foreground">{t("managedRuns.guidance.pinned")}</p>
++			<p className="mb-2 text-caption text-muted-foreground">{t("managedRuns.guidance.pinned")}</p>
 +			<ul className="list-none space-y-0.5 p-0">
 +				{(guidance.sources ?? []).map((source) => (
 +					<li key={source.id} className="flex flex-wrap items-baseline gap-x-3">
 +						<span className="font-mono">{source.id}</span>
-+						<span className="font-mono text-[11px] text-muted-foreground">{source.digest.slice(0, 19)}</span>
++						<span className="font-mono text-caption text-muted-foreground">{source.digest.slice(0, 19)}</span>
 +						{source.included < source.bytes ? <span className="text-muted-foreground">{t(source.included > 0 ? "managedRuns.guidance.cut" : "managedRuns.guidance.leftOut")}</span> : null}
 +					</li>
 +				))}
 +			</ul>
-+			{guidance.repinned_from ? <p className="mt-1 text-[11px] text-muted-foreground">{t("managedRuns.guidance.repinned", { digest: guidance.repinned_from.slice(0, 19) })}</p> : null}
++			{guidance.repinned_from ? <p className="mt-1 text-caption text-muted-foreground">{t("managedRuns.guidance.repinned", { digest: guidance.repinned_from.slice(0, 19) })}</p> : null}
 +			{drift ? (
 +				<p role="status" className="mt-2 rounded-md bg-muted/40 px-3 py-2">
 +					{drift.changed?.length ? t("managedRuns.guidance.drift", { docs: drift.changed.join(", ") }) : t("managedRuns.guidance.driftUnknown", { reason: drift.reason ?? "" })}
@@ -6849,7 +6864,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			) : null}
 +			{impact && onRepin ? (
 +				<div className="mt-2" role="group" aria-label={t("managedRuns.guidance.repinTitle")}>
-+					<p className="mb-1 text-[11px] text-muted-foreground">{t(impact.stale.length > 0 ? "managedRuns.guidance.repinHint" : "managedRuns.guidance.repinNothing")}</p>
++					<p className="mb-1 text-caption text-muted-foreground">{t(impact.stale.length > 0 ? "managedRuns.guidance.repinHint" : "managedRuns.guidance.repinNothing")}</p>
 +					{impact.stale.length > 0 ? (
 +						<dl className="m-0 grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5">
 +							{lists.map(([name, key]) => (
@@ -6882,7 +6897,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.evidence.title")}</h3>
 +			{data.validations.length > 0 ? (
 +				<>
-+					<h4 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.evidence.validations")}</h4>
++					<h4 className="mb-1 text-caption font-medium text-muted-foreground">{t("managedRuns.evidence.validations")}</h4>
 +					<ul className="mb-3 list-none space-y-2 p-0">
 +						{data.validations.map((validation) => <ValidationRow key={`${validation.id}-${validation.seq}`} validation={validation} />)}
 +					</ul>
@@ -6890,7 +6905,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +			) : null}
 +			{data.reviews.length > 0 ? (
 +				<>
-+					<h4 className="mb-1 text-[11px] font-medium text-muted-foreground">{t("managedRuns.evidence.reviews")}</h4>
++					<h4 className="mb-1 text-caption font-medium text-muted-foreground">{t("managedRuns.evidence.reviews")}</h4>
 +					<ul className="list-none space-y-2 p-0">
 +						{data.reviews.map((review) => <ReviewRow key={`${review.id}-${review.seq}`} review={review} />)}
 +					</ul>
@@ -6925,9 +6940,9 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +				<span className={cn("font-mono", passed ? "text-muted-foreground" : "text-destructive")}>{validation.outcome}</span>
 +				<span className="tabular-nums text-muted-foreground">{t("managedRuns.evidence.tests", { n: validation.testCount })}</span>
 +				<span className="tabular-nums text-muted-foreground">{seconds(validation.durationMs)}</span>
-+				{validation.platform ? <span className="font-mono text-[11px] text-muted-foreground">{validation.platform}</span> : null}
++				{validation.platform ? <span className="font-mono text-caption text-muted-foreground">{validation.platform}</span> : null}
 +				{validation.reusedFrom ? <span className="text-muted-foreground">{t("managedRuns.evidence.reused", { id: validation.reusedFrom })}</span> : null}
-+				<span className="font-mono text-[11px] text-muted-foreground">{validation.id}</span>
++				<span className="font-mono text-caption text-muted-foreground">{validation.id}</span>
 +			</div>
 +			{reason ? <p className="text-muted-foreground">{reason}</p> : null}
 +			{baseline && notPassed.length > 0 ? <p className="text-muted-foreground">{t("managedRuns.evidence.baselineFailures")}</p> : null}
@@ -6961,7 +6976,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +	return (
 +		<div>
 +			<Button size="sm" variant="ghost" className="text-muted-foreground" aria-expanded={open} aria-controls={outputId} onClick={() => setOpen(!open)}>{t(open ? "managedRuns.evidence.hideOutput" : "managedRuns.evidence.showOutput")}</Button>
-+			{open ? <pre id={outputId} className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-[11px] leading-4" tabIndex={0}>{text}</pre> : null}
++			{open ? <pre id={outputId} className="mt-1 max-h-64 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-caption leading-4" tabIndex={0}>{text}</pre> : null}
 +		</div>
 +	);
 +}
@@ -6976,7 +6991,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +				<span className={cn("font-mono", review.blocking || !review.valid ? "text-destructive" : "text-muted-foreground")}>{review.valid ? review.verdict : t("managedRuns.evidence.unusable")}</span>
 +				<span className="font-mono text-muted-foreground">{review.mode}</span>
 +				{review.blocking ? <span className="text-destructive">{t("managedRuns.evidence.blocking")}</span> : null}
-+				<span className="font-mono text-[11px] text-muted-foreground">{review.id}</span>
++				<span className="font-mono text-caption text-muted-foreground">{review.id}</span>
 +			</div>
 +			{review.findings.length === 0 ? (review.valid ? <p className="text-muted-foreground">{t("managedRuns.evidence.noFindings")}</p> : null) : (
 +				<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
@@ -7031,7 +7046,7 @@ index 0000000000000000000000000000000000000000..b0a92b75d1716f38f17690fb0d070f5b
 +					])}
 +				</dl>
 +			)}
-+			{guidance ? <p className="mt-2 text-[11px] text-muted-foreground">{t("managedRuns.risk.guidance", { digest: guidance.slice(0, 19) })}</p> : null}
++			{guidance ? <p className="mt-2 text-caption text-muted-foreground">{t("managedRuns.risk.guidance", { digest: guidance.slice(0, 19) })}</p> : null}
 +		</section>
 +	);
 +}
@@ -8355,14 +8370,16 @@ index 0000000000000000000000000000000000000000..720975a7aa00873577972bb66d760909
 +});
 diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e627b079e84
+index 0000000000000000000000000000000000000000..091865f411af8821e38f5f93b495fec1a83b9af2
 --- /dev/null
 +++ b/frontend/src/renderer/hooks/useManagedRuns.ts
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,745 @@
 +import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useEffect, useSyncExternalStore } from "react";
++import { AoError } from "../../../../packages/shared/telemetry/ao-error";
 +import type { components } from "../../api/schema";
-+import { apiClient, apiErrorMessage, getApiBaseUrl, hasTrustedApiBaseUrl, subscribeApiBaseUrl } from "../lib/api-client";
++import { apiClient, getApiBaseUrl, hasTrustedApiBaseUrl, subscribeApiBaseUrl } from "../lib/api-client";
++import { apiErrorException } from "../lib/api-error-exception";
 +import { waitingPlanCount, waitingRunCount } from "../lib/managed-run-notices";
 +
 +export type ManagedRunSummary = components["schemas"]["ManagedRunSummary"];
@@ -8663,7 +8680,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +
 +async function fetchManagedRuns(): Promise<ManagedRunSummary[]> {
 +	const { data, error } = await apiClient.GET("/api/v1/managed-runs", { params: { query: {} } });
-+	if (error) throw new Error(apiErrorMessage(error));
++	if (error) throw apiErrorException(error);
 +	return data?.runs ?? [];
 +}
 +
@@ -8700,7 +8717,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryFn: async () => {
 +			if (!runId) return null;
 +			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}", { params: { path: { runId } } });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ?? null;
 +		},
 +		enabled: Boolean(runId),
@@ -8714,7 +8731,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryKey: managedRunHostQueryKey,
 +		queryFn: async () => {
 +			const { data, error } = await apiClient.GET("/api/v1/managed-run-host");
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ?? null;
 +		},
 +		refetchInterval: 5_000,
@@ -8834,12 +8851,12 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +	const client = useQueryClient();
 +	return useMutation({
 +		mutationFn: async ({ runId, command }: { runId: string; command: ManagedRunCommand | null }) => {
-+			if (!command) throw new Error("This is not possible for the run as it is now");
++			if (!command) throw new AoError("MANAGED_RUN_COMMAND_UNAVAILABLE", "This is not possible for the run as it is now");
 +			const { data, error } = await apiClient.POST("/api/v1/managed-runs/{runId}/commands", {
 +				params: { path: { runId } },
 +				body: { commandId: crypto.randomUUID(), type: command.type, payload: command.payload },
 +			});
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return { seq: data?.seq ?? 0, cleanup: (data?.cleanup as ManagedRunCleanupReport | undefined) ?? null };
 +		},
 +		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
@@ -8912,7 +8929,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryFn: async () => {
 +			if (!runId) return null;
 +			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId } } });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ? { planDigest: data.planDigest, plan: (data.plan ?? {}) as ManagedRunPlanDocument } : null;
 +		},
 +		enabled: Boolean(runId),
@@ -8931,9 +8948,9 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryFn: async () => {
 +			if (!runId || !digest) return null;
 +			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/plan", { params: { path: { runId }, query: { digest } } });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			if (!data) return null;
-+			if (data.planDigest !== digest) throw new Error(`The daemon returned plan ${data.planDigest}, not ${digest}`);
++			if (data.planDigest !== digest) throw new AoError("MANAGED_RUN_PLAN_MISMATCH", `The daemon returned plan ${data.planDigest}, not ${digest}`);
 +			return { planDigest: data.planDigest, plan: (data.plan ?? {}) as ManagedRunPlanDocument };
 +		},
 +		enabled: Boolean(runId && digest),
@@ -8942,7 +8959,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +
 +async function fetchManagedRunPlans(): Promise<ManagedRunPlanJob[]> {
 +	const { data, error } = await apiClient.GET("/api/v1/managed-run-plans", { params: { query: {} } });
-+	if (error) throw new Error(apiErrorMessage(error));
++	if (error) throw apiErrorException(error);
 +	return data?.plans ?? [];
 +}
 +
@@ -8966,7 +8983,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +	return useMutation({
 +		mutationFn: async (body: ManagedRunPlanInput) => {
 +			const { data, error } = await apiClient.POST("/api/v1/managed-run-plans", { body });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ?? null;
 +		},
 +		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
@@ -8978,7 +8995,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +	return useMutation({
 +		mutationFn: async ({ planId, answers }: { planId: string; answers: string[] }) => {
 +			const { data, error } = await apiClient.POST("/api/v1/managed-run-plans/{planId}/answers", { params: { path: { planId } }, body: { answers } });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ?? null;
 +		},
 +		onSettled: () => client.invalidateQueries({ queryKey: managedRunsQueryKey }),
@@ -9014,7 +9031,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryKey: ["managed-runs", "remote"],
 +		queryFn: async () => {
 +			const { data, error } = await apiClient.GET("/api/v1/managed-run-remote");
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ?? null;
 +		},
 +		refetchInterval: 30_000,
@@ -9055,7 +9072,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryFn: async () => {
 +			if (!projectId) return { bindings: [] as ManagedRunBindingReadiness[], pool: undefined, usage: undefined };
 +			const { data, error } = await apiClient.GET("/api/v1/managed-run-readiness", { params: { query: { projectId } } });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return { bindings: data?.bindings ?? [], pool: data?.pool, usage: data?.usage };
 +		},
 +		enabled: Boolean(projectId),
@@ -9075,7 +9092,7 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryFn: async () => {
 +			if (!runId) return null;
 +			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/diff", { params: { path: { runId } } });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ?? null;
 +		},
 +		enabled: Boolean(runId),
@@ -9096,17 +9113,17 @@ index 0000000000000000000000000000000000000000..864cd545d38eac8cf19e7499a46f8e62
 +		queryFn: async () => {
 +			if (!runId) return null;
 +			const { data, error } = await apiClient.GET("/api/v1/managed-runs/{runId}/evidence", { params: { path: { runId } } });
-+			if (error) throw new Error(apiErrorMessage(error));
++			if (error) throw apiErrorException(error);
 +			return data ?? null;
 +		},
 +		enabled: Boolean(runId),
 +	});
 +}
 diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
-index abf9b616be066f0e25267b48a84460812d37c39f..e1c1c71a74dd404c0ea5244d9c9d8fa6b6f4212f 100644
+index abf9b616be066f0e25267b48a84460812d37c39f..131b86c1ff0b1397a0c48e639c8fc15ff0d17ddb 100644
 --- a/frontend/src/renderer/i18n/de.json
 +++ b/frontend/src/renderer/i18n/de.json
-@@ -7540,5 +7540,420 @@
+@@ -7540,5 +7540,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "Dieses Repo liegt in einem anderen GitHub-Konto als {{account}}. Alle Repos eines Orchestrators stammen aus einem Konto.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "Experimentell. Zeigt jedes Projekt als Orchestrator. Du kannst jederzeit zu V1 zurückwechseln; nichts geht verloren.",
@@ -9344,7 +9361,6 @@ index abf9b616be066f0e25267b48a84460812d37c39f..e1c1c71a74dd404c0ea5244d9c9d8fa6
 +	"managedRuns.requests.answer.send": "Antworten senden",
 +	"managedRuns.requests.form.title": "Plan anfordern",
 +	"managedRuns.requests.form.description": "Der Planungsagent liest das Projekt und schlägt Aufgaben vor. Nichts läuft, bevor du den Plan freigibst.",
-+	"managedRuns.requests.form.close": "Schließen",
 +	"managedRuns.requests.form.project": "Projekt",
 +	"managedRuns.requests.form.projectPlaceholder": "Projekt auswählen",
 +	"managedRuns.requests.form.name": "Titel",
@@ -9529,10 +9545,10 @@ index abf9b616be066f0e25267b48a84460812d37c39f..e1c1c71a74dd404c0ea5244d9c9d8fa6
 +	"managedRuns.migration.kind.added": "neu"
  }
 diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
-index 2aed9bdc0ebb4535e984fa52fe4dde7f87789ad1..6387576d896673a4470c61a8d0001c91fca834b9 100644
+index 2aed9bdc0ebb4535e984fa52fe4dde7f87789ad1..57d53763ee44a3bb3fac983a5519dc969d8011bd 100644
 --- a/frontend/src/renderer/i18n/en.json
 +++ b/frontend/src/renderer/i18n/en.json
-@@ -7520,5 +7520,420 @@
+@@ -7520,5 +7520,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "This repo is in another GitHub account than {{account}}. An orchestrator's repos all come from one account.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "Experimental. Shows every project as an orchestrator. Switch back to V1 at any time; nothing is lost.",
@@ -9770,7 +9786,6 @@ index 2aed9bdc0ebb4535e984fa52fe4dde7f87789ad1..6387576d896673a4470c61a8d0001c91
 +	"managedRuns.requests.answer.send": "Send answers",
 +	"managedRuns.requests.form.title": "Request a plan",
 +	"managedRuns.requests.form.description": "The planning agent reads the project and proposes tasks. Nothing runs until you approve the plan.",
-+	"managedRuns.requests.form.close": "Close",
 +	"managedRuns.requests.form.project": "Project",
 +	"managedRuns.requests.form.projectPlaceholder": "Select a project",
 +	"managedRuns.requests.form.name": "Title",
@@ -9955,10 +9970,10 @@ index 2aed9bdc0ebb4535e984fa52fe4dde7f87789ad1..6387576d896673a4470c61a8d0001c91
 +	"managedRuns.migration.kind.added": "new"
  }
 diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
-index 718139a49eb4323a3316091f80be16dd1d198ba8..c9062de3cda2d7d981b3f8843e6e0ab47e5c2d42 100644
+index 718139a49eb4323a3316091f80be16dd1d198ba8..759505a438f6bec78ee2d93a8d12b7b024aaf536 100644
 --- a/frontend/src/renderer/i18n/es.json
 +++ b/frontend/src/renderer/i18n/es.json
-@@ -7788,5 +7788,420 @@
+@@ -7788,5 +7788,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "Este repo está en otra cuenta de GitHub distinta de {{account}}. Todos los repos de un orquestador vienen de una cuenta.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "Experimental. Muestra cada proyecto como un orquestador. Puedes volver a V1 en cualquier momento; no se pierde nada.",
@@ -10196,7 +10211,6 @@ index 718139a49eb4323a3316091f80be16dd1d198ba8..c9062de3cda2d7d981b3f8843e6e0ab4
 +	"managedRuns.requests.answer.send": "Enviar respuestas",
 +	"managedRuns.requests.form.title": "Solicitar un plan",
 +	"managedRuns.requests.form.description": "El agente de planificación lee el proyecto y propone tareas. Nada se ejecuta hasta que apruebes el plan.",
-+	"managedRuns.requests.form.close": "Cerrar",
 +	"managedRuns.requests.form.project": "Proyecto",
 +	"managedRuns.requests.form.projectPlaceholder": "Selecciona un proyecto",
 +	"managedRuns.requests.form.name": "Título",
@@ -10381,10 +10395,10 @@ index 718139a49eb4323a3316091f80be16dd1d198ba8..c9062de3cda2d7d981b3f8843e6e0ab4
 +	"managedRuns.migration.kind.added": "nueva"
  }
 diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
-index 0476a5d865cbe6e9ffe891a539e5dbd418ff574b..1b6c587d84072462cca79fdbe20c981ca3e146ce 100644
+index 0476a5d865cbe6e9ffe891a539e5dbd418ff574b..7c11c2d952093703e89278797aeb4f830487957e 100644
 --- a/frontend/src/renderer/i18n/fr.json
 +++ b/frontend/src/renderer/i18n/fr.json
-@@ -7788,5 +7788,420 @@
+@@ -7788,5 +7788,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "Ce dépôt est dans un autre compte GitHub que {{account}}. Tous les dépôts d'un orchestrateur viennent d'un seul compte.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "Expérimental. Affiche chaque projet comme un orchestrateur. Revenez à V1 à tout moment ; rien n'est perdu.",
@@ -10622,7 +10636,6 @@ index 0476a5d865cbe6e9ffe891a539e5dbd418ff574b..1b6c587d84072462cca79fdbe20c981c
 +	"managedRuns.requests.answer.send": "Envoyer les réponses",
 +	"managedRuns.requests.form.title": "Demander un plan",
 +	"managedRuns.requests.form.description": "L'agent de planification lit le projet et propose des tâches. Rien ne s'exécute tant que vous n'avez pas approuvé le plan.",
-+	"managedRuns.requests.form.close": "Fermer",
 +	"managedRuns.requests.form.project": "Projet",
 +	"managedRuns.requests.form.projectPlaceholder": "Sélectionnez un projet",
 +	"managedRuns.requests.form.name": "Titre",
@@ -10807,10 +10820,10 @@ index 0476a5d865cbe6e9ffe891a539e5dbd418ff574b..1b6c587d84072462cca79fdbe20c981c
 +	"managedRuns.migration.kind.added": "nouvelle"
  }
 diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
-index b757ec76f5a29a5fca0ccd4c8d54a139ee0a3fda..8a5998c4d39594acd66ba05c0df3529836e2ac8a 100644
+index b757ec76f5a29a5fca0ccd4c8d54a139ee0a3fda..22bca91bfa5b2e70c7d7f9e2151b95356d8ce268 100644
 --- a/frontend/src/renderer/i18n/ja.json
 +++ b/frontend/src/renderer/i18n/ja.json
-@@ -7540,5 +7540,420 @@
+@@ -7540,5 +7540,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "このリポジトリは {{account}} とは別の GitHub アカウントにあります。オーケストレーターのリポジトリはすべて 1 つのアカウントのものです。",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "試験運用中。すべてのプロジェクトをオーケストレーターとして表示します。いつでも V1 に戻せ、何も失われません。",
@@ -11048,7 +11061,6 @@ index b757ec76f5a29a5fca0ccd4c8d54a139ee0a3fda..8a5998c4d39594acd66ba05c0df35298
 +	"managedRuns.requests.answer.send": "回答を送信",
 +	"managedRuns.requests.form.title": "計画を依頼",
 +	"managedRuns.requests.form.description": "計画エージェントがプロジェクトを読み、タスクを提案します。計画を承認するまで何も実行されません。",
-+	"managedRuns.requests.form.close": "閉じる",
 +	"managedRuns.requests.form.project": "プロジェクト",
 +	"managedRuns.requests.form.projectPlaceholder": "プロジェクトを選択",
 +	"managedRuns.requests.form.name": "タイトル",
@@ -11233,10 +11245,10 @@ index b757ec76f5a29a5fca0ccd4c8d54a139ee0a3fda..8a5998c4d39594acd66ba05c0df35298
 +	"managedRuns.migration.kind.added": "新規"
  }
 diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
-index 2ceb4482ab3301d075b02d2f17ef955550e16b11..aa66946ccc3cce6aff2f331073c6b0c9f86844f2 100644
+index 2ceb4482ab3301d075b02d2f17ef955550e16b11..8b7ecceb0d341e0fc56e0673cde89f41c95e270a 100644
 --- a/frontend/src/renderer/i18n/ko.json
 +++ b/frontend/src/renderer/i18n/ko.json
-@@ -7540,5 +7540,420 @@
+@@ -7540,5 +7540,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "이 저장소는 {{account}}와(과) 다른 GitHub 계정에 있습니다. 오케스트레이터의 저장소는 모두 하나의 계정에서 옵니다.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "실험 기능. 모든 프로젝트를 오케스트레이터로 보여줍니다. 언제든 V1로 돌아갈 수 있으며 아무것도 사라지지 않습니다.",
@@ -11474,7 +11486,6 @@ index 2ceb4482ab3301d075b02d2f17ef955550e16b11..aa66946ccc3cce6aff2f331073c6b0c9
 +	"managedRuns.requests.answer.send": "답 보내기",
 +	"managedRuns.requests.form.title": "계획 요청",
 +	"managedRuns.requests.form.description": "계획 에이전트가 프로젝트를 읽고 태스크를 제안합니다. 계획을 승인하기 전에는 아무것도 실행되지 않습니다.",
-+	"managedRuns.requests.form.close": "닫기",
 +	"managedRuns.requests.form.project": "프로젝트",
 +	"managedRuns.requests.form.projectPlaceholder": "프로젝트 선택",
 +	"managedRuns.requests.form.name": "제목",
@@ -11659,10 +11670,10 @@ index 2ceb4482ab3301d075b02d2f17ef955550e16b11..aa66946ccc3cce6aff2f331073c6b0c9
 +	"managedRuns.migration.kind.added": "신규"
  }
 diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
-index aa129d97df47d37d136fed44824ea2e0a41612b6..d675780af10b2f81fb1834cc7c821930d1a15ab5 100644
+index aa129d97df47d37d136fed44824ea2e0a41612b6..21956cc63039ffb87f5943498c4166ca7b88026d 100644
 --- a/frontend/src/renderer/i18n/pt-BR.json
 +++ b/frontend/src/renderer/i18n/pt-BR.json
-@@ -7788,5 +7788,420 @@
+@@ -7788,5 +7788,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "Este repo está em outra conta do GitHub, diferente de {{account}}. Todos os repos de um orquestrador vêm de uma conta.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "Experimental. Mostra cada projeto como um orquestrador. Volte ao V1 quando quiser; nada se perde.",
@@ -11900,7 +11911,6 @@ index aa129d97df47d37d136fed44824ea2e0a41612b6..d675780af10b2f81fb1834cc7c821930
 +	"managedRuns.requests.answer.send": "Enviar respostas",
 +	"managedRuns.requests.form.title": "Solicitar um plano",
 +	"managedRuns.requests.form.description": "O agente de planejamento lê o projeto e propõe tarefas. Nada é executado até você aprovar o plano.",
-+	"managedRuns.requests.form.close": "Fechar",
 +	"managedRuns.requests.form.project": "Projeto",
 +	"managedRuns.requests.form.projectPlaceholder": "Selecione um projeto",
 +	"managedRuns.requests.form.name": "Título",
@@ -12085,10 +12095,10 @@ index aa129d97df47d37d136fed44824ea2e0a41612b6..d675780af10b2f81fb1834cc7c821930
 +	"managedRuns.migration.kind.added": "nova"
  }
 diff --git a/frontend/src/renderer/i18n/ru.json b/frontend/src/renderer/i18n/ru.json
-index 44ddd7a4c465522c10ffabadecbef4c763baa100..7c8b458fb6dc2d4f2b84f6cf04bfbc4a17e8d19f 100644
+index 44ddd7a4c465522c10ffabadecbef4c763baa100..228c468fa85daa866f042744c7f62b0d3859ec00 100644
 --- a/frontend/src/renderer/i18n/ru.json
 +++ b/frontend/src/renderer/i18n/ru.json
-@@ -8028,5 +8028,420 @@
+@@ -8028,5 +8028,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "Этот репозиторий в другом аккаунте GitHub, не в {{account}}. Все репозитории оркестратора — из одного аккаунта.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "Экспериментально. Показывает каждый проект как оркестратор. Вернуться к V1 можно в любой момент — ничего не потеряется.",
@@ -12326,7 +12336,6 @@ index 44ddd7a4c465522c10ffabadecbef4c763baa100..7c8b458fb6dc2d4f2b84f6cf04bfbc4a
 +	"managedRuns.requests.answer.send": "Send answers",
 +	"managedRuns.requests.form.title": "Request a plan",
 +	"managedRuns.requests.form.description": "The planning agent reads the project and proposes tasks. Nothing runs until you approve the plan.",
-+	"managedRuns.requests.form.close": "Close",
 +	"managedRuns.requests.form.project": "Project",
 +	"managedRuns.requests.form.projectPlaceholder": "Select a project",
 +	"managedRuns.requests.form.name": "Title",
@@ -12511,10 +12520,10 @@ index 44ddd7a4c465522c10ffabadecbef4c763baa100..7c8b458fb6dc2d4f2b84f6cf04bfbc4a
 +	"managedRuns.migration.kind.added": "new"
  }
 diff --git a/frontend/src/renderer/i18n/tr.json b/frontend/src/renderer/i18n/tr.json
-index 12309f969f7faede36ff68a19868b8f88c2dbf33..705c6d597c23ea0386542ba24f20b490f68f7bb1 100644
+index 12309f969f7faede36ff68a19868b8f88c2dbf33..d46ebd279b5d954a6f571af6d426682c711b4dea 100644
 --- a/frontend/src/renderer/i18n/tr.json
 +++ b/frontend/src/renderer/i18n/tr.json
-@@ -7520,5 +7520,420 @@
+@@ -7520,5 +7520,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "Bu depo {{account}} dışında başka bir GitHub hesabında. Bir orkestratörün tüm depoları tek bir hesaptan gelir.",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "Deneysel. Her projeyi bir orkestratör olarak gösterir. İstediğiniz zaman V1'e dönebilirsiniz; hiçbir şey kaybolmaz.",
@@ -12752,7 +12761,6 @@ index 12309f969f7faede36ff68a19868b8f88c2dbf33..705c6d597c23ea0386542ba24f20b490
 +	"managedRuns.requests.answer.send": "Send answers",
 +	"managedRuns.requests.form.title": "Request a plan",
 +	"managedRuns.requests.form.description": "The planning agent reads the project and proposes tasks. Nothing runs until you approve the plan.",
-+	"managedRuns.requests.form.close": "Close",
 +	"managedRuns.requests.form.project": "Project",
 +	"managedRuns.requests.form.projectPlaceholder": "Select a project",
 +	"managedRuns.requests.form.name": "Title",
@@ -12937,10 +12945,10 @@ index 12309f969f7faede36ff68a19868b8f88c2dbf33..705c6d597c23ea0386542ba24f20b490
 +	"managedRuns.migration.kind.added": "new"
  }
 diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
-index 227c573adc9970c86a934ff176f71feece44c881..6c250cfd4c589f862dcb57b8ee04b53c1f290032 100644
+index 227c573adc9970c86a934ff176f71feece44c881..fedbb53d69c397f426fa062973d8d5f1ac8e63c3 100644
 --- a/frontend/src/renderer/i18n/zh-CN.json
 +++ b/frontend/src/renderer/i18n/zh-CN.json
-@@ -7522,5 +7522,420 @@
+@@ -7522,5 +7522,419 @@
  	"projectBots.cloudRepos.otherAccountWarning": "此仓库位于 {{account}} 之外的另一个 GitHub 帐户中。一个编排器的所有仓库都来自同一个帐户。",
  	"settings.orchestratorMode": "Orchestrator V2",
  	"settings.orchestratorModeHint": "实验性功能。将每个项目显示为一个编排器。可随时切回 V1,不会丢失任何内容。",
@@ -13178,7 +13186,6 @@ index 227c573adc9970c86a934ff176f71feece44c881..6c250cfd4c589f862dcb57b8ee04b53c
 +	"managedRuns.requests.answer.send": "发送回答",
 +	"managedRuns.requests.form.title": "请求计划",
 +	"managedRuns.requests.form.description": "计划代理会阅读项目并提出任务。在你批准计划之前不会运行任何内容。",
-+	"managedRuns.requests.form.close": "关闭",
 +	"managedRuns.requests.form.project": "项目",
 +	"managedRuns.requests.form.projectPlaceholder": "选择项目",
 +	"managedRuns.requests.form.name": "标题",

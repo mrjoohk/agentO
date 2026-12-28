@@ -871,10 +871,12 @@ index 0000000000000000000000000000000000000000..950771d045e50b25a3cfd35ce3205b8c
 +});
 diff --git a/frontend/src/shared/app-variant.ts b/frontend/src/shared/app-variant.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..550173c84506f882163c21b873166c90b28326e1
+index 0000000000000000000000000000000000000000..ff219527a71d6abafe12b29393d2c87a8f9c2eba
 --- /dev/null
 +++ b/frontend/src/shared/app-variant.ts
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,147 @@
++import { AoError } from "../../../packages/shared/telemetry/ao-error";
++
 +// The identity a desktop build carries. The default is the upstream app. A
 +// build made with AO_APP_VARIANT=agento is the AgentO fork: its own name,
 +// Windows app id, executable, state folder, daemon ports and pipe names, and no
@@ -997,7 +999,7 @@ index 0000000000000000000000000000000000000000..550173c84506f882163c21b873166c90
 +	const id = name?.trim() ?? "";
 +	if (id === "") return UPSTREAM_APP_VARIANT;
 +	if (Object.hasOwn(VARIANTS, id)) return VARIANTS[id as AppVariantId];
-+	throw new Error(`unknown AO_APP_VARIANT ${JSON.stringify(id)}; expected one of ${Object.keys(VARIANTS).join(", ")}`);
++	throw new AoError("APP_VARIANT_UNKNOWN", `unknown AO_APP_VARIANT ${JSON.stringify(id)}; expected one of ${Object.keys(VARIANTS).join(", ")}`);
 +}
 +
 +/** The variant this build was made as. */

@@ -1614,6 +1614,7 @@ CL-59의 "loopback이면 `local-owner`"를 고친다. 같은 PC의 어느 프로
 6. `ao://` 링크와 `ao` 명령 연결은 원본 앱의 것이다. AgentO는 등록하지 않는다.
 7. 구독 사용량 화면은 v0.16.2의 표시를 따라 "남은 양" 대신 "쓴 양"을 보인다.
 8. 새로 옮긴 Go 코드는 v0.16.2의 오류 패키지(`internal/errors`)를 쓴다.
+9. 관리 실행 화면은 v0.16.2의 화면 규칙(`DESIGN.md`, `design-system-guard.test.ts`)과 오류 형식(`AoError`, `apiErrorException`)을 따른다. 그 시험의 허용 목록이나 기준값은 늘리지 않는다.
 
 - 하지 않은 것: v0.14.7의 AO CI에 넣었던 `managedrun` 작업은 옮기지 않았다. v0.16.2의 CI는 구조가 바뀌었고, AgentO는 그 CI를 돌리지 않는다. 엔진 시험은 `package_check.sh`와 회귀 스크립트로 한다.
 - 확인: `evaluation_plan.md` 6.148.

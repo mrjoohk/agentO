@@ -3014,3 +3014,26 @@ F76의 리뷰가 실제로 무엇이라 판정했을지는 계산할 수 없다.
 **한계.** 실제 worker로 본 것은 어긋남을 일부러 심은 작은 일 하나다. 거기서도 어긋남 하나가 두 항목으로 나뉘었고, 네 건 가운데 둘은 작은 것이었다: 많아지면 다시 긴 목록이 된다. 무엇이 소유자의 몫인지는 worker의 말에 달려 있다: 적지 않거나 `open_issues`에 적으면 전과 같이 목록 가운데 한 줄이다. 적었다고 Run이 멈추지는 않고, 승인도 막지 않는다. 26차에서 T06이 "멈추어 보고한다"는 계획을 따르지 않고 `done`으로 보고한 것은 그대로 있을 수 있다. 이미 끝난 Run의 기록은 새 목록이 없어 전과 같이 보인다.
 
 진척: 값 그대로(결함 고침).
+
+### 6.148 AO 기준을 v0.16.2로 옮김 (2026-12-29, 클라우드 Linux 컨테이너, CL-199)
+
+사용자 결정 "main 에서 v0.16.2 로 브랜치 따서 이식 시작". 구독은 쓰지 않았다. Windows PC에서는 아직 돌리지 않았다.
+
+**바꾼 것.** v0.14.7의 patch 87개를 모두 적용한 결과를 v0.16.2에 합치고, 기능별 patch 8개로 나눴다(`upstream/patches-v0.16.2`, 파일 231개). 엔진(`managedrun/`)은 바꾸지 않았다.
+
+| 항목 | 결과 |
+|---|---|
+| 처음부터 만들기 | 깨끗한 `d3eb90a81d`에 patch 8개를 적용한 tree `1efec6052f…`가 이식 작업 트리와 같음. `package_check.sh` 통과(빌드, vet, 관리 실행 서비스와 httpd 시험). 옛 기준(`e16e6f002`)도 같은 스크립트로 87개가 적용되고 통과 |
+| AO backend 전체 | 패키지 318개. 실패한 시험 가운데 이식 때문인 것은 없다: 9개(`TestCrushConfiguredProviders…`, `TestRunInstallCancellation…`, `TestRunCancellation…`, `TestListDirsRejects…`, `TestTurnOffThat…`, `TestFailedTakeoverSave…`, `TestEveryMutationRollsBack…`, `TestBotDeleteStops…`, `TestStandaloneForkApplyFailure…`)는 손대지 않은 v0.16.2도 이 컨테이너에서 똑같이 실패하고, `TestFreshSessionRetry…` 하나는 가끔 실패한다(함께 300번씩: 원본 21번, 이식본 26번) |
+| 엔진 전체 | `go vet`과 시험 통과(AO의 Go 1.27.4 작업 공간에서) |
+| 화면 | 타입 검사 통과. vitest 전체 1212개 파일, 22,874개 가운데 실패 4, 건너뜀 17. 실패 가운데 `auto-updater` 둘(root라 쓰기 금지를 못 만듦)과 `remote-proxy` 하나(시간 초과)는 손대지 않은 v0.16.2도 똑같이 실패하고, `auto-updater`의 임시 폴더 정리 오류 하나는 그 파일을 다시 돌리면 나오지 않았다 |
+| DB | v0.14.7+patch 87개의 daemon으로 프로젝트와 Run 둘(`plan-three`, `plan-nine`, 승인 안 함)을 만들고 같은 데이터 폴더를 이식본으로 엶: 목록이 같고, 상세도 그 순간의 메모리 수치 말고는 같음. 그 위에 새 Run도 만들어짐 |
+| Windows | `GOOS=windows`로 `ao.exe` 빌드와 바뀐 패키지의 `go vet` 통과. 실행은 하지 않음 |
+| daemon과 화면 | 위 daemon에 개발 화면을 붙여 목록, 펼친 Run, 계획 그래프, 계획 요청 창을 눈으로 봄 |
+| 새 원격 경로 | `TestManagedRunSessionsKeepToTheRemoteGrant`에 더함: shell 다시 열기, 계정 전환, 나누기, 대화 찾기 둘, 백그라운드 작업 목록과 알림, 보관한 artifact, 사용량 둘, 세션 검색의 쪽과 전체 수. 원격 OFF, 한 프로젝트만 허용, 로컬 세 경우 |
+| 새 자동 동작 | 계정 자동 전환, Cloud 이동, 나누기, connector·computer use·canvas, 커밋 표시 문구, 기한이 지난 세션 지우기가 관리 세션을 건너뛰는 시험 |
+| 이식 중 찾은 것 | 1. Antigravity 드라이버를 v0.16.2 것으로 바꾸며 worker의 `--sandbox`와 "요청하지 말라"는 안내(F51)가 빠졌다. 빠진 줄을 대조해 찾았고 되살린 뒤 시험을 더함. 2. 관리 실행 화면이 v0.16.2의 화면 규칙을 어김(글자·아이콘 크기, 손 모양 커서, 없어진 닫기 버튼 모양, 오류 형식 17곳): 규칙에 맞게 고침. 계획 요청 창은 취소 버튼이 있어 규칙대로 X를 없앰. 3. 좁은 창에서 화면 제목이 설명보다 먼저 잘리던 것을 고침 |
+
+**한계.** 실제 Run, 실제 CLI 세션, 사용자의 실제 DB, Windows 포장은 확인하지 않았다. 러시아어와 터키어 화면은 v0.16.2에 새로 생겼고, 관리 실행의 글 415개가 거기서는 아직 영어다. 기록까지 지운 관리 세션이 남긴 artifact와 사용량의 제목은 관리 세션이었는지 알 수 없어 원격 목록에 남는다. 회귀 스크립트(`b71_verify_windows.cmd`)는 아직 v0.14.7용이다.
+
+진척: 값 그대로(기준 이동. Windows 확인 전).
