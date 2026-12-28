@@ -1,0 +1,378 @@
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index 08a0e7817c..dda745300c 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -1665,6 +1665,66 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.queryByText("Defects in another task's files")).not.toBeInTheDocument();
+ 	});
+ 
++	// What the workers left to the owner is not one line among many (B12 F80).
++	it("shows what the owner has to decide first, and where the result is approved", async () => {
++		const user = userEvent.setup();
++		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "awaiting_apply_approval", { pendingDecisions: 1 })];
++		const value = detail("run-a", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:pkg", expected_target_sha: "abc123", package: { risk: {
++				open_issues: ["T06: not looked at in Firefox"],
++				outside_findings: ["T02: src/core.js:12 (from T01) [major] rounds down"],
++				owner_decisions: ["T06: the sign button works during an error (src/core.js:530)", "T06: REQ-05 is not kept to the letter"],
++			} } },
++		});
++		value.projection.tasks = [
++			{ id: "T06", state: "integrated", attempt_n: 1, open_issues: [
++				{ text: "one" }, { text: "two" }, { text: "three" }, { text: "four" },
++				{ text: "the sign button works during an error (src/core.js:530)", owner_decides: true, changed_since: [{ path: "src/core.js", tasks: ["T07"] }] },
++				{ text: "an old choice", owner_decides: true, earlier: true },
++			], passed_on: [{ from: "T05", by: "worker", text: "src/a.js rounds half up", owner_decides: true }, { from: "T05", by: "worker", text: "src/a.js is slow" }] },
++		] as unknown as typeof value.projection.tasks;
++		mocks.details["run-a"] = value;
++		mocks.details["run-b"] = detail("run-b", "awaiting_apply_approval", ["approve_apply", "cancel_run"], {
++			final_package: { digest: "sha256:b", expected_target_sha: "abc123", package: { risk: { open_issues: ["T01: only this"] } } } });
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const risk = await screen.findByRole("region", { name: "Risk summary" });
++		expect(within(risk).getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent)).toEqual(["For you to decide", "Defects in another task's files", "Left open by the workers"]);
++		const both = ["T06: the sign button works during an error (src/core.js:530)", "T06: REQ-05 is not kept to the letter"];
++		expect(within(within(risk).getByRole("list", { name: "For you to decide" })).getAllByRole("listitem").map((item) => item.textContent)).toEqual(both);
++		expect(risk).toHaveTextContent("Approving the result accepts them as they are");
++		expect(within(risk).queryAllByRole("term")).toHaveLength(0);
++
++		// With the task: its own list, open, before the longer one, which is folded.
++		const mine = screen.getByText("For you to decide (2)").closest("details") as HTMLElement;
++		expect(mine).toHaveAttribute("open");
++		expect(within(mine).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["the sign button works during an error (src/core.js:530) (src/core.js changed since: T07)", "an old choice (from an earlier report)"]);
++		const rest = screen.getByText("The worker left open (4)").closest("details") as HTMLElement;
++		expect(rest).not.toHaveAttribute("open");
++		expect(mine.compareDocumentPosition(rest) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
++		const told = screen.getByText("Told what other tasks left (2)").closest("details") as HTMLElement;
++		await user.click(within(told).getByText("Told what other tasks left (2)"));
++		expect(within(told).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["T05's worker: src/a.js rounds half up (for you to decide)", "T05's worker: src/a.js is slow"]);
++
++		// Asked about where the owner approves, and only there; it holds nothing back.
++		await user.click(screen.getByRole("button", { name: "Approve apply" }));
++		let dialog = await screen.findByRole("dialog");
++		expect(within(within(dialog).getByRole("list", { name: "For you to decide" })).getAllByRole("listitem").map((item) => item.textContent)).toEqual(both);
++		expect(dialog).toHaveTextContent("open the task it names again");
++		expect(within(dialog).getByRole("button", { name: "Approve apply" })).toBeEnabled();
++		await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
++		await user.click(screen.getByRole("button", { name: "Cancel run" }));
++		dialog = await screen.findByRole("dialog");
++		expect(within(dialog).queryByText("For you to decide")).not.toBeInTheDocument();
++		await user.click(within(dialog).getByRole("button", { name: "Keep running" }));
++
++		await user.click(screen.getByRole("button", { name: "Show details of run-b" }));
++		await screen.findByText("T01: only this");
++		expect(screen.queryByText("For you to decide")).not.toBeInTheDocument();
++		await user.click(screen.getByRole("button", { name: "Approve apply" }));
++		expect(within(await screen.findByRole("dialog")).queryByText("For you to decide")).not.toBeInTheDocument();
++	});
++
+ 	it("warns about activity in the project that the run did not do", async () => {
+ 		const user = userEvent.setup();
+ 		mocks.runs = [summary("run-a", "awaiting_apply_approval", { pendingDecisions: 1 }), summary("run-b", "running")];
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 621c1b78fa..edbe0ad0da 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -319,6 +319,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	// The apply approval offers A3 beside the package's own mode; a package
+ 	// whose plan applies as A3 is confirmed as that without a choice.
+ 	const choosesApplyMode = pending === "approve_apply" && offersResultBranch(run);
++	const decisions = pending === "approve_apply" ? run.final_package?.package?.risk?.owner_decisions ?? [] : [];
+ 	const asResultBranch = pending === "approve_apply" && Boolean(run.result_branch)
+ 		&& ((choosesApplyMode && applyMode === "A3") || run.final_package?.package?.mode === "A3");
+ 	// What the last cleanup did stays with the run: the daemon returns its
+@@ -490,8 +491,9 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				onOpenChange={(open) => { if (!open) { setPending(null); command.reset(); } }}
+ 				onConfirm={() => { if (pending) runAction(pending, projection); }}
+ 			>
+-				{choosesApplyMode || (pending && command.isPending) ? (
++				{choosesApplyMode || (pending && command.isPending) || decisions.length > 0 ? (
+ 					<>
++						{decisions.length > 0 ? <DecisionsToAccept decisions={decisions} /> : null}
+ 						{choosesApplyMode ? <ApplyModeChoice run={run} mode={applyMode} busy={command.isPending} onChange={setApplyMode} /> : null}
+ 						{/* A command can take a while (a cleanup looks at every work tree): say that it runs. */}
+ 						{pending && command.isPending ? <p role="status" className="text-caption text-settings-muted">{t("managedRuns.confirm.inProgress")}</p> : null}
+@@ -513,6 +515,21 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	);
+ }
+ 
++// What the workers left to the owner, where the owner approves the result
++// (B12 F80): approving accepts it, so it is read here at the latest.
++function DecisionsToAccept({ decisions }: { decisions: string[] }) {
++	const { t } = useTranslation();
++	return (
++		<div className="mb-3 text-xs">
++			<h3 id="managed-run-decisions-to-accept" className="font-medium text-warning">{t("managedRuns.risk.ownerDecisions")}</h3>
++			<p className="text-muted-foreground">{t("managedRuns.risk.ownerDecisions.hint")}</p>
++			<ul aria-labelledby="managed-run-decisions-to-accept" tabIndex={0} className="mt-1 max-h-48 list-none space-y-1 overflow-y-auto border-l-2 border-warning py-0 pl-3 pr-0 text-foreground">
++				{decisions.map((decision) => <li key={decision} className="break-words">{decision}</li>)}
++			</ul>
++		</div>
++	);
++}
++
+ // The run's workers to look at (B15): a worker's agent stopped in its turn to
+ // ask the owner, an approval of something it wants to run or an answer to its
+ // question, or its open turn shows nothing new (B12 F40). They are answered,
+@@ -863,13 +880,25 @@ function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: stri
+ }
+ 
+ // What the worker said it left open (B12 F69): nothing acts on it, so the
+-// owner has to see it. A long list starts folded.
++// owner has to see it. What it says is the owner's to decide comes first and
++// starts open (B12 F80); a long list of the rest starts folded.
+ function OpenIssues({ issues }: { issues: NonNullable<ManagedRunTask["open_issues"]> }) {
++	const decisions = issues.filter((issue) => issue.owner_decides);
++	const rest = issues.filter((issue) => !issue.owner_decides);
++	return (
++		<>
++			{decisions.length > 0 ? <IssueList issues={decisions} decisions /> : null}
++			{rest.length > 0 ? <IssueList issues={rest} /> : null}
++		</>
++	);
++}
++
++function IssueList({ issues, decisions = false }: { issues: NonNullable<ManagedRunTask["open_issues"]>; decisions?: boolean }) {
+ 	const { t } = useTranslation();
+ 	return (
+-		<details className="mt-1" open={issues.length <= 3}>
+-			<summary className="cursor-pointer text-muted-foreground">{t("managedRuns.task.openIssues", { count: issues.length })}</summary>
+-			<ul className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
++		<details className="mt-1" open={decisions || issues.length <= 3}>
++			<summary className={cn("cursor-pointer", decisions ? "text-warning" : "text-muted-foreground")}>{t(decisions ? "managedRuns.task.ownerDecisions" : "managedRuns.task.openIssues", { count: issues.length })}</summary>
++			<ul className={cn("mt-1 list-none space-y-1 py-0 pl-3 pr-0", decisions ? "border-l-2 border-warning" : "border-l border-border")}>
+ 				{issues.map((issue) => (
+ 					<li key={issue.text} className="break-words">
+ 						{issue.text}
+@@ -906,6 +935,7 @@ function PassedOn({ issues, over }: { issues: ManagedRunPassedIssue[]; over: num
+ 							{issue.severity ? ` [${issue.severity}]` : ""}{issue.place ? ` ${issue.place}` : ""}:{" "}
+ 						</span>
+ 						{issue.text}
++						{issue.owner_decides ? <span className="text-muted-foreground"> {t("managedRuns.task.ownerDecides")}</span> : null}
+ 						<ChangedSince changes={issue.changed_since} />
+ 					</li>
+ 				))}
+@@ -1386,8 +1416,9 @@ function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undef
+ 	const { t } = useTranslation();
+ 	const all = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+ 	// Sentences for the owner, which nothing in the run acts on (B12 F69, F70, F77):
+-	// one below the other, before the short flags.
+-	const told = ([["outside_findings", "managedRuns.risk.outsideFindings"], ["open_issues", "managedRuns.risk.openIssues"],
++	// one below the other, before the short flags. What the workers left to the
++	// owner to decide is the first of them (B12 F80).
++	const told = ([["owner_decisions", "managedRuns.risk.ownerDecisions"], ["outside_findings", "managedRuns.risk.outsideFindings"], ["open_issues", "managedRuns.risk.openIssues"],
+ 		["review_notes", "managedRuns.risk.reviewNotes"]] as const)
+ 		.map(([key, label]) => ({ key, label, values: risk?.[key] ?? [] }))
+ 		.filter((entry) => entry.values.length > 0);
+@@ -1397,9 +1428,9 @@ function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undef
+ 			<h3 className="mb-2 text-xs font-medium">{t("managedRuns.risk.title")}</h3>
+ 			{told.map(({ key, label, values }) => (
+ 				<div key={key} className="mb-3">
+-					<h4 id={`managed-run-risk-${key}`} className="font-medium">{t(label)}</h4>
++					<h4 id={`managed-run-risk-${key}`} className={cn("font-medium", key === "owner_decisions" && "text-warning")}>{t(label)}</h4>
+ 					<p className="text-muted-foreground">{t(`${label}.hint`)}</p>
+-					<ul aria-labelledby={`managed-run-risk-${key}`} className="mt-1 list-none space-y-1 border-l border-border py-0 pl-3 pr-0">
++					<ul aria-labelledby={`managed-run-risk-${key}`} className={cn("mt-1 list-none space-y-1 py-0 pl-3 pr-0", key === "owner_decisions" ? "border-l-2 border-warning" : "border-l border-border")}>
+ 						{values.map((value) => <li key={value} className="break-words">{value}</li>)}
+ 					</ul>
+ 				</div>
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 00dcc5cc10..864cd545d3 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -16,7 +16,7 @@ export type ManagedRunWorkerWait = components["schemas"]["ControllersManagedRunW
+ export type ManagedRunFileChange = { path: string; tasks: string[] };
+ 
+ /** Something another task's worker or review said about a file of this task (engine fact.PassedIssue). */
+-export type ManagedRunPassedIssue = { from: string; by: "worker" | "review"; severity?: string; place?: string; text: string; changed_since?: ManagedRunFileChange[] };
++export type ManagedRunPassedIssue = { from: string; by: "worker" | "review"; severity?: string; place?: string; text: string; owner_decides?: boolean; changed_since?: ManagedRunFileChange[] };
+ 
+ export type ManagedRunCommandType = components["schemas"]["ManagedRunCommandRequest"]["type"];
+ 
+@@ -32,8 +32,8 @@ export type ManagedRunTask = {
+ 	turn_open?: boolean;
+ 	/** Paths the worker asked to change beyond its write scope. */
+ 	scope_extension?: string[];
+-	/** What the attempt's worker said it left open; `earlier` marks what its last report no longer says. */
+-	open_issues?: { text: string; earlier?: boolean; changed_since?: ManagedRunFileChange[] }[];
++	/** What the attempt's worker said it left open; `owner_decides` marks what it says is the owner's to decide, `earlier` what its last report no longer says. */
++	open_issues?: { text: string; owner_decides?: boolean; earlier?: boolean; changed_since?: ManagedRunFileChange[] }[];
+ 	/** What the attempt's worker was told at its start of what other tasks left in the files it may change; passed_over counts what there was more. */
+ 	passed_on?: ManagedRunPassedIssue[];
+ 	passed_over?: number;
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 107b139cea..609f839da0 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3677,6 +3677,8 @@
+ 	"managedRuns.risk.title": "Risikoübersicht",
+ 	"managedRuns.risk.none": "Nichts markiert.",
+ 	"managedRuns.risk.guidance": "Unter dem Leitlinien-Snapshot {{digest}} erstellt.",
++	"managedRuns.risk.ownerDecisions": "Deine Entscheidung nötig",
++	"managedRuns.risk.ownerDecisions.hint": "Laut den Workern musst du über diese Punkte entscheiden. Wenn du das Ergebnis genehmigst, akzeptierst du sie im jetzigen Zustand. Um einen Punkt ändern zu lassen, öffne die genannte Aufgabe erneut.",
+ 	"managedRuns.risk.openIssues": "Von den Workern offen gelassen",
+ 	"managedRuns.risk.openIssues.hint": "Der Lauf bearbeitet diese Punkte nicht. \"changed since\" nennt eine Datei, die spätere Aufgaben danach geändert haben; der Punkt kann also erledigt sein.",
+ 	"managedRuns.risk.outsideFindings": "Fehler in Dateien einer anderen Aufgabe",
+@@ -3707,6 +3709,8 @@
+ 	"managedRuns.task.abandon": "Aufgabe aufgeben",
+ 	"managedRuns.task.approveScope": "Umfang freigeben",
+ 	"managedRuns.task.scopeRequest": "Möchte ändern: {{paths}}",
++	"managedRuns.task.ownerDecisions": "Deine Entscheidung nötig ({{count}})",
++	"managedRuns.task.ownerDecides": "(deine Entscheidung nötig)",
+ 	"managedRuns.task.openIssues": "Vom Worker offen gelassen ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(aus einem früheren Bericht)",
+ 	"managedRuns.task.changedSince": "({{path}} seitdem geändert: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index a7a7c1c742..40c857f8de 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3658,6 +3658,8 @@
+ 	"managedRuns.risk.title": "Risk summary",
+ 	"managedRuns.risk.none": "Nothing flagged.",
+ 	"managedRuns.risk.guidance": "Made under guidance snapshot {{digest}}.",
++	"managedRuns.risk.ownerDecisions": "For you to decide",
++	"managedRuns.risk.ownerDecisions.hint": "The workers say that these are yours to decide. Approving the result accepts them as they are. To have one changed, open the task it names again.",
+ 	"managedRuns.risk.openIssues": "Left open by the workers",
+ 	"managedRuns.risk.openIssues.hint": "The run does not act on these. \"changed since\" names a file that later tasks changed after the worker wrote this, so it may be settled.",
+ 	"managedRuns.risk.outsideFindings": "Defects in another task's files",
+@@ -3688,6 +3690,8 @@
+ 	"managedRuns.task.abandon": "Give up task",
+ 	"managedRuns.task.approveScope": "Approve scope",
+ 	"managedRuns.task.scopeRequest": "Asks to change: {{paths}}",
++	"managedRuns.task.ownerDecisions": "For you to decide ({{count}})",
++	"managedRuns.task.ownerDecides": "(for you to decide)",
+ 	"managedRuns.task.openIssues": "The worker left open ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(from an earlier report)",
+ 	"managedRuns.task.changedSince": "({{path}} changed since: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index df4bc85cb5..3027bd95b8 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3746,6 +3746,8 @@
+ 	"managedRuns.risk.title": "Resumen de riesgos",
+ 	"managedRuns.risk.none": "Nada señalado.",
+ 	"managedRuns.risk.guidance": "Realizado con la instantánea de directrices {{digest}}.",
++	"managedRuns.risk.ownerDecisions": "Te toca decidir",
++	"managedRuns.risk.ownerDecisions.hint": "Según los workers, estos puntos los debes decidir tú. Al aprobar el resultado los aceptas tal como están. Para cambiar uno, vuelve a abrir la tarea indicada.",
+ 	"managedRuns.risk.openIssues": "Pendiente según los workers",
+ 	"managedRuns.risk.openIssues.hint": "La ejecución no actúa sobre estos puntos. \"changed since\" indica un archivo que otras tareas cambiaron después, así que puede estar resuelto.",
+ 	"managedRuns.risk.outsideFindings": "Defectos en archivos de otra tarea",
+@@ -3776,6 +3778,8 @@
+ 	"managedRuns.task.abandon": "Abandonar tarea",
+ 	"managedRuns.task.approveScope": "Aprobar alcance",
+ 	"managedRuns.task.scopeRequest": "Pide cambiar: {{paths}}",
++	"managedRuns.task.ownerDecisions": "Te toca decidir ({{count}})",
++	"managedRuns.task.ownerDecides": "(te toca decidir)",
+ 	"managedRuns.task.openIssues": "El worker dejó pendiente ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(de un informe anterior)",
+ 	"managedRuns.task.changedSince": "({{path}} cambiado después: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index fd7d5c0c7f..3875ba6db8 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3746,6 +3746,8 @@
+ 	"managedRuns.risk.title": "Résumé des risques",
+ 	"managedRuns.risk.none": "Rien à signaler.",
+ 	"managedRuns.risk.guidance": "Réalisé avec l'instantané des consignes {{digest}}.",
++	"managedRuns.risk.ownerDecisions": "À vous de décider",
++	"managedRuns.risk.ownerDecisions.hint": "Selon les workers, ces points relèvent de votre décision. En approuvant le résultat, vous les acceptez en l'état. Pour en faire modifier un, rouvrez la tâche indiquée.",
+ 	"managedRuns.risk.openIssues": "Laissé en suspens par les workers",
+ 	"managedRuns.risk.openIssues.hint": "L'exécution ne traite pas ces points. \"changed since\" indique un fichier que des tâches ont modifié ensuite : le point est peut-être réglé.",
+ 	"managedRuns.risk.outsideFindings": "Défauts dans les fichiers d'une autre tâche",
+@@ -3776,6 +3778,8 @@
+ 	"managedRuns.task.abandon": "Abandonner la tâche",
+ 	"managedRuns.task.approveScope": "Approuver le périmètre",
+ 	"managedRuns.task.scopeRequest": "Demande à modifier : {{paths}}",
++	"managedRuns.task.ownerDecisions": "À vous de décider ({{count}})",
++	"managedRuns.task.ownerDecides": "(à vous de décider)",
+ 	"managedRuns.task.openIssues": "Laissé en suspens par le worker ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(d'un rapport précédent)",
+ 	"managedRuns.task.changedSince": "({{path}} modifié depuis : {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index ad1eceebeb..ffa5997ed9 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3677,6 +3677,8 @@
+ 	"managedRuns.risk.title": "リスクの要約",
+ 	"managedRuns.risk.none": "指摘はありません。",
+ 	"managedRuns.risk.guidance": "指針のスナップショット {{digest}} のもとで行われた作業です。",
++	"managedRuns.risk.ownerDecisions": "あなたが決めること",
++	"managedRuns.risk.ownerDecisions.hint": "作業者が、あなたの判断が必要だと書いたものです。結果を承認すると、今の状態のまま受け入れることになります。変更するには、先頭に示されたタスクを再開してください。",
+ 	"managedRuns.risk.openIssues": "作業者が残した問題",
+ 	"managedRuns.risk.openIssues.hint": "実行はこれらを処理しません。\"changed since\" は、作業者が書いた後に別のタスクが変更したファイルを示します。すでに解決している可能性があります。",
+ 	"managedRuns.risk.outsideFindings": "別のタスクのファイルにある欠陥",
+@@ -3707,6 +3709,8 @@
+ 	"managedRuns.task.abandon": "タスクを断念",
+ 	"managedRuns.task.approveScope": "範囲を承認",
+ 	"managedRuns.task.scopeRequest": "変更を求めているパス: {{paths}}",
++	"managedRuns.task.ownerDecisions": "あなたが決めること ({{count}})",
++	"managedRuns.task.ownerDecides": "(あなたが決めること)",
+ 	"managedRuns.task.openIssues": "作業者が残した問題 ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(以前の報告)",
+ 	"managedRuns.task.changedSince": "({{path}} はその後に変更: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index caef2b579a..61055110fb 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3677,6 +3677,8 @@
+ 	"managedRuns.risk.title": "위험 요약",
+ 	"managedRuns.risk.none": "표시된 항목이 없습니다.",
+ 	"managedRuns.risk.guidance": "지침 스냅숏 {{digest}}로 한 작업입니다.",
++	"managedRuns.risk.ownerDecisions": "직접 정할 것",
++	"managedRuns.risk.ownerDecisions.hint": "작업자가 사용자의 결정이 필요하다고 적은 것입니다. 결과를 승인하면 지금 상태 그대로 받아들이게 됩니다. 바꾸려면 앞에 적힌 태스크를 다시 여세요.",
+ 	"managedRuns.risk.openIssues": "작업자가 남긴 문제",
+ 	"managedRuns.risk.openIssues.hint": "실행은 이 문제들을 처리하지 않습니다. \"changed since\"는 작업자가 적은 뒤에 다른 태스크가 바꾼 파일이라는 뜻이므로, 이미 고쳐졌을 수 있습니다.",
+ 	"managedRuns.risk.outsideFindings": "다른 태스크 파일의 결함",
+@@ -3707,6 +3709,8 @@
+ 	"managedRuns.task.abandon": "태스크 포기",
+ 	"managedRuns.task.approveScope": "범위 승인",
+ 	"managedRuns.task.scopeRequest": "변경을 요청한 경로: {{paths}}",
++	"managedRuns.task.ownerDecisions": "직접 정할 것 ({{count}})",
++	"managedRuns.task.ownerDecides": "(사용자가 정할 것)",
+ 	"managedRuns.task.openIssues": "작업자가 남긴 문제 ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(앞선 보고)",
+ 	"managedRuns.task.changedSince": "({{path}}이(가) 그 뒤에 바뀜: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 10bee74fc4..decd39ad57 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3746,6 +3746,8 @@
+ 	"managedRuns.risk.title": "Resumo de riscos",
+ 	"managedRuns.risk.none": "Nada sinalizado.",
+ 	"managedRuns.risk.guidance": "Feito com o snapshot de diretrizes {{digest}}.",
++	"managedRuns.risk.ownerDecisions": "Você decide",
++	"managedRuns.risk.ownerDecisions.hint": "Segundo os workers, estes pontos dependem da sua decisão. Ao aprovar o resultado, você os aceita como estão. Para mudar um deles, reabra a tarefa indicada.",
+ 	"managedRuns.risk.openIssues": "Deixado em aberto pelos workers",
+ 	"managedRuns.risk.openIssues.hint": "A execução não trata estes pontos. \"changed since\" indica um arquivo que outras tarefas mudaram depois, portanto pode já estar resolvido.",
+ 	"managedRuns.risk.outsideFindings": "Defeitos em arquivos de outra tarefa",
+@@ -3776,6 +3778,8 @@
+ 	"managedRuns.task.abandon": "Desistir da tarefa",
+ 	"managedRuns.task.approveScope": "Aprovar escopo",
+ 	"managedRuns.task.scopeRequest": "Pede para alterar: {{paths}}",
++	"managedRuns.task.ownerDecisions": "Você decide ({{count}})",
++	"managedRuns.task.ownerDecides": "(você decide)",
+ 	"managedRuns.task.openIssues": "O worker deixou em aberto ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(de um relatório anterior)",
+ 	"managedRuns.task.changedSince": "({{path}} alterado depois: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 1f6f1fc486..6b47487ca0 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3659,6 +3659,8 @@
+ 	"managedRuns.risk.title": "风险摘要",
+ 	"managedRuns.risk.none": "没有标记的项目。",
+ 	"managedRuns.risk.guidance": "基于指引快照 {{digest}} 完成。",
++	"managedRuns.risk.ownerDecisions": "需要您决定",
++	"managedRuns.risk.ownerDecisions.hint": "工作者认为这些需要由您决定。批准结果即表示按现状接受。如需更改，请重新打开所写的任务。",
+ 	"managedRuns.risk.openIssues": "工作者留下的问题",
+ 	"managedRuns.risk.openIssues.hint": "运行不会处理这些问题。\"changed since\" 表示写下之后有其他任务更改过该文件，因此问题可能已经解决。",
+ 	"managedRuns.risk.outsideFindings": "其他任务文件中的缺陷",
+@@ -3689,6 +3691,8 @@
+ 	"managedRuns.task.abandon": "放弃任务",
+ 	"managedRuns.task.approveScope": "批准范围",
+ 	"managedRuns.task.scopeRequest": "请求修改: {{paths}}",
++	"managedRuns.task.ownerDecisions": "需要您决定（{{count}}）",
++	"managedRuns.task.ownerDecides": "（需要您决定）",
+ 	"managedRuns.task.openIssues": "工作者留下的问题（{{count}}）",
+ 	"managedRuns.task.openIssues.earlier": "（来自更早的报告）",
+ 	"managedRuns.task.changedSince": "（{{path}} 之后被更改：{{tasks}}）",

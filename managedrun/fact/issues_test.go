@@ -7,6 +7,16 @@ import (
 	"testing"
 )
 
+// said are open issues as a report says them; one that starts with "!" is for
+// the owner to decide.
+func said(texts ...string) (out []OpenIssue) {
+	for _, s := range texts {
+		text, decide := strings.CutPrefix(s, "!")
+		out = append(out, OpenIssue{Text: text, Decide: decide})
+	}
+	return out
+}
+
 func TestReportedIssues(t *testing.T) {
 	for _, tt := range []struct {
 		name, status, report string
@@ -22,31 +32,41 @@ func TestReportedIssues(t *testing.T) {
 		{"a dispute along with finished work", ReportDone, `{"open_issues":["o"],"contract_concerns":[{"artifact":"F2","problem":"wrong"},{"artifact":"A1","problem":"odd"},"loose"]}`,
 			[]string{"o", "A1: odd", "loose"}},
 		{"nothing", ReportDone, `{"open_issues":[],"contract_concerns":[]}`, nil},
+		{"for the owner to decide", ReportDone, `{"owner_decisions":["REQ-05 is not kept"," a\n b "],"open_issues":["o"],"contract_concerns":[{"artifact":"A1","problem":"odd"}]}`,
+			[]string{"!REQ-05 is not kept", "!a b", "o", "A1: odd"}},
+		{"a decision said twice", ReportDone, `{"open_issues":["x","y"],"owner_decisions":["x"]}`, []string{"!x", "y"}},
+		{"one decision without a list", ReportBlocked, `{"owner_decisions":"which one"}`, []string{"!which one"}},
+		{"no decision", ReportDone, `{"owner_decisions":[],"open_issues":["o"]}`, []string{"o"}},
+		{"no list of decisions", ReportDone, `{"owner_decisions":null,"open_issues":["o"]}`, []string{"o"}},
 		{"empty object", ReportDone, `{"open_issues":[{}]}`, nil},
 		{"no report", ReportDone, ``, nil},
 		{"not JSON", ReportDone, `oops`, nil},
 	} {
-		if got := ReportedIssues(tt.status, json.RawMessage(tt.report), map[string]bool{"F2": true}); !reflect.DeepEqual(got, tt.want) {
-			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		if got := ReportedIssues(tt.status, json.RawMessage(tt.report), map[string]bool{"F2": true}); !reflect.DeepEqual(got, said(tt.want...)) {
+			t.Errorf("%s: %+v, want %+v", tt.name, got, said(tt.want...))
 		}
 	}
 	var many []string
 	for i := 0; i < 30; i++ {
 		many = append(many, strings.Repeat("가", 600)+string(rune('a'+i)), strings.Repeat("x", i+1))
 	}
-	raw, _ := json.Marshal(map[string]any{"open_issues": many})
+	raw, _ := json.Marshal(map[string]any{"open_issues": many, "owner_decisions": []string{"the owner's"}})
 	got := ReportedIssues(ReportDone, raw, nil)
-	if len(got) != maxOpenIssues || len([]rune(got[0])) != maxOpenIssueText+1 {
-		t.Fatalf("%d issues, the first of %d characters", len(got), len([]rune(got[0])))
+	// What the owner has to decide is not what is left out of a long list.
+	if len(got) != maxOpenIssues || got[0].Text != "the owner's" || !got[0].Decide || len([]rune(got[1].Text)) != maxOpenIssueText+1 || got[1].Decide {
+		t.Fatalf("%d issues, the first %+v, the second of %d characters", len(got), got[0], len([]rune(got[1].Text)))
 	}
 }
 
-// A report says what is left open only when it has the list, were it empty.
-func TestListsIssues(t *testing.T) {
-	for report, want := range map[string]bool{`{"open_issues":[]}`: true, `{"open_issues":["a"]}`: true, `{"open_issues":"a"}`: true,
-		`{"open_issues":null}`: false, `{"summary":"s"}`: false, `oops`: false, ``: false} {
-		if got := listsIssues(json.RawMessage(report)); got != want {
-			t.Errorf("%q: %v", report, got)
+// A report says what is left open only when it has the list, were it empty,
+// and each of the two lists speaks for itself only.
+func TestNotReplaced(t *testing.T) {
+	for report, want := range map[string][]string{`{"open_issues":[]}`: {"!d"}, `{"open_issues":["a"]}`: {"!d"}, `{"open_issues":"a"}`: {"!d"},
+		`{"open_issues":null}`: {"!d", "o"}, `{"summary":"s"}`: {"!d", "o"}, `oops`: {"!d", "o"}, ``: {"!d", "o"},
+		`{"owner_decisions":[]}`: {"o"}, `{"owner_decisions":["x"],"open_issues":null}`: {"o"}, `{"owner_decisions":null,"open_issues":[]}`: {"!d"},
+		`{"owner_decisions":[],"open_issues":[]}`: nil} {
+		if got := notReplaced(said("!d", "o"), json.RawMessage(report)); !reflect.DeepEqual(got, said(want...)) {
+			t.Errorf("%q: %+v, want %+v", report, got, said(want...))
 		}
 	}
 }
@@ -66,6 +86,8 @@ func TestDeriveOpenIssuesAfterAnInstruction(t *testing.T) {
 		{"told", `{"open_issues":["b is still open"]}`, true, []OpenIssue{{Text: "b is still open"}}},
 		{"told, nothing left", `{"open_issues":[]}`, true, nil},
 		{"told, no list", `{"summary":"s"}`, true, []OpenIssue{{Text: "a", Earlier: true}, {Text: "b", Earlier: true}}},
+		{"told, one is the owner's now", `{"open_issues":[],"owner_decisions":["b"]}`, true, []OpenIssue{{Text: "b", Decide: true}}},
+		{"not told, one is the owner's now", `{"open_issues":["a"],"owner_decisions":["b"]}`, false, []OpenIssue{{Text: "b", Decide: true}, {Text: "a"}}},
 		{"not told", `{"open_issues":["b is still open"]}`, false, []OpenIssue{{Text: "b is still open"}, {Text: "a", Earlier: true}, {Text: "b", Earlier: true}}},
 	} {
 		p, l := onePlan(), newLedger(t)
@@ -97,17 +119,25 @@ func TestBlockingFindings(t *testing.T) {
 }
 
 func TestMergeIssues(t *testing.T) {
-	one := mergeIssues(nil, []string{"a", "b"})
-	two := mergeIssues(one, []string{"b", "c"})
+	one := mergeIssues(nil, said("a", "b"))
+	two := mergeIssues(one, said("b", "c"))
 	if want := []OpenIssue{{Text: "b"}, {Text: "c"}, {Text: "a", Earlier: true}}; !reflect.DeepEqual(two, want) {
 		t.Fatalf("%+v, want %+v", two, want)
 	}
 	// One that comes back is open again, not a thing of the past.
-	if three := mergeIssues(two, []string{"a"}); !reflect.DeepEqual(three[0], OpenIssue{Text: "a"}) || len(three) != 3 {
+	if three := mergeIssues(two, said("a")); !reflect.DeepEqual(three[0], OpenIssue{Text: "a"}) || len(three) != 3 {
 		t.Fatalf("%+v", three)
 	}
 	if got := mergeIssues(nil, nil); got != nil {
 		t.Fatalf("%+v", got)
+	}
+	// What is the owner's to decide stays it, said again or not.
+	now := said("a", "c")
+	if got, want := mergeIssues(said("!a", "!b", "c"), now), []OpenIssue{{Text: "a", Decide: true}, {Text: "c"}, {Text: "b", Decide: true, Earlier: true}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v, want %+v", got, want)
+	}
+	if !reflect.DeepEqual(now, said("a", "c")) {
+		t.Fatalf("the report's list was changed: %+v", now)
 	}
 }
 

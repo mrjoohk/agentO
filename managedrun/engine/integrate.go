@@ -527,7 +527,11 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 			if len(is.Since) > 0 {
 				text += " (changed since: " + fact.ChangedSince(is.Since) + ")"
 			}
-			ev.OpenIssues = append(ev.OpenIssues, text)
+			if is.Decide {
+				ev.OwnerDecisions = append(ev.OwnerDecisions, text)
+			} else {
+				ev.OpenIssues = append(ev.OpenIssues, text)
+			}
 		}
 		var err error
 		if ev.OutsideFindings, err = c.findingLines(ctx, outsideOf(st, pt.ID), m.CurrentTip(), func(d review.Finding) string {

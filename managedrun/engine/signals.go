@@ -486,7 +486,11 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 		in.PassedOn, in.PassedOver = append(slices.Clone(tv.PassedOn), passed...), tv.PassedOver+over
 	}
 	for _, is := range tv.OpenIssues {
-		in.OpenIssues = append(in.OpenIssues, is.Text)
+		if is.Decide {
+			in.OwnerDecisions = append(in.OwnerDecisions, is.Text)
+		} else {
+			in.OpenIssues = append(in.OpenIssues, is.Text)
+		}
 	}
 	if rf, ok := st.lastRouteFact(tv); ok {
 		pl, _ := fact.Decode[fact.RouteDecidedPayload](rf)

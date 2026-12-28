@@ -15,6 +15,12 @@ import (
 // OpenIssue is one of them.
 type OpenIssue struct {
 	Text string `json:"text"`
+	// Decide is true for what the worker says the owner has to decide before
+	// the result is applied (owner_decisions of its report): a requirement not
+	// kept as it is written, a choice between two that contradict each other,
+	// something that behaves otherwise than before. It is the worker's word,
+	// which the host does not guess from the sentence (B12 F80).
+	Decide bool `json:"owner_decides,omitempty"`
 	// Earlier is true for one of an earlier report of the attempt that the
 	// last report does not repeat: it may have been settled since, and the
 	// worker did not say so. A worker that was asked for the whole list
@@ -54,6 +60,8 @@ type PassedIssue struct {
 	Text     string `json:"text"`
 	// Since is as in OpenIssue, for what the attempt's base holds.
 	Since []FileChange `json:"changed_since,omitempty"`
+	// Decide is as in OpenIssue.
+	Decide bool `json:"owner_decides,omitempty"`
 }
 
 // String is the issue on one line: "T01's review [major] src/a.go:12: rounds
@@ -67,6 +75,9 @@ func (p PassedIssue) String() string {
 		s += " " + p.Place
 	}
 	s += ": " + p.Text
+	if p.Decide {
+		s += " (for the owner to decide)"
+	}
 	if len(p.Since) > 0 {
 		s += " (changed since: " + ChangedSince(p.Since) + ")"
 	}
@@ -90,20 +101,23 @@ const (
 )
 
 // ReportedIssues reads the open issues of a completion report: its
-// open_issues, and, when the work is reported done, its contract_concerns.
+// owner_decisions, its open_issues, and, when the work is reported done, its
+// contract_concerns.
 // Those of a blocked report are a contract defect or a dispute, which the run
 // decides on; a finished task's nobody would see. Those about one of the
 // review findings that hold the task (findings, by ID) are a dispute in either
 // report, which the next review judges.
-func ReportedIssues(status string, report json.RawMessage, findings map[string]bool) []string {
+func ReportedIssues(status string, report json.RawMessage, findings map[string]bool) []OpenIssue {
 	var rep struct {
-		Open     json.RawMessage `json:"open_issues"`
-		Concerns json.RawMessage `json:"contract_concerns"`
+		Decisions json.RawMessage `json:"owner_decisions"`
+		Open      json.RawMessage `json:"open_issues"`
+		Concerns  json.RawMessage `json:"contract_concerns"`
 	}
 	if len(report) == 0 || json.Unmarshal(report, &rep) != nil {
 		return nil
 	}
-	items := listed(rep.Open)
+	decisions := listed(rep.Decisions)
+	items := append(slices.Clone(decisions), listed(rep.Open)...)
 	if status == ReportDone {
 		for _, raw := range listed(rep.Concerns) {
 			var about struct {
@@ -114,23 +128,39 @@ func ReportedIssues(status string, report json.RawMessage, findings map[string]b
 			}
 		}
 	}
-	var out []string
-	for _, raw := range items {
-		if text := issueText(raw); text != "" && !slices.Contains(out, text) && len(out) < maxOpenIssues {
-			out = append(out, text)
+	var out []OpenIssue
+	for i, raw := range items {
+		if text := issueText(raw); text != "" && !hasIssue(out, text) && len(out) < maxOpenIssues {
+			out = append(out, OpenIssue{Text: text, Decide: i < len(decisions)})
 		}
 	}
 	return out
 }
 
-// listsIssues reports whether a completion report has a list of open issues,
-// were it an empty one: a report that is not in the format says nothing about
-// what is still open.
-func listsIssues(report json.RawMessage) bool {
+func hasIssue(is []OpenIssue, text string) bool {
+	return slices.ContainsFunc(is, func(i OpenIssue) bool { return i.Text == text })
+}
+
+// notReplaced are the open issues that stay when the report of a worker that
+// was asked for the whole of both lists comes in: those of a list the report
+// has, were it an empty one, are gone. A report without the list says nothing
+// about what is still open.
+func notReplaced(is []OpenIssue, report json.RawMessage) []OpenIssue {
 	var rep struct {
-		Open json.RawMessage `json:"open_issues"`
+		Decisions json.RawMessage `json:"owner_decisions"`
+		Open      json.RawMessage `json:"open_issues"`
 	}
-	return json.Unmarshal(report, &rep) == nil && len(rep.Open) > 0 && string(rep.Open) != "null"
+	if json.Unmarshal(report, &rep) != nil {
+		return is
+	}
+	has := func(list json.RawMessage) bool { return len(list) > 0 && string(list) != "null" }
+	var out []OpenIssue
+	for _, i := range is {
+		if i.Decide && !has(rep.Decisions) || !i.Decide && !has(rep.Open) {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 // blockingFindings are the IDs of the findings of a review that hold the task
@@ -294,15 +324,15 @@ func addChange(cs []FileChange, path, task string) []FileChange {
 }
 
 // mergeIssues is the attempt's open issues after another report: what it says,
-// then what earlier reports said and it does not repeat (before).
-func mergeIssues(before []OpenIssue, now []string) []OpenIssue {
-	var out []OpenIssue
-	for _, text := range now {
-		out = append(out, OpenIssue{Text: text})
-	}
+// then what earlier reports said and it does not repeat (before). What was
+// for the owner to decide stays so when it is said again without that.
+func mergeIssues(before, now []OpenIssue) []OpenIssue {
+	out := slices.Clone(now)
 	for _, is := range before {
-		if !slices.Contains(now, is.Text) {
-			out = append(out, OpenIssue{Text: is.Text, Earlier: true})
+		if i := slices.IndexFunc(out, func(o OpenIssue) bool { return o.Text == is.Text }); i >= 0 {
+			out[i].Decide = out[i].Decide || is.Decide
+		} else {
+			out = append(out, OpenIssue{Text: is.Text, Decide: is.Decide, Earlier: true})
 		}
 	}
 	return out

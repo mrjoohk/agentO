@@ -99,7 +99,7 @@ func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv
 			if !slices.ContainsFunc(files, func(p string) bool { return fact.NamesFile(w.Text, p) }) {
 				continue
 			}
-			is := fact.PassedIssue{From: w.from, By: fact.ByWorker, Text: w.Text}
+			is := fact.PassedIssue{From: w.from, By: fact.ByWorker, Text: w.Text, Decide: w.Decide}
 			for _, ch := range w.Since {
 				var by []string
 				for _, t := range ch.Tasks {

@@ -966,11 +966,11 @@ func (d *deriver) applyTask(f Fact) {
 		}
 		t.TurnOpen, t.LastReport, t.ScopeExtension = false, pl.Status, pl.ScopeExtension
 		said := ReportedIssues(pl.Status, pl.Report, d.blocking[t.ID])
-		if d.openTold[t.ID] && listsIssues(pl.Report) {
-			t.OpenIssues = mergeIssues(nil, said)
-		} else {
-			t.OpenIssues = mergeIssues(t.OpenIssues, said)
+		before := t.OpenIssues
+		if d.openTold[t.ID] {
+			before = notReplaced(before, pl.Report)
 		}
+		t.OpenIssues = mergeIssues(before, said)
 		delete(d.openTold, t.ID)
 		t.AgentStopped = pl.Stopped == StoppedAgent
 		if limit := t.LimitKey(); pl.Signal == "quota" && limit != "" {

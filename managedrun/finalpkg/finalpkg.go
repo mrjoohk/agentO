@@ -46,8 +46,10 @@ type TaskEvidence struct {
 	Preexisting        []string
 	ManualCriteria     []string
 	ReusedValidations  []string
-	// OpenIssues are what the worker said it left open, in its order.
-	OpenIssues []string
+	// OwnerDecisions are what the worker said the owner has to decide, and
+	// OpenIssues what else it said it left open, in its order.
+	OwnerDecisions []string
+	OpenIssues     []string
 	// OutsideFindings are defects the task's reviews found in what another
 	// task made: "<path>:<line> (<task>) [<severity>] <claim>".
 	OutsideFindings []string
@@ -96,9 +98,10 @@ type Risk struct {
 	// Abandoned lists tasks the owner gave up (or that depended on one),
 	// with their requirement IDs: what this package does not deliver.
 	Abandoned []string `json:"abandoned_tasks"`
-	// OpenIssues, OutsideFindings and ReviewNotes came later (B12 F69, F70,
-	// F77). Without any they are left out, so that a package without them, and
-	// every one built before, has the digest it had.
+	// OwnerDecisions, OpenIssues, OutsideFindings and ReviewNotes came later
+	// (B12 F80, F69, F70, F77). Without any they are left out, so that a package
+	// without them, and every one built before, has the digest it had.
+	OwnerDecisions  []string `json:"owner_decisions,omitempty"`
 	OpenIssues      []string `json:"open_issues,omitempty"`
 	OutsideFindings []string `json:"outside_findings,omitempty"`
 	ReviewNotes     []string `json:"review_notes,omitempty"`
@@ -161,6 +164,7 @@ func Build(in Input) (Package, error) {
 		r.ManualCriteria = append(r.ManualCriteria, prefixed(t.TaskID, t.ManualCriteria)...)
 		r.ScopeExtensions = append(r.ScopeExtensions, prefixed(t.TaskID, t.ScopeExtensions)...)
 		r.ReusedValidations = append(r.ReusedValidations, prefixed(t.TaskID, t.ReusedValidations)...)
+		r.OwnerDecisions = append(r.OwnerDecisions, prefixed(t.TaskID, t.OwnerDecisions)...)
 		r.OpenIssues = append(r.OpenIssues, prefixed(t.TaskID, t.OpenIssues)...)
 		r.OutsideFindings = append(r.OutsideFindings, prefixed(t.TaskID, t.OutsideFindings)...)
 		r.ReviewNotes = append(r.ReviewNotes, prefixed(t.TaskID, t.ReviewNotes)...)
@@ -185,6 +189,7 @@ func Build(in Input) (Package, error) {
 	r.ReusedValidations = sortedOrEmpty(r.ReusedValidations)
 	r.ReviewIndependence = sortedOrEmpty(r.ReviewIndependence)
 	r.Abandoned = sortedOrEmpty(r.Abandoned)
+	sort.Strings(r.OwnerDecisions)
 	sort.Strings(r.OpenIssues)
 	sort.Strings(r.OutsideFindings)
 	sort.Strings(r.ReviewNotes)
@@ -227,6 +232,7 @@ func Render(p Package) string {
 		title string
 		items []string
 	}{
+		{"소유자가 정할 것(작업자가 적음, 적용하면 지금 상태 그대로 받아들임)", p.Risk.OwnerDecisions},
 		{"작업자가 남긴 문제(확인하지 못한 것 포함)", p.Risk.OpenIssues},
 		{"다른 태스크의 결함(리뷰가 찾음)", p.Risk.OutsideFindings},
 		{"승인한 리뷰의 가벼운 지적(고치지 않음)", p.Risk.ReviewNotes},

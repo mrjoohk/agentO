@@ -25,10 +25,10 @@ TMP="${TMPDIR:-/c/Users/$USERNAME/AppData/Local/Temp}"
 DIR="$TMP/ao-pkg-check-$(date +%Y%m%d-%H%M%S)"
 G="git -c safe.directory=* -c core.autocrlf=false -c core.safecrlf=false -c user.name=pkg -c user.email=pkg@example.invalid"
 
-# The order the patches were made in. b18 and later are numbered; the first
-# seven are not.
+# The order the patches were made in. b18 and later are numbered (b100
+# comes after b99: sorted by number, not by name); the first seven are not.
 ORDER="b01_managedrun_sqlite b15a_managedrun_session_port b15b_managedrun_rotation_prompter b16_managedrun_daemon_api b12prep_worker_permission_mode f14_managedrun_no_escalation b17_managedrun_host_capacity"
-ORDER="$ORDER $(ls "$PATCHES" | grep -E '^b(1[89]|[2-9][0-9])_' | sed 's/\.patch$//' | sort)"
+ORDER="$ORDER $(ls "$PATCHES" | grep -E '^b(1[89]|[2-9][0-9]|[1-9][0-9]{2})_' | sed 's/\.patch$//' | sort -V)"
 
 cleanup() {
   if [ "${KEEP:-0}" != "1" ] && [ -d "$DIR" ]; then

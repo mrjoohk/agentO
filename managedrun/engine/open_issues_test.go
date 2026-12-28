@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -160,5 +161,53 @@ func TestE2EWorkerIsToldToKeepOffTheDesktop(t *testing.T) {
 		if !strings.Contains(s.Instruction, "사용자의 브라우저와 데스크톱을 열거나 조작하지 마라") || !strings.Contains(s.Instruction, "open_issues는 소유자가 최종 패키지에서 그대로 읽는다") {
 			t.Errorf("turn %d is not told:\n%s", i, s.Instruction)
 		}
+	}
+}
+
+// What a worker says the owner has to decide is kept apart from what else it
+// left open (B12 F80): first in the final package, and marked for the worker
+// that may change the file, which is not to decide it. A repair shows the
+// worker both lists, and the next report stands for both.
+func TestE2EOwnerDecisionsAreKeptApart(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	report := func(text string, decisions, issues []string) script {
+		return func(turn int, req engine.WorkerRequest) engine.WorkerOutcome {
+			out := done(writes(map[string]string{"src/t01.txt": text}))(turn, req)
+			out.Report, _ = json.Marshal(map[string]any{"status": "done", "summary": "s", "owner_decisions": decisions, "open_issues": issues})
+			return out
+		}
+	}
+	w.worker.scripts["T01"] = turns(report("2+2=4\n", []string{"src/t01.txt:1 is not what REQ-1 says", "an old choice"}, []string{"not looked at"}),
+		report("2+2=4\nwhy\n", []string{"src/t01.txt:1 is not what REQ-1 says"}, []string{"not looked at", "src/t01.txt is short"}))
+	w.reviewer.fn = says([]review.Finding{{ID: "F1", Severity: review.SevMajor, Path: "src/t01.txt", Line: 1, Quote: "2+2=4", Claim: "say why"}}, nil)
+	w.worker.scripts["T02"] = done(writes(map[string]string{"src/t02.txt": "1+1=2\n"}))
+	t2 := task("T02", "add 1+1", "src/t01.txt", "src/t02.txt")
+	t2.DependsOn = []plan.Dependency{{Task: "T01", Kind: plan.DepOrder}}
+	run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt"), t2))
+	pr := w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	if again := w.worker.sends("T01")[1].Instruction; !strings.Contains(again, "owner_decisions에 적은 것\n") || !strings.Contains(again, "\n- src/t01.txt:1 is not what REQ-1 says\n- an old choice\n\n## 지금까지 open_issues에 적은 것\n") ||
+		!strings.Contains(again, "\n- not looked at\n") {
+		t.Errorf("the repair:\n%s", again)
+	}
+	want := []fact.OpenIssue{{Text: "src/t01.txt:1 is not what REQ-1 says", Decide: true}, {Text: "not looked at"}, {Text: "src/t01.txt is short"}}
+	got := pr.Task("T01").OpenIssues
+	for i := range got {
+		got[i].Since = nil
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("T01 left %+v, want %+v", got, want)
+	}
+	if told := pr.Task("T02").PassedOn; len(told) != 2 || !told[0].Decide || told[1].Decide || told[0].String() != "T01's worker: src/t01.txt:1 is not what REQ-1 says (for the owner to decide)" {
+		t.Errorf("T02 was told %+v", told)
+	}
+	if first := w.worker.sends("T02")[0].Instruction; !strings.Contains(first, "- T01 작업자: src/t01.txt:1 is not what REQ-1 says (소유자가 정할 것)\n") {
+		t.Errorf("the instruction of T02:\n%s", first)
+	}
+	risk := packageRisk(t, w, run)
+	if d, o := strings.Join(risk["owner_decisions"], "|"), strings.Join(risk["open_issues"], "|"); d != "T01: src/t01.txt:1 is not what REQ-1 says" || o != "T01: not looked at|T01: src/t01.txt is short" {
+		t.Errorf("to decide: %q, left open: %q", d, o)
 	}
 }

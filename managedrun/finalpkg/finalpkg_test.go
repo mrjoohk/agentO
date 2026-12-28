@@ -97,7 +97,7 @@ func TestGuidanceDigestIsPartOfThePackage(t *testing.T) {
 func TestRenderShowsNone(t *testing.T) {
 	p, _ := Build(Input{RunID: "r1", Tip: "t", Items: []ItemRef{{TaskID: "T01", Commit: "c"}}})
 	txt := Render(p)
-	if strings.Count(txt, ": 없음") != 15 {
+	if strings.Count(txt, ": 없음") != 16 {
 		t.Fatalf("every empty risk item must read 없음:\n%s", txt)
 	}
 	b, _ := json.Marshal(p.Risk)
@@ -113,7 +113,7 @@ func TestRenderShowsNone(t *testing.T) {
 func TestOpenIssuesAndOutsideFindings(t *testing.T) {
 	plain, _ := Build(input())
 	raw, _ := json.Marshal(plain)
-	if strings.Contains(string(raw), "open_issues") || strings.Contains(string(raw), "outside_findings") || strings.Contains(string(raw), "review_notes") {
+	if strings.Contains(string(raw), "open_issues") || strings.Contains(string(raw), "outside_findings") || strings.Contains(string(raw), "review_notes") || strings.Contains(string(raw), "owner_decisions") {
 		t.Fatalf("empty lists are in the package: %s", raw)
 	}
 	in := input()
@@ -137,8 +137,22 @@ func TestOpenIssuesAndOutsideFindings(t *testing.T) {
 	if Verify(tampered) {
 		t.Fatal("a package with its review notes taken out verified")
 	}
+	// What the owner has to decide comes first (B12 F80).
+	in.Tasks[0].OwnerDecisions = []string{"a choice", "REQ-05 is not kept"}
+	with, err := Build(in)
+	if err != nil || with.Digest == p.Digest || !Verify(with) || strings.Join(with.Risk.OwnerDecisions, "|") != "T02: REQ-05 is not kept|T02: a choice" {
+		t.Fatalf("digest %s, without a decision %s, %q, %v", with.Digest, p.Digest, with.Risk.OwnerDecisions, err)
+	}
+	tampered = with
+	tampered.Risk.OwnerDecisions = nil
+	if Verify(tampered) {
+		t.Fatal("a package with its decisions taken out verified")
+	}
+	if txt := Render(with); !strings.Contains(txt, "위험 요약\n- 소유자가 정할 것(작업자가 적음, 적용하면 지금 상태 그대로 받아들임):\n  - T02: REQ-05 is not kept\n  - T02: a choice\n- 작업자가 남긴 문제") {
+		t.Errorf("the decisions are not first:\n%s", txt)
+	}
 	txt := Render(p)
-	for _, want := range []string{"T02: the screen was not looked at", "T02: src/a.js:3 (from T01) [major] rounds down",
+	for _, want := range []string{"소유자가 정할 것(작업자가 적음, 적용하면 지금 상태 그대로 받아들임): 없음", "T02: the screen was not looked at", "T02: src/a.js:3 (from T01) [major] rounds down",
 		"승인한 리뷰의 가벼운 지적(고치지 않음):\n  - T02: src/b.js:7 [minor] slow for long input"} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("render lacks %q:\n%s", want, txt)

@@ -425,6 +425,42 @@ func TestBriefOpenIssues(t *testing.T) {
 	if b := BuildRepairBrief(in); strings.Contains(b.Text, "open_issues에 적은 것") {
 		t.Fatalf("nothing left open:\n%s", b.Text)
 	}
+
+	// What it says the owner has to decide is a list of its own (B12 F80).
+	in.OwnerDecisions, in.OpenIssues = []string{"REQ-05 is not kept"}, []string{"not looked at in a browser"}
+	for _, action := range []string{fact.ActRepair, fact.ActRequestReport} {
+		in.Action = action
+		if b := BuildRepairBrief(in); !strings.Contains(b.Text, "## 지금까지 owner_decisions에 적은 것\n이번 보고의 owner_decisions가 이 목록을 통째로 대신한다") ||
+			!strings.Contains(b.Text, "\n- REQ-05 is not kept\n\n## 지금까지 open_issues에 적은 것\n") || !strings.Contains(b.Text, "\n- not looked at in a browser\n\n## 보고 형식\n") {
+			t.Fatalf("%s:\n%s", action, b.Text)
+		}
+	}
+	in.Action, in.OpenIssues = fact.ActRepair, nil
+	if b := BuildRepairBrief(in); strings.Contains(b.Text, "open_issues에 적은 것") || !strings.Contains(b.Text, "## 지금까지 owner_decisions에 적은 것") {
+		t.Fatalf("only a decision:\n%s", b.Text)
+	}
+	for i := 0; i < 100; i++ {
+		in.OwnerDecisions = append(in.OwnerDecisions, strings.Repeat("라", 500))
+	}
+	if b := BuildRepairBrief(in); !b.Short || b.Bytes > MaxBriefBytes || strings.Contains(b.Text, "## 지금까지 owner_decisions에 적은 것") || in.OwnerDecisions[1] != strings.Repeat("라", 500) {
+		t.Fatalf("short %v, %d bytes, the input's %q", b.Short, b.Bytes, in.OwnerDecisions[1])
+	}
+	in.OwnerDecisions = in.OwnerDecisions[:12]
+	if b := BuildRepairBrief(in); b.Short || !strings.Contains(b.Text, "- 라") || in.OwnerDecisions[1] != strings.Repeat("라", 500) {
+		t.Fatalf("a list that fits when it is cut: short %v, %d bytes", b.Short, b.Bytes)
+	}
+}
+
+// The report asks for what the owner has to decide apart from the rest (B12
+// F80), and says what belongs there.
+func TestReportFormatAsksForDecisions(t *testing.T) {
+	f := ReportFormat("")
+	for _, want := range []string{`"owner_decisions":[],"open_issues":[]`, "owner_decisions는 소유자가 결과를 적용하기 전에 정해야 하는 것", "확인하지 못한 것과 참고할 말은 여기에 적지 마라",
+		"완료 조건을 지킨 것이 되지는 않는다", "owner_decisions에 적은 것은 되풀이하지 마라"} {
+		if !strings.Contains(f, want) {
+			t.Errorf("the format lacks %q:\n%s", want, f)
+		}
+	}
 }
 
 // What other tasks left in the task's files goes into the instruction of a
@@ -438,6 +474,13 @@ func TestBriefPassedOn(t *testing.T) {
 	if !strings.Contains(b.Text, "## 다른 태스크가 남긴 문제\n") || !strings.Contains(b.Text, "지시가 아니며") ||
 		!strings.Contains(b.Text, "- T01 리뷰 [major] m.py:5: rounds down\n- T03 작업자: m.py has no unit (그 뒤에 바뀜: m.py ← T04, T05)\n- (3개는 생략. 소유자가 본다)\n") {
 		t.Fatalf("the brief:\n%s", b.Text)
+	}
+	if strings.Contains(b.Text, "소유자가 정할 것") {
+		t.Fatalf("nothing is the owner's to decide:\n%s", b.Text)
+	}
+	if text := WritePassedOn([]fact.PassedIssue{{From: "T03", By: fact.ByWorker, Text: "m.py rounds half up", Decide: true, Since: []fact.FileChange{{Path: "m.py", Tasks: []string{"T04"}}}}, {From: "T03", By: fact.ByWorker, Text: "m.py is slow"}}, 0); !strings.Contains(text, "\"소유자가 정할 것\"이라고 표시된 것은") ||
+		!strings.Contains(text, "\n- T03 작업자: m.py rounds half up (소유자가 정할 것) (그 뒤에 바뀜: m.py ← T04)\n- T03 작업자: m.py is slow\n") {
+		t.Fatalf("a decision passed on:\n%s", text)
 	}
 	if text := WritePassedOn(nil, 0); text != "" {
 		t.Fatalf("nothing passed on: %q", text)
