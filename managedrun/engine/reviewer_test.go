@@ -11,6 +11,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/quota"
+	"github.com/aoagents/agent-orchestrator/managedrun/review"
 )
 
 // reviewed is a world with several reviewers. review-a is of worker-cli's
@@ -122,6 +123,30 @@ func TestE2EReviewerModelIsRecorded(t *testing.T) {
 		}
 		if got := independenceOf(t, w, run); got != "T01: different_provider: worker worker-cli (openai), reviewer "+tc.pkg {
 			t.Errorf("%s: package says %q", name, got)
+		}
+	}
+}
+
+// B12 F79: that a reviewer's session had to be asked for its result once more
+// stays in the record of the review, with what it said instead.
+func TestE2EReviewAskedAgainIsRecorded(t *testing.T) {
+	const said = "I'm now writing up three smaller findings."
+	for _, again := range []string{said, ""} {
+		w := newWorld(t, 0, nil)
+		w.worker.scripts["T01"] = done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))
+		w.reviewer.fn = func(int, engine.ReviewRequest) review.Result {
+			return review.Result{Verdict: review.VerdictApprove, Findings: []review.Finding{}, AskedAgain: again}
+		}
+		run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt")))
+		if pr := w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+			t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+		}
+		fs := w.factsOf(run, fact.ReviewCompleted)
+		if len(fs) != 1 {
+			t.Fatalf("%d reviews recorded", len(fs))
+		}
+		if pl := payload[fact.ReviewCompletedPayload](t, fs[0]); !pl.Valid || pl.AskedAgain != again || strings.Contains(string(fs[0].Payload), "asked_again") != (again != "") {
+			t.Fatalf("asked again %q: %s", again, fs[0].Payload)
 		}
 	}
 }

@@ -11,6 +11,7 @@ package clireview
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -20,7 +21,9 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
+	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
+	"github.com/aoagents/agent-orchestrator/managedrun/planner"
 	"github.com/aoagents/agent-orchestrator/managedrun/review"
 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
 )
@@ -46,7 +49,27 @@ type Command struct {
 	// DropEnv are variables the program does not get: they would win over
 	// its arguments.
 	DropEnv []string
+	// StartAs is the option that starts the program's conversation under a
+	// UUID of the caller's, CarryOn the one that carries that conversation on
+	// in another run. With both, a run that ends without what it was asked
+	// for is asked for it once more (ask).
+	StartAs, CarryOn string
 }
+
+// SessionNote ends every brief: how a headless session ends. Claude Code
+// itself reminds its agent, after a while without a word to the user, to say
+// what it is doing; an agent that says it in a message of its own has ended
+// the session with that (B12 F79).
+const SessionNote = "\n## This session\n\n" +
+	"Nobody reads along. The first message of yours that calls no tool ends the session, and only that message is sure to be read: " +
+	"it has to be your whole answer, with the JSON object. So write no progress note in a message of its own. " +
+	"If something in the session asks you to say what you are doing, say it together with your next tool call and go on.\n"
+
+// AskAgain is what a conversation that ended without its JSON object is told
+// when it is carried on.
+const AskAgain = "Your last message called no tool, so it ended the session, and it holds no JSON object of the form the instructions ask for. " +
+	"Go on from where you stopped: finish what you still have to look at, then give your whole answer, ending with that JSON object. " +
+	"What you found so far belongs in it. All the rules from before still hold."
 
 // ReadTools are the tools a Claude Code reviewer may use without asking.
 var ReadTools = []string{"Read", "Grep", "Glob", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git status:*)"}
@@ -67,7 +90,7 @@ func Claude(bin, model, effort string) Command {
 	if bin == "" {
 		bin = "claude"
 	}
-	c := Command{Argv: []string{bin, "-p", "--output-format", "text", "--permission-mode", "default"}}
+	c := Command{Argv: []string{bin, "-p", "--output-format", "text", "--permission-mode", "default"}, StartAs: "--session-id", CarryOn: "--resume"}
 	if model != "" {
 		c.Argv = append(c.Argv, "--model", model)
 	}
@@ -127,8 +150,8 @@ type Reviewer struct {
 var _ engine.Reviewer = Reviewer{}
 
 // Review implements engine.Reviewer. A run that fails, times out or ends
-// without a result object is an error; the engine records it as an invalid
-// review.
+// without a result object, also when it was asked for it once more, is an
+// error; the engine records it as an invalid review.
 func (r Reviewer) Review(ctx context.Context, req engine.ReviewRequest) (review.Result, error) {
 	c, ok := r.Commands[req.Binding]
 	if !ok || len(c.Argv) == 0 {
@@ -148,18 +171,104 @@ func (r Reviewer) Review(ctx context.Context, req engine.ReviewRequest) (review.
 		}
 		req.Brief.Inline = &in
 	}
-	out, err := Exec(ctx, c, req.Binding, req.Workspace, req.Env, review.RenderBrief(req.Brief))
+	a, err := ask(ctx, c, req.Binding, req.Workspace, req.Env, review.RenderBrief(req.Brief), func(text string) bool {
+		_, ok := review.ParseResult(text)
+		return ok
+	})
 	if err != nil {
 		return review.Result{}, err
 	}
-	res, ok := review.ParseResult(out)
-	if !ok && strings.TrimSpace(out) == "" {
+	res, ok := review.ParseResult(a.text)
+	switch {
+	case ok:
+		res.AskedAgain = a.ended(c)
+		return res, nil
+	case a.again:
+		return review.Result{}, fmt.Errorf("clireview: %s ended without a result object: %s; asked for it once more, %s", req.Binding, a.ended(c), a.second(c))
+	case strings.TrimSpace(a.text) == "":
 		return review.Result{}, fmt.Errorf("clireview: %s ended without an answer%s", req.Binding, c.emptyHint())
 	}
-	if !ok {
-		return review.Result{}, fmt.Errorf("clireview: %s ended without a result object: %s", req.Binding, lastLines(out, 5))
+	return review.Result{}, fmt.Errorf("clireview: %s ended without a result object: %s", req.Binding, lastLines(a.text, 5))
+}
+
+// answer is what a headless command said.
+type answer struct {
+	// text is its answer: the second one when it was asked again.
+	text string
+	// again says that the conversation was carried on; first is then the
+	// answer before, and err why carrying it on failed, if it did.
+	again bool
+	first string
+	err   error
+}
+
+// maxEnded bounds what is kept of an answer that was none, in characters.
+const maxEnded = 500
+
+// ended is what the run said at its end when it had to be asked again, "" when
+// it had not.
+func (a answer) ended(c Command) string {
+	if !a.again {
+		return ""
 	}
-	return res, nil
+	return said(a.first, c)
+}
+
+// second says how the carried-on run ended without a result.
+func (a answer) second(c Command) string {
+	if a.err != nil {
+		return "it failed: " + a.err.Error()
+	}
+	return "it ended without one again: " + said(a.text, c)
+}
+
+func said(text string, c Command) string {
+	if s := fact.CutLine(lastLines(text, 5), maxEnded); s != "" {
+		return s
+	}
+	return "no answer" + c.emptyHint()
+}
+
+// ask runs c on the brief. An answer that does not hold what was asked for
+// (done) ends the run too early: its conversation, with all it has read and
+// found, is carried on once, when the program can do that (B12 F79). Both runs
+// share the time one has. An error is one of the first run, or the caller's
+// stop.
+func ask(ctx context.Context, c Command, binding, dir string, env []string, brief string, done func(string) bool) (answer, error) {
+	limit := c.Timeout
+	if limit <= 0 {
+		limit = DefaultTimeout
+	}
+	start, id := time.Now(), ""
+	first := c
+	if c.StartAs != "" && c.CarryOn != "" {
+		id = newUUID()
+		first.Argv = append(slices.Clone(c.Argv), c.StartAs, id)
+	}
+	out, err := Exec(ctx, first, binding, dir, env, brief+SessionNote)
+	if err != nil {
+		return answer{text: out}, err
+	}
+	left := limit - time.Since(start)
+	if id == "" || left <= 0 || done(out) {
+		return answer{text: out}, nil
+	}
+	more := c
+	more.Argv, more.Timeout = append(slices.Clone(c.Argv), c.CarryOn, id), left
+	a := answer{again: true, first: out}
+	a.text, a.err = Exec(ctx, more, binding, dir, env, AskAgain)
+	if ctx.Err() != nil {
+		return a, ctx.Err()
+	}
+	return a, nil
+}
+
+// newUUID is a random (version 4) UUID.
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:]) // it does not fail (crypto/rand)
+	b[6], b[8] = b[6]&0x0f|0x40, b[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 // Planner implements engine.Planner with the same headless commands
@@ -173,7 +282,8 @@ type Planner struct {
 var _ engine.Planner = Planner{}
 
 // Plan implements engine.Planner. The answer is returned as written; the
-// engine reads the proposal from it.
+// engine reads the proposal from it. When the agent had to be asked for it
+// once more, both answers are returned, the later one last.
 func (p Planner) Plan(ctx context.Context, req engine.PlanRequest) (string, error) {
 	c, ok := p.Commands[req.Binding]
 	if !ok || len(c.Argv) == 0 {
@@ -186,7 +296,18 @@ func (p Planner) Plan(ctx context.Context, req engine.PlanRequest) (string, erro
 	if c.NoCommands {
 		brief = "# This session\n\n" + review.NoCommands + " Read the repository with your file tools.\n\n" + brief
 	}
-	return Exec(ctx, c, req.Binding, req.Workspace, req.Env, brief)
+	a, err := ask(ctx, c, req.Binding, req.Workspace, req.Env, brief, func(text string) bool {
+		_, ok := planner.ParseProposal(text)
+		return ok
+	})
+	if !a.again {
+		return a.text, err
+	}
+	text := a.first + "\n\n[The session ended here, without a plan or questions, and was asked for them once more.]\n\n" + a.text
+	if a.err != nil {
+		text += "\n\n[" + a.second(c) + "]\n"
+	}
+	return text, err
 }
 
 // emptyHint says what an empty answer most likely means.

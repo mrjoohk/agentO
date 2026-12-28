@@ -2,10 +2,13 @@ package clireview_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/engine"
 	"github.com/aoagents/agent-orchestrator/managedrun/gitx"
 	"github.com/aoagents/agent-orchestrator/managedrun/internal/gittest"
+	"github.com/aoagents/agent-orchestrator/managedrun/planner"
 	"github.com/aoagents/agent-orchestrator/managedrun/review"
 )
 
@@ -27,7 +31,25 @@ func TestHelperProcess(t *testing.T) {
 	}
 	in, _ := io.ReadAll(os.Stdin)
 	wd, _ := os.Getwd()
+	// "first,second" are the modes of the two runs of one conversation.
+	args := os.Args[slices.Index(os.Args, "-test.run=^TestHelperProcess$")+1:]
+	first, second, _ := strings.Cut(mode, ",")
+	n := 1
+	if mode = first; slices.Contains(args, "--carry") {
+		n, mode = 2, second
+	}
+	if out := os.Getenv("CLIREVIEW_OUT"); out != "" {
+		_ = os.WriteFile(filepath.Join(out, fmt.Sprintf("run-%d.txt", n)), []byte(strings.Join(args, " ")+"\n"+wd+"\n"+os.Getenv("SECRET_KEY")+"\n"+string(in)), 0o600)
+	}
 	switch mode {
+	case "note":
+		// What Claude Code's own reminder made of a review (B12 F79).
+		fmt.Println(note)
+	case "plan":
+		fmt.Println(`{"questions": ["Which one?"]}`)
+	case "slownote":
+		time.Sleep(1500 * time.Millisecond)
+		fmt.Println(note)
 	case "ok":
 		// Proof of what it got: the brief on stdin, the work tree, the env.
 		_ = os.WriteFile(filepath.Join(os.Getenv("CLIREVIEW_OUT"), "seen.txt"),
@@ -90,7 +112,7 @@ func TestReviewRunsInSnapshotWithManagedEnv(t *testing.T) {
 	if lines[1] != "" {
 		t.Fatalf("the daemon's variable reached the reviewer: %q", lines[1])
 	}
-	if lines[2] != review.RenderBrief(req.Brief) || !strings.Contains(lines[2], "add the 2+2 case") {
+	if lines[2] != review.RenderBrief(req.Brief)+clireview.SessionNote || !strings.Contains(lines[2], "add the 2+2 case") {
 		t.Fatalf("stdin was not the rendered brief:\n%s", lines[2])
 	}
 }
@@ -180,6 +202,178 @@ func TestReviewWithoutCommands(t *testing.T) {
 	}
 }
 
+const note = "I've found no blocker so far, and I'm now writing up three smaller findings."
+
+var uuid = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// run is what the fake CLI was run with.
+type run struct{ option, id, dir, secret, stdin string }
+
+// carrying makes the fake CLI one whose conversation can be carried on, and
+// runs reads what it was run with, one entry a run.
+func carrying(t *testing.T, timeout time.Duration) (c clireview.Command, out string, runs func() []run) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = t.TempDir()
+	return clireview.Command{Argv: []string{exe, "-test.run=^TestHelperProcess$", "--"}, Timeout: timeout, StartAs: "--start", CarryOn: "--carry"}, out, func() []run {
+		t.Helper()
+		var rs []run
+		for n := 1; ; n++ {
+			b, err := os.ReadFile(filepath.Join(out, fmt.Sprintf("run-%d.txt", n)))
+			if os.IsNotExist(err) {
+				return rs
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := strings.SplitN(string(b), "\n", 4)
+			args := strings.Fields(f[0])
+			if len(args) != 3 || args[0] != "--" {
+				t.Fatalf("run %d got the arguments %q", n, f[0])
+			}
+			rs = append(rs, run{args[1], args[2], f[1], f[2], f[3]})
+		}
+	}
+}
+
+// B12 F79: a review that ends with a word about itself instead of its result
+// is not lost: its conversation is carried on once and asked for the result.
+func TestReviewAskedAgain(t *testing.T) {
+	c, out, runs := carrying(t, 0)
+	r := clireview.Reviewer{Commands: map[string]clireview.Command{"review-cli": c}}
+	req := request(t, "note,ok", out)
+	req.Env = append(req.Env, "SECRET_KEY=kept")
+	res, err := r.Review(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != review.VerdictApprove || len(res.Findings) != 1 || res.AskedAgain != note {
+		t.Fatalf("result %+v", res)
+	}
+	rs := runs()
+	if len(rs) != 2 || rs[0].option != "--start" || rs[1].option != "--carry" || rs[0].id != rs[1].id || !uuid.MatchString(rs[0].id) {
+		t.Fatalf("runs %+v", rs)
+	}
+	if rs[0].stdin != review.RenderBrief(req.Brief)+clireview.SessionNote || rs[1].stdin != clireview.AskAgain {
+		t.Fatalf("told first %q, then %q", rs[0].stdin, rs[1].stdin)
+	}
+	for _, x := range rs {
+		if !strings.EqualFold(evalDir(t, x.dir), evalDir(t, req.Workspace)) || x.secret != "kept" {
+			t.Fatalf("ran in %q with %q", x.dir, x.secret)
+		}
+	}
+	// Another review is another conversation.
+	if _, err := r.Review(context.Background(), req); err != nil || runs()[0].id == rs[0].id {
+		t.Fatalf("the second review: %v, conversation %s again", err, rs[0].id)
+	}
+
+	for _, tc := range []struct {
+		name, mode string
+		runs       int
+		want       []string
+	}{
+		{"no result again", "note,noresult", 2, []string{"without a result object: " + note, "asked for it once more, it ended without one again: I could not finish."}},
+		{"no answer at first", "empty,note", 2, []string{"without a result object: no answer; asked", "again: " + note}},
+		{"no answer again", "note,empty", 2, []string{note, "it ended without one again: no answer"}},
+		{"carrying on fails", "note,fail", 2, []string{note, "asked for it once more, it failed: ", "auth required"}},
+		{"the first run fails", "fail,ok", 1, []string{"auth required"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, out, runs := carrying(t, 0)
+			r := clireview.Reviewer{Commands: map[string]clireview.Command{"review-cli": c}}
+			res, err := r.Review(context.Background(), request(t, tc.mode, out))
+			if err == nil {
+				t.Fatalf("result %+v", res)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q lacks %q", err, w)
+				}
+			}
+			if n := len(runs()); n != tc.runs {
+				t.Errorf("%d runs, want %d", n, tc.runs)
+			}
+		})
+	}
+	t.Run("a result at once", func(t *testing.T) {
+		c, out, runs := carrying(t, 0)
+		r := clireview.Reviewer{Commands: map[string]clireview.Command{"review-cli": c}}
+		res, err := r.Review(context.Background(), request(t, "ok,fail", out))
+		if err != nil || res.AskedAgain != "" || len(runs()) != 1 {
+			t.Fatalf("result %+v, %v, %d runs", res, err, len(runs()))
+		}
+	})
+}
+
+// Both runs share the time of one, and a stop during the second is a stop.
+func TestAskedAgainWithinTheSameTime(t *testing.T) {
+	c, out, runs := carrying(t, 4*time.Second)
+	r := clireview.Reviewer{Commands: map[string]clireview.Command{"review-cli": c}}
+	start := time.Now()
+	_, err := r.Review(context.Background(), request(t, "slownote,slow", out))
+	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "it failed: clireview: review-cli did not finish within") || took > 5500*time.Millisecond+6*time.Second || len(runs()) != 2 {
+		t.Fatalf("after %s: %v", took, err)
+	}
+	if strings.Contains(err.Error(), "within 4s") {
+		t.Fatalf("the second run got the whole time again: %v", err)
+	}
+
+	c, out, runs = carrying(t, 0)
+	r = clireview.Reviewer{Commands: map[string]clireview.Command{"review-cli": c}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for len(runs()) < 2 && ctx.Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+		cancel()
+	}()
+	if _, err := r.Review(ctx, request(t, "note,slow", out)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a stop during the second run: %v", err)
+	}
+}
+
+// The planning agent is asked again the same way; what it said first stays in
+// the answer, which is the evidence of the attempt.
+func TestPlannerAskedAgain(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		runs int
+		ok   bool
+		want []string
+	}{
+		{"note,plan", 2, true, []string{note, "was asked for them once more"}},
+		{"note,noresult", 2, false, []string{note, "I could not finish."}},
+		{"note,fail", 2, false, []string{note, "it failed: ", "auth required"}},
+		{"plan,fail", 1, true, nil},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			c, out, runs := carrying(t, 0)
+			p := clireview.Planner{Commands: map[string]clireview.Command{"plan-cli": c}}
+			env := append(os.Environ(), "CLIREVIEW_HELPER="+tc.mode, "CLIREVIEW_OUT="+out)
+			text, err := p.Plan(context.Background(), engine.PlanRequest{ID: "d1", Workspace: t.TempDir(), Binding: "plan-cli", Brief: "the brief", Env: env})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := planner.ParseProposal(text); ok != tc.ok {
+				t.Errorf("a proposal %v, want %v:\n%s", ok, tc.ok, text)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("the answer lacks %q:\n%s", w, text)
+				}
+			}
+			rs := runs()
+			if len(rs) != tc.runs || rs[0].stdin != "the brief"+clireview.SessionNote || tc.runs == 2 && (rs[1].stdin != clireview.AskAgain || rs[1].id != rs[0].id) {
+				t.Errorf("runs %+v", rs)
+			}
+		})
+	}
+}
+
 type countingGit struct {
 	gitx.ExecRunner
 	n int
@@ -195,6 +389,14 @@ func TestDefaultCommands(t *testing.T) {
 		t.Fatal("a reviewer that can read with git is kept from it")
 	}
 	c := clireview.Claude("", "", "")
+	if c.StartAs != "--session-id" || c.CarryOn != "--resume" {
+		t.Fatalf("claude's conversation is started with %q and carried on with %q", c.StartAs, c.CarryOn)
+	}
+	for _, o := range []clireview.Command{clireview.Codex("", "", ""), clireview.Agy("", "m")} {
+		if o.StartAs != "" || o.CarryOn != "" {
+			t.Fatalf("%s is run with options it does not have: %q, %q", o.Argv[0], o.StartAs, o.CarryOn)
+		}
+	}
 	joined := strings.Join(c.Argv, " ")
 	for _, want := range []string{"claude -p", "--permission-mode default", "--allowedTools Read,Grep,Glob,Bash(git diff:*)", "--disallowedTools Edit,Write"} {
 		if !strings.Contains(joined, want) {
@@ -305,7 +507,7 @@ func TestPlannerRunsHeadless(t *testing.T) {
 	if _, err := p.Plan(context.Background(), engine.PlanRequest{ID: "d1", Workspace: ws, Binding: "plan-cli", Brief: "# Plan request\nthe brief", Env: env}); err != nil {
 		t.Fatal(err)
 	}
-	if seen, err = os.ReadFile(filepath.Join(out, "seen.txt")); err != nil || !strings.HasSuffix(string(seen), "\n\n# Plan request\nthe brief") || !strings.Contains(string(seen), review.NoCommands) {
+	if seen, err = os.ReadFile(filepath.Join(out, "seen.txt")); err != nil || !strings.HasSuffix(string(seen), "\n\n# Plan request\nthe brief"+clireview.SessionNote) || !strings.Contains(string(seen), review.NoCommands) {
 		t.Fatalf("planner without commands saw %q, %v", seen, err)
 	}
 	env[len(env)-3] = "CLIREVIEW_HELPER=fail"

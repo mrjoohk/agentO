@@ -780,6 +780,7 @@ func (c *Controller) finishReview(ctx context.Context, st *runState, pt *plan.Ta
 	if rerr != nil {
 		pl.Verdict = "error: " + rerr.Error()
 	} else {
+		pl.AskedAgain = res.AskedAgain
 		var tri review.Triaged
 		if mode == review.ModeDispute {
 			// Upheld findings stay as UNRESOLVED disagreements (shown in the

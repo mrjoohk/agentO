@@ -390,6 +390,9 @@ type ReviewCompletedPayload struct {
 	// Parties are the reviewer and the workers of the reviewed attempt when
 	// the review started (left out by versions before CL-159).
 	Parties *ReviewParties `json:"parties,omitempty"`
+	// AskedAgain is what the reviewer said at its end when that was no result
+	// and its session was asked for one once more (B12 F79).
+	AskedAgain string `json:"asked_again,omitempty"`
 }
 
 // Party is a CLI binding with the company of its model ("" when the host

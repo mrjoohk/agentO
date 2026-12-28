@@ -86,6 +86,10 @@ type Result struct {
 	Verdict  string            `json:"verdict"`
 	PerReq   map[string]string `json:"per_req,omitempty"` // met | partial | unmet | unknown
 	Findings []Finding         `json:"findings"`
+	// AskedAgain is what the reviewer's session said at its end when that was
+	// no result and it had to be asked for one once more; "" when it had not.
+	// The adapter sets it, never the reviewer.
+	AskedAgain string `json:"-"`
 }
 
 // Brief is the deterministic reviewer input.
