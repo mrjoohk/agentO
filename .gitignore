@@ -7,7 +7,8 @@ b12/bin/
 b12/logs/
 
 # Third-party AO checkout (own git repo) and vendored Go modules.
-# AO changes are kept as patches in upstream/patches/.
+# AO changes are kept as patches in upstream/patches/ (AO v0.14.7) and
+# upstream/patches-v0.16.2/.
 upstream/agent-orchestrator/
 upstream/ao-vendor/
 

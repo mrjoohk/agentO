@@ -2,7 +2,7 @@
 
 ## 목적과 환경
 
-- 대상·목적: AO(Agent Orchestrator) v0.14.7 위에 관리 실행을 만든다. 승인된 계획을 worker에게 나눠 맡기고, 실제 검증과 독립 리뷰를 거친 결과만 사용자 승인 뒤 로컬에 적용한다.
+- 대상·목적: AO(Agent Orchestrator) 위에 관리 실행을 만든다. 기준은 `main`이 v0.14.7, 브랜치 `v0.16.2`가 v0.16.2다(CL-199). 승인된 계획을 worker에게 나눠 맡기고, 실제 검증과 독립 리뷰를 거친 결과만 사용자 승인 뒤 로컬에 적용한다.
 - 주요 입력·정본
   - 설계: `reference/agent_orchestrator_design_draft_v0_2.md`(백로그 §18.2, P0 완료 정의 §20.1). 단계별 설계는 `rd/*_design.md`.
   - 요구·분해: `rd/requirements.md`, `rd/if_list.md`, `rd/uf.md`.
@@ -12,8 +12,8 @@
   - 실측 절차: `rd/b12_runbook.md`.
 - 코드
   - 도메인 코어: `managedrun/`(Go 표준 라이브러리만).
-  - AO 체크아웃: `upstream/agent-orchestrator`. AO 변경은 `upstream/patches`의 단계별 patch로 남긴다. managedrun은 AO 사본에 `robocopy /MIR`로 맞춘다.
-- 실행 환경·검사: Windows 11 사용자 PC, Go 1.27.1, Git for Windows. 단계별 회귀는 `managedrun\scripts\b1x_verify_windows.cmd`이고 약 40분 걸린다. 실측 드라이버는 `b12\b12.ps1`이다.
+  - AO 체크아웃: `upstream/agent-orchestrator`. AO 변경은 patch로 남긴다: v0.16.2용은 `upstream/patches-v0.16.2`, v0.14.7용은 `upstream/patches`. managedrun은 AO 사본에 `robocopy /MIR`로 맞춘다.
+- 실행 환경·검사: Windows 11 사용자 PC, Go 1.27.4(v0.14.7은 1.27.1), Git for Windows. 단계별 회귀는 `managedrun\scripts\b1x_verify_windows.cmd`이고 약 40분 걸린다. 실측 드라이버는 `b12\b12.ps1`이다.
 
 ## 작업 운영
 

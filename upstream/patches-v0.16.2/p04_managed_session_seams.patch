@@ -1,0 +1,1668 @@
+diff --git a/backend/internal/domain/session.go b/backend/internal/domain/session.go
+index 4f6ee8314ffcd92a108afedf764b0a4bbb69137d..c1fa91b0263ab121519eb93101e6d4b7c9c99340 100644
+--- a/backend/internal/domain/session.go
++++ b/backend/internal/domain/session.go
+@@ -1,6 +1,7 @@
+ package domain
+ 
+ import (
++	"context"
+ 	"strings"
+ 	"time"
+ 
+@@ -781,6 +782,47 @@ type SessionControllerOwner struct {
+ }
+ 
+ // ControllerOwner returns the fields that fence process/controller ownership.
++// ManagedRunRequestPrefix starts the ClientRequestID of a session the managed
++// run module created for one attempt (managedrun, SEAM-01). Such a session is
++// driven by that module: AO sends it no automatic input of its own and its
++// launches get the module's environment overlay.
++const ManagedRunRequestPrefix = "managedrun:"
++
++// IsManagedRun reports whether the managed run module drives the session.
++func (r SessionRecord) IsManagedRun() bool {
++	return strings.HasPrefix(r.ClientRequestID, ManagedRunRequestPrefix)
++}
++
++type managedRunEngineKey struct{}
++
++// WithManagedRunEngine marks ctx as the managed run engine's own delivery
++// into a managed session. Only the managed run session adapter sets it; it
++// cannot come from an HTTP request. Input to a managed session without it is
++// refused (single prompter, SEAM-03).
++func WithManagedRunEngine(ctx context.Context) context.Context {
++	return context.WithValue(ctx, managedRunEngineKey{}, true)
++}
++
++// IsManagedRunEngine reports whether ctx carries the managed run engine mark.
++func IsManagedRunEngine(ctx context.Context) bool {
++	v, _ := ctx.Value(managedRunEngineKey{}).(bool)
++	return v
++}
++
++// ErrManagedRunInput refuses input to a managed run session from anyone but
++// the managed run engine (a person's chat message, `ao send`, cues, report
++// delivery, interface switches).
++var ErrManagedRunInput = errors.New("this session is driven by a managed run; only the managed run sends it input")
++
++// RefuseManagedRunInput returns ErrManagedRunInput when rec is a managed run
++// session and ctx is not the managed run engine's.
++func RefuseManagedRunInput(ctx context.Context, rec SessionRecord) error {
++	if rec.IsManagedRun() && !IsManagedRunEngine(ctx) {
++		return errors.Errorf("session %s: %w", rec.ID, ErrManagedRunInput)
++	}
++	return nil
++}
++
+ func (r SessionRecord) ControllerOwner() SessionControllerOwner {
+ 	return SessionControllerOwner{
+ 		Harness:                r.Harness,
+diff --git a/backend/internal/lifecycle/managed_run_test.go b/backend/internal/lifecycle/managed_run_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6d419fabafac67b2a29d7be43266da50ebc6e5b
+--- /dev/null
++++ b/backend/internal/lifecycle/managed_run_test.go
+@@ -0,0 +1,53 @@
++package lifecycle
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++)
++
++// A session the managed run module drives gets no lifecycle nudge: its
++// failures are routed by that module (SEAM-03). The send is suppressed, not
++// accounted, so nothing is stamped as delivered.
++func TestSendOnceSuppressesManagedRunSessions(t *testing.T) {
++	st := newFakeStore()
++	msg := &fakeMessenger{}
++	m := New(st, msg)
++	st.sessions["mer-1"] = domain.SessionRecord{
++		ID: "mer-1", Harness: domain.HarnessAider, Mode: domain.SessionModeTUI,
++		Activity:        domain.Activity{State: domain.ActivityIdle},
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1",
++	}
++	outcome, err := m.sendOnce(ctx, "mer-1", "", "tracker-comment:1", "1", "review this", 0, false, feedbackFacts{})
++	if err != nil || outcome != sendOnceSuppressed || len(msg.msgs) != 0 {
++		t.Fatalf("managed: outcome %v, err %v, sent %d", outcome, err, len(msg.msgs))
++	}
++	// The same session without the marker is nudged as before.
++	rec := st.sessions["mer-1"]
++	rec.ClientRequestID = "ui-request-1"
++	st.sessions["mer-1"] = rec
++	outcome, err = m.sendOnce(ctx, "mer-1", "", "tracker-comment:1", "1", "review this", 0, false, feedbackFacts{})
++	if err != nil || len(msg.msgs) != 1 {
++		t.Fatalf("plain: outcome %v, err %v, sent %d", outcome, err, len(msg.msgs))
++	}
++}
++
++type unreadableSessions struct{ *fakeStore }
++
++func (unreadableSessions) GetSession(context.Context, domain.SessionID) (domain.SessionRecord, bool, error) {
++	return domain.SessionRecord{}, false, errors.New("database is locked")
++}
++
++// An unreadable session record suppresses the nudge too (it might be a
++// managed session) and reports the error.
++func TestSendOnceFailsClosedOnUnreadableSession(t *testing.T) {
++	st := newFakeStore()
++	msg := &fakeMessenger{}
++	m := New(unreadableSessions{st}, msg)
++	outcome, err := m.sendOnce(ctx, "mer-1", "", "tracker-comment:1", "1", "review this", 0, false, feedbackFacts{})
++	if err == nil || outcome != sendOnceSuppressed || len(msg.msgs) != 0 {
++		t.Fatalf("outcome %v, err %v, sent %d", outcome, err, len(msg.msgs))
++	}
++}
+diff --git a/backend/internal/lifecycle/reactions.go b/backend/internal/lifecycle/reactions.go
+index 68d9119594357ab3bd673137b0383a3907f1cfd1..5c6f51622fb388b9da76ddfe81f596ded68843f4 100644
+--- a/backend/internal/lifecycle/reactions.go
++++ b/backend/internal/lifecycle/reactions.go
+@@ -1181,6 +1181,15 @@ func (m *Manager) sendOnce(ctx context.Context, id domain.SessionID, prURL, key,
+ 	if m.guard == nil {
+ 		return sendOnceAccounted, nil
+ 	}
++	// The managed run module routes failures of its sessions itself (SEAM-03):
++	// AO pastes nothing into them. Suppressed, not accounted, so nothing is
++	// stamped as delivered.
++	// An unreadable record suppresses too: it might be a managed session.
++	if rec, ok, err := m.store.GetSession(ctx, id); err != nil {
++		return sendOnceSuppressed, err
++	} else if ok && rec.IsManagedRun() {
++		return sendOnceSuppressed, nil
++	}
+ 	defer m.react.lockKey(key)()
+ 	due, attempts, err := m.nudgeDue(ctx, prURL, key, sig, maxAttempts)
+ 	if err != nil {
+diff --git a/backend/internal/service/chat/account_handoff.go b/backend/internal/service/chat/account_handoff.go
+index 0337f09016184782616dcc02fe871ea8323043e8..5a68567dc5896cb2736c6b9cf67d4c1c5cd336bf 100644
+--- a/backend/internal/service/chat/account_handoff.go
++++ b/backend/internal/service/chat/account_handoff.go
+@@ -179,7 +179,7 @@ func (s *Service) MoveUsageLimitedSession(ctx context.Context, id domain.Session
+ 		return false
+ 	}
+ 	record, err := s.requireChatSession(ctx, id)
+-	if err != nil {
++	if err != nil || record.IsManagedRun() {
+ 		return false
+ 	}
+ 	model := ""
+@@ -234,6 +234,11 @@ func (s *Service) claimAccountHandoffs(ctx context.Context, store accountHandoff
+ 		if _, accounts := domain.AgentAccountProviderFor(record.Harness); !found || !accounts {
+ 			continue
+ 		}
++		// A managed run chooses its workers' accounts and records them, and only
++		// its engine prompts them: a usage limit is the run's to handle.
++		if record.IsManagedRun() {
++			continue
++		}
+ 		if account, err := deps.accounts.SessionAccountID(ctx, record.ID, record.Harness); err != nil || account == "" {
+ 			s.log.Debug("account handoff: session account unavailable", "session", record.ID, "error", err)
+ 			continue
+diff --git a/backend/internal/service/chat/agy_modes_test.go b/backend/internal/service/chat/agy_modes_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e59d3e07b947d325860f2a5c2283f9bc18ba9c5
+--- /dev/null
++++ b/backend/internal/service/chat/agy_modes_test.go
+@@ -0,0 +1,22 @@
++package chat
++
++import (
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++)
++
++// Both Antigravity servers name the same tiers, each its own way.
++func TestAgyApprovalTierKnowsBothNames(t *testing.T) {
++	for value, want := range map[string]domain.PermissionMode{
++		"default": domain.PermissionModeDefault, "auto_edit": domain.PermissionModeAcceptEdits, "accept-edits": domain.PermissionModeAcceptEdits,
++		"yolo": domain.PermissionModeAuto, "auto": domain.PermissionModeAuto,
++	} {
++		if mode, label, ok := agyApprovalTier(value); !ok || mode != want || label == "" {
++			t.Errorf("%s is %q %q %v, want %q", value, mode, label, ok, want)
++		}
++	}
++	if mode, _, ok := agyApprovalTier("plan"); ok {
++		t.Errorf("plan is the approval tier %q", mode)
++	}
++}
+diff --git a/backend/internal/service/chat/find_side.go b/backend/internal/service/chat/find_side.go
+index 7f8d986565abf32b9451117b29c13455961d5043..c7cef74d52217d577e7e6b66fa10ae0f395c4708 100644
+--- a/backend/internal/service/chat/find_side.go
++++ b/backend/internal/service/chat/find_side.go
+@@ -5,6 +5,7 @@ import (
+ 	"sort"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
+ )
+ 
+ // findSnapshot takes one lock and never calls SideSnapshot, which can restore a
+@@ -41,6 +42,20 @@ func (m *memorySideStore) findSnapshot(ctx context.Context, id string) (domain.S
+ 	return result, nil
+ }
+ 
++// ConversationSession is the session a conversation or side chat belongs to.
++func (s *Service) ConversationSession(ctx context.Context, id string) (domain.SessionID, error) {
++	reader, ok := s.store.(findReader)
++	if !ok {
++		return "", ErrFindUnavailable
++	}
++	conversation, _, err := reader.ConversationFindSource(ctx, id)
++	if errors.Is(err, domain.ErrNoConversation) {
++		side, sideErr := s.findSide(ctx, id)
++		return side.SessionID, sideErr
++	}
++	return conversation.SessionID, err
++}
++
+ func (s *Service) findSide(ctx context.Context, id string) (Snapshot, error) {
+ 	if s.sides == nil {
+ 		return Snapshot{}, ErrFindUnavailable
+diff --git a/backend/internal/service/chat/history.go b/backend/internal/service/chat/history.go
+index 35b8bf8abbaed4dd5754d5e88a5b53ce72a1bc3f..cdc62d2e64825a9e13ad309978e0ad61b8266bff 100644
+--- a/backend/internal/service/chat/history.go
++++ b/backend/internal/service/chat/history.go
+@@ -126,6 +126,9 @@ const maxTitleRunes = 80
+ // not. The controller holds its dispatch lock across the check and the call, so
+ // within AO the answer cannot change underneath.
+ func (s *Service) Rollback(ctx context.Context, id domain.SessionID, turnID, filePlanID string) (int, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return 0, err
++	}
+ 	controller, release, err := s.workingController(ctx, id)
+ 	if err != nil {
+ 		return 0, err
+@@ -153,6 +156,9 @@ func (s *Service) Rollback(ctx context.Context, id domain.SessionID, turnID, fil
+ // exists so the provider call is written, tested, and honest about what it returns,
+ // rather than half-wired into a UI that cannot be correct.
+ func (s *Service) ForkConversation(ctx context.Context, id domain.SessionID) (string, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return "", err
++	}
+ 	controller, release, err := s.workingController(ctx, id)
+ 	if err != nil {
+ 		return "", err
+@@ -178,6 +184,9 @@ func (s *Service) EditMessage(
+ 	turnID string,
+ 	msg ports.ChatUserMessage,
+ ) (EditMessageResult, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return EditMessageResult{}, err
++	}
+ 	requestJSON, err := encodeEditDeliveryRequest(turnID, msg)
+ 	if err != nil {
+ 		return EditMessageResult{}, err
+@@ -884,6 +893,9 @@ func (s *Service) persistRejectedEditDelivery(
+ // ActivateBranch resumes a durable provider branch in the same worktree and
+ // swaps controllers without sending a new prompt.
+ func (s *Service) ActivateBranch(ctx context.Context, id domain.SessionID, branchID string) (string, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return "", err
++	}
+ 	_, release, err := s.workingController(ctx, id)
+ 	if err != nil {
+ 		return "", err
+diff --git a/backend/internal/service/chat/managed_run_test.go b/backend/internal/service/chat/managed_run_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f362049a00d83551dc9354d3e261ddd8d4960bad
+--- /dev/null
++++ b/backend/internal/service/chat/managed_run_test.go
+@@ -0,0 +1,106 @@
++package chat_test
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
++)
++
++// A managed run session's conversation changes only through the managed run
++// engine (single prompter, CL-56): a person's message, a steer, a retry, an
++// edit, queue changes, a rollback, a fork, a branch switch, a side chat and
++// auto-resume are refused; the engine's own message goes through.
++func TestManagedRunConversationRefusesOtherInput(t *testing.T) {
++	h := newHarness(t)
++	ctx := context.Background()
++	created, err := h.st.CreateSession(ctx, domain.SessionRecord{ProjectID: testProject, Kind: domain.KindWorker,
++		Harness: domain.HarnessCodex, Mode: domain.SessionModeChat, ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1", ClientRequestHash: "sha256:test",
++		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	managed := created.ID
++	if rec, _, _ := h.st.GetSession(ctx, managed); !rec.IsManagedRun() {
++		t.Fatal("session not marked as managed")
++	}
++	msg := ports.ChatUserMessage{Text: "also fix the docs", ClientMessageID: "c-1", Origin: domain.MessageOriginHuman}
++	refused := map[string]error{}
++	_, refused["send"] = h.svc.Send(ctx, managed, msg)
++	_, refused["steer"] = h.svc.Steer(ctx, managed, msg)
++	_, refused["steer or send"] = h.svc.SteerOrSend(ctx, managed, msg, false)
++	_, refused["promote"] = h.svc.PromoteQueuedTurn(ctx, managed, "turn-x")
++	refused["cancel queued"] = h.svc.CancelQueuedTurn(ctx, managed, "turn-x")
++	_, refused["retry"] = h.svc.RetryTurn(ctx, managed, "turn-x")
++	_, refused["edit"] = h.svc.EditMessage(ctx, managed, "turn-x", msg)
++	_, refused["rollback"] = h.svc.Rollback(ctx, managed, "turn-x", "")
++	_, refused["fork"] = h.svc.ForkConversation(ctx, managed)
++	_, refused["branch"] = h.svc.ActivateBranch(ctx, managed, "b-1")
++	refused["auto-resume"] = h.svc.SetTurnAutoResume(ctx, managed, "turn-x", true)
++	_, refused["side chat"] = h.svc.CreateIndependentSideChat(ctx, managed, chatsvc.SideCreateRequest{})
++	_, refused["side question"] = h.svc.SendSideQuestion(ctx, managed, "side-1", msg)
++	for what, err := range refused {
++		if !errors.Is(err, domain.ErrManagedRunInput) {
++			t.Errorf("%s: %v, want the managed run refusal", what, err)
++		}
++	}
++	// The engine's own message passes the check (it then needs the session's
++	// controller, which this bare session does not have).
++	if _, err := h.svc.Send(domain.WithManagedRunEngine(ctx), managed, ports.ChatUserMessage{Text: "engine instruction", ClientMessageID: "start:T01-a1"}); errors.Is(err, domain.ErrManagedRunInput) {
++		t.Fatalf("engine message refused: %v", err)
++	}
++	// Ordinary sessions are not affected.
++	if _, err := h.svc.Send(ctx, testSession, ports.ChatUserMessage{Text: "hello", ClientMessageID: "c-plain", Origin: domain.MessageOriginHuman}); err != nil {
++		t.Fatalf("ordinary session: %v", err)
++	}
++}
++
++// The usage limit handoff of v0.16 moves a chat to another account and sends
++// its prompt again. In a managed run the account is the run's choice and its
++// engine the only prompter, so neither way in touches the session.
++func TestAccountHandoffLeavesManagedRunSessions(t *testing.T) {
++	for _, managed := range []bool{true, false} {
++		hh := newHandoffHarness(t, domain.HarnessClaudeCode)
++		ctx := context.Background()
++		failUsageLimitedTurn(t, hh.harness, usageLimitMessage(domain.HarnessClaudeCode, true, hh.now()))
++		if managed {
++			markManagedRunSession(t, hh.harness)
++		}
++		hh.limitOwnAccount(100)
++		hh.tick(t)
++		hh.tick(t)
++		if moves := len(hh.mover.moves()); (moves == 0) != managed {
++			t.Errorf("managed %v: %d moves", managed, moves)
++		}
++		if managed && hh.svc.MoveUsageLimitedSession(ctx, testSession) {
++			t.Error("a managed session resuming at its limit was moved")
++		}
++		if got := len(hh.conv.sentMessages()); managed && got != 1 {
++			t.Errorf("a managed session was prompted again: %d messages", got)
++		}
++	}
++}
++
++// markManagedRunSession makes the harness's session a managed run's worker.
++func markManagedRunSession(t *testing.T, h *harness) {
++	t.Helper()
++	// The store keeps its database in the test project's folder (openStoreAt).
++	project, found, err := h.st.GetProject(context.Background(), string(testProject))
++	if err != nil || !found {
++		t.Fatalf("test project: %v, %v", found, err)
++	}
++	db, err := sql.Open("sqlite", filepath.Join(project.Path, "ao.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	if _, err := db.Exec(`UPDATE sessions SET client_request_id = ? WHERE id = ?`, domain.ManagedRunRequestPrefix+"ws:T01-a1", string(testSession)); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/backend/internal/service/chat/queue.go b/backend/internal/service/chat/queue.go
+index 2b814777c925359ed0a605325f7c954090082832..66fda0d817b746c421776a56973e76595e61e1dd 100644
+--- a/backend/internal/service/chat/queue.go
++++ b/backend/internal/service/chat/queue.go
+@@ -45,6 +45,9 @@ func (s *Service) CancelQueuedTurn(
+ 	id domain.SessionID,
+ 	turnID string,
+ ) error {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return err
++	}
+ 	if _, err := s.requireChatSession(ctx, id); err != nil {
+ 		return err
+ 	}
+@@ -63,6 +66,9 @@ func (s *Service) EditQueuedTurn(
+ 	turnID string,
+ 	edit QueuedMessageEdit,
+ ) error {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return err
++	}
+ 	delivery, err := queuedEditDelivery(turnID, edit)
+ 	if err != nil {
+ 		return err
+@@ -99,6 +105,9 @@ func (s *Service) ReorderQueuedTurns(
+ 	id domain.SessionID,
+ 	turnIDs []string,
+ ) error {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return err
++	}
+ 	if _, err := s.requireChatSession(ctx, id); err != nil {
+ 		return err
+ 	}
+diff --git a/backend/internal/service/chat/service.go b/backend/internal/service/chat/service.go
+index a840ff61f4d4f752ac7e4cf5a325f1ab4411af05..6be853123dce1a3b83bd0e5cd248c6460d18b58c 100644
+--- a/backend/internal/service/chat/service.go
++++ b/backend/internal/service/chat/service.go
+@@ -1152,6 +1152,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
+ 			Effort:                 cfg.Effort,
+ 			Permissions:            cfg.Permissions,
+ 			ReadOnly:               cfg.ReadOnly,
++			NoEscalation:           cfg.NoEscalation,
+ 			SystemPrompt:           providerSystemPrompt,
+ 			ProviderScopeID:        providerScopeID,
+ 			ProviderIDsScoped:      providerBoundaryID != "" || activeBranch.ProviderIDsScoped,
+@@ -1172,6 +1173,7 @@ func (s *Service) startLocked(ctx context.Context, cfg StartConfig) (*Controller
+ 			Effort:                cfg.Effort,
+ 			Permissions:           cfg.Permissions,
+ 			ReadOnly:              cfg.ReadOnly,
++			NoEscalation:          cfg.NoEscalation,
+ 			SystemPrompt:          providerSystemPrompt,
+ 			ProviderScopeID:       providerScopeID,
+ 			AdditionalDirectories: cfg.AdditionalDirectories,
+@@ -1746,6 +1748,9 @@ func (s *Service) Send(
+ 	id domain.SessionID,
+ 	msg ports.ChatUserMessage,
+ ) (domain.ConversationTurn, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return domain.ConversationTurn{}, err
++	}
+ 	record, err := s.requireChatSession(ctx, id)
+ 	if err != nil {
+ 		return domain.ConversationTurn{}, err
+@@ -3489,6 +3494,9 @@ func (s *Service) RetryTurn(
+ }
+ 
+ func (s *Service) retryTurn(ctx context.Context, id domain.SessionID, turnID string, autoResume bool) (domain.ConversationTurn, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return domain.ConversationTurn{}, err
++	}
+ 	controller, release, err := s.workingController(ctx, id)
+ 	if err != nil {
+ 		return domain.ConversationTurn{}, err
+@@ -3986,3 +3994,22 @@ func (s *Service) InterruptedAwakeAgents() []domain.AwakeAgentTarget {
+ 	}
+ 	return result
+ }
++
++// refuseManagedInput refuses a change to a managed run session's
++// conversation (a new, steered, retried, edited, queued or side turn, a
++// rollback or branch switch) unless it comes from the managed run engine:
++// the engine is the single prompter of such a session (SEAM-03, CL-56).
++// Answering approvals and input requests and interrupting stay open.
++func (s *Service) refuseManagedInput(ctx context.Context, id domain.SessionID) error {
++	if s.sessions == nil {
++		return nil
++	}
++	rec, found, err := s.sessions.GetSession(ctx, id)
++	if err != nil {
++		return errors.Errorf("read session %s: %w", id, err)
++	}
++	if !found {
++		return nil
++	}
++	return domain.RefuseManagedRunInput(ctx, rec)
++}
+diff --git a/backend/internal/service/chat/side.go b/backend/internal/service/chat/side.go
+index d0f7d7881c27e535675f08690bde984bde19e5a8..3221e4fda0aa6e78f009813a1a72c616c7fad931 100644
+--- a/backend/internal/service/chat/side.go
++++ b/backend/internal/service/chat/side.go
+@@ -389,6 +389,9 @@ func (m *sideManager) announce(sideID string) {
+ 
+ // CreateIndependentSideChat creates a launch-scoped draft without touching a provider.
+ func (s *Service) CreateIndependentSideChat(ctx context.Context, id domain.SessionID, req SideCreateRequest) (domain.SideConversation, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return domain.SideConversation{}, err
++	}
+ 	if s.sides == nil || s.sides.launchID() == "" {
+ 		return domain.SideConversation{}, ErrSideUnavailable
+ 	}
+@@ -1736,6 +1739,9 @@ func (m *sideManager) ownedSide(ctx context.Context, session domain.SessionID, s
+ 
+ // SendSideQuestion accepts a question for the side provider.
+ func (s *Service) SendSideQuestion(ctx context.Context, session domain.SessionID, sideID string, msg ports.ChatUserMessage) (domain.SideTurn, error) {
++	if err := s.refuseManagedInput(ctx, session); err != nil {
++		return domain.SideTurn{}, err
++	}
+ 	if s.sides == nil {
+ 		return domain.SideTurn{}, ErrSideUnavailable
+ 	}
+@@ -1956,6 +1962,9 @@ func (s *Service) EditQueuedSideQuestion(ctx context.Context, session domain.Ses
+ 
+ // RetrySideQuestion requeues a failed side question.
+ func (s *Service) RetrySideQuestion(ctx context.Context, session domain.SessionID, sideID, turnID string) error {
++	if err := s.refuseManagedInput(ctx, session); err != nil {
++		return err
++	}
+ 	if s.sides == nil {
+ 		return ErrSideUnavailable
+ 	}
+diff --git a/backend/internal/service/chat/steer.go b/backend/internal/service/chat/steer.go
+index 6a974081f1360a20e89ec360ca5778ab778b9945..a200a101324dde4b2cd900abaa1050a7cbfd96b3 100644
+--- a/backend/internal/service/chat/steer.go
++++ b/backend/internal/service/chat/steer.go
+@@ -124,6 +124,9 @@ func (s *Service) Steer(
+ 	id domain.SessionID,
+ 	msg ports.ChatUserMessage,
+ ) (SteerResult, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return SteerResult{}, err
++	}
+ 	if strings.TrimSpace(msg.Text) == "" {
+ 		return SteerResult{}, ErrSteerTextRequired
+ 	}
+@@ -205,6 +208,9 @@ func (s *Service) SteerOrSend(
+ 	msg ports.ChatUserMessage,
+ 	recoverOnly bool,
+ ) (SteerOrSendResult, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return SteerOrSendResult{}, err
++	}
+ 	if strings.TrimSpace(msg.Text) == "" && !recoverOnly {
+ 		return SteerOrSendResult{}, ErrSteerTextRequired
+ 	}
+@@ -255,6 +261,9 @@ func (s *Service) PromoteQueuedTurn(
+ 	id domain.SessionID,
+ 	turnID string,
+ ) (PromoteQueuedTurnResult, error) {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return PromoteQueuedTurnResult{}, err
++	}
+ 	if _, err := s.requireChatSession(ctx, id); err != nil {
+ 		return PromoteQueuedTurnResult{}, err
+ 	}
+diff --git a/backend/internal/service/chat/usage_limit.go b/backend/internal/service/chat/usage_limit.go
+index 617af151233c33ac473e001b5c03a0e50d4167e4..00accb56ff7e943c739676fc2285a0faa96411a5 100644
+--- a/backend/internal/service/chat/usage_limit.go
++++ b/backend/internal/service/chat/usage_limit.go
+@@ -100,6 +100,9 @@ func (s *Service) SetUsageLimitAccounts(accounts usageLimitAccountReader) {
+ // SetTurnAutoResume arms one failed prompt, rather than a session-wide
+ // policy. Cancellation needs no live controller and remains available while busy.
+ func (s *Service) SetTurnAutoResume(ctx context.Context, id domain.SessionID, turnID string, enabled bool) error {
++	if err := s.refuseManagedInput(ctx, id); err != nil {
++		return err
++	}
+ 	store, ok := s.store.(usageLimitStore)
+ 	if !ok {
+ 		return ErrUsageLimitAutoResumeInvalid
+diff --git a/backend/internal/service/report/service.go b/backend/internal/service/report/service.go
+index f992d150f4152c8372ba865236f71f85e0a15bce..73f5eaae5565037e80108997057cc519d13e4999 100644
+--- a/backend/internal/service/report/service.go
++++ b/backend/internal/service/report/service.go
+@@ -120,6 +120,13 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (domain.ReportR
+ 	if session.Kind != domain.KindWorker {
+ 		return domain.ReportRecord{}, apierr.Invalid("REPORT_WORKER_REQUIRED", "Reports can only be created by worker sessions", nil)
+ 	}
++	// A managed run reads its worker's result from the turn's final message
++	// and decides completion by its own validation and review. A report here
++	// would be a second, unverified completion claim (B12 F13).
++	if session.IsManagedRun() {
++		return domain.ReportRecord{}, apierr.Conflict("MANAGED_RUN_SESSION",
++			"This session belongs to a managed run; report in the final message of the turn, not with ao report", nil)
++	}
+ 	// A bot's workers have no project orchestrator to report to, and bot
+ 	// report delivery is not built yet. Refuse rather than store a report no
+ 	// one would receive.
+diff --git a/backend/internal/service/report/service_test.go b/backend/internal/service/report/service_test.go
+index 45d5d9f9c98997641992a9d5b09ac10ac1db7faa..f4186edfae239af3c669eddbac150d44a632abfb 100644
+--- a/backend/internal/service/report/service_test.go
++++ b/backend/internal/service/report/service_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
+ )
+ 
+ type fakeStore struct {
+@@ -144,6 +145,22 @@ func TestCreateShowsEachReportedArtifactAfterTheReportIsStored(t *testing.T) {
+ 	}
+ }
+ 
++// A managed run reads its worker's result from the turn's final message; a
++// report from such a session is refused and nothing is stored (B12 F13).
++func TestCreateRefusesManagedRunSessions(t *testing.T) {
++	st := &fakeStore{ok: true, session: domain.SessionRecord{ID: "ao-7", ProjectID: "ao", Kind: domain.KindWorker,
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:att-1"}}
++	s := New(Deps{Store: st})
++	_, err := s.Create(context.Background(), CreateInput{SessionID: "ao-7", State: domain.ReportDone, Note: "finished"})
++	var api *apierr.Error
++	if !errors.As(err, &api) || api.Code != "MANAGED_RUN_SESSION" || api.Kind != apierr.KindConflict {
++		t.Fatalf("report from a managed run session: %v", err)
++	}
++	if st.created.ID != "" {
++		t.Fatalf("a refused report was stored: %+v", st.created)
++	}
++}
++
+ func TestCreateTargetsTheSessionThatStartedTheWorkerUnlessItIsAnOrchestrator(t *testing.T) {
+ 	tests := []struct {
+ 		name   string
+diff --git a/backend/internal/service/session/list_page.go b/backend/internal/service/session/list_page.go
+index 0d12c261b4c83dc92a5ae382067e153f4f4b6074..3a46a7074139841bc67a1431ee25319b6e0c1890 100644
+--- a/backend/internal/service/session/list_page.go
++++ b/backend/internal/service/session/list_page.go
+@@ -57,6 +57,9 @@ func selectSessionRecords(recs []domain.SessionRecord, filter ListFilter) ([]dom
+ 		anyState.Active = nil
+ 	}
+ 	for _, rec := range recs {
++		if filter.Hide != nil && filter.Hide(rec) {
++			continue
++		}
+ 		if matchesSessionFilter(rec, filter) {
+ 			matched = append(matched, rec)
+ 			continue
+diff --git a/backend/internal/service/session/list_page_test.go b/backend/internal/service/session/list_page_test.go
+index ab31cdec78bcf31757b06739dc2bd6a474c7beab..6655f5cf158788334b74ed5a2add324c7699e7f5 100644
+--- a/backend/internal/service/session/list_page_test.go
++++ b/backend/internal/service/session/list_page_test.go
+@@ -179,6 +179,41 @@ func TestListPageSummarisesTheArchiveBehindAnActiveList(t *testing.T) {
+ 	}
+ }
+ 
++// Hide leaves sessions out before paging and before the archive count: a
++// page keeps its size and the summary names no hidden session (a remote
++// caller and the managed run grant, CL-145).
++func TestListPageHidesBeforePagingAndCounting(t *testing.T) {
++	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
++	st := newFakeStore()
++	for i, project := range []domain.ProjectID{"ao", "ao", "web"} {
++		id := fmt.Sprintf("live-%d", i)
++		st.sessions[domain.SessionID(id)] = domain.SessionRecord{ID: domain.SessionID(id), ProjectID: project, Kind: domain.KindWorker,
++			CreatedAt: now.Add(time.Duration(i) * time.Minute), UpdatedAt: now.Add(time.Duration(i) * time.Minute)}
++	}
++	st.sessions["ao-old"] = archivedRecord("ao-old", "ao", now)
++	st.sessions["web-old"] = archivedRecord("web-old", "web", now)
++	svc := &Service{store: st}
++	hideWeb := func(rec domain.SessionRecord) bool { return rec.ProjectID == "web" }
++
++	page, err := svc.ListPage(context.Background(), ListFilter{Active: boolPtr(true), Limit: 2, Hide: hideWeb})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := pageIDs(page); !reflect.DeepEqual(got, []string{"live-1", "live-0"}) || page.NextCursor != "" {
++		t.Fatalf("page %v cursor %q, want both ao sessions and no next page", got, page.NextCursor)
++	}
++	if want := (&ArchiveSummary{Total: 1, ByProject: map[domain.ProjectID]int{"ao": 1}}); !reflect.DeepEqual(page.Archived, want) {
++		t.Fatalf("archive summary = %+v, want %+v", page.Archived, want)
++	}
++	all, err := svc.ListPage(context.Background(), ListFilter{Active: boolPtr(true)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(all.Sessions) != 3 || all.Archived.Total != 2 {
++		t.Fatalf("without Hide: %v %+v", pageIDs(all), all.Archived)
++	}
++}
++
+ func TestListPageRejectsBadPagingInput(t *testing.T) {
+ 	svc := &Service{store: newFakeStore()}
+ 	cursor := encodeSessionCursor(listPageKey{id: "a-1", updatedAt: time.Now().UTC()})
+diff --git a/backend/internal/service/session/move.go b/backend/internal/service/session/move.go
+index 3ea11017ca8d66eac8ff01845d6ec7b0431c1dd2..1ab1da3738ffd787a2ea3452390e31e70676b751 100644
+--- a/backend/internal/service/session/move.go
++++ b/backend/internal/service/session/move.go
+@@ -268,6 +268,9 @@ func (s *Service) moveSource(ctx context.Context, id domain.SessionID, stopped b
+ 	if !found {
+ 		return rec, domain.ProjectRecord{}, "", apierr.NotFound("SESSION_NOT_FOUND", "Session not found")
+ 	}
++	if err := domain.RefuseManagedRunInput(ctx, rec); err != nil {
++		return rec, domain.ProjectRecord{}, "", err
++	}
+ 	switch {
+ 	case rec.MovedTo != nil:
+ 		return rec, domain.ProjectRecord{}, "", apierr.Conflict("SESSION_MOVED", "This session already moved to the cloud.", nil)
+diff --git a/backend/internal/service/session/move_test.go b/backend/internal/service/session/move_test.go
+index 81bb88a7b4e3e5b63214f2e8bdbabb557ce5ac38..492c32174a6d54f58b56f86dcc4825008fb6ea92 100644
+--- a/backend/internal/service/session/move_test.go
++++ b/backend/internal/service/session/move_test.go
+@@ -1192,3 +1192,19 @@ func TestAbandonMoveDoesNotClearANewerMove(t *testing.T) {
+ 		t.Fatalf("move_started = %q, want the newer move-b kept", got)
+ 	}
+ }
++
++// A managed run's worker stays where its run validates it.
++func TestManagedRunSessionsDoNotMoveToTheCloud(t *testing.T) {
++	st := newFakeStore()
++	st.sessions["mer-2"] = domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker, ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1"}
++	svc := NewWithDeps(Deps{Manager: &fakeCommander{}, Store: moveStore{fakeStore: st}})
++	if _, err := svc.PreviewMove(context.Background(), "mer-2"); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Errorf("PreviewMove err = %v, want ErrManagedRunInput", err)
++	}
++	if _, err := svc.ExportMove(context.Background(), "mer-2", MoveExportInput{MoveID: "m-1"}); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Errorf("ExportMove err = %v, want ErrManagedRunInput", err)
++	}
++	if err := transferError(fmt.Errorf("x: %w", domain.ErrManagedRunInput)); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Errorf("a refused transfer lost its reason: %v", err)
++	}
++}
+diff --git a/backend/internal/service/session/service.go b/backend/internal/service/session/service.go
+index cb2a7efb10ff0785db6418d25a609de8d6dc0137..336620264ebe0ed65c4cbb6b7a61381147d0cac8 100644
+--- a/backend/internal/service/session/service.go
++++ b/backend/internal/service/session/service.go
+@@ -85,6 +85,10 @@ type ListFilter struct {
+ 	// order, as before paging.
+ 	Limit  int
+ 	Cursor string
++	// Hide leaves out the sessions the caller may not see, before paging and
++	// before the archive count, so neither a page nor the count shows them
++	// (a remote caller and the managed run grant, CL-145). Nil hides none.
++	Hide func(domain.SessionRecord) bool
+ 	// PRState keeps the sessions owning a pull request in that state, ordered
+ 	// by when their newest such PR reached it rather than pinned-then-updated,
+ 	// and has the page report how many sessions match. Empty keeps every
+@@ -1709,6 +1713,14 @@ func (s *Service) DeleteExpired(ctx context.Context, days int) error {
+ 		if sess.ArchivedAt.After(cutoff) {
+ 			continue
+ 		}
++		// A managed run's evidence names its workers' sessions: they go when
++		// the owner deletes them, not with age.
++		if rec, found, err := s.store.GetSession(ctx, sess.ID); err != nil {
++			errs = append(errs, errors.Errorf("delete expired session %s: %w", sess.ID, err))
++			continue
++		} else if found && rec.IsManagedRun() {
++			continue
++		}
+ 		err := s.DeleteKeepingArtifacts(ctx, sess.ID, false)
+ 		var apiErr *apierr.Error
+ 		if err == nil || errors.As(err, &apiErr) && (apiErr.Kind == apierr.KindConflict || apiErr.Kind == apierr.KindNotFound) {
+diff --git a/backend/internal/service/session/service_test.go b/backend/internal/service/session/service_test.go
+index 6a178abf54bc8c3b095b7a2db91127102354263c..a498cc10894278dd756917718354b76897fff5b3 100644
+--- a/backend/internal/service/session/service_test.go
++++ b/backend/internal/service/session/service_test.go
+@@ -6913,7 +6913,9 @@ func TestDeleteExpiredDeletesSessionsArchivedLongEnough(t *testing.T) {
+ 		{ID: "mer-old", ArchivedAt: now.AddDate(0, 0, -31)},
+ 		{ID: "mer-shared", ArchivedAt: now.AddDate(0, 0, -40)},
+ 		{ID: "mer-recent", ArchivedAt: now.AddDate(0, 0, -29)},
++		{ID: "mer-managed", ArchivedAt: now.AddDate(0, 0, -99)}, // a managed run's worker stays with its evidence
+ 	}}
++	store.sessions["mer-managed"] = domain.SessionRecord{ID: "mer-managed", ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1", IsTerminated: true}
+ 	mgr := &deletingCommander{fakeCommander: &fakeCommander{}, refuse: map[domain.SessionID]error{
+ 		"mer-shared": fmt.Errorf("delete mer-shared: %w", domain.ErrSessionHistoryShared),
+ 	}}
+diff --git a/backend/internal/service/session/transfer.go b/backend/internal/service/session/transfer.go
+index fd53cc800b74944855d11ddffa7aa2dc041305a6..0a9a25050cc837cdaf488dcf8c0d18de4f343258 100644
+--- a/backend/internal/service/session/transfer.go
++++ b/backend/internal/service/session/transfer.go
+@@ -247,6 +247,8 @@ func transferError(err error) error {
+ 	}
+ 	msg := strings.TrimPrefix(err.Error(), "session: ")
+ 	switch {
++	case errors.Is(err, domain.ErrManagedRunInput):
++		return err // the HTTP layer names the managed run refusal
+ 	// First: it wraps why the start failed, which says nothing about what still runs.
+ 	case errors.Is(err, sessionmanager.ErrTransferUnconfirmed):
+ 		return apierr.Conflict("TRANSFER_UNCONFIRMED", shortenTransferText(msg), nil)
+diff --git a/backend/internal/service/sessionfork/numbering_test.go b/backend/internal/service/sessionfork/numbering_test.go
+index 3ccb1701edd9d08906459964c741a41c922ba6d7..541d228159cb4a3245bd05d0496bf1f569d2aab5 100644
+--- a/backend/internal/service/sessionfork/numbering_test.go
++++ b/backend/internal/service/sessionfork/numbering_test.go
+@@ -2,6 +2,7 @@ package sessionfork
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"sync"
+ 	"testing"
+@@ -236,3 +237,15 @@ func TestRetriedForkReturnsItsSessionAfterTheOriginalMovesOn(t *testing.T) {
+ 		t.Fatalf("spawned %d forks, want 1", len(sp.got))
+ 	}
+ }
++
++// A managed run's session is not forked: its history belongs to the run.
++func TestForkRefusesAManagedRunSession(t *testing.T) {
++	rec := source()
++	rec.ClientRequestID = domain.ManagedRunRequestPrefix + "ws:T01-a1"
++	s := New(Deps{Enabled: true, Sessions: fakeSessions{rec.ID: rec},
++		Projects: fakeProjects{"p": {ID: "p", Kind: domain.ProjectKindSingleRepo}},
++		Lineage:  &lockedLineage{}, Spawner: &gatedSpawner{}, Sources: fakeSources{latestTurn: "turn-4"}, Seeds: fakeSeeds{}})
++	if _, err := s.Fork(context.Background(), rec.ID, "req-1"); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Fatalf("fork = %v, want ErrManagedRunInput", err)
++	}
++}
+diff --git a/backend/internal/service/sessionfork/service.go b/backend/internal/service/sessionfork/service.go
+index feff9f74886878147b46e8ef2ea057acd8a7c782..070d60e4ea93411e38382e7b6ffeb532ded12caa 100644
+--- a/backend/internal/service/sessionfork/service.go
++++ b/backend/internal/service/sessionfork/service.go
+@@ -523,6 +523,10 @@ func (s *Service) plan(ctx context.Context, sourceID domain.SessionID, turnID st
+ 	if !found {
+ 		return forkPlan{}, ErrSessionNotFound
+ 	}
++	// Its history belongs to the run, like a fork of the conversation (CL-56).
++	if err := domain.RefuseManagedRunInput(ctx, rec); err != nil {
++		return forkPlan{}, err
++	}
+ 	if rec.Kind == domain.KindOrchestrator {
+ 		return forkPlan{}, refuse(CodeOrchestrator)
+ 	}
+diff --git a/backend/internal/session_manager/attribution.go b/backend/internal/session_manager/attribution.go
+index 4db3a9a55afeb94352aeef7bf33d476094d9e095..19050bf8ab27d2e89086f3ab0f67c9260aefb87f 100644
+--- a/backend/internal/session_manager/attribution.go
++++ b/backend/internal/session_manager/attribution.go
+@@ -116,7 +116,7 @@ func (m *Manager) recordSpawnAttribution(ctx context.Context, projectID domain.P
+ func (m *Manager) recordSpawnAttributionFor(ctx context.Context, project domain.ProjectRecord, sessionID domain.SessionID) string {
+ 	// The beta is read once, so one toggle cannot give the trailer and the
+ 	// footer different answers.
+-	enabled := m.commitAttributionEnabled(ctx)
++	enabled := m.commitAttributionEnabled(ctx) && !m.managedRunSession(ctx, sessionID)
+ 	coAuthor := ""
+ 	if enabled && !project.Config.Attribution.DisableCommitTrailer {
+ 		coAuthor = attribution.Bot.CoAuthor()
+diff --git a/backend/internal/session_manager/chat_spawn.go b/backend/internal/session_manager/chat_spawn.go
+index c58b166c2be4f3739c11f021a5998ad31a6f13a9..e75a69375083131103f4a9c04ac296e9e4fd1d5a 100644
+--- a/backend/internal/session_manager/chat_spawn.go
++++ b/backend/internal/session_manager/chat_spawn.go
+@@ -295,6 +295,7 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
+ 		Model:                   agentConfig.Model,
+ 		Effort:                  agentConfig.Effort,
+ 		Permissions:             agentConfig.Permissions,
++		NoEscalation:            in.record.IsManagedRun(), // a managed run worker never leaves its sandbox (B12 F14)
+ 		SystemPrompt:            in.systemPrompt,
+ 		ForkHandoffNote:         forkHandoffNote,
+ 		ForkFirstStart:          in.cfg.Fork != nil && in.cfg.Fork.PrepareChat != nil,
+@@ -410,7 +411,8 @@ func (m *Manager) launchChatController(ctx context.Context, in chatSpawn) (domai
+ // for this session, never a credential such as AO_BROWSER_CAPABILITY.
+ func (m *Manager) aoMCPServers(ctx context.Context, harness domain.AgentHarness, env map[string]string) []ports.ChatMCPServerConfig {
+ 	delete(env, envComputerUseTarget)
+-	if m.computerUseEnabled(ctx) && env != nil {
++	managed := m.managedRunSession(ctx, domain.SessionID(env[EnvSessionID]))
++	if !managed && m.computerUseEnabled(ctx) && env != nil {
+ 		session := env[EnvSessionID]
+ 		target, _ := m.takeComputerUseTarget(ctx, domain.SessionID(session))
+ 		if target == "" {
+@@ -443,7 +445,7 @@ func (m *Manager) aoMCPServers(ctx context.Context, harness domain.AgentHarness,
+ 		serverEnv[envComputerUse] = "1"
+ 		serverEnv[envComputerUseTarget] = target
+ 	}
+-	if m.canvasEnabled(ctx) {
++	if !managed && m.canvasEnabled(ctx) {
+ 		serverEnv[envCanvas] = "1"
+ 	}
+ 	command, args := mcpServerCommand(executable)
+@@ -720,6 +722,7 @@ func (m *Manager) resumeChatControllerWithWorkspace(
+ 		Model:                   agentConfig.Model,
+ 		Effort:                  agentConfig.Effort,
+ 		Permissions:             agentConfig.Permissions,
++		NoEscalation:            rec.IsManagedRun(),
+ 		SystemPrompt:            systemPrompt,
+ 		AdditionalDirectories:   additionalDirectories,
+ 		MCPServers:              m.sessionMCPServers(ctx, rec.Harness, rec.ProjectID, launchPath, env),
+diff --git a/backend/internal/session_manager/claude_in_chrome.go b/backend/internal/session_manager/claude_in_chrome.go
+index adff5bd3275cae980c0487e30edb6b66b1f87629..ab0009be8b2de6c9015e92ecb3382d1060846d65 100644
+--- a/backend/internal/session_manager/claude_in_chrome.go
++++ b/backend/internal/session_manager/claude_in_chrome.go
+@@ -194,7 +194,8 @@ func (m *Manager) claudeChatLaunch(ctx context.Context, rec domain.SessionRecord
+ // A hibernated chat starts with the new setting when it wakes.
+ func claudeChatToRestart(rec domain.SessionRecord) bool {
+ 	return rec.Harness == domain.HarnessClaudeCode && domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat &&
+-		!rec.IsTerminated && rec.HibernatedAt == nil
++		!rec.IsTerminated && rec.HibernatedAt == nil &&
++		!rec.IsManagedRun() // launched with it off, whatever the choice
+ }
+ 
+ func (m *Manager) restartPendingClaudeChats(ctx context.Context) {
+diff --git a/backend/internal/session_manager/interface_transition.go b/backend/internal/session_manager/interface_transition.go
+index cb5934378f945f2ce6cb4591ceea5e35da356fd1..b75cfb89f704bc7f0362126a08dd7276673e1bba 100644
+--- a/backend/internal/session_manager/interface_transition.go
++++ b/backend/internal/session_manager/interface_transition.go
+@@ -213,6 +213,11 @@ func (m *Manager) StartInterfaceTransition(
+ 	if rec.IsTerminated {
+ 		return domain.SessionInterfaceTransition{}, ErrTerminated
+ 	}
++	if rec.IsManagedRun() {
++		// A managed run session stays in Chat: the engine reads its turns,
++		// and a terminal would let input in around the single prompter.
++		return domain.SessionInterfaceTransition{}, errors.Errorf("interface switch of %s: %w", id, domain.ErrManagedRunInput)
++	}
+ 	if err := m.refuseMoved(ctx, id); err != nil {
+ 		return domain.SessionInterfaceTransition{}, err
+ 	}
+diff --git a/backend/internal/session_manager/managed_run.go b/backend/internal/session_manager/managed_run.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..4edd3eccb0202f4b1e0935b411fcf8b36a23099e
+--- /dev/null
++++ b/backend/internal/session_manager/managed_run.go
+@@ -0,0 +1,24 @@
++package sessionmanager
++
++import (
++	"context"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
++)
++
++// managedRunSession reports whether id is a managed run's worker. Such a
++// worker gets only what its run gave it: none of the tools a person turned on
++// for their own chats (connectors, computer use, the canvas, Claude in
++// Chrome), and no trailer or hooks in the commits its run validates. A record
++// that cannot be read counts as managed, so a failed read never adds one.
++func (m *Manager) managedRunSession(ctx context.Context, id domain.SessionID) bool {
++	if m.store == nil || id == "" {
++		return false
++	}
++	rec, err := m.getRecord(ctx, id)
++	if err != nil {
++		return !errors.Is(err, ErrNotFound)
++	}
++	return rec.IsManagedRun()
++}
+diff --git a/backend/internal/session_manager/managed_run_escalation_test.go b/backend/internal/session_manager/managed_run_escalation_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..19b0a2fbb6e15771ed974487c933bf19f1107728
+--- /dev/null
++++ b/backend/internal/session_manager/managed_run_escalation_test.go
+@@ -0,0 +1,51 @@
++package sessionmanager
++
++import (
++	"context"
++	"testing"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// A managed run worker session starts and restores with NoEscalation, so its
++// provider keeps every command inside the sandbox (B12 F14); any other chat
++// session does not.
++func TestManagedRunChatSessionsMayNotEscalate(t *testing.T) {
++	launcher := &recordingLauncher{}
++	mgr, _, _ := newChatManager(t, launcher)
++	ctx := context.Background()
++
++	plain, _, _, err := mgr.Spawn(ctx, ports.SpawnConfig{
++		ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessCodex, RequestedMode: domain.SessionModeChat,
++	})
++	if err != nil {
++		t.Fatalf("Spawn plain: %v", err)
++	}
++	if launcher.started[len(launcher.started)-1].NoEscalation {
++		t.Fatal("an ordinary chat session was started without escalation")
++	}
++
++	managed, _, _, err := mgr.Spawn(ctx, ports.SpawnConfig{
++		ProjectID: chatTestProject, Kind: domain.KindWorker, Harness: domain.HarnessCodex, RequestedMode: domain.SessionModeChat,
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1",
++	})
++	if err != nil {
++		t.Fatalf("Spawn managed: %v", err)
++	}
++	if !launcher.started[len(launcher.started)-1].NoEscalation {
++		t.Fatal("a managed run session was started with escalation allowed")
++	}
++
++	// Restore after a restart keeps it.
++	if _, err := mgr.Kill(ctx, managed.ID); err != nil {
++		t.Fatalf("Kill: %v", err)
++	}
++	if _, err := mgr.RestoreWithMode(ctx, managed.ID); err != nil {
++		t.Fatalf("RestoreWithMode: %v", err)
++	}
++	if last := launcher.started[len(launcher.started)-1]; last.SessionID != managed.ID || !last.NoEscalation {
++		t.Fatalf("restored managed session: %+v", last)
++	}
++	_ = plain
++}
+diff --git a/backend/internal/session_manager/managed_run_test.go b/backend/internal/session_manager/managed_run_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..25a5bbb41ecf5cde65f4b971e07f930de7cbff47
+--- /dev/null
++++ b/backend/internal/session_manager/managed_run_test.go
+@@ -0,0 +1,204 @@
++package sessionmanager
++
++import (
++	"context"
++	"errors"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++)
++
++// A managed run session is reviewed and repaired by the managed run module:
++// AO's own review and its CI/review re-prompts start off (SEAM-04).
++func TestSeedRecordTurnsOffAutomaticInputForManagedRuns(t *testing.T) {
++	now := time.Now().UTC()
++	project := domain.ProjectConfig{AutoReview: true}
++	managed := seedRecord(ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker,
++		ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1"}, project, now)
++	if !managed.IsManagedRun() || managed.AutoReviewEnabled || managed.AutoInjectCI || managed.AutoInjectReview {
++		t.Fatalf("managed seed = review %v, inject CI %v, inject review %v, managed %v",
++			managed.AutoReviewEnabled, managed.AutoInjectCI, managed.AutoInjectReview, managed.IsManagedRun())
++	}
++	plain := seedRecord(ports.SpawnConfig{ProjectID: "mer", Kind: domain.KindWorker, ClientRequestID: "ui-1"}, project, now)
++	if plain.IsManagedRun() || !plain.AutoReviewEnabled || !plain.AutoInjectCI || !plain.AutoInjectReview {
++		t.Fatalf("plain seed changed: %+v", plain)
++	}
++}
++
++type recordingOverlay struct{ ids []domain.SessionID }
++
++func (o *recordingOverlay) OverlayEnv(id domain.SessionID, env map[string]string) map[string]string {
++	o.ids = append(o.ids, id)
++	out := make(map[string]string, len(env)+1)
++	for k, v := range env {
++		out[k] = v
++	}
++	out["OPENAI_API_KEY"] = ""
++	out["AO_TEST_OVERLAY"] = string(id)
++	return out
++}
++
++// The overlay finishes the environment after the project and account
++// environment, so the keys it blanks stay blank whatever the project sets.
++func TestEnvOverlayFinishesLaunchEnvironment(t *testing.T) {
++	exe := filepath.Join(t.TempDir(), "ao")
++	deps := Deps{DataDir: t.TempDir(), Executable: func() (string, error) { return exe, nil }}
++	projectEnv := map[string]string{"OPENAI_API_KEY": "sk-project", "PROJECT_FLAG": "1"}
++
++	plain := New(deps)
++	if env := plain.runtimeEnv("mer-1", "mer", "", projectEnv); env["OPENAI_API_KEY"] != "sk-project" || env["AO_TEST_OVERLAY"] != "" {
++		t.Fatalf("without overlay: key %q overlay %q", env["OPENAI_API_KEY"], env["AO_TEST_OVERLAY"])
++	}
++
++	overlay := &recordingOverlay{}
++	deps.EnvOverlay = overlay
++	m := New(deps)
++	env := m.runtimeEnv("mer-1", "mer", "", projectEnv)
++	if v, ok := env["OPENAI_API_KEY"]; !ok || v != "" {
++		t.Fatalf("overlay did not win over the project env: %q, %v", v, ok)
++	}
++	if env["AO_TEST_OVERLAY"] != "mer-1" || env["PROJECT_FLAG"] != "1" {
++		t.Fatalf("env = %v", env)
++	}
++	if _, err := m.runtimeEnvChecked("mer-1", "mer", "", projectEnv, "", "codex"); err != nil {
++		t.Fatal(err)
++	}
++	if len(overlay.ids) != 2 || overlay.ids[0] != "mer-1" {
++		t.Fatalf("overlay calls = %v", overlay.ids)
++	}
++}
++
++// Only the managed run engine writes into a managed run session: `ao send`,
++// relay, cues and lifecycle (Send), report delivery (SendSemantic) and an
++// interface switch are refused without the engine mark; with it the message
++// goes through. Ordinary sessions are not affected (single prompter, CL-56).
++func TestManagedRunSessionsTakeInputOnlyFromTheEngine(t *testing.T) {
++	st := newFakeStore()
++	st.sessions["mer-1"] = pastStartupGate(domain.SessionRecord{ID: "mer-1", ProjectID: "mer", Kind: domain.KindWorker,
++		Harness: domain.HarnessCopilot, ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1"})
++	st.sessions["mer-2"] = pastStartupGate(domain.SessionRecord{ID: "mer-2", ProjectID: "mer", Kind: domain.KindWorker,
++		Harness: domain.HarnessCopilot, ClientRequestID: "ui-2"})
++	msg := &fakeMessenger{}
++	m := New(Deps{Store: st, Messenger: msg})
++
++	if err := m.Send(ctx, "mer-1", "please also fix the docs", nil); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Fatalf("send to a managed session = %v", err)
++	}
++	if err := m.SendWithOptions(ctx, "mer-1", "typed by a person", nil, ports.MessageDeliveryOptions{AuthoredByUser: true}); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Fatalf("user send to a managed session = %v", err)
++	}
++	if _, err := m.SendSemantic(ctx, "mer-1", "reports", "report-batch:1"); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Fatalf("semantic send to a managed session = %v", err)
++	}
++	if len(msg.msgs) != 0 {
++		t.Fatalf("refused input reached the agent: %v", msg.msgs)
++	}
++	if err := m.Send(domain.WithManagedRunEngine(ctx), "mer-1", "engine instruction", nil); err != nil {
++		t.Fatalf("engine send: %v", err)
++	}
++	if err := m.Send(ctx, "mer-2", "plain session", nil); err != nil {
++		t.Fatalf("send to an ordinary session: %v", err)
++	}
++	if len(msg.msgs) != 2 || !strings.Contains(msg.msgs[0], "engine instruction") || !strings.Contains(msg.msgs[1], "plain session") {
++		t.Fatalf("delivered %v", msg.msgs)
++	}
++}
++
++func TestManagedRunSessionsStayInChat(t *testing.T) {
++	manager, store, _, _, _ := newTransitionManager(t, domain.SessionModeChat)
++	rec := store.sessions["session-1"]
++	rec.ClientRequestID = domain.ManagedRunRequestPrefix + "ws:T01-a1"
++	store.sessions["session-1"] = rec
++	if _, err := manager.StartInterfaceTransition(context.Background(), "session-1", domain.SessionModeTUI,
++		domain.SessionInterfaceTransitionDrain, domain.SessionInterfaceTransitionHistoryStrict); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Fatalf("interface switch of a managed session = %v", err)
++	}
++}
++
++// A managed worker gets none of the tools v0.16 lets a person turn on for
++// their own chats: a connector or the computer would take it out of the
++// workspace its run confines it to.
++func TestManagedRunSessionsGetOnlyTheAOToolServer(t *testing.T) {
++	ctx := context.Background()
++	st := newFakeStore()
++	m := New(Deps{Runtime: &fakeRuntime{}, Agents: singleAgent{agent: &recordingAgent{}}, Workspace: &fakeWorkspace{},
++		Store: st, Messenger: &fakeMessenger{}, Lifecycle: &fakeLCM{store: st}, DataDir: t.TempDir(),
++		LookPath: func(string) (string, error) { return "/bin/true", nil }})
++	on := func(context.Context) bool { return true }
++	m.SetComputerUseEnabled(on)
++	m.SetCanvasEnabled(on)
++	m.SetClaudeInChrome(func(context.Context) domain.ClaudeInChromeMode { return domain.ClaudeInChromeOn }, nil)
++	m.SetSessionConnectors(func(context.Context, SessionConnectorsInput) []ports.ChatMCPServerConfig {
++		return []ports.ChatMCPServerConfig{{Name: "linear", Type: "http", URL: "http://127.0.0.1:1/x"}}
++	})
++	st.sessions["mgr-1"] = domain.SessionRecord{ID: "mgr-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
++		Mode: domain.SessionModeChat, ClientRequestID: domain.ManagedRunRequestPrefix + "ws:T01-a1"}
++	st.sessions["own-1"] = domain.SessionRecord{ID: "own-1", ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode,
++		Mode: domain.SessionModeChat, ClientRequestID: "ui-1"}
++	for id, managed := range map[string]bool{"mgr-1": true, "own-1": false} {
++		env := map[string]string{EnvSessionID: id}
++		servers := m.sessionMCPServers(ctx, domain.HarnessClaudeCode, "mer", "/work", env)
++		if len(servers) == 0 || servers[0].Name != "ao" || (len(servers) == 1) != managed {
++			t.Fatalf("%s: tool servers %+v", id, servers)
++		}
++		if _, computer := servers[0].Env[envComputerUse]; computer == managed {
++			t.Errorf("%s: computer use %v", id, computer)
++		}
++		if _, canvas := servers[0].Env[envCanvas]; canvas == managed {
++			t.Errorf("%s: canvas %v", id, canvas)
++		}
++		chrome := chromeModeAgent{}
++		m.augmentAgentRuntimeEnv(&chrome, env)
++		if want := map[bool]domain.ClaudeInChromeMode{true: domain.ClaudeInChromeOff, false: domain.ClaudeInChromeOn}[managed]; chrome.mode != want {
++			t.Errorf("%s: Claude in Chrome %q, want %q", id, chrome.mode, want)
++		}
++		if claudeChatToRestart(st.sessions[domain.SessionID(id)]) == managed {
++			t.Errorf("%s: restarted for a change of Claude in Chrome: %v", id, !managed)
++		}
++	}
++}
++
++type chromeModeAgent struct {
++	fakeAgent
++	mode domain.ClaudeInChromeMode
++}
++
++func (a *chromeModeAgent) ApplyClaudeInChrome(_ map[string]string, mode domain.ClaudeInChromeMode) {
++	a.mode = mode
++}
++
++// The attribution beta adds a trailer through git hooks; a managed run
++// validates and integrates its workers' commits as the workers made them.
++func TestManagedRunSessionsRecordNoAttribution(t *testing.T) {
++	ctx := context.Background()
++	beta := true
++	m, st := attributionManager(t, t.TempDir(), &beta)
++	for id, request := range map[domain.SessionID]string{"mgr-1": domain.ManagedRunRequestPrefix + "ws:T01-a1", "own-1": "ui-1"} {
++		st.sessions[id] = domain.SessionRecord{ID: id, ProjectID: "p", Kind: domain.KindWorker, ClientRequestID: request}
++		trailer := m.recordSpawnAttributionFor(ctx, domain.ProjectRecord{ID: "p", RepoOriginURL: "https://example.com/r"}, id)
++		if managed := st.sessions[id].IsManagedRun(); (trailer == "") != managed {
++			t.Errorf("%s: trailer %q", id, trailer)
++		}
++		if footer := m.sessionPRFooter(ctx, domain.ProjectRecord{ID: "p", RepoOriginURL: "https://example.com/r"}, id); footer == st.sessions[id].IsManagedRun() {
++			t.Errorf("%s: PR footer %v", id, footer)
++		}
++	}
++}
++
++// A move to another computer stops the worker and takes its branch along.
++func TestManagedRunSessionsDoNotMove(t *testing.T) {
++	m, store, _, _ := newMoveManager(t)
++	rec := store.sessions["mer-1"]
++	rec.ClientRequestID = domain.ManagedRunRequestPrefix + "ws:T01-a1"
++	store.sessions["mer-1"] = rec
++	if _, err := m.PrepareTransfer(ctx, "mer-1", "trfirst00", toB, false); !errors.Is(err, domain.ErrManagedRunInput) {
++		t.Fatalf("prepare = %v, want ErrManagedRunInput", err)
++	}
++	if len(store.moves) != 0 {
++		t.Fatalf("a refused move was recorded: %+v", store.moves)
++	}
++}
+diff --git a/backend/internal/session_manager/manager.go b/backend/internal/session_manager/manager.go
+index b43ccf8428b8d380cf9f546b474ee06a47e38efa..256c85bd458e4de3c91fbc75ad0a98f3a41a754a 100644
+--- a/backend/internal/session_manager/manager.go
++++ b/backend/internal/session_manager/manager.go
+@@ -615,6 +615,7 @@ type Manager struct {
+ 	interfaceTransition       interfaceTransitionConfig
+ 	logger                    *slog.Logger
+ 	terminateOnPRMergeDefault *bool
++	envOverlay                EnvOverlay
+ 
+ 	// shellTerminalsMu guards shellTerminals: it is late-bound (see
+ 	// ShellTerminalCloser) after Manager already exists, so a setter mutates it
+@@ -1056,11 +1057,23 @@ type Deps struct {
+ 	// Logger receives spawn-time diagnostics (e.g. when the session PATH
+ 	// cannot be pinned to the daemon binary). Nil defaults to slog.Default().
+ 	Logger *slog.Logger
++	// EnvOverlay finishes the environment of every launch (spawn, resume,
++	// wake, restart, interface transition) of the sessions it claims: the
++	// managed run module blanks provider keys and blocks pushes there
++	// (SEAM-01). Nil leaves environments as built.
++	EnvOverlay EnvOverlay
+ 	// TerminateOnPRMerge is the daemon-wide default for whether worker sessions auto-terminate
+ 	// when their PR is merged. Nil falls back to env var / hardcoded true.
+ 	TerminateOnPRMerge *bool
+ }
+ 
++// EnvOverlay finishes a launch environment. OverlayEnv returns env unchanged
++// for a session it does not claim. It cannot fail a launch: it applies what it
++// can and records an incomplete overlay for the session's owner to refuse.
++type EnvOverlay interface {
++	OverlayEnv(id domain.SessionID, env map[string]string) map[string]string
++}
++
+ func (m *Manager) beginAgentSwitchAttempt() error {
+ 	m.agentSwitchWorkerMu.Lock()
+ 	defer m.agentSwitchWorkerMu.Unlock()
+@@ -1135,6 +1148,7 @@ func New(d Deps) *Manager {
+ 		logger:                    d.Logger,
+ 		terminateOnPRMergeDefault: d.TerminateOnPRMerge,
+ 		workspaceGates:            make(map[domain.ProjectID]*sync.Mutex),
++		envOverlay:                d.EnvOverlay,
+ 	}
+ 	if m.clock == nil {
+ 		// UTC so spawn-stamped CreatedAt/UpdatedAt match every other session
+@@ -6699,6 +6713,9 @@ func (m *Manager) SendSemantic(ctx context.Context, id domain.SessionID, message
+ 	if !ok {
+ 		return "", ErrNotFound
+ 	}
++	if err := domain.RefuseManagedRunInput(ctx, rec); err != nil {
++		return "", err
++	}
+ 	if domain.NormalizeSessionMode(rec.Mode) == domain.SessionModeChat {
+ 		turnID, handled, sendErr := m.sendChat(ctx, id, message, clientMessageID, ports.MessageDeliveryOptions{})
+ 		if !handled {
+@@ -6959,6 +6976,16 @@ func (m *Manager) StopTUITurn(ctx context.Context, id domain.SessionID) error {
+ // retries. Ordinary callers leave it empty; the outbox preserves the key across
+ // restart, rollback, and even a second overlapping handoff.
+ func (m *Manager) send(ctx context.Context, id domain.SessionID, message, clientMessageID string, options ports.MessageDeliveryOptions) error {
++	// Only the managed run engine writes into a managed run session (`ao
++	// send`, orchestrator relay, cues, lifecycle, transition replay all land
++	// here). A missing record is left to the paths below to report.
++	if rec, found, err := m.store.GetSession(ctx, id); err != nil {
++		return errors.Errorf("send %s: %w", id, err)
++	} else if found {
++		if err := domain.RefuseManagedRunInput(ctx, rec); err != nil {
++			return err
++		}
++	}
+ 	return m.sendWithConfirmationStop(ctx, id, message, clientMessageID, options, nil)
+ }
+ 
+@@ -7670,6 +7697,7 @@ func resolveTerminateOnPRMerge(cfg ports.SpawnConfig, projectConfig domain.Proje
+ }
+ 
+ func seedRecordWithDefault(cfg ports.SpawnConfig, projectConfig domain.ProjectConfig, defaultPolicy *bool, now time.Time) domain.SessionRecord {
++	managed := strings.HasPrefix(cfg.ClientRequestID, domain.ManagedRunRequestPrefix)
+ 	return domain.SessionRecord{
+ 		ProjectID:           cfg.ProjectID,
+ 		IssueID:             cfg.IssueID,
+@@ -7695,9 +7723,9 @@ func seedRecordWithDefault(cfg ports.SpawnConfig, projectConfig domain.ProjectCo
+ 		RequestedOutput:    cfg.RequestedOutput,
+ 		OutputType:         domain.SessionOutputNone,
+ 		TerminateOnPRMerge: resolveTerminateOnPRMerge(cfg, projectConfig, defaultPolicy),
+-		AutoReviewEnabled:  projectConfig.AutoReview,
+-		AutoInjectReview:   boolOrTrue(projectConfig.AutoInjectReview),
+-		AutoInjectCI:       boolOrTrue(projectConfig.AutoInjectCI),
++		AutoReviewEnabled:  projectConfig.AutoReview && !managed,
++		AutoInjectReview:   boolOrTrue(projectConfig.AutoInjectReview) && !managed,
++		AutoInjectCI:       boolOrTrue(projectConfig.AutoInjectCI) && !managed,
+ 	}
+ }
+ 
+@@ -7954,12 +7982,16 @@ func (m *Manager) spawnTexts(ctx context.Context, cfg ports.SpawnConfig, session
+ // that is active now, not the one from its original spawn.
+ // buildSystemPrompt assembles the standing instructions. chat says whether the
+ // agent runs as a chat session, the only mode with the html tools and ao render.
+-// requestedOutput is the deliverable requested at spawn.
++// requestedOutput is the deliverable requested at spawn. The worker of a
++// managed run gets the managed run role and none of AO's own command guides,
++// which would tell it to report, publish or coordinate outside the run (B12
++// F13).
+ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind, projectID domain.ProjectID, sessionID domain.SessionID, requestedOutput domain.RequestedOutput, chat bool) (string, error) {
+ 	project, err := m.loadProject(ctx, projectID)
+ 	if err != nil {
+ 		return "", err
+ 	}
++	managed := kind == domain.KindWorker && m.managedRunSession(ctx, sessionID)
+ 	if kind == domain.KindSubagent {
+ 		rec, err := m.getRecord(ctx, sessionID)
+ 		if err != nil {
+@@ -7977,6 +8009,7 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
+ 		Chat:       chat,
+ 		Onboarding: onboarding,
+ 		Project:    promptProjectContext(projectID, project),
++		ManagedRun: managed,
+ 	}
+ 
+ 	switch kind {
+@@ -7995,7 +8028,7 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
+ 			return "", err
+ 		}
+ 	case domain.KindWorker:
+-		if projectID != "" {
++		if projectID != "" && !managed {
+ 			orchestratorID, ok, err := m.activeOrchestratorSessionID(ctx, projectID)
+ 			if err != nil {
+ 				return "", err
+@@ -8033,6 +8066,9 @@ func (m *Manager) buildSystemPrompt(ctx context.Context, kind domain.SessionKind
+ 			cfg.AdditionalSections = append(cfg.AdditionalSections, workspacePrompt)
+ 		}
+ 	}
++	if managed {
++		return buildSystemPromptText(cfg), nil
++	}
+ 	if kind == domain.KindWorker {
+ 		if note := m.forkBoundaryPrompt(ctx, sessionID); note != "" {
+ 			cfg.AdditionalSections = append(cfg.AdditionalSections, note)
+@@ -8553,7 +8589,7 @@ func (m *Manager) runtimeEnvChecked(id domain.SessionID, project domain.ProjectI
+ 	if err != nil {
+ 		m.logger.Warn("session PATH not pinned to the daemon binary; `ao hooks` callbacks may resolve to a different ao and activity tracking will stall",
+ 			"session", id, "error", err)
+-		return env, accountErr
++		return m.overlayEnv(id, env), accountErr
+ 	}
+ 	setProtectedEnv(env, "PATH", path, caseInsensitive)
+ 	loginEnv, err := agentlaunch.LoginShellEnv(path, os.Getenv, projectEnv, m.dataDir)
+@@ -8564,7 +8600,16 @@ func (m *Manager) runtimeEnvChecked(id domain.SessionID, project domain.ProjectI
+ 	for key, value := range loginEnv {
+ 		setProtectedEnv(env, key, value, caseInsensitive)
+ 	}
+-	return env, accountErr
++	return m.overlayEnv(id, env), accountErr
++}
++
++// overlayEnv applies Deps.EnvOverlay last, after the account environment, so
++// the keys it blanks stay blank.
++func (m *Manager) overlayEnv(id domain.SessionID, env map[string]string) map[string]string {
++	if m.envOverlay == nil {
++		return env
++	}
++	return m.envOverlay.OverlayEnv(id, env)
+ }
+ 
+ // applyAgentAccountEnv runs each provider's CLI under the session's account.
+@@ -9053,7 +9098,11 @@ func (m *Manager) augmentAgentRuntimeEnv(agent ports.Agent, env map[string]strin
+ 	if applier, ok := agent.(interface {
+ 		ApplyClaudeInChrome(map[string]string, domain.ClaudeInChromeMode)
+ 	}); ok {
+-		applier.ApplyClaudeInChrome(env, m.claudeInChromeMode(m.versionContext()))
++		mode := m.claudeInChromeMode(m.versionContext())
++		if m.managedRunSession(m.versionContext(), domain.SessionID(env[EnvSessionID])) {
++			mode = domain.ClaudeInChromeOff
++		}
++		applier.ApplyClaudeInChrome(env, mode)
+ 	}
+ 	// Every agent, not only Cursor: CLIs that follow the terminal theme (Claude
+ 	// Code's "auto", Codex) otherwise fall back to dark when their OSC 11 probe
+diff --git a/backend/internal/session_manager/manager_test.go b/backend/internal/session_manager/manager_test.go
+index a6b9b5472369d7f49e90509f5bd1e619619b57e5..978c94f7afc4d104baa4fbabdd6839fdc67c6fd0 100644
+--- a/backend/internal/session_manager/manager_test.go
++++ b/backend/internal/session_manager/manager_test.go
+@@ -13665,12 +13665,13 @@ func TestSend_NoNudgeWhenBlockedAppearsBeforeNudge(t *testing.T) {
+ 	st := newFakeStore()
+ 	st.sessions["s1"] = pastStartupGate(domain.SessionRecord{ID: "s1", Harness: "claude-code",
+ 		Activity: domain.Activity{State: domain.ActivityIdle}})
+-	// blockAfterFirstReadStore flips the session to blocked on read #4. The
++	// blockAfterFirstReadStore flips the session to blocked on read #5. The
+ 	// deterministic read sequence (attemptDeadline 0 makes waitForActive do
+-	// exactly one poll): #1 Deliver's pre-paste read, #2 Send's harness lookup,
+-	// #3 waitForActive's poll (idle → timeout), #4 the JIT pre-nudge re-read —
+-	// which is the first to see blocked, landing the flip in the exact
+-	// post-final-poll / pre-nudge window this test exists to cover.
++	// exactly one poll): #1 send's managed run check (single prompter),
++	// #2 Deliver's pre-paste read, #3 Send's harness lookup, #4 waitForActive's
++	// poll (idle → timeout), #5 the JIT pre-nudge re-read — which is the first
++	// to see blocked, landing the flip in the exact post-final-poll / pre-nudge
++	// window this test exists to cover.
+ 	bst := &blockAfterFirstReadStore{fakeStore: st, id: "s1"}
+ 	msg := &fakeMessenger{}
+ 	m := New(Deps{
+@@ -13686,8 +13687,8 @@ func TestSend_NoNudgeWhenBlockedAppearsBeforeNudge(t *testing.T) {
+ 	if len(msg.msgs) != 1 {
+ 		t.Fatalf("Send calls = %d, want 1 (blocked appeared before nudge, JIT re-read caught it)", len(msg.msgs))
+ 	}
+-	if bst.reads < 4 {
+-		t.Fatalf("GetSession reads = %d, want >= 4 (the JIT pre-nudge re-read must have run)", bst.reads)
++	if bst.reads < 5 {
++		t.Fatalf("GetSession reads = %d, want >= 5 (the JIT pre-nudge re-read must have run)", bst.reads)
+ 	}
+ }
+ 
+@@ -13764,7 +13765,7 @@ type blockAfterFirstReadStore struct {
+ 
+ func (s *blockAfterFirstReadStore) GetSession(ctx context.Context, id domain.SessionID) (domain.SessionRecord, bool, error) {
+ 	s.reads++
+-	if s.reads >= 4 {
++	if s.reads >= 5 {
+ 		if rec, ok := s.sessions[s.id]; ok {
+ 			rec.Activity.State = domain.ActivityBlocked
+ 			s.sessions[s.id] = rec
+@@ -14246,6 +14247,57 @@ func TestResumeAgent_RuntimeFailureNamesRelaunchStep(t *testing.T) {
+ 	}
+ }
+ 
++// A managed run worker gets the managed run role: no report, PR, review or
++// orchestrator workflow and no AO command guide, which would contradict the
++// engine's instructions (B12 F13: a managed worker ran "ao report --done").
++// The project's own rules stay.
++func TestBuildSystemPromptForManagedRunWorkers(t *testing.T) {
++	ctx := context.Background()
++	st := newFakeStore()
++	cfg := testRoleAgents()
++	cfg.AgentRules = "Inline rule."
++	st.projects["mer"] = domain.ProjectRecord{ID: "mer", Path: t.TempDir(), Config: cfg}
++	m := New(Deps{
++		Runtime:   &fakeRuntime{},
++		Agents:    singleAgent{agent: &recordingAgent{}},
++		Workspace: &fakeWorkspace{},
++		Store:     st,
++		Messenger: &fakeMessenger{},
++		Lifecycle: &fakeLCM{store: st},
++		DataDir:   t.TempDir(),
++		LookPath:  func(string) (string, error) { return "/bin/true", nil },
++	})
++	for _, id := range []domain.SessionID{"mer-7", "mer-9"} {
++		st.sessions[id] = domain.SessionRecord{ID: id, ProjectID: "mer", ClientRequestID: domain.ManagedRunRequestPrefix + "u-1:s-1"}
++	}
++	for _, chat := range []bool{true, false} {
++		sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-7", "", chat)
++		if err != nil {
++			t.Fatalf("buildSystemPrompt: %v", err)
++		}
++		for _, want := range []string{"## AO Managed Run Worker", "Do not run `ao` commands, including `ao report`", "final message of the turn", "## Project Rules", "Inline rule."} {
++			if !strings.Contains(sp, want) {
++				t.Fatalf("managed run prompt (chat %v) misses %q:\n%s", chat, want, sp)
++			}
++		}
++		for _, not := range []string{"## AO Worker Role", "## Worker Reports", "ao report --done", "ao session claim-pr", "ao review trigger", "## Session Artifacts", "SKILL.md", "## Publishing Scope"} {
++			if strings.Contains(sp, not) {
++				t.Fatalf("managed run prompt (chat %v) holds %q:\n%s", chat, not, sp)
++			}
++		}
++	}
++	// Any other worker of the project keeps AO's worker role.
++	sp, err := m.buildSystemPrompt(ctx, domain.KindWorker, "mer", "mer-8", "", true)
++	if err != nil || !strings.Contains(sp, "## Worker Reports") || strings.Contains(sp, "## AO Managed Run Worker") {
++		t.Fatalf("ordinary worker prompt changed: %v\n%s", err, sp)
++	}
++	// It means nothing for an orchestrator.
++	op, err := m.buildSystemPrompt(ctx, domain.KindOrchestrator, "mer", "mer-9", "", true)
++	if err != nil || strings.Contains(op, "## AO Managed Run Worker") {
++		t.Fatalf("orchestrator prompt: %v\n%s", err, op)
++	}
++}
++
+ func TestSpawn_BaseBranchOverridesTheProjectDefaultForThisSessionOnly(t *testing.T) {
+ 	m, st, _, ws := newManager()
+ 	config := testRoleAgents()
+diff --git a/backend/internal/session_manager/prompt.go b/backend/internal/session_manager/prompt.go
+index e2c379e18f38ac2256c001c3de79b850c5915046..29f2c731b8dcede44846505eb6ed38c0ecd5ffa7 100644
+--- a/backend/internal/session_manager/prompt.go
++++ b/backend/internal/session_manager/prompt.go
+@@ -58,6 +58,7 @@ type systemPromptConfig struct {
+ 	// TimeZone is the user's IANA zone name; empty omits the section.
+ 	TimeZone           string
+ 	AdditionalSections []string
++	ManagedRun         bool
+ }
+ 
+ // projectRulesConfig loads standing rules text plus an optional repo-relative
+@@ -129,6 +130,23 @@ func buildSystemPromptText(cfg systemPromptConfig) string {
+ 			sections = append(sections, objectivePrompt(objective, cfg.ObjectiveFile))
+ 		}
+ 	case sessionPromptRoleWorker:
++		if cfg.ManagedRun {
++			// No orchestrator, PR, review or report workflow: the engine's
++			// instructions carry the task, and nothing here may contradict
++			// them (B12 F13: the worker role told a managed worker to run
++			// "ao report --done").
++			sections = append(sections, managedRunWorkerSystemPrompt(cfg.Project))
++			if rules := strings.TrimSpace(cfg.ProjectRules); rules != "" {
++				sections = append(sections, "## Project Rules\n"+rules)
++			}
++			sections = append(sections, userOrientationPrompt(), systemPromptGuard())
++			for _, section := range cfg.AdditionalSections {
++				if section := strings.TrimSpace(section); section != "" {
++					sections = append(sections, section)
++				}
++			}
++			return strings.Join(sections, "\n\n")
++		}
+ 		if cfg.Standalone && cfg.Onboarding {
+ 			sections = append(sections, onboardingSystemPrompt())
+ 			break
+@@ -748,3 +766,23 @@ func objectivePrompt(objective, file string) string {
+ 	}
+ 	return text
+ }
++
++// managedRunWorkerSystemPrompt is the standing role of a worker session that a
++// managed run engine drives. The engine sends each instruction as a message
++// and reads the worker's result from the final message of the turn; it
++// validates, reviews and applies the change itself. So this role names no
++// AO command, no PR or review workflow and no report command.
++func managedRunWorkerSystemPrompt(project promptProject) string {
++	return fmt.Sprintf(`## AO Managed Run Worker
++
++You are a worker inside an AO managed run. The run's engine, not a person, sends you each instruction as a message and reads your answer.
++
++- Do what the latest instruction asks, in this workspace only, and change only the files it allows.
++- Report the way the instruction says, in the final message of the turn. That message is the only report the run reads.
++- Do not run `+"`ao`"+` commands, including `+"`ao report`"+`, `+"`ao send`"+`, `+"`ao spawn`"+`, `+"`ao session`"+` and `+"`ao review`"+`. They belong to other AO workflows.
++- Do not push, open or update a PR/MR, deploy, or change remotes or git configuration. The run takes your changes from the working tree and validates, reviews and applies them itself.
++- Do not use the agent runtime's built-in subagent or task-delegation tools.
++- If you cannot proceed without a decision, say so in your report instead of guessing.
++
++%s`, projectContextSection(project))
++}
+diff --git a/backend/internal/session_manager/session_connectors.go b/backend/internal/session_manager/session_connectors.go
+index b4198b917bed814b903606b286e903d3167edcda..fc1af8435fa0d77457e6eb8452c86ff60b2db648 100644
+--- a/backend/internal/session_manager/session_connectors.go
++++ b/backend/internal/session_manager/session_connectors.go
+@@ -32,7 +32,7 @@ func (m *Manager) sessionConnectors(ctx context.Context, in SessionConnectorsInp
+ 	m.connectorsMu.Lock()
+ 	servers := m.connectors
+ 	m.connectorsMu.Unlock()
+-	if servers == nil || in.SessionID == "" {
++	if servers == nil || in.SessionID == "" || m.managedRunSession(ctx, domain.SessionID(in.SessionID)) {
+ 		return nil
+ 	}
+ 	return servers(ctx, in)
+diff --git a/backend/internal/session_manager/transfer.go b/backend/internal/session_manager/transfer.go
+index 3941f1e0da0de84ea452dce1e2a88b031b835628..5e289b92f43413d75c6a504ff5c5aa13a36f2d28 100644
+--- a/backend/internal/session_manager/transfer.go
++++ b/backend/internal/session_manager/transfer.go
+@@ -138,6 +138,14 @@ func (m *Manager) PrepareTransfer(ctx context.Context, id domain.SessionID, tran
+ 	if err != nil {
+ 		return domain.SessionTransfer{}, err
+ 	}
++	// A managed run's worker stays where its run validates it.
++	if rec, ok, err := m.store.GetSession(ctx, id); err != nil {
++		return domain.SessionTransfer{}, err
++	} else if ok {
++		if err := domain.RefuseManagedRunInput(ctx, rec); err != nil {
++			return domain.SessionTransfer{}, err
++		}
++	}
+ 	unlock, err := m.lockTransfer(ctx, "session "+string(id))
+ 	if err != nil {
+ 		return domain.SessionTransfer{}, err
+diff --git a/backend/internal/terminal/manager.go b/backend/internal/terminal/manager.go
+index 69b3c0133397141c0112dd4eaade69adff3640f5..11a4ecdac89f2a9e5c38203e341b45b14e3bc115 100644
+--- a/backend/internal/terminal/manager.go
++++ b/backend/internal/terminal/manager.go
+@@ -76,6 +76,13 @@ type Manager struct {
+ 	inputLeaseMu sync.RWMutex
+ 	inputLease   sessionguard.InputLease
+ 
++	// remoteOpen and remoteVisible keep a remote caller off the terminals of
++	// sessions it may not reach, and out of their changes (set by the HTTP
++	// layer; nil checks nothing).
++	remoteMu      sync.RWMutex
++	remoteOpen    func(ctx context.Context, terminalID string) error
++	remoteVisible func(ctx context.Context) func(sessionID string) bool
++
+ 	shellAgentsMu sync.Mutex
+ 	shellAgents   ShellAgentSource
+ 	panesMu       sync.Mutex
+@@ -174,6 +181,27 @@ func (m *Manager) SetSessionInputLease(lease sessionguard.InputLease) {
+ 	m.inputLeaseMu.Unlock()
+ }
+ 
++// remoteSessionBacklog bounds the session changes waiting for a remote
++// connection's visibility check.
++const remoteSessionBacklog = 1024
++
++// SetRemoteGuard late-binds the checks for callers of the authenticated
++// listener: open decides whether a connection may attach to a terminal (an
++// error refuses the open); visible returns, for a connection, whether it is
++// told about a session's changes, or nil when it is told about all of them.
++// Both get the connection's request context.
++func (m *Manager) SetRemoteGuard(open func(ctx context.Context, terminalID string) error, visible func(ctx context.Context) func(sessionID string) bool) {
++	m.remoteMu.Lock()
++	m.remoteOpen, m.remoteVisible = open, visible
++	m.remoteMu.Unlock()
++}
++
++func (m *Manager) remoteGuard() (func(context.Context, string) error, func(context.Context) func(string) bool) {
++	m.remoteMu.RLock()
++	defer m.remoteMu.RUnlock()
++	return m.remoteOpen, m.remoteVisible
++}
++
+ func (m *Manager) acquireSessionInput(id string) (func(), bool) {
+ 	m.inputLeaseMu.RLock()
+ 	lease := m.inputLease
+@@ -755,6 +783,12 @@ func (c *connState) openTerminal(id string, rows, cols uint16, role string, atta
+ 		return // already open on this conn; avoid a duplicate attach
+ 	}
+ 	c.mu.Unlock()
++	if open, _ := c.mgr.remoteGuard(); open != nil {
++		if err := open(c.ctx, id); err != nil {
++			c.enqueue(serverMsg{Ch: chTerminal, ID: id, Type: msgError, Error: err.Error()})
++			return
++		}
++	}
+ 
+ 	// a is captured by onExit before assignment; safe because the attach loop —
+ 	// the only thing that fires onExit — starts after the registration below.
+@@ -838,7 +872,7 @@ func (c *connState) handleSubscribe(msg clientMsg) {
+ 	}
+ 	c.mu.Unlock()
+ 
+-	unsub := c.mgr.events.Subscribe(func(e cdc.Event) {
++	forward := func(e cdc.Event) {
+ 		c.enqueue(serverMsg{
+ 			Ch:   chSessions,
+ 			Type: msgSnapshot,
+@@ -849,7 +883,38 @@ func (c *connState) handleSubscribe(msg clientMsg) {
+ 				EventType: string(e.Type),
+ 			},
+ 		})
+-	})
++	}
++	deliver := forward
++	var visible func(string) bool
++	if _, v := c.mgr.remoteGuard(); v != nil {
++		visible = v(c.ctx)
++	}
++	if visible != nil {
++		// Deciding may read the store and the settings: never in the
++		// broadcaster's goroutine. A remote connection that falls this far
++		// behind is closed, as the event stream is; it resubscribes.
++		pending := make(chan cdc.Event, remoteSessionBacklog)
++		go func() {
++			for {
++				select {
++				case <-c.ctx.Done():
++					return
++				case e := <-pending:
++					if visible(e.SessionID) {
++						forward(e)
++					}
++				}
++			}
++		}()
++		deliver = func(e cdc.Event) {
++			select {
++			case pending <- e:
++			default:
++				c.cancel()
++			}
++		}
++	}
++	unsub := c.mgr.events.Subscribe(deliver)
+ 	c.mu.Lock()
+ 	c.unsubEvts = unsub
+ 	c.mu.Unlock()

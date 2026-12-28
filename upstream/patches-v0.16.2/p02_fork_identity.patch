@@ -1,0 +1,1045 @@
+diff --git a/frontend/forge.config.test.ts b/frontend/forge.config.test.ts
+index 39f99b30091223c8d9f16eccbc6b1e0a62d58e32..79253b2eb44fbb60b88ca791944812f75995b4ac 100644
+--- a/frontend/forge.config.test.ts
++++ b/frontend/forge.config.test.ts
+@@ -386,6 +386,7 @@ describe("Windows app labels", () => {
+ 		expect(WINDOWS_DISPLAY_NAME).toBe("Orchestrator.inc");
+ 		expect(appPackage.author).toBe(WINDOWS_DISPLAY_NAME);
+ 		expect(config.packagerConfig?.win32metadata).toEqual({
++			CompanyName: appPackage.author,
+ 			FileDescription: WINDOWS_DISPLAY_NAME,
+ 			InternalName: WINDOWS_DISPLAY_NAME,
+ 			ProductName: WINDOWS_DISPLAY_NAME,
+@@ -480,6 +481,116 @@ describe("packaged native dependencies", () => {
+ 	});
+ });
+ 
++// AgentO (CL-148): AO_APP_VARIANT=agento packages the fork beside the upstream
++// app: its own identity, no update feed, no publisher, no ao-app:// claim.
++describe("the app variant a build carries", () => {
++	async function loadBuild(variant: string) {
++		vi.stubEnv("AO_APP_VARIANT", variant);
++		vi.resetModules();
++		return import("./forge.config");
++	}
++
++	async function nsisConfig(build: Awaited<ReturnType<typeof loadBuild>>) {
++		// Duck-typed: vi.resetModules() gives the reloaded config its own
++		// MakerBase class, so instanceof against this file's import would fail.
++		type NsisMaker = {
++			name: string;
++			prepareConfig(arch: string): Promise<void>;
++			config: {
++				appId?: string;
++				productName?: string;
++				executableName?: string;
++				companyName?: string;
++				nsis?: { artifactName?: string };
++			};
++		};
++		const maker = build.default.makers?.find(
++			(candidate): candidate is NsisMaker & typeof candidate =>
++				typeof candidate === "object" && candidate !== null && "prepareConfig" in candidate && (candidate as { name?: string }).name === "nsis",
++		) as NsisMaker | undefined;
++		if (!maker) throw new Error("no NSIS maker");
++		await maker.prepareConfig("x64");
++		return maker.config;
++	}
++
++	function debOptions(build: Awaited<ReturnType<typeof loadBuild>>) {
++		const maker = build.default.makers?.find(
++			(candidate) =>
++				typeof candidate === "object" && candidate !== null && (candidate as { name?: string }).name === "@electron-forge/maker-deb",
++		) as { config: { options: { maintainer?: string } } } | undefined;
++		if (!maker) throw new Error("no deb maker");
++		return maker.config.options;
++	}
++
++	it("packages the AgentO fork under its own name, app id and executable, claiming no deep-link scheme", async () => {
++		const fork = await loadBuild("agento");
++		expect(fork.default.packagerConfig).toMatchObject({
++			name: "AgentO",
++			executableName: "agento",
++			appBundleId: "dev.agento.desktop",
++		});
++		expect(fork.default.packagerConfig?.protocols).toBeUndefined();
++		await expect(nsisConfig(fork)).resolves.toMatchObject({
++			appId: "dev.agento.desktop",
++			productName: "AgentO",
++			executableName: "agento",
++			nsis: { artifactName: "AgentO Setup ${version}.${ext}" },
++		});
++	});
++
++	// F25 (CL-152): the fork's uninstall entry, installer and executables named
++	// the upstream app as their maker, because every build tool fell back to
++	// package.json "author".
++	it("names AgentO as the maker of the fork's installer, executables and Linux package", async () => {
++		const fork = await loadBuild("agento");
++		expect(fork.default.packagerConfig?.win32metadata).toEqual({ CompanyName: "AgentO", FileDescription: "AgentO", InternalName: "AgentO", ProductName: "AgentO" });
++		await expect(nsisConfig(fork)).resolves.toMatchObject({ companyName: "AgentO" });
++		expect(debOptions(fork).maintainer).toBe("AgentO");
++	});
++
++	it("keeps package.json's author as the upstream build's maker", async () => {
++		const author = JSON.parse(readFileSync(join(import.meta.dirname, "package.json"), "utf8")).author;
++		expect(author).toBe("Orchestrator.inc");
++		const upstream = await loadBuild("");
++		expect(upstream.default.packagerConfig?.win32metadata).toMatchObject({ CompanyName: author });
++		await expect(nsisConfig(upstream)).resolves.toMatchObject({ companyName: author });
++		expect(debOptions(upstream).maintainer).toBe(author);
++	});
++
++	it("leaves the upstream build as it was", async () => {
++		const upstream = await loadBuild("");
++		expect(upstream.default.packagerConfig).toMatchObject({
++			name: "Agent Orchestrator",
++			executableName: "agent-orchestrator",
++			appBundleId: "dev.agent-orchestrator.desktop",
++			protocols: [
++				{ name: "Orchestrator authentication callback", schemes: ["ao-app"] },
++				{ name: "Orchestrator session link", schemes: ["ao"] },
++			],
++		});
++		await expect(nsisConfig(upstream)).resolves.toMatchObject({
++			appId: "dev.agent-orchestrator.desktop",
++			productName: "Orchestrator.inc",
++			executableName: "agent-orchestrator",
++			nsis: { artifactName: "Agent Orchestrator Setup ${version}.${ext}" },
++		});
++		expect(upstream.default.publishers).toHaveLength(1);
++		expect(upstream.extraResourcesForPlatform("win32")).toContain("app-update.yml");
++	});
++
++	it("gives the fork no update feed and no publisher", async () => {
++		const fork = await loadBuild("agento");
++		expect(fork.default.publishers).toEqual([]);
++		for (const platform of ["win32", "darwin", "linux"] as const) {
++			expect(fork.extraResourcesForPlatform(platform)).not.toContain("app-update.yml");
++		}
++	});
++
++	it("fails the build on an unknown variant instead of packaging the upstream identity", async () => {
++		await expect(loadBuild("agent-o")).rejects.toThrow(/unknown AO_APP_VARIANT "agent-o"/);
++	});
++});
++
+ describe("macOS bundle display label", () => {
+ 	let buildPath: string;
+ 	beforeEach(() => {
+diff --git a/frontend/forge.config.ts b/frontend/forge.config.ts
+index 5564a706efd9cd89f2eb7f050d55ccbf8afba622..a93b835a25a7ea49bccb4c37c4d177d6ac2f6fae 100644
+--- a/frontend/forge.config.ts
++++ b/frontend/forge.config.ts
+@@ -5,7 +5,6 @@ import { FusesPlugin } from "@electron-forge/plugin-fuses";
+ import { FuseV1Options, FuseVersion } from "@electron/fuses";
+ import { rebuild } from "@electron/rebuild";
+ import electronPackage from "electron/package.json";
+-import appPackage from "./package.json";
+ import MakerNSIS from "./makers/maker-nsis";
+ import MakerDMG, { isSigningConfigured, sealDmg, verifyDmg, verifyMacArtifact } from "./makers/maker-dmg";
+ import { machoHasX86_64Slice } from "./makers/macho-archs";
+@@ -15,6 +14,14 @@ import { spawnSync } from "node:child_process";
+ import { tmpdir } from "node:os";
+ import path from "node:path";
+ import { BUNDLED_TMUX_VERSION } from "./scripts/tmux-version.mjs";
++import { appVariantFor, type AppVariant } from "./src/shared/app-variant";
++
++// The app identity this build carries (src/shared/app-variant.ts). Unset is
++// the upstream app; AO_APP_VARIANT=agento packages the AgentO fork under its
++// own name, app id and executable, with no release channel: no
++// app-update.yml, no publisher, no ao-app:// claim. vite.main.config.ts bakes
++// the same variable into the main process. An unknown name fails here.
++const BUILD_VARIANT = appVariantFor(process.env.AO_APP_VARIANT);
+ import { checkMacDmgLayout } from "./scripts/build-mac-dmg.mjs";
+ import { assertPackagingNode } from "./scripts/packaging-node-guard.mjs";
+ 
+@@ -34,8 +41,8 @@ const DEFAULT_RELEASE_REPO = "Untrivial-ai/agent-orchestrator";
+ // names the exe/ELF from this, and the NSIS + deb makers must point their
+ // shortcut/launcher at the SAME name. Drift here means a broken Start menu
+ // shortcut on Windows (#2414) or "could not find the Electron app binary" on deb.
+-const EXECUTABLE_NAME = "agent-orchestrator";
+-export const WINDOWS_DISPLAY_NAME = "Orchestrator.inc";
++const EXECUTABLE_NAME = BUILD_VARIANT.executableName;
++export const WINDOWS_DISPLAY_NAME = BUILD_VARIANT.productName;
+ const AUTH_PROTOCOL = {
+ 	name: "Orchestrator authentication callback",
+ 	schemes: ["ao-app"],
+@@ -88,7 +95,7 @@ async function prepareNativeDependencies(platform: NodeJS.Platform, arch: string
+ // Packager app name. It sets the bundle filename ("<name>.app"), which the
+ // installed path, updater, and `ao start` keep using, so it is not the label
+ // people see in Finder.
+-const PACKAGER_NAME = "Agent Orchestrator";
++const PACKAGER_NAME = BUILD_VARIANT.bundleName;
+ 
+ // Finder uses the localized label only when the base display name matches the
+ // bundle filename, but the packager defaults it to the executable name. Set it,
+@@ -116,7 +123,7 @@ function setPlistDisplayName(plistPath: string, name: string): void {
+ 	if (result.status !== 0) throw new Error(`Setting macOS display name failed: ${result.stderr}`);
+ }
+ 
+-export function extraResourcesForPlatform(platform: NodeJS.Platform): string[] {
++export function extraResourcesForPlatform(platform: NodeJS.Platform, variant: AppVariant = BUILD_VARIANT): string[] {
+ 	return [
+ 		"daemon",
+ 		// AO Browser Bridge (Chrome extension); the daemon finds it beside daemon/.
+@@ -135,7 +142,9 @@ export function extraResourcesForPlatform(platform: NodeJS.Platform): string[] {
+ 		"assets/trayAwakeIconTemplate.png",
+ 		"assets/trayAwakeIconTemplate@2x.png",
+ 		"assets/trayAwakeIcon.LICENSE",
+-		"app-update.yml",
++		// electron-updater's feed. A build without a release channel ships none, so
++		// even a re-enabled updater could not reach the upstream releases.
++		...(variant.updates ? ["app-update.yml"] : []),
+ 	];
+ }
+ 
+@@ -198,11 +207,14 @@ const config: ForgeConfig = {
+ 		// runtime dependency tree explicitly; AutoUnpackNativesPlugin then places
+ 		// the .node binary outside app.asar.
+ 		ignore: ignoreFromVitePackage,
+-		appBundleId: "dev.agent-orchestrator.desktop",
++		appBundleId: BUILD_VARIANT.appId,
+ 		name: PACKAGER_NAME,
+ 		executableName: EXECUTABLE_NAME,
+ 		// Match the Windows installer without changing the executable name.
+ 		win32metadata: {
++			// Without it electron-packager takes package.json "author", which names
++			// the upstream app.
++			CompanyName: BUILD_VARIANT.companyName,
+ 			FileDescription: WINDOWS_DISPLAY_NAME,
+ 			InternalName: WINDOWS_DISPLAY_NAME,
+ 			ProductName: WINDOWS_DISPLAY_NAME,
+@@ -221,7 +233,7 @@ const config: ForgeConfig = {
+ 			NSSpeechRecognitionUsageDescription: "Orchestrator turns your speech into message text.",
+ 			NSMicrophoneUsageDescription: "Orchestrator uses the microphone for dictation and for tools you run in it.",
+ 		},
+-		protocols: [AUTH_PROTOCOL, SESSION_PROTOCOL],
++		...(BUILD_VARIANT.ownsAuthProtocol ? { protocols: [AUTH_PROTOCOL, SESSION_PROTOCOL] } : {}),
+ 		appCategoryType: "public.app-category.developer-tools",
+ 		// App icon. electron-packager appends the per-platform extension
+ 		// (.icns on macOS, .ico on Windows); Linux menu icons come from the
+@@ -287,6 +299,10 @@ const config: ForgeConfig = {
+ 				if (dictationBuild.error) throw dictationBuild.error;
+ 				if (dictationBuild.status !== 0) throw new Error("macOS dictation helper build failed");
+ 			}
++			// A build without a release channel writes no feed (see
++			// extraResourcesForPlatform), so a stale file from an earlier build is
++			// never packaged either.
++			if (!BUILD_VARIANT.updates) return;
+ 			const { owner, name } = parseReleaseRepo(process.env.AO_RELEASE_REPO);
+ 			const yml = [
+ 				"provider: github",
+@@ -408,17 +424,21 @@ const config: ForgeConfig = {
+ 		// custom install dir or proper uninstaller (issue #401).
+ 		new MakerNSIS(
+ 			{
+-				appId: "dev.agent-orchestrator.desktop",
++				// The variant's appId and productName give a fork its own install
++				// folder, uninstall entry and shortcuts beside the upstream app.
++				appId: BUILD_VARIANT.appId,
+ 				// The name shown in the installer, the updater, the shortcuts, and
+ 				// Windows Apps. It matches the app's display name in main.ts.
+ 				productName: WINDOWS_DISPLAY_NAME,
+ 				// Match the packaged binary name so the Start menu shortcut targets
+ 				// the real "agent-orchestrator.exe" (not "Agent Orchestrator.exe").
+ 				executableName: EXECUTABLE_NAME,
++				// The uninstall entry's Publisher and the installer's CompanyName.
++				companyName: BUILD_VARIANT.companyName,
+ 				icon: "assets/icon.ico",
+ 				// Keep the installer filename unchanged. electron-builder names it
+ 				// after productName by default.
+-				nsis: { artifactName: "Agent Orchestrator Setup ${version}.${ext}" },
++				nsis: { artifactName: BUILD_VARIANT.installerArtifactName },
+ 			},
+ 			["win32"],
+ 		),
+@@ -432,8 +452,8 @@ const config: ForgeConfig = {
+ 		// break the signature seal on the way in (see makers/maker-dmg.ts, #3267).
+ 		new MakerDMG(
+ 			{
+-				appId: "dev.agent-orchestrator.desktop",
+-				productName: "Agent Orchestrator",
++				appId: BUILD_VARIANT.appId,
++				productName: BUILD_VARIANT.bundleName,
+ 			},
+ 			["darwin"],
+ 		),
+@@ -443,12 +463,12 @@ const config: ForgeConfig = {
+ 		// prefer a system package.
+ 		new MakerAppImage(
+ 			{
+-				appId: "dev.agent-orchestrator.desktop",
+-				productName: "Orchestrator",
+-				appImage: { artifactName: "Agent Orchestrator-${version}.${ext}" },
++				appId: BUILD_VARIANT.appId,
++				productName: BUILD_VARIANT.linuxProductName,
++				appImage: { artifactName: `${BUILD_VARIANT.bundleName}-\${version}.\${ext}` },
+ 				icon: "assets/icon.png",
+ 				category: LINUX_DESKTOP_MAIN_CATEGORY,
+-				protocols: [AUTH_PROTOCOL, SESSION_PROTOCOL],
++				...(BUILD_VARIANT.ownsAuthProtocol ? { protocols: [AUTH_PROTOCOL, SESSION_PROTOCOL] } : {}),
+ 			},
+ 			["linux"],
+ 		),
+@@ -462,9 +482,9 @@ const config: ForgeConfig = {
+ 					bin: EXECUTABLE_NAME,
+ 					icon: "assets/icon.png",
+ 					categories: LINUX_DESKTOP_CATEGORIES,
+-					maintainer: appPackage.author,
++					maintainer: BUILD_VARIANT.companyName,
+ 					homepage: "https://github.com/aoagents/agent-orchestrator",
+-					mimeType: [AUTH_PROTOCOL_MIME_TYPE, SESSION_PROTOCOL_MIME_TYPE],
++					mimeType: BUILD_VARIANT.ownsAuthProtocol ? [AUTH_PROTOCOL_MIME_TYPE, SESSION_PROTOCOL_MIME_TYPE] : [],
+ 				},
+ 			},
+ 		},
+@@ -477,12 +497,14 @@ const config: ForgeConfig = {
+ 					// rpmbuild rejects a spec with an empty License field.
+ 					license: "MIT",
+ 					homepage: "https://github.com/aoagents/agent-orchestrator",
+-					mimeType: [AUTH_PROTOCOL_MIME_TYPE, SESSION_PROTOCOL_MIME_TYPE],
++					mimeType: BUILD_VARIANT.ownsAuthProtocol ? [AUTH_PROTOCOL_MIME_TYPE, SESSION_PROTOCOL_MIME_TYPE] : [],
+ 				},
+ 			},
+ 		},
+ 	],
+-	publishers: [
++	// A build without a release channel (the AgentO fork) publishes nowhere:
++	// external distribution needs its own request (design draft §17.3).
++	publishers: BUILD_VARIANT.updates ? [
+ 		{
+ 			name: "@electron-forge/publisher-github",
+ 			// Release target is build-time overridable so a fork run publishes to the
+@@ -504,7 +526,7 @@ const config: ForgeConfig = {
+ 				generateReleaseNotes: true,
+ 			},
+ 		},
+-	],
++	] : [],
+ 	plugins: [
+ 		new AutoUnpackNativesPlugin({}),
+ 		new VitePlugin({
+diff --git a/frontend/makers/maker-nsis.test.ts b/frontend/makers/maker-nsis.test.ts
+index 9aef6a3dc3594fccefa153ea4749095d66c2e678..8c130aadbeb92da3587158439051f1b3403ba3ac 100644
+--- a/frontend/makers/maker-nsis.test.ts
++++ b/frontend/makers/maker-nsis.test.ts
+@@ -63,6 +63,27 @@ describe("MakerNSIS", () => {
+ 		expect(options.config.win.executableName).toBe("agent-orchestrator");
+ 		expect(options.config.win.icon).toBe("assets/icon.ico");
+ 	});
++
++	// F25 (AgentO CL-152): electron-builder takes the uninstall entry's Publisher
++	// and the installer's CompanyName from package.json "author" (appInfo
++	// .companyName), which it normalizes to { name } before merging extraMetadata.
++	it("replaces the author's name with companyName, in the normalized form", async () => {
++		const maker = new MakerNSIS({ appId: "dev.agento.desktop", companyName: "AgentO" }, ["win32"]);
++		await maker.prepareConfig(makeOptions.targetArch);
++		await maker.make(makeOptions);
++
++		const [, options] = buildForge.mock.calls.at(-1)!;
++		expect(options.config.extraMetadata).toEqual({ author: { name: "AgentO" } });
++	});
++
++	it("leaves package.json's author alone when no companyName is set", async () => {
++		const maker = new MakerNSIS({ appId: "dev.agent-orchestrator.desktop" }, ["win32"]);
++		await maker.prepareConfig(makeOptions.targetArch);
++		await maker.make(makeOptions);
++
++		const [, options] = buildForge.mock.calls.at(-1)!;
++		expect(options.config).not.toHaveProperty("extraMetadata");
++	});
+ });
+ 
+ // envSigningOptions (#4502) is env-driven, so exercise it through make() with
+diff --git a/frontend/makers/maker-nsis.ts b/frontend/makers/maker-nsis.ts
+index 6ea35e67fc81314f1ee5bf14819efd52ce4f1f18..d58d1254d9e6f77b413d1ccec038083e89f696cd 100644
+--- a/frontend/makers/maker-nsis.ts
++++ b/frontend/makers/maker-nsis.ts
+@@ -22,6 +22,11 @@ export type MakerNSISConfig = {
+ 	// shortcut at "Agent Orchestrator.exe", which does not exist, so the app
+ 	// silently fails to launch and the shortcut shows a generic icon (#2414).
+ 	executableName?: string;
++	// The Publisher of the uninstall entry and the installer's CompanyName.
++	// electron-builder reads both from package.json "author" (appInfo
++	// .companyName) and has no option of its own for them, so a name given here
++	// replaces the author's name through extraMetadata. Unset keeps the author.
++	companyName?: string;
+ 	// Path to the Windows .ico used for the app and installer.
+ 	icon?: string;
+ 	// Any extra electron-builder `nsis` options, merged over our defaults.
+@@ -149,6 +154,11 @@ export default class MakerNSIS extends MakerBase<MakerNSISConfig> {
+ 				config: {
+ 					appId: cfg.appId,
+ 					productName: cfg.productName ?? appName,
++					// electron-builder normalizes package.json before it merges
++					// extraMetadata, so the author must be the normalized
++					// { name } form: a bare string would leave no companyName at
++					// all, and the uninstall entry would lose its Publisher.
++					...(cfg.companyName ? { extraMetadata: { author: { name: cfg.companyName } } } : {}),
+ 					directories: { output },
+ 					// Forge owns publishing (the workflow uploads via `gh release`).
+ 					// `null` stops electron-builder from inferring a GitHub publish
+diff --git a/frontend/src/main/auto-updater.ts b/frontend/src/main/auto-updater.ts
+index 21d1d66be621f9ce11fe2beba0694b0d9e035f87..3cd02b011392836d99a16004ac14d6230a975a20 100644
+--- a/frontend/src/main/auto-updater.ts
++++ b/frontend/src/main/auto-updater.ts
+@@ -14,6 +14,7 @@ import os from "node:os";
+ import path from "node:path";
+ import semver from "semver";
+ import { AO_BUNDLE_ID } from "./stale-app-copies";
++import { APP_VARIANT } from "../shared/app-variant";
+ import type { RequestOptions } from "node:http";
+ import {
+   readUpdateSettings,
+@@ -923,9 +924,21 @@ function broadcastCompletedCheck(
+ // yaml dependency, and a parse miss just means "no info", never an error state
+ // (see issue #2270 for why this path must not broadcast errors).
+ 
++// A fork build (AgentO, shared/app-variant.ts) has no release channel and
++// ships no app-update.yml. It answers every update request like an
++// unpackaged run, so the upstream feed can never replace it (design draft
++// §17.3).
++function updatesSupported(): boolean {
++  return app.isPackaged && APP_VARIANT.updates;
++}
++
++const UPDATES_UNSUPPORTED_MESSAGE = APP_VARIANT.updates
++  ? "Updates are only available in the installed app."
++  : "This build has no update channel.";
++
+ /** Owner/repo from the bundled app-update.yml; undefined in dev or on any failure. */
+ function readAppUpdateYml(): { owner: string; repo: string } | undefined {
+-  if (!app.isPackaged) return undefined;
++  if (!updatesSupported()) return undefined;
+   try {
+     const yml = readFileSync(
+       path.join(process.resourcesPath, "app-update.yml"),
+@@ -2877,7 +2890,7 @@ async function requestAutomaticUpdateCheck(
+ // startAutoUpdates configures electron-updater from the user's ~/.ao settings.
+ // Channel controls discovery; enabled controls whether a discovered build is
+ // downloaded automatically. Both preferences come from update-settings.
+-// Caller guards on app.isPackaged.
++// Caller guards on app.isPackaged and on the build having a release channel.
+ export async function startAutoUpdates(stateDir: string): Promise<void> {
+   escalationStateDir = stateDir;
+   restoreStagedBuild(stateDir);
+@@ -2948,7 +2961,7 @@ export async function checkForUpdatesNow(
+   wireUpdaterEvents();
+   // Asking again IS the explicit retry the exhausted message points at.
+   forgetInstallRejections();
+-	if (!app.isPackaged) {
++	if (!updatesSupported()) {
+     emitUpdateOutcome({
+       event: "ao.renderer.update_unsupported",
+       phase: activeUpdaterPhase,
+@@ -2957,7 +2970,7 @@ export async function checkForUpdatesNow(
+     });
+     broadcast({
+       state: "unsupported",
+-      message: "Updates are only available in the installed app.",
++      message: UPDATES_UNSUPPORTED_MESSAGE,
+       requestId: options.requestId,
+     });
+     return;
+@@ -3060,7 +3073,7 @@ export async function returnToHome(
+ ): Promise<void> {
+   escalationStateDir = stateDir;
+   wireUpdaterEvents();
+-  if (!app.isPackaged) {
++  if (!updatesSupported()) {
+     emitUpdateOutcome({
+       event: "ao.renderer.update_unsupported",
+       phase: activeUpdaterPhase,
+@@ -3069,7 +3082,7 @@ export async function returnToHome(
+     });
+     broadcast({
+       state: "unsupported",
+-      message: "Updates are only available in the installed app.",
++      message: UPDATES_UNSUPPORTED_MESSAGE,
+       requestId,
+     });
+     return;
+@@ -3132,7 +3145,7 @@ export async function downloadUpdateNow(requestId?: string): Promise<void> {
+   const version = lastStatus.version;
+   wireUpdaterEvents();
+   forgetInstallRejections();
+-	if (!app.isPackaged) {
++	if (!updatesSupported()) {
+     emitUpdateOutcome({
+       event: "ao.renderer.update_unsupported",
+       phase: activeUpdaterPhase,
+@@ -3141,7 +3154,7 @@ export async function downloadUpdateNow(requestId?: string): Promise<void> {
+     });
+     broadcast({
+       state: "unsupported",
+-      message: "Updates are only available in the installed app.",
++      message: UPDATES_UNSUPPORTED_MESSAGE,
+       requestId,
+     });
+     return;
+@@ -3328,7 +3341,7 @@ export async function quitAndInstallUpdate(confirmedVersion?: string): Promise<U
+   if (confirmedVersion !== undefined && (typeof confirmedVersion !== "string" || !confirmedVersion.trim())) {
+     throw new Error("A valid confirmed update version is required.");
+   }
+-  if (!app.isPackaged) return;
++  if (!updatesSupported()) return;
+   if (awaitingStagedReplacement) {
+     throw new Error("Check for updates and download an update before restarting to install.");
+   }
+diff --git a/frontend/src/main/cloud-artifact-ipc.ts b/frontend/src/main/cloud-artifact-ipc.ts
+index e14a0b51cde3e43b04cc5b6b2d5ef18fdf8bd64b..bff413e2a4c21206fac13b825a12437dc0207cdd 100644
+--- a/frontend/src/main/cloud-artifact-ipc.ts
++++ b/frontend/src/main/cloud-artifact-ipc.ts
+@@ -17,6 +17,7 @@ import { Readable } from "node:stream";
+ import { pipeline } from "node:stream/promises";
+ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+ import type { IpcMain, Session } from "electron";
++import { appStateSegments } from "../shared/app-variant";
+ import { isBrowserArtifactPath } from "../shared/editor-handoff";
+ 
+ /**
+@@ -209,7 +210,7 @@ const SESSION_FOLDER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
+ 
+ /** The folder every cloud session's copied artifacts live under: under ~/.ao, never an OS app-data location. */
+ function cloudArtifactsRoot(env: NodeJS.ProcessEnv): string {
+-	return path.join(env.AO_DATA_DIR?.trim() || path.join(os.homedir(), ".ao"), "cloud-artifacts");
++	return path.join(env.AO_DATA_DIR?.trim() || path.join(os.homedir(), ...appStateSegments(true)), "cloud-artifacts");
+ }
+ 
+ /**
+diff --git a/frontend/src/main/cloud-auth.test.ts b/frontend/src/main/cloud-auth.test.ts
+index dea56473bbf61c96e033d721a6fdf9f03908a867..0fc4f477a7aee9130daf7b1db7542281db487c91 100644
+--- a/frontend/src/main/cloud-auth.test.ts
++++ b/frontend/src/main/cloud-auth.test.ts
+@@ -100,6 +100,7 @@ import {
+   signOutCloud,
+   writeAuthStore,
+ } from "./cloud-auth";
++import { AGENTO_APP_VARIANT } from "../shared/app-variant";
+ 
+ describe("native WorkOS authentication", () => {
+   let dataDir: string;
+@@ -1374,8 +1375,17 @@ describe("registerCloudProtocol", () => {
+     ownsScheme?: boolean;
+     platform?: NodeJS.Platform;
+     argv?: string[];
++    agento?: boolean;
+   }) {
+     vi.resetModules();
++    if (options.agento) {
++      vi.doMock("../shared/app-variant", async (importOriginal) => {
++        const actual = await importOriginal<typeof import("../shared/app-variant")>();
++        return { ...actual, APP_VARIANT: actual.AGENTO_APP_VARIANT };
++      });
++    } else {
++      vi.doUnmock("../shared/app-variant");
++    }
+     vi.stubEnv("AO_CLOUD_AUTH_REDIRECT", options.redirect ?? "");
+     if (options.isPackaged) delete (process as { defaultApp?: boolean }).defaultApp;
+     else (process as { defaultApp?: boolean }).defaultApp = true;
+@@ -1389,6 +1399,16 @@ describe("registerCloudProtocol", () => {
+     return { app, registerCloudProtocol };
+   }
+ 
++  it("never claims or releases ao-app:// in the AgentO fork, which leaves it to the upstream app", async () => {
++    for (const isPackaged of [true, false]) {
++      const { app, registerCloudProtocol } = await load({ isPackaged, ownsScheme: true, agento: true });
++      registerCloudProtocol();
++      expect(app.setAsDefaultProtocolClient).not.toHaveBeenCalled();
++      expect(app.removeAsDefaultProtocolClient).not.toHaveBeenCalled();
++      expect(app.once).not.toHaveBeenCalled();
++    }
++  });
++
+   it("claims ao-app:// for the packaged app, and keeps it", async () => {
+     const { app, registerCloudProtocol } = await load({ isPackaged: true });
+     registerCloudProtocol();
+@@ -1516,6 +1536,11 @@ describe("resolveCloudAuthDir", () => {
+     expect(resolveCloudAuthDir({}, "/Users/someone", "/work", true)).toBe("/Users/someone/.ao");
+     expect(resolveCloudAuthDir({ AO_DATA_DIR: "  " }, "/Users/someone", "/work", false)).toBe("/Users/someone/.ao/dev");
+   });
++
++  it("keeps the AgentO fork's sign-in in its own folder, never the upstream app's", () => {
++    expect(resolveCloudAuthDir({}, "/Users/someone", "/work", true, AGENTO_APP_VARIANT)).toBe(path.join("/Users/someone", ".ao", "agento"));
++    expect(resolveCloudAuthDir({}, "/Users/someone", "/work", false, AGENTO_APP_VARIANT)).toBe(path.join("/Users/someone", ".ao", "agento-dev"));
++  });
+ });
+ 
+ describe("the sign-in redirect each build sends", () => {
+diff --git a/frontend/src/main/cloud-auth.ts b/frontend/src/main/cloud-auth.ts
+index e5ceb026a48a40c18100d6fcb2aed7fd69ca120a..32da82c4afc4ee337911cfce6ef7003d2b41ad32 100644
+--- a/frontend/src/main/cloud-auth.ts
++++ b/frontend/src/main/cloud-auth.ts
+@@ -11,6 +11,7 @@ import {
+ } from "node:fs/promises";
+ import { createServer, type Server } from "node:http";
+ import path from "node:path";
++import { APP_VARIANT, appStateSegments, type AppVariant } from "../shared/app-variant";
+ import type { CloudSignInFailureReason, CloudSignInLinkResult, CloudSignInLinkSource, CloudSignInState } from "../shared/cloud-sign-in";
+ import { isLinuxAppImage } from "./linux-url-handler";
+ import { isWebDistinctId, type CloudAccount, type CloudSignInContext } from "../shared/cloud-account";
+@@ -96,7 +97,9 @@ export function resolveCloudAuthRedirect(
+ ): string {
+   const override = env.AO_CLOUD_AUTH_REDIRECT?.trim();
+   if (override) return override;
+-  if (!isPackaged) return LOOPBACK_REDIRECT_URI;
++  // A fork build (AgentO) does not hold ao-app://, so it signs in through the
++  // loopback callback like a development build.
++  if (!isPackaged || !APP_VARIANT.ownsAuthProtocol) return LOOPBACK_REDIRECT_URI;
+   return clientId === PRODUCTION_WORKOS_CLIENT_ID
+     ? DEFAULT_PACKAGED_REDIRECT_URI
+     : CONTROL_PLANE_PACKAGED_REDIRECT_URI;
+@@ -219,18 +222,20 @@ export function withAuthMutation<T>(
+ /**
+  * Where the Cloud sign-in is kept. An AO_DATA_DIR override gives that data
+  * dir its own sign-in, as it gives it its own daemon data, so two instances
+- * with different data dirs never share an account. Otherwise ~/.ao, or
+- * ~/.ao/dev for a development build.
++ * with different data dirs never share an account. Otherwise the build
++ * variant's state folder: ~/.ao, or ~/.ao/dev for a development build
++ * (~/.ao/agento and ~/.ao/agento-dev for the AgentO fork).
+  */
+ export function resolveCloudAuthDir(
+   env: Record<string, string | undefined>,
+   homeDir: string,
+   launchWorkingDirectory: string,
+   isPackaged: boolean,
++  variant: AppVariant = APP_VARIANT,
+ ): string {
+   const configured = env.AO_DATA_DIR?.trim();
+   if (configured) return path.resolve(launchWorkingDirectory, configured);
+-  return isPackaged ? path.join(homeDir, ".ao") : path.join(homeDir, ".ao", "dev");
++  return path.join(homeDir, ...appStateSegments(isPackaged, variant));
+ }
+ 
+ function storePath(dataDir: string): string {
+@@ -1054,6 +1059,10 @@ export async function showCloudSignInFailure(error: unknown): Promise<void> {
+ // set to a bounce page or ao-app://callback) does need the scheme. It claims it
+ // for as long as it runs and gives it back when it quits.
+ export function registerCloudProtocol(): void {
++  // A fork build (AgentO) never claims or releases ao-app://: the scheme
++  // belongs to the installed upstream app, whose sign-in callbacks and
++  // billing return links must keep reaching it.
++  if (!APP_VARIANT.ownsAuthProtocol) return;
+   // A dev build is launched as `electron <app dir>`; Windows ties the scheme to
+   // that exact command, so every call below names it.
+   const devApp: [path?: string, args?: string[]] =
+diff --git a/frontend/src/main/remotes-main.ts b/frontend/src/main/remotes-main.ts
+index f24205dc8f5af0798ecd425d80a5a7329d92da81..63bc98a1d556da51e3b0a56bbec50731365cd3e0 100644
+--- a/frontend/src/main/remotes-main.ts
++++ b/frontend/src/main/remotes-main.ts
+@@ -6,6 +6,7 @@ import { promisify } from "node:util";
+ import { IncompatibleRemoteVersionError, checkHostUpdate, pairDevice, probeRemote, readAuthErrorCode, readHostUpdate, readRemoteIdentity, remoteUrl, startHostUpdate, type HostUpdateView, type PairDeviceResult, type RemoteHealth } from "./remote-request";
+ import { findRemote, removeSavedRemote, toHostViews, updateSavedRemote, type LendState } from "./remotes-ipc";
+ import type { RemoteRegistry } from "./remote-registry";
++import { APP_VARIANT } from "../shared/app-variant";
+ import { ACCOUNT_TOKEN, DEVICE_TOKEN_PREFIX, addRemote, completeDeviceStops, forgetRevoked, pendingDeviceStops, holdsAccountToken, holdsPairingPassword, readRemotes, updateRemote, type RemoteChanges, type RemoteEntry } from "./remotes-store";
+ import { captureMainError, ExpectedIpcError } from "./main-error-capture";
+ import { isUnreachableFetchError } from "./network-unreachable";
+@@ -13,7 +14,7 @@ import { isUnreachableFetchError } from "./network-unreachable";
+ // An isolated desktop run must not read or write the real user's credentials.
+ // Without an override, keep the existing ~/.ao location.
+ export function remotesFilePath(): string {
+-	return path.join(process.env.AO_DATA_DIR?.trim() || path.join(os.homedir(), ".ao"), "remotes.json");
++	return path.join(process.env.AO_DATA_DIR?.trim() || path.join(os.homedir(), ...APP_VARIANT.stateDir), "remotes.json");
+ }
+ 
+ type RunFile = (file: string, args: string[], options: { timeout: number }) => Promise<{ stdout: string }>;
+diff --git a/frontend/src/main/session-deep-link.test.ts b/frontend/src/main/session-deep-link.test.ts
+index a4bd800e412d3f25fc669d555841fc6f0b77f037..dad13bd391a39c3e3ac40f612b5e6637f946da28 100644
+--- a/frontend/src/main/session-deep-link.test.ts
++++ b/frontend/src/main/session-deep-link.test.ts
+@@ -1,4 +1,5 @@
+ // @vitest-environment node
++import { AGENTO_APP_VARIANT } from "../shared/app-variant";
+ import { normalizeSessionDeepLink } from "../shared/deep-links";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ 
+@@ -94,6 +95,11 @@ describe("registerSessionProtocol", () => {
+ 		expect(electron.app.setAsDefaultProtocolClient).not.toHaveBeenCalled();
+ 	});
+ 
++	it("leaves the scheme to the upstream app in a packaged AgentO build", () => {
++		expect(registerSessionProtocol(true, false, AGENTO_APP_VARIANT)).toBe(false);
++		expect(electron.app.setAsDefaultProtocolClient).not.toHaveBeenCalled();
++	});
++
+ 	it("does not take the scheme from the installed app in an unpackaged build", () => {
+ 		expect(registerSessionProtocol(false)).toBe(false);
+ 		expect(registerSessionProtocol()).toBe(false);
+diff --git a/frontend/src/main/session-deep-link.ts b/frontend/src/main/session-deep-link.ts
+index 9a154af4290a04929f8fdccd634722a503eb3905..904cd279b828e325aaad7901286a3ee54ec1b260 100644
+--- a/frontend/src/main/session-deep-link.ts
++++ b/frontend/src/main/session-deep-link.ts
+@@ -1,6 +1,7 @@
+ import { app } from "electron";
+ import { isLinuxAppImage } from "./linux-url-handler";
+ import { artifactLink, parseArtifactLink, parseSessionLink, sessionLink } from "../renderer/lib/session-links";
++import { APP_VARIANT, type AppVariant } from "../shared/app-variant";
+ 
+ // ao://sessions/{project}/{session} opens a session from outside the app. The
+ // URL shape is the in-app contract in renderer/lib/session-links.ts; this module
+@@ -58,8 +59,10 @@ export function classifySessionDeepLink(raw: string): SessionDeepLinkVerdict {
+ export function registerSessionProtocol(
+ 	isPackaged: boolean = app.isPackaged,
+ 	ownLinuxHandler: boolean = isLinuxAppImage(process.platform, isPackaged),
++	variant: AppVariant = APP_VARIANT,
+ ): boolean {
+-	if (!isPackaged) return false;
++	// A fork build (AgentO) leaves ao:// to the installed upstream app too.
++	if (!isPackaged || !variant.ownsAuthProtocol) return false;
+ 	// An AppImage claims ao:// through its own desktop entry (linux-url-handler.ts).
+ 	if (!ownLinuxHandler) app.setAsDefaultProtocolClient("ao");
+ 	return true;
+diff --git a/frontend/src/main/telemetry-policy-file.test.ts b/frontend/src/main/telemetry-policy-file.test.ts
+index beb66c4c05263511d1e86450f8c4f56c8ab683a0..20569eba94260e3ce779a9fed6250cf956fd3ca7 100644
+--- a/frontend/src/main/telemetry-policy-file.test.ts
++++ b/frontend/src/main/telemetry-policy-file.test.ts
+@@ -3,6 +3,7 @@ import { chmod, lstat, mkdtemp, readFile, symlink, writeFile } from "node:fs/pro
+ import os from "node:os";
+ import path from "node:path";
+ import { afterEach, describe, expect, it } from "vitest";
++import { AGENTO_APP_VARIANT } from "../shared/app-variant";
+ import { TelemetryPolicyAuthority, nodeTelemetryPolicyFileSystem, resolveDesktopDataDir } from "./telemetry-policy-file";
+ 
+ const dirs: string[] = [];
+@@ -168,3 +169,9 @@ it("resolves one absolute data directory against the daemon launch cwd", () => {
+ 	expect(resolveDesktopDataDir({}, "/home/ao", "/work/checkout", true)).toBe("/home/ao/.ao/data");
+ 	expect(resolveDesktopDataDir({}, "/home/ao", "/work/checkout", false)).toBe("/home/ao/.ao/dev/data");
+ });
++
++it("keeps the AgentO fork's daemon data in its own folder, so it never opens the upstream database", () => {
++	expect(resolveDesktopDataDir({}, "/home/ao", "/work/checkout", true, AGENTO_APP_VARIANT)).toBe(path.resolve("/home/ao", ".ao", "agento", "data"));
++	expect(resolveDesktopDataDir({}, "/home/ao", "/work/checkout", false, AGENTO_APP_VARIANT)).toBe(path.resolve("/home/ao", ".ao", "agento-dev", "data"));
++	expect(resolveDesktopDataDir({ AO_DATA_DIR: "/srv/ao" }, "/home/ao", "/work/checkout", true, AGENTO_APP_VARIANT)).toBe(path.resolve("/srv/ao"));
++});
+diff --git a/frontend/src/main/telemetry-policy-file.ts b/frontend/src/main/telemetry-policy-file.ts
+index 9853fa2fcf237b436c8fccd691720f41b8f65702..b6fd85b6b66189edf629c90120b80bf1aed27c13 100644
+--- a/frontend/src/main/telemetry-policy-file.ts
++++ b/frontend/src/main/telemetry-policy-file.ts
+@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
+ import { constants } from "node:fs";
+ import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+ import path from "node:path";
++import { APP_VARIANT, appStateSegments, type AppVariant } from "../shared/app-variant";
+ import {
+ 	parseTelemetryPolicyDiskRecord,
+ 	telemetryPolicySnapshot,
+@@ -42,10 +43,11 @@ export function resolveDesktopDataDir(
+ 	homeDir: string,
+ 	launchWorkingDirectory: string,
+ 	isPackaged: boolean,
++	variant: AppVariant = APP_VARIANT,
+ ): string {
+ 	const configured = env.AO_DATA_DIR?.trim();
+ 	if (configured) return path.resolve(launchWorkingDirectory, configured);
+-	return path.resolve(homeDir, ".ao", isPackaged ? "data" : path.join("dev", "data"));
++	return path.resolve(homeDir, ...appStateSegments(isPackaged, variant), "data");
+ }
+ 
+ export class TelemetryPolicyAuthority {
+diff --git a/frontend/src/shared/app-variant.test.ts b/frontend/src/shared/app-variant.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..950771d045e50b25a3cfd35ce3205b8c8c3a3c57
+--- /dev/null
++++ b/frontend/src/shared/app-variant.test.ts
+@@ -0,0 +1,124 @@
++import { describe, expect, it } from "vitest";
++import {
++	AGENTO_APP_VARIANT,
++	APP_VARIANT,
++	UPSTREAM_APP_VARIANT,
++	appDaemonPort,
++	appStateSegments,
++	appVariantFor,
++	type AppVariant,
++} from "./app-variant";
++
++// The upstream daemon's default port (backend/internal/config DefaultPort) and
++// the mobile bridge's (backend/internal/mobilebridge DefaultPort).
++const UPSTREAM_DAEMON_PORT = 3001;
++const MOBILE_BRIDGE_PORT = 3011;
++
++describe("appVariantFor", () => {
++	it("is the upstream app when the build names no variant", () => {
++		expect(appVariantFor(undefined)).toBe(UPSTREAM_APP_VARIANT);
++		expect(appVariantFor("")).toBe(UPSTREAM_APP_VARIANT);
++		expect(appVariantFor("  ")).toBe(UPSTREAM_APP_VARIANT);
++		expect(appVariantFor("ao")).toBe(UPSTREAM_APP_VARIANT);
++	});
++
++	it("is the AgentO fork for agento", () => {
++		expect(appVariantFor("agento")).toBe(AGENTO_APP_VARIANT);
++		expect(appVariantFor(" agento ")).toBe(AGENTO_APP_VARIANT);
++	});
++
++	it("fails on any other name instead of packaging the upstream identity", () => {
++		expect(() => appVariantFor("AgentO")).toThrow(/unknown AO_APP_VARIANT "AgentO"/);
++		expect(() => appVariantFor("toString")).toThrow(/unknown AO_APP_VARIANT/);
++		expect(() => appVariantFor("agento-dev")).toThrow(/unknown AO_APP_VARIANT/);
++	});
++
++	it("is the upstream app in a build that does not define the variant", () => {
++		// vitest does not run vite.main.config.ts's define.
++		expect(APP_VARIANT).toBe(UPSTREAM_APP_VARIANT);
++	});
++});
++
++describe("the upstream variant", () => {
++	it("keeps every value the upstream app hard-coded before variants existed", () => {
++		expect(UPSTREAM_APP_VARIANT).toEqual({
++			id: "ao",
++			displayName: "Orchestrator.inc",
++			appId: "dev.agent-orchestrator.desktop",
++			productName: "Orchestrator.inc",
++			linuxProductName: "Orchestrator",
++			bundleName: "Agent Orchestrator",
++			executableName: "agent-orchestrator",
++			installerArtifactName: "Agent Orchestrator Setup ${version}.${ext}",
++			companyName: "Orchestrator.inc",
++			stateDir: [".ao"],
++			devStateDir: [".ao", "dev"],
++			daemonPort: undefined,
++			devDaemonPort: 3002,
++			updates: true,
++			ownsAuthProtocol: true,
++			linksCli: true,
++			tmuxSocketName: "ao",
++		});
++	});
++});
++
++describe("the AgentO variant", () => {
++	const variants: AppVariant[] = [UPSTREAM_APP_VARIANT, AGENTO_APP_VARIANT];
++	const distinct = (values: unknown[]) => new Set(values).size === values.length;
++
++	it("names the app, its installer, its binary and its maker differently from upstream", () => {
++		for (const key of ["id", "displayName", "appId", "productName", "linuxProductName", "bundleName", "executableName", "installerArtifactName", "companyName", "tmuxSocketName"] as const) {
++			expect(distinct(variants.map((variant) => variant[key])), key).toBe(true);
++		}
++	});
++
++	it("keeps its state under ~/.ao in folders no other run uses", () => {
++		expect(AGENTO_APP_VARIANT.stateDir).toEqual([".ao", "agento"]);
++		expect(AGENTO_APP_VARIANT.devStateDir).toEqual([".ao", "agento-dev"]);
++		const folders = variants.flatMap((variant) => [variant.stateDir.join("/"), variant.devStateDir.join("/")]);
++		expect(distinct(folders)).toBe(true);
++		for (const folder of folders) expect(folder.split("/")[0]).toBe(".ao");
++	});
++
++	it("gets its own Windows pipes: their names come from the state folder's last segment", () => {
++		// backend daemon/supervisor, browserruntime and browserstream name their
++		// pipes after the run-file's parent folder.
++		const lastSegments = variants.flatMap((variant) => [variant.stateDir.at(-1), variant.devStateDir.at(-1)]);
++		expect(distinct(lastSegments)).toBe(true);
++	});
++
++	it("asks for daemon ports no other run or the mobile bridge binds by default", () => {
++		const ports = variants.flatMap((variant) => [variant.daemonPort ?? UPSTREAM_DAEMON_PORT, variant.devDaemonPort]);
++		expect(distinct([...ports, MOBILE_BRIDGE_PORT])).toBe(true);
++		expect(AGENTO_APP_VARIANT.daemonPort).toBeDefined();
++	});
++
++	it("has no release channel and leaves ao-app:// to the upstream app", () => {
++		expect(AGENTO_APP_VARIANT.updates).toBe(false);
++		expect(AGENTO_APP_VARIANT.ownsAuthProtocol).toBe(false);
++	});
++
++	it("cannot be changed at runtime", () => {
++		expect(Object.isFrozen(AGENTO_APP_VARIANT)).toBe(true);
++		expect(Object.isFrozen(AGENTO_APP_VARIANT.stateDir)).toBe(true);
++		expect(Object.isFrozen(UPSTREAM_APP_VARIANT)).toBe(true);
++	});
++});
++
++describe("run state", () => {
++	it("is the packaged folder for a packaged run and the dev folder otherwise", () => {
++		expect(appStateSegments(true, UPSTREAM_APP_VARIANT)).toEqual([".ao"]);
++		expect(appStateSegments(false, UPSTREAM_APP_VARIANT)).toEqual([".ao", "dev"]);
++		expect(appStateSegments(true, AGENTO_APP_VARIANT)).toEqual([".ao", "agento"]);
++		expect(appStateSegments(false, AGENTO_APP_VARIANT)).toEqual([".ao", "agento-dev"]);
++		expect(appStateSegments(true)).toEqual([".ao"]);
++	});
++
++	it("keeps the daemon default only for the packaged upstream app", () => {
++		expect(appDaemonPort(true, UPSTREAM_APP_VARIANT)).toBeUndefined();
++		expect(appDaemonPort(false, UPSTREAM_APP_VARIANT)).toBe(3002);
++		expect(appDaemonPort(true, AGENTO_APP_VARIANT)).toBe(3021);
++		expect(appDaemonPort(false, AGENTO_APP_VARIANT)).toBe(3022);
++	});
++});
+diff --git a/frontend/src/shared/app-variant.ts b/frontend/src/shared/app-variant.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..550173c84506f882163c21b873166c90b28326e1
+--- /dev/null
++++ b/frontend/src/shared/app-variant.ts
+@@ -0,0 +1,145 @@
++// The identity a desktop build carries. The default is the upstream app. A
++// build made with AO_APP_VARIANT=agento is the AgentO fork: its own name,
++// Windows app id, executable, state folder, daemon ports and pipe names, and no
++// update channel, so it installs and runs beside the upstream app without
++// sharing its profile, its daemon's database, its deep-link scheme or its
++// releases (AgentO CL-148, design draft §17.3).
++//
++// Kept free of node:* and electron imports, like daemon-discovery.ts, so the
++// renderer bundle and vitest can load it. Paths come back as segments below the
++// user's home directory; callers join them with their own path helper.
++//
++// The variant is fixed when the app is built: vite.main.config.ts replaces
++// __AO_APP_VARIANT__ with the AO_APP_VARIANT build environment, and
++// forge.config.ts reads the same variable. A packaged app never reads it from
++// its runtime environment, so a variable set for one app cannot move another.
++
++declare const __AO_APP_VARIANT__: string | undefined;
++
++export type AppVariantId = "ao" | "agento";
++
++export interface AppVariant {
++	readonly id: AppVariantId;
++	/** Window titles, menus and the About panel. */
++	readonly displayName: string;
++	/** Installer appId and Windows AppUserModelID (toasts need them equal). */
++	readonly appId: string;
++	/** Installer, shortcut and Windows Apps name. */
++	readonly productName: string;
++	/** The name of the Linux AppImage. */
++	readonly linuxProductName: string;
++	/** Packaged bundle name (Electron Packager `name`). */
++	readonly bundleName: string;
++	/** Packaged binary name, without extension. */
++	readonly executableName: string;
++	/** Installer file name pattern (electron-builder macros). */
++	readonly installerArtifactName: string;
++	/**
++	 * Who the build says made it: the Publisher of the Windows uninstall entry
++	 * and the installer, the CompanyName of the Windows executables, and the
++	 * Linux package maintainer.
++	 */
++	readonly companyName: string;
++	/** The packaged app's state folder, as segments below the home directory. */
++	readonly stateDir: readonly string[];
++	/**
++	 * A development run's state folder. Its last segment names the daemon's
++	 * Windows pipes, so it must differ from every other variant's folders.
++	 */
++	readonly devStateDir: readonly string[];
++	/** The packaged daemon's port; undefined keeps the daemon's default. */
++	readonly daemonPort: number | undefined;
++	readonly devDaemonPort: number;
++	/** Whether this build has a release channel to update from. */
++	readonly updates: boolean;
++	/** Whether this build claims the ao-app:// and ao:// schemes (Cloud sign-in callbacks, session links). */
++	readonly ownsAuthProtocol: boolean;
++	/**
++	 * Whether this build may put its `ao` on the user's PATH. Only the upstream
++	 * app may: a second one there would answer for the installed app's daemon.
++	 */
++	readonly linksCli: boolean;
++	/** Socket name of the bundled tmux server (macOS and Linux). */
++	readonly tmuxSocketName: string;
++}
++
++export const UPSTREAM_APP_VARIANT: AppVariant = Object.freeze({
++	id: "ao",
++	displayName: "Orchestrator.inc",
++	appId: "dev.agent-orchestrator.desktop",
++	productName: "Orchestrator.inc",
++	linuxProductName: "Orchestrator",
++	bundleName: "Agent Orchestrator",
++	executableName: "agent-orchestrator",
++	installerArtifactName: "Agent Orchestrator Setup ${version}.${ext}",
++	// package.json "author", which the build tools read when no name is given.
++	companyName: "Orchestrator.inc",
++	stateDir: Object.freeze([".ao"]),
++	devStateDir: Object.freeze([".ao", "dev"]),
++	daemonPort: undefined,
++	devDaemonPort: 3002,
++	updates: true,
++	ownsAuthProtocol: true,
++	linksCli: true,
++	tmuxSocketName: "ao",
++});
++
++// Ports: 3001 is the upstream daemon, 3002 its dev run, 3011 the mobile
++// bridge's default.
++export const AGENTO_APP_VARIANT: AppVariant = Object.freeze({
++	id: "agento",
++	displayName: "AgentO",
++	appId: "dev.agento.desktop",
++	productName: "AgentO",
++	linuxProductName: "AgentO",
++	bundleName: "AgentO",
++	executableName: "agento",
++	installerArtifactName: "AgentO Setup ${version}.${ext}",
++	companyName: "AgentO",
++	stateDir: Object.freeze([".ao", "agento"]),
++	devStateDir: Object.freeze([".ao", "agento-dev"]),
++	daemonPort: 3021,
++	devDaemonPort: 3022,
++	updates: false,
++	ownsAuthProtocol: false,
++	linksCli: false,
++	tmuxSocketName: "agento",
++});
++
++const VARIANTS: Readonly<Record<AppVariantId, AppVariant>> = {
++	ao: UPSTREAM_APP_VARIANT,
++	agento: AGENTO_APP_VARIANT,
++};
++
++/**
++ * The variant a build names. Unset or empty means the upstream app; any other
++ * unknown name is an error, so a mistyped build variable fails the build
++ * instead of quietly packaging the upstream identity.
++ */
++export function appVariantFor(name: string | undefined): AppVariant {
++	const id = name?.trim() ?? "";
++	if (id === "") return UPSTREAM_APP_VARIANT;
++	if (Object.hasOwn(VARIANTS, id)) return VARIANTS[id as AppVariantId];
++	throw new Error(`unknown AO_APP_VARIANT ${JSON.stringify(id)}; expected one of ${Object.keys(VARIANTS).join(", ")}`);
++}
++
++/** The variant this build was made as. */
++export const APP_VARIANT: AppVariant = appVariantFor(
++	typeof __AO_APP_VARIANT__ === "string" ? __AO_APP_VARIANT__ : undefined,
++);
++
++/**
++ * The state folder of this run, as segments below the home directory: the
++ * packaged folder, or the development folder for an unpackaged run.
++ */
++export function appStateSegments(isPackaged: boolean, variant: AppVariant = APP_VARIANT): readonly string[] {
++	return isPackaged ? variant.stateDir : variant.devStateDir;
++}
++
++/**
++ * The daemon port a run asks for when the user has not set AO_PORT, or
++ * undefined to keep the daemon's default.
++ */
++export function appDaemonPort(isPackaged: boolean, variant: AppVariant = APP_VARIANT): number | undefined {
++	return isPackaged ? variant.daemonPort : variant.devDaemonPort;
++}
+diff --git a/frontend/vite.main.config.ts b/frontend/vite.main.config.ts
+index aeaf09c187e056b00a80a05f0b3a8536439e8e82..c627b4026cb9151437a09c6d9a87ed8ee597ce0d 100644
+--- a/frontend/vite.main.config.ts
++++ b/frontend/vite.main.config.ts
+@@ -1,4 +1,10 @@
+ import { defineConfig } from "vite";
++import { appVariantFor } from "./src/shared/app-variant";
++
++// The app identity this build carries (src/shared/app-variant.ts): unset is
++// the upstream app, AO_APP_VARIANT=agento the AgentO fork. Checked here so an
++// unknown name fails the build; forge.config.ts reads the same variable.
++const appVariant = appVariantFor(process.env.AO_APP_VARIANT);
+ import { sentrySourceMaps } from "./vite.sentry";
+ 
+ const sentry = sentrySourceMaps();
+@@ -10,6 +16,7 @@ export default defineConfig({
+ 	// Set only by the release build (build-artifacts.yml). Without it a packaged
+ 	// copy never initializes Sentry (src/shared/sentry-config.ts).
+ 	define: {
++		__AO_APP_VARIANT__: JSON.stringify(appVariant.id),
+ 		"process.env.AO_PUBLISHED_BUILD": JSON.stringify(process.env.AO_PUBLISHED_BUILD === "1" ? "1" : ""),
+ 	},
+ 	plugins: sentry.plugins,

@@ -1,0 +1,1620 @@
+diff --git a/backend/internal/daemon/daemon.go b/backend/internal/daemon/daemon.go
+index b050754669730948c918ad01ba461bd82ae892b4..e1d2aeccc0c82aefa86d12f93cb38a727ec209d0 100644
+--- a/backend/internal/daemon/daemon.go
++++ b/backend/internal/daemon/daemon.go
+@@ -71,6 +71,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/notifytelemetry"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/observe/sentryobs"
+ 	usagepipeline "github.com/aoagents/agent-orchestrator/backend/internal/observe/usage"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ownerproof"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/presence"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/preview"
+@@ -259,6 +260,11 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
+ 			return err
+ 		}
+ 	}
++	ownerProof, err := ownerproof.New(browserRuntimeToken, cfg.DataDir)
++	if err != nil {
++		// Reads go on; nobody can decide about managed runs until it is fixed.
++		log.Error("managed runs take no decisions: no owner proof", "err", err)
++	}
+ 	if browserRuntimeToken == "" {
+ 		browserRuntimeToken, err = browserruntime.NewToken()
+ 		if err != nil {
+@@ -1100,6 +1106,10 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
+ 		<-subagentsDone
+ 		<-healthDone
+ 	}()
++	managedRuns, err := newManagedRunService(cfg, store, sessMgr, chatSvc, notificationWriter, agentSvc, agentAccountSvc, cdcPipe.Broadcaster, log)
++	if err != nil {
++		return err
++	}
+ 	lcStack.trackerDone = startTrackerIntake(ctx, cfg, store, sessionSvc, tracker, log)
+ 
+ 	hostCommands := systemexec.New(cfg.DataDir)
+@@ -1586,6 +1596,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
+ 	// PUT /devices/availability, and only then do new sessions hear of them.
+ 	sessMgr.SetDevicesOffered(deviceSvc.Offered)
+ 	srv, err := httpd.NewWithDeps(cfg, log, termMgr, httpd.APIDeps{
++		OwnerProof:         ownerProof,
+ 		SessionForks:       sessionForkSvc,
+ 		Awake:              awakeSvc,
+ 		Projects:           projectSvc,
+@@ -1603,6 +1614,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
+ 		Sessions:           sessionSvc,
+ 		SessionMoves:       sessionSvc,
+ 		Automations:        automationSvc,
++		ManagedRuns:        managedRuns,
+ 		DesktopWorkspaces:  sessionSvc,
+ 		PRs:                prActions,
+ 		Reviews:            reviewSvc,
+@@ -1817,6 +1829,7 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
+ 
+ 	var startupReconcileDone <-chan struct{}
+ 	var usageLimitResumeDone <-chan struct{}
++	var managedRunsDone <-chan struct{}
+ 	runErr := srv.RunWithReady(ctx, func() {
+ 		steps.done(stepListen)
+ 		emitStartupSteps(telemetrySink, daemonReadyEvent, steps, daemonReadyTotal)
+@@ -1872,6 +1885,19 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
+ 				emitStartupSteps(telemetrySink, daemonStartupReconciledEvent, restore, daemonReconcileTotal)
+ 			}
+ 		}()
++		// Managed runs step only after AO's own reconcile (SEAM-11): their
++		// sessions and work trees are settled first.
++		runsDone := make(chan struct{})
++		managedRunsDone = runsDone
++		go func() {
++			defer close(runsDone)
++			select {
++			case <-done:
++			case <-ctx.Done():
++				return
++			}
++			<-managedRuns.Start(ctx)
++		}()
+ 		go func() {
+ 			defer sentryobs.RecoverBackground()
+ 			// The session operation gate skips reconciliation in progress, so
+@@ -2039,6 +2065,9 @@ func Run(buildVersion string, taskStatus controllers.TaskStatusFunc) (retErr err
+ 	if startupReconcileDone != nil {
+ 		<-startupReconcileDone
+ 	}
++	if managedRunsDone != nil {
++		<-managedRunsDone
++	}
+ 	backgroundStopCtx, backgroundStopCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+ 	if err := sessMgr.WaitBackgroundWorkers(backgroundStopCtx); err != nil {
+ 		log.Error("session background worker shutdown", "err", err)
+diff --git a/backend/internal/daemon/lifecycle_wiring.go b/backend/internal/daemon/lifecycle_wiring.go
+index ce2ce3eb255e9fd8a3889491eb720c13da72321a..a9a11bba02fbd1bef2be87b7ddd6211a23fe1269 100644
+--- a/backend/internal/daemon/lifecycle_wiring.go
++++ b/backend/internal/daemon/lifecycle_wiring.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/fx/herdr"
+ 	agentregistry "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/registry"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/container/dockerreap"
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/reviewer"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/runtime/runtimeselect"
+ 	telemetryadapter "github.com/aoagents/agent-orchestrator/backend/internal/adapters/telemetry"
+@@ -430,7 +431,11 @@ func startSession(ctx context.Context, cfg config.Config, runtime runtimeselect.
+ 		Logger:              log,
+ 		ReconcileWorkers:    startupReconcileWorkers,
+ 		CodexOperationGate:  codexOperationGate,
+-		TerminateOnPRMerge:  cfg.TerminateOnPRMerge,
++		// Managed run sessions (SEAM-01): every environment AO builds for
++		// one gets the managed run module's rules (keys blank, no git
++		// transport). Other sessions pass through unchanged.
++		EnvOverlay:         &managedrunsession.Overlay{Sessions: managedrunsession.AOSessions{Store: store}, Log: log},
++		TerminateOnPRMerge: cfg.TerminateOnPRMerge,
+ 	})
+ 	mgr.SetAgentReadiness(agentReadiness)
+ 	scmProvider := newMultiSCMProvider(cfg.GitLab, log)
+diff --git a/backend/internal/daemon/managedrun_models.go b/backend/internal/daemon/managedrun_models.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e3f1accf8201fe23977d33a9d612471f837b3ed
+--- /dev/null
++++ b/backend/internal/daemon/managedrun_models.go
+@@ -0,0 +1,90 @@
++package daemon
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"maps"
++	"os"
++	"sync"
++	"time"
++)
++
++// How long an answer about the models a Chat session can have is used, and how
++// long after a failed try the next one is made. The CLI may offer other models
++// without a new version: its list is partly made elsewhere.
++const (
++	chatModelsFor   = time.Hour
++	chatModelsRetry = 5 * time.Minute
++	chatModelsLimit = 2 * time.Minute
++)
++
++// chatModels knows which of the models AO has for a CLI a managed worker, which
++// is a Chat session, can be started on (B12 F68). Asking takes seconds, so it
++// is done beside the reads: a read never waits, and says when it has no answer
++// yet.
++type chatModels struct {
++	binary func(context.Context) (string, error)
++	ask    func(ctx context.Context, binary string, ids []string) (map[string]bool, error)
++	now    func() time.Time
++	log    *slog.Logger
++
++	mu      sync.Mutex
++	cli     string          // the installed CLI the answers are about
++	offered map[string]bool // the answers, by model
++	at      time.Time       // when the last try ended
++	err     error           // why the last try failed
++	running bool
++}
++
++// read returns what is known of the models. checking is true while one of them
++// has never been asked about and an answer is on its way; err is why there is
++// none for one.
++func (m *chatModels) read(ctx context.Context, ids []string) (offered map[string]bool, checking bool, err error) {
++	binary, err := m.binary(ctx)
++	if err != nil {
++		return nil, false, nil // not installed: the CLI's readiness says so
++	}
++	cli := binary
++	if st, err := os.Stat(binary); err == nil {
++		cli = fmt.Sprintf("%s %d %d", binary, st.Size(), st.ModTime().UnixNano())
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.cli != cli {
++		m.cli, m.offered, m.err, m.at = cli, map[string]bool{}, nil, time.Time{}
++	}
++	missing := false
++	for _, id := range ids {
++		if _, known := m.offered[id]; !known {
++			missing = true
++		}
++	}
++	age := m.now().Sub(m.at)
++	if !m.running && (m.err == nil && missing || m.err != nil && age >= chatModelsRetry || m.err == nil && age >= chatModelsFor) {
++		m.running = true
++		go m.run(cli, binary, append([]string{}, ids...))
++	}
++	if missing {
++		return maps.Clone(m.offered), m.err == nil, m.err
++	}
++	return maps.Clone(m.offered), false, nil
++}
++
++func (m *chatModels) run(cli, binary string, ids []string) {
++	ctx, cancel := context.WithTimeout(context.Background(), chatModelsLimit)
++	defer cancel()
++	offered, err := m.ask(ctx, binary, ids)
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.running = false
++	if m.cli != cli {
++		return // another version was installed meanwhile
++	}
++	m.at, m.err = m.now(), err
++	if err != nil {
++		m.log.Warn("managed runs: which models a worker of this CLI can start on could not be found out", "cli", binary, "err", err)
++		return
++	}
++	m.offered = offered
++}
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec71ba4df4c5b2601273140c7e3d85f4a5ec0074
+--- /dev/null
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -0,0 +1,476 @@
++package daemon
++
++import (
++	"context"
++	"encoding/json"
++	"log/slog"
++	"maps"
++	"slices"
++	"sync"
++	"time"
++
++	agyagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
++	claudecodeagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/claudecode"
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/chatdriver/claudeacp"
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/cdc"
++	"github.com/aoagents/agent-orchestrator/backend/internal/config"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
++	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/backend/internal/process"
++	agentsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/agent"
++	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
++	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	sessionmanager "github.com/aoagents/agent-orchestrator/backend/internal/session_manager"
++	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite"
++	"github.com/aoagents/agent-orchestrator/managedrun/desktop"
++	"github.com/aoagents/agent-orchestrator/managedrun/validate"
++)
++
++// AO's session manager is what the managed run wiring needs, checked when
++// the daemon is built rather than when it starts: a missing method would
++// otherwise only turn managed runs off at run time.
++var _ managedrunsession.SessionManager = (*sessionmanager.Manager)(nil)
++
++// AO's notification writer closes a replaced managed run notification as
++// read (B12 F29), and its store is the one that marks rows read: without
++// either the bell would count the replaced notification again.
++var (
++	_ managedrunsvc.ReplacedResolver = (*notify.Manager)(nil)
++	_ interface {
++		MarkNotificationsRead(ctx context.Context, ids []string) (int64, error)
++	} = (*sqlite.Store)(nil)
++)
++
++// turnStopper stops a Chat session's running turn (chat.Service).
++type turnStopper interface {
++	Interrupt(ctx context.Context, id domain.SessionID) error
++}
++
++var _ turnStopper = (*chatsvc.Service)(nil)
++
++// managedRunStopTurn is a managed worker's Stop (B12 F40): a turn that ended
++// just before is no error.
++func managedRunStopTurn(chat turnStopper) func(context.Context, domain.SessionID) error {
++	return func(ctx context.Context, id domain.SessionID) error {
++		if err := chat.Interrupt(ctx, id); err != nil && !errors.Is(err, chatsvc.ErrNoActiveTurn) {
++			return err
++		}
++		return nil
++	}
++}
++
++// newManagedRunService wires managed runs (B16): the engine's stores are the
++// SQLite ledger (B01), its git and its check and reviewer processes go
++// through AO's process package (SEAM-09: no console windows on Windows), its
++// workers are AO sessions (B15). Unreadable settings disable managed runs
++// instead of stopping the daemon; the log, the API and the screen say why.
++func newManagedRunService(cfg config.Config, store *sqlite.Store, sessions sessionLifecycle, chat turnStopper, notifications managedrunsvc.Notifier, agents *agentsvc.Service, accounts *agentaccounts.Service, events *cdc.Broadcaster, log *slog.Logger) (*managedrunsvc.Service, error) {
++	mgr, ok := sessions.(managedrunsession.SessionManager)
++	if !ok {
++		return nil, errors.New("managed runs: session manager lacks spawn, semantic send or kill")
++	}
++	validate.SetCommandFactory(process.CommandContext)
++	settings, settingsErr := managedrunsvc.LoadConfig(cfg.DataDir)
++	if settingsErr != nil {
++		log.Error("managed runs disabled: settings unreadable", "err", settingsErr)
++		settings = managedrunsvc.Config{}
++	}
++	claude := &chatModels{binary: claudecodeagent.New().ResolveBinary, now: time.Now, log: log,
++		ask: func(ctx context.Context, binary string, ids []string) (map[string]bool, error) {
++			// In AO's own folder: no project's settings have a say.
++			return claudeacp.OfferedModels(ctx, binary, cfg.DataDir, ids)
++		}}
++	registry := managedRunRegistry(store, claude.read)
++	git := managedrunsession.ProcessGit{}
++	aoSessions := managedrunsession.AOSessions{Manager: mgr, Store: store, Stop: managedRunStopTurn(chat)}
++	return managedrunsvc.New(managedrunsvc.Deps{
++		DataDir:   cfg.DataDir,
++		Config:    settings,
++		ConfigErr: settingsErr,
++		Facts:     store.ManagedRunFacts(time.Now),
++		Effects:   store.ManagedRunEffects(time.Now),
++		Receipts:  store.ManagedRunReceipts(time.Now),
++		Projects:  store,
++		Git:       git,
++		Agents:    managedrunsvc.AOAgents(aoSessions, managedrunsession.AOConversations{Store: store}, git, registry),
++		Notify:    notifications,
++		Logger:    log,
++		CLIReady:  managedRunCLIReadiness(agents),
++		Registry:  registry,
++		Usage:     managedRunUsage(accounts, readAgyUsage, log),
++		Sessions: func(ctx context.Context, projectID string) ([]managedrunsvc.ProjectSession, error) {
++			recs, err := store.ListSessions(ctx, domain.ProjectID(projectID))
++			if err != nil {
++				return nil, err
++			}
++			out := make([]managedrunsvc.ProjectSession, 0, len(recs))
++			for _, r := range recs {
++				ps := managedrunsvc.ProjectSession{ID: string(r.ID), Harness: string(r.Harness), ManagedRun: r.IsManagedRun(),
++					CreatedAt: r.CreatedAt, LastActivityAt: r.Activity.LastActivityAt}
++				if ps.ManagedRun {
++					ps.AttemptID, _ = managedrunsession.AttemptOfRequest(r.ClientRequestID)
++					ps.Confined = managedrunsvc.ConfinedHarness(ps.Harness)
++					ps.Approvals = managedRunSessionApprovals(store, r.ID)
++					ps.DesktopTools = managedRunSessionDesktopTools(store, r.ID)
++				}
++				out = append(out, ps)
++			}
++			return out, nil
++		},
++		SessionRequests: managedRunSessionRequests(store),
++		SessionProgress: managedRunSessionProgress(store),
++		SessionChanges:  managedRunSessionChanges(events),
++		// Read on every remote request: the owner takes the grant back by
++		// editing the settings file, without restarting the daemon.
++		RemoteGrant: func() (managedrunsvc.RemoteConfig, error) {
++			current, err := managedrunsvc.LoadConfig(cfg.DataDir)
++			return current.Remote, err
++		},
++	})
++}
++
++// notInChatSessions is said of a model of Claude Code that no worker can have.
++const notInChatSessions = "the installed Claude Code does not offer this model to a Chat session, which a worker is; a reviewer or the planning agent can still be set to it"
++
++// managedRunRegistryStore is where AO keeps the model lists its CLIs reported
++// and its accounts.
++type managedRunRegistryStore interface {
++	ListAgentModelCatalogs(ctx context.Context) ([]ports.CachedAgentModelCatalog, error)
++	ListAgentAccounts(ctx context.Context) ([]domain.AgentAccount, error)
++	GetAgentAccountDefault(ctx context.Context, p domain.AgentAccountProvider) (string, bool, error)
++}
++
++// managedRunRegistry reads what AO has registered (B23) from its store. AO
++// refreshes the model lists itself; this asks no CLI, so a plan check does not
++// wait for one. Accounts are passed on by ID, never with their e-mail.
++//
++// claude tells which of Claude Code's models a worker can start on: AO's list
++// has more (B12 F68). A nil one leaves that to the start.
++func managedRunRegistry(store managedRunRegistryStore, claude func(context.Context, []string) (map[string]bool, bool, error)) func(context.Context) (managedrunsvc.Registry, error) {
++	return func(ctx context.Context) (managedrunsvc.Registry, error) {
++		rows, err := store.ListAgentModelCatalogs(ctx)
++		if err != nil {
++			return managedrunsvc.Registry{}, err
++		}
++		saved, err := store.ListAgentAccounts(ctx)
++		if err != nil {
++			return managedrunsvc.Registry{}, err
++		}
++		// Both CLIs with accounts are listed even before they reported a model:
++		// an excluded account must be known whatever the lists say.
++		clis := map[string]managedrunsvc.RegisteredCLI{}
++		for _, h := range []domain.AgentHarness{domain.HarnessClaudeCode, domain.HarnessCodex} {
++			clis[string(h)] = managedrunsvc.RegisteredCLI{CLI: string(h)}
++		}
++		for _, row := range rows {
++			if row.ProjectID != "" {
++				continue // the list of one project's own settings
++			}
++			var catalog ports.AgentModelCatalog
++			if err := json.Unmarshal([]byte(row.CatalogJSON), &catalog); err != nil {
++				return managedrunsvc.Registry{}, errors.Errorf("model list of %s: %w", row.AgentID, err)
++			}
++			c := managedrunsvc.RegisteredCLI{CLI: row.AgentID, Listed: true, Error: row.RefreshError}
++			for _, m := range catalog.Models {
++				c.Models = append(c.Models, managedrunsvc.RegisteredModel{ID: m.ID, Label: m.Label, Efforts: m.Efforts, DefaultEffort: m.DefaultEffort})
++			}
++			if row.AgentID == string(domain.HarnessClaudeCode) && claude != nil && len(c.Models) > 0 {
++				ids := make([]string, 0, len(c.Models))
++				for _, m := range c.Models {
++					ids = append(ids, m.ID)
++				}
++				offered, checking, err := claude(ctx, ids)
++				if err != nil {
++					c.Warning = "AO could not find out which of its models a worker can start on, so one of them may be refused when it starts; the daemon's log says why"
++				}
++				c.Checking = checking
++				for i, m := range c.Models {
++					if can, known := offered[m.ID]; known && !can {
++						c.Models[i].NoWorker = notInChatSessions
++					}
++				}
++			}
++			clis[row.AgentID] = c
++		}
++		out := managedrunsvc.Registry{}
++		for _, name := range slices.Sorted(maps.Keys(clis)) {
++			c := clis[name]
++			if p, ok := domain.AgentAccountProviderFor(domain.AgentHarness(name)); ok {
++				ids := []string{domain.DeviceAgentAccountID(p)}
++				for _, a := range saved {
++					if a.Provider == p {
++						ids = append(ids, a.ID)
++					}
++				}
++				def, _, err := store.GetAgentAccountDefault(ctx, p)
++				if err != nil {
++					return managedrunsvc.Registry{}, err
++				}
++				if !slices.Contains(ids, def) {
++					def = ids[0] // none picked, or the picked one was removed
++				}
++				for _, id := range ids {
++					c.Accounts = append(c.Accounts, managedrunsvc.RegisteredAccount{ID: id, Default: id == def})
++				}
++			}
++			out.CLIs = append(out.CLIs, c)
++		}
++		return out, nil
++	}
++}
++
++// managedRunAccounts lists AO's accounts with what is left of them.
++type managedRunAccounts interface {
++	List(ctx context.Context, refresh bool) ([]agentaccounts.AccountView, error)
++}
++
++// managedRunUsage reads what is left of the subscriptions (B23 S4). AO's
++// account service asks Codex and Claude and reuses its own reading for five
++// minutes; Antigravity, which AO has no accounts of, tells it through its
++// CLI. Neither uses the subscription. Accounts are passed on by ID; e-mails
++// and AO's error texts, which can hold one, are not.
++func managedRunUsage(accounts managedRunAccounts, readAgy func(context.Context) ([]agyagent.UsageWindow, error), log *slog.Logger) func(context.Context, []string) []managedrunsvc.AccountUsage {
++	fromAO := func(ctx context.Context, clis []string) []managedrunsvc.AccountUsage {
++		views, err := accounts.List(ctx, false)
++		if err != nil {
++			log.Warn("managed runs: AO's accounts could not be read", "err", err)
++			return nil
++		}
++		var out []managedrunsvc.AccountUsage
++		for _, v := range views {
++			// "signed out" is AO's finding; a check that did not answer, or a
++			// folder that holds another login, leaves the state unknown.
++			signedOut := !v.SignedIn && v.IdentityErr == "" && v.LimitsErr != ""
++			u := managedrunsvc.SubscriptionUsage(v.Account.Provider, v.Account.ID, v.Limits, signedOut)
++			if slices.Contains(clis, u.CLI) {
++				out = append(out, u)
++			}
++		}
++		return out
++	}
++	return func(ctx context.Context, clis []string) []managedrunsvc.AccountUsage {
++		var wg sync.WaitGroup
++		var ao, agy []managedrunsvc.AccountUsage
++		if slices.Contains(clis, string(domain.HarnessCodex)) || slices.Contains(clis, string(domain.HarnessClaudeCode)) {
++			wg.Go(func() { ao = fromAO(ctx, clis) })
++		}
++		if slices.Contains(clis, string(domain.HarnessAgy)) {
++			wg.Go(func() {
++				u := managedrunsvc.AccountUsage{CLI: string(domain.HarnessAgy), Account: managedrunsvc.AgyAccount}
++				windows, err := readAgy(ctx)
++				if err != nil {
++					log.Warn("managed runs: Antigravity's usage could not be read", "err", err)
++					u.Failed = true
++				} else {
++					u.ReadAt = time.Now().UTC()
++				}
++				for _, w := range windows {
++					u.Windows = append(u.Windows, managedrunsvc.UsageWindow{ID: w.ID, Group: w.Group, Minutes: int(w.Length / time.Minute),
++						Remaining: w.Remaining, ResetsAt: w.ResetsAt})
++				}
++				agy = []managedrunsvc.AccountUsage{u}
++			})
++		}
++		wg.Wait()
++		return append(ao, agy...)
++	}
++}
++
++// readAgyUsage asks the installed Antigravity CLI.
++func readAgyUsage(ctx context.Context) ([]agyagent.UsageWindow, error) {
++	binary, err := agyagent.New().ResolveBinary(ctx)
++	if err != nil {
++		return nil, err
++	}
++	return agyagent.Usage(ctx, binary)
++}
++
++// managedRunSessionChanges passes the sessions AO's change feed reports as
++// updated (B01) to the managed runs, which step the run whose worker turn is
++// open there. Only a change of the session's activity state or of its end
++// is passed on (B12 F33): AO's conversation triggers report the session as
++// updated many times a second while a turn runs, and the run needs to look
++// when the turn ends (the session goes idle), asks (waiting for input) or the
++// session ends. The first change seen of a session is passed on. Nil
++// without a feed.
++func managedRunSessionChanges(events *cdc.Broadcaster) func(func(domain.SessionID)) func() {
++	if events == nil {
++		return nil
++	}
++	return func(fn func(domain.SessionID)) func() {
++		states := &sessionStates{last: map[string]sessionState{}}
++		return events.Subscribe(func(e cdc.Event) {
++			if e.Type == cdc.EventSessionUpdated && e.SessionID != "" && states.changed(e.SessionID, e.Payload) {
++				fn(domain.SessionID(e.SessionID))
++			}
++		})
++	}
++}
++
++// sessionState is what a session_updated payload says of the session's
++// activity and end.
++type sessionState struct {
++	Activity   string `json:"activity"`
++	Terminated bool   `json:"isTerminated"`
++}
++
++// sessionStates keeps the last activity state and end seen of each session
++// (B12 F33), one small entry per session the daemon saw change.
++type sessionStates struct {
++	mu   sync.Mutex
++	last map[string]sessionState
++}
++
++// changed reports whether the payload carries an activity state or end that
++// differs from the last one seen of the session. A payload without an
++// activity state says nothing of it.
++func (s *sessionStates) changed(id string, payload json.RawMessage) bool {
++	var st sessionState
++	if err := json.Unmarshal(payload, &st); err != nil || st.Activity == "" {
++		return false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	prev, seen := s.last[id]
++	s.last[id] = st
++	return !seen || prev != st
++}
++
++// managedRunSessionApprovals reads the answered approval requests of a
++// managed session from its conversation (B12 F15). It loads the whole
++// conversation, so the service asks only for sessions AO does not confine.
++func managedRunSessionApprovals(store *sqlite.Store, session domain.SessionID) func(context.Context) ([]managedrunsvc.SessionApproval, error) {
++	return func(ctx context.Context) ([]managedrunsvc.SessionApproval, error) {
++		conv, err := store.ConversationForSession(ctx, session)
++		if errors.Is(err, domain.ErrNoConversation) {
++			return nil, nil
++		}
++		if err != nil {
++			return nil, err
++		}
++		snap, err := store.LoadConversationSnapshot(ctx, conv.ID)
++		if err != nil {
++			return nil, err
++		}
++		return managedrunsvc.WorkerApprovals(snap.Activities), nil
++	}
++}
++
++// managedRunSessionDesktopTools reads by which tools a managed session reached
++// for the user's browser or desktop (B12 F71). The service asks it of every
++// worker every few seconds, so it reads only the calls that name one.
++func managedRunSessionDesktopTools(store *sqlite.Store, session domain.SessionID) func(context.Context) ([]string, error) {
++	return func(ctx context.Context) ([]string, error) {
++		calls, err := store.SessionToolCallsNaming(ctx, session, desktop.Words())
++		if err != nil {
++			return nil, err
++		}
++		return managedrunsvc.WorkerDesktopTools(calls), nil
++	}
++}
++
++// managedRunRequestPage is how many messages of a worker's conversation, from
++// its end, are read for the requests that wait: the agent waits on its open
++// request, so it is at the end of its turn.
++const managedRunRequestPage = 20
++
++// managedRunSessionRequests reads the requests of a managed session's agent
++// that wait for an answer (B15). A run asks every few seconds for each task
++// whose worker turn is open, so the indexed check of the store comes first
++// and the conversation's latest page is read only while a request waits.
++func managedRunSessionRequests(store *sqlite.Store) func(context.Context, domain.SessionID) ([]managedrunsvc.SessionRequest, error) {
++	return func(ctx context.Context, session domain.SessionID) ([]managedrunsvc.SessionRequest, error) {
++		conv, err := store.ConversationForSession(ctx, session)
++		if errors.Is(err, domain.ErrNoConversation) {
++			return nil, nil
++		}
++		if err != nil {
++			return nil, err
++		}
++		waiting, err := store.HasPendingConversationInteractions(ctx, conv.ID)
++		if err != nil || !waiting {
++			return nil, err
++		}
++		snap, err := store.LoadConversationSnapshotPage(ctx, conv.ID, 0, managedRunRequestPage)
++		if err != nil {
++			return nil, err
++		}
++		reqs := managedrunsvc.PendingRequests(snap.Activities)
++		if len(reqs) == 1 && reqs[0].RequestID == "" {
++			// Answered between the two reads: nothing waits any more.
++			if waiting, err = store.HasPendingConversationInteractions(ctx, conv.ID); err != nil || !waiting {
++				return nil, err
++			}
++		}
++		return reqs, nil
++	}
++}
++
++// managedRunSessionProgress reads when a managed session's conversation last
++// moved (B12 F40): the latest change of a message, an activity or a turn in
++// its latest page. AO keeps that time while an agent writes or a command
++// prints. Zero: the session has no conversation yet.
++func managedRunSessionProgress(store *sqlite.Store) func(context.Context, domain.SessionID) (time.Time, error) {
++	return func(ctx context.Context, session domain.SessionID) (time.Time, error) {
++		conv, err := store.ConversationForSession(ctx, session)
++		if errors.Is(err, domain.ErrNoConversation) {
++			return time.Time{}, nil
++		}
++		if err != nil {
++			return time.Time{}, err
++		}
++		snap, err := store.LoadConversationSnapshotPage(ctx, conv.ID, 0, managedRunRequestPage)
++		if err != nil {
++			return time.Time{}, err
++		}
++		var last time.Time
++		moved := func(at time.Time) {
++			if at.After(last) {
++				last = at
++			}
++		}
++		for _, m := range snap.Messages {
++			moved(m.UpdatedAt)
++		}
++		for _, a := range snap.Activities {
++			moved(a.UpdatedAt)
++		}
++		for _, t := range snap.Turns {
++			if t.StartedAt != nil {
++				moved(*t.StartedAt)
++			}
++		}
++		return last, nil
++	}
++}
++
++// managedRunCLIReadiness reads AO's agent readiness for managed runs (AT17):
++// the snapshots AO already keeps, without starting a check. A harness that
++// is not installed or not signed in is not ready, with AO's reason.
++func managedRunCLIReadiness(agents *agentsvc.Service) func(context.Context) map[string]managedrunsvc.CLIReadiness {
++	if agents == nil {
++		return nil
++	}
++	return func(ctx context.Context) map[string]managedrunsvc.CLIReadiness {
++		r, err := agents.CachedReadiness(ctx)
++		if err != nil {
++			return nil
++		}
++		out := make(map[string]managedrunsvc.CLIReadiness, len(r.Agents))
++		for _, a := range r.Agents {
++			reason := a.Authentication.Reason
++			if a.Installation.State != domain.AgentInstallationInstalled {
++				reason = a.Installation.Reason
++			}
++			if a.EffectiveReadiness == domain.AgentReadinessReady {
++				reason = ""
++			}
++			out[a.ID] = managedrunsvc.CLIReadiness{State: string(a.EffectiveReadiness), Reason: reason}
++		}
++		return out
++	}
++}
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b013c4e07ffaf786befbc7fe17a545fba5de3389
+--- /dev/null
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -0,0 +1,722 @@
++package daemon
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log/slog"
++	"maps"
++	"os"
++	"path/filepath"
++	"reflect"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	agyagent "github.com/aoagents/agent-orchestrator/backend/internal/adapters/agent/agy"
++	"github.com/aoagents/agent-orchestrator/backend/internal/adapters/managedrunsession"
++	"github.com/aoagents/agent-orchestrator/backend/internal/config"
++	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
++	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
++	"github.com/aoagents/agent-orchestrator/backend/internal/service/agentaccounts"
++	chatsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/chat"
++	managedrunsvc "github.com/aoagents/agent-orchestrator/backend/internal/service/managedrun"
++	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
++)
++
++// B12 F15: the answered approval requests of a managed worker session are
++// read from its stored conversation, with the answer the store merged into
++// the request when it was resolved. A session without a conversation and a
++// request that still waits say nothing.
++func TestManagedRunSessionApprovalsReadsAnsweredRequestsFromTheStore(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	session, err := store.CreateSession(ctx, domain.SessionRecord{
++		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeChat,
++		Activity:        domain.Activity{State: domain.ActivityActive, LastActivityAt: now},
++		Metadata:        domain.SessionMetadata{Branch: "managedrun/att-1", WorkspacePath: "/ws"},
++		ClientRequestID: managedrunsession.ClientRequestKey("att-1"),
++		CreatedAt:       now, UpdatedAt: now,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !session.IsManagedRun() {
++		t.Fatal("the session is not a managed run's")
++	}
++	if attempt, ok := managedrunsession.AttemptOfRequest(session.ClientRequestID); !ok || attempt != "att-1" {
++		t.Fatalf("attempt of the session: %q %v", attempt, ok)
++	}
++	read := managedRunSessionApprovals(store, session.ID)
++	if got, err := read(ctx); err != nil || len(got) != 0 {
++		t.Fatalf("without a conversation: %+v %v", got, err)
++	}
++
++	conv, err := store.CreateConversation(ctx, "conv-att-1", domain.ConversationScopeSession, "mer", session.ID, now)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if created, err := store.AppendUserMessage(ctx, conv.ID, session.ID, "gen-1", domain.ConversationMessage{
++		ID: "turn-1-msg", Text: "do the task", Origin: domain.MessageOriginAutomation}, "turn-1", now); err != nil || !created {
++		t.Fatalf("append the task message: created=%v err=%v", created, err)
++	}
++	if err := store.BindTurnToProvider(ctx, "turn-1", "provider-turn-1", now); err != nil {
++		t.Fatal(err)
++	}
++	offered := `{"command":"pip install requests","decisions":[{"id":"allow_once","label":"Allow once","kind":"allow"},{"id":"reject_once","label":"Reject","kind":"reject"}]}`
++	for _, a := range []domain.ConversationActivity{
++		{ID: "a1", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusPending, Summary: "pip install requests", RequestID: "req-1", ProviderItemID: "item-1", Detail: []byte(offered)},
++		{ID: "a2", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusPending, Summary: "curl https://example.com", RequestID: "req-2", ProviderItemID: "item-2", Detail: []byte(offered)},
++		{ID: "a3", Kind: domain.ActivityKindCommand, Status: domain.ActivityStatusCompleted, Summary: "go test ./...", ProviderItemID: "item-3"},
++	} {
++		if err := store.UpsertActivity(ctx, conv.ID, "provider-turn-1", a, now); err != nil {
++			t.Fatalf("activity %s: %v", a.ID, err)
++		}
++	}
++	if got, err := read(ctx); err != nil || len(got) != 0 {
++		t.Fatalf("while the requests wait: %+v %v", got, err)
++	}
++
++	if err := store.ResolveApproval(ctx, conv.ID, "req-1", `{"decision":"allow_once"}`, now.Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	got, err := read(ctx)
++	if err != nil || len(got) != 1 {
++		t.Fatalf("after one answer: %+v %v", got, err)
++	}
++	if want := (managedrunsvc.SessionApproval{RequestID: "req-1", Summary: "pip install requests", Answer: `answered "Allow once", allow`}); got[0] != want {
++		t.Fatalf("approval %+v, want %+v", got[0], want)
++	}
++	if err := store.ResolveApproval(ctx, conv.ID, "req-2", `{"resolvedBy":"provider"}`, now.Add(2*time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if got, err = read(ctx); err != nil || len(got) != 2 || got[1].RequestID != "req-2" || got[1].Answer != "answered outside AO" {
++		t.Fatalf("after the provider resolved the other: %+v %v", got, err)
++	}
++}
++
++// B15: the requests of a managed worker session that wait for the owner are
++// read from its stored conversation (approvals and input requests), and go
++// when they are answered. A session without a conversation, or whose
++// requests are all answered, has none.
++func TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	session, err := store.CreateSession(ctx, domain.SessionRecord{
++		ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessClaudeCode, Mode: domain.SessionModeChat,
++		Activity:        domain.Activity{State: domain.ActivityActive, LastActivityAt: now},
++		Metadata:        domain.SessionMetadata{Branch: "managedrun/att-1", WorkspacePath: "/ws"},
++		ClientRequestID: managedrunsession.ClientRequestKey("att-1"),
++		CreatedAt:       now, UpdatedAt: now,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	read := managedRunSessionRequests(store)
++	if got, err := read(ctx, session.ID); err != nil || len(got) != 0 {
++		t.Fatalf("without a conversation: %+v %v", got, err)
++	}
++	progress := managedRunSessionProgress(store)
++	if at, err := progress(ctx, session.ID); err != nil || !at.IsZero() {
++		t.Fatalf("progress without a conversation: %v %v", at, err)
++	}
++	conv, err := store.CreateConversation(ctx, "conv-att-1", domain.ConversationScopeSession, "mer", session.ID, now)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if created, err := store.AppendUserMessage(ctx, conv.ID, session.ID, "gen-1", domain.ConversationMessage{
++		ID: "turn-1-msg", Text: "do the task", Origin: domain.MessageOriginAutomation}, "turn-1", now); err != nil || !created {
++		t.Fatalf("append the task message: created=%v err=%v", created, err)
++	}
++	if err := store.BindTurnToProvider(ctx, "turn-1", "provider-turn-1", now); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := read(ctx, session.ID); err != nil || len(got) != 0 {
++		t.Fatalf("before any request: %+v %v", got, err)
++	}
++	// The conversation moved when its message came, and moves with what the
++	// agent does later (B12 F40).
++	if at, err := progress(ctx, session.ID); err != nil || !at.Equal(now) {
++		t.Fatalf("progress after the message: %v %v, want %v", at, err, now)
++	}
++	later := now.Add(7 * time.Minute)
++	if err := store.UpsertActivity(ctx, conv.ID, "provider-turn-1", domain.ConversationActivity{ID: "a0", Kind: domain.ActivityKindCommand,
++		Status: domain.ActivityStatusCompleted, Summary: "go build ./...", ProviderItemID: "item-0"}, later); err != nil {
++		t.Fatal(err)
++	}
++	if at, err := progress(ctx, session.ID); err != nil || !at.Equal(later) {
++		t.Fatalf("progress after a command: %v %v, want %v", at, err, later)
++	}
++	offered := `{"command":"pip install requests","decisions":[{"id":"allow_once","label":"Allow once","kind":"allow"}]}`
++	for _, a := range []domain.ConversationActivity{
++		{ID: "a1", Kind: domain.ActivityKindCommand, Status: domain.ActivityStatusCompleted, Summary: "go test ./...", ProviderItemID: "item-1"},
++		{ID: "a2", Kind: domain.ActivityKindApproval, Status: domain.ActivityStatusPending, Summary: "pip install requests", RequestID: "req-2", ProviderItemID: "item-2", Detail: []byte(offered)},
++		{ID: "a3", Kind: domain.ActivityKindUserInput, Status: domain.ActivityStatusPending, Summary: "Which port?", RequestID: "req-3", ProviderItemID: "item-3"},
++	} {
++		if err := store.UpsertActivity(ctx, conv.ID, "provider-turn-1", a, now); err != nil {
++			t.Fatalf("activity %s: %v", a.ID, err)
++		}
++	}
++	got, err := read(ctx, session.ID)
++	if err != nil || len(got) != 2 {
++		t.Fatalf("while two requests wait: %+v %v", got, err)
++	}
++	if got[0].RequestID != "req-2" || got[0].Kind != "approval" || got[0].Summary != "pip install requests" ||
++		got[1].RequestID != "req-3" || got[1].Kind != "user_input" || got[1].Summary != "Which port?" || got[1].Since.IsZero() {
++		t.Fatalf("requests %+v", got)
++	}
++	if err := store.ResolveApproval(ctx, conv.ID, "req-2", `{"decision":"allow_once"}`, now.Add(time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if got, err = read(ctx, session.ID); err != nil || len(got) != 1 || got[0].RequestID != "req-3" {
++		t.Fatalf("after the approval was answered: %+v %v", got, err)
++	}
++	if err := store.FailPendingInputs(ctx, conv.ID, now.Add(2*time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if got, err = read(ctx, session.ID); err != nil || len(got) != 0 {
++		t.Fatalf("after the question ended: %+v %v", got, err)
++	}
++}
++
++// B12 F40: stopping a managed worker's turn is the Chat service's Stop; a
++// turn that ended just before is no error, any other refusal is.
++func TestManagedRunStopTurn(t *testing.T) {
++	for _, tc := range []struct{ got, want error }{{nil, nil}, {chatsvc.ErrNoActiveTurn, nil}, {chatsvc.ErrNoController, chatsvc.ErrNoController}} {
++		s := &stopTurns{err: tc.got}
++		if err := managedRunStopTurn(s)(context.Background(), "mer-1"); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) || s.asked != "mer-1" {
++			t.Fatalf("stop answered %v: got %v for %q", tc.got, err, s.asked)
++		}
++	}
++}
++
++type stopTurns struct {
++	err   error
++	asked domain.SessionID
++}
++
++func (s *stopTurns) Interrupt(_ context.Context, id domain.SessionID) error {
++	s.asked = id
++	return s.err
++}
++
++// B01: the managed runs hear of a session whose activity changed through
++// AO's change feed: the store's trigger writes the change, the feed's poller
++// reads it, and only an updated session (not a new one) is passed on, by its
++// ID. Without a feed there is nothing to subscribe to.
++func TestManagedRunSessionChangesPassesUpdatedSessionsFromTheFeed(t *testing.T) {
++	if managedRunSessionChanges(nil) != nil {
++		t.Fatal("a subscription without a change feed")
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	store := sqlitetest.MustOpen(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	newSession := func(attempt string) domain.SessionRecord {
++		t.Helper()
++		rec, err := store.CreateSession(ctx, domain.SessionRecord{
++			ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
++			Activity:        domain.Activity{State: domain.ActivityActive, LastActivityAt: now},
++			Metadata:        domain.SessionMetadata{Branch: "managedrun/" + attempt, WorkspacePath: "/ws/" + attempt},
++			ClientRequestID: managedrunsession.ClientRequestKey(attempt),
++			CreatedAt:       now, UpdatedAt: now,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return rec
++	}
++	worker := newSession("att-1")
++	pipe, err := startCDC(ctx, store, slog.Default())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { cancel(); _ = pipe.Stop() })
++	got := make(chan domain.SessionID, 8)
++	unsubscribe := managedRunSessionChanges(pipe.Broadcaster)(func(id domain.SessionID) { got <- id })
++
++	other := newSession("att-2") // a new session: not passed on
++	worker.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(time.Second)}
++	worker.UpdatedAt = now.Add(time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case id := <-got:
++		if id != worker.ID {
++			t.Fatalf("passed on %s, want the updated session %s (new session %s)", id, worker.ID, other.ID)
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("the updated session was never passed on")
++	}
++	select {
++	case id := <-got:
++		t.Fatalf("passed on %s as well", id)
++	default:
++	}
++
++	// An update that keeps the activity state (the session is pinned) is
++	// not passed on (B12 F33); the next change of the state is.
++	pinnedAt := now.Add(2 * time.Second)
++	worker.IsPinned, worker.PinnedAt = true, &pinnedAt
++	worker.UpdatedAt = now.Add(2 * time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	worker.Activity = domain.Activity{State: domain.ActivityActive, LastActivityAt: now.Add(3 * time.Second)}
++	worker.UpdatedAt = now.Add(3 * time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case id := <-got:
++		if id != worker.ID {
++			t.Fatalf("passed on %s, want %s", id, worker.ID)
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("the change of the activity state was never passed on")
++	}
++	time.Sleep(500 * time.Millisecond)
++	select {
++	case id := <-got:
++		t.Fatalf("passed on %s as well: pinning changed no state", id)
++	default:
++	}
++
++	// Unsubscribed: a later change is not passed on.
++	unsubscribe()
++	worker.Activity = domain.Activity{State: domain.ActivityIdle, LastActivityAt: now.Add(4 * time.Second)}
++	worker.UpdatedAt = now.Add(4 * time.Second)
++	if err := store.UpdateSession(ctx, worker); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(500 * time.Millisecond)
++	select {
++	case id := <-got:
++		t.Fatalf("passed on %s after unsubscribing", id)
++	default:
++	}
++}
++
++// B12 F33: of the session updates AO's change feed reports, only a change of
++// the activity state or of the end counts. The payloads are those of the 16th
++// measurement: the session row's, the conversation's (many while a turn
++// runs) and one with the ID only.
++func TestSessionStatesPassOnlyChangesOfTheActivityState(t *testing.T) {
++	s := &sessionStates{last: map[string]sessionState{}}
++	steps := []struct {
++		id, payload string
++		want        bool
++	}{
++		{"w1", `{"id":"w1","activity":"idle","isTerminated":false,"previewUrl":""}`, true}, // first seen
++		{"w1", `{"id":"w1"}`, false}, // no state
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"idle","isTerminated":false}`, false},
++		{"w1", `{"id":"w1","activity":"active","isTerminated":false}`, true},
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"active","isTerminated":false}`, false},
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"active","isTerminated":false}`, false},
++		{"w2", `{"id":"w2","activity":"active","isTerminated":false}`, true},                                     // another session
++		{"w1", `{"id":"w1","sessionId":"w1","conversationId":"c","activity":"idle","isTerminated":false}`, true}, // the turn ended
++		{"w1", `{"id":"w1","activity":"waiting_input","isTerminated":false}`, true},
++		{"w1", `{"id":"w1","activity":"exited","isTerminated":false}`, true},
++		{"w1", `{"id":"w1","activity":"exited","isTerminated":true}`, true},
++		{"w1", `{"id":"w1","activity":"exited","isTerminated":true}`, false},
++		{"w1", `not json`, false},
++	}
++	for i, st := range steps {
++		if got := s.changed(st.id, json.RawMessage(st.payload)); got != st.want {
++			t.Fatalf("step %d (%s %s): passed on %v, want %v", i, st.id, st.payload, got, st.want)
++		}
++	}
++}
++
++// AO's registry as managed runs read it (B23), from the real store: the model
++// lists of the CLIs themselves (not one project's), the accounts by ID with
++// the one AO starts sessions on, and never an e-mail.
++func TestManagedRunRegistryReadsModelsAndAccountsFromTheStore(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	read := managedRunRegistry(store, nil)
++	reg, err := read(ctx)
++	if err != nil || len(reg.CLIs) != 2 || reg.CLIs[0].CLI != "claude-code" || len(reg.CLIs[0].Models) != 0 ||
++		!slices.Equal(reg.CLIs[1].Accounts, []managedrunsvc.RegisteredAccount{{ID: "device-codex", Default: true}}) {
++		t.Fatalf("empty store: %+v, %v", reg, err)
++	}
++
++	save := func(agent, project, models string) {
++		t.Helper()
++		if err := store.UpsertAgentModelCatalog(ctx, ports.CachedAgentModelCatalog{AgentID: agent, ProjectID: project, CatalogJSON: `{"models":` + models + `}`, FetchedAt: time.Now()}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	save("codex", "", `[{"id":"gpt-6.3-astra","label":"GPT-6.3-Astra","efforts":["low","high"],"defaultEffort":"low"}]`)
++	save("agy", "", `[{"id":"gemini-4-neon-high","label":"Gemini Neon (High)"}]`)
++	save("codex", "proj", `[{"id":"only-there","label":"x"}]`)
++	for _, a := range []domain.AgentAccount{{ID: "acc-1", Provider: domain.AgentAccountProviderCodex, Home: t.TempDir(), Email: "dev@example.com"},
++		{ID: "acc-2", Provider: domain.AgentAccountProviderClaude, Home: t.TempDir(), Email: "dev@example.com"}} {
++		a.CreatedAt = time.Now()
++		if err := store.CreateAgentAccount(ctx, a); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := store.SetAgentAccountDefault(ctx, domain.AgentAccountProviderCodex, "acc-1"); err != nil {
++		t.Fatal(err)
++	}
++	// A picked default that was removed: AO starts on the computer's own.
++	if err := store.SetAgentAccountDefault(ctx, domain.AgentAccountProviderClaude, "acc-gone"); err != nil {
++		t.Fatal(err)
++	}
++	if reg, err = read(ctx); err != nil {
++		t.Fatal(err)
++	}
++	want := managedrunsvc.Registry{CLIs: []managedrunsvc.RegisteredCLI{
++		{CLI: "agy", Listed: true, Models: []managedrunsvc.RegisteredModel{{ID: "gemini-4-neon-high", Label: "Gemini Neon (High)"}},
++			Accounts: []managedrunsvc.RegisteredAccount{{ID: "device-agy", Default: true}}},
++		{CLI: "claude-code", Accounts: []managedrunsvc.RegisteredAccount{{ID: "device-claude", Default: true}, {ID: "acc-2"}}},
++		{CLI: "codex", Listed: true, Models: []managedrunsvc.RegisteredModel{{ID: "gpt-6.3-astra", Label: "GPT-6.3-Astra", Efforts: []string{"low", "high"}, DefaultEffort: "low"}},
++			Accounts: []managedrunsvc.RegisteredAccount{{ID: "device-codex"}, {ID: "acc-1", Default: true}}},
++	}}
++	if !reflect.DeepEqual(reg, want) {
++		t.Fatalf("registry %+v, want %+v", reg, want)
++	}
++	if err := store.UpsertAgentModelCatalog(ctx, ports.CachedAgentModelCatalog{AgentID: "claude-code", CatalogJSON: `{"models":[]}`, FetchedAt: time.Now(),
++		RefreshState: "error", RefreshError: "login token expired", Generation: 1}); err != nil {
++		t.Fatal(err)
++	}
++	if reg, err = read(ctx); err != nil || reg.CLIs[1].Error != "login token expired" || !reg.CLIs[1].Listed || reg.CLIs[2].Error != "" {
++		t.Fatalf("a list that could not be read: %+v, %v", reg.CLIs, err)
++	}
++	save("codex", "", `[{"id":`)
++	if _, err := read(ctx); err == nil {
++		t.Fatal("a broken model list was read")
++	}
++}
++
++// B12 F68: a model of Claude Code that no Chat session can have is in the
++// registry with the reason. What AO does not know yet, and what it could not
++// find out, refuses nothing.
++func TestManagedRunRegistrySaysWhichClaudeModelsNoWorkerCanHave(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	for _, agent := range []string{"claude-code", "codex"} {
++		if err := store.UpsertAgentModelCatalog(ctx, ports.CachedAgentModelCatalog{AgentID: agent, FetchedAt: time.Now(),
++			CatalogJSON: `{"models":[{"id":"can","label":"a"},{"id":"cannot","label":"b"},{"id":"new","label":"c"}]}`}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	var offered map[string]bool
++	var checking bool
++	var failed error
++	read := managedRunRegistry(store, func(_ context.Context, ids []string) (map[string]bool, bool, error) {
++		if !slices.Equal(ids, []string{"can", "cannot", "new"}) {
++			t.Errorf("asked about %v", ids)
++		}
++		return offered, checking, failed
++	})
++	look := func() (claude, codex managedrunsvc.RegisteredCLI) {
++		t.Helper()
++		reg, err := read(ctx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return reg.CLIs[0], reg.CLIs[1]
++	}
++	offered, checking = map[string]bool{"can": true, "cannot": false}, true
++	claude, codex := look()
++	if !claude.Checking || claude.Models[0].NoWorker != "" || claude.Models[1].NoWorker != notInChatSessions || claude.Models[2].NoWorker != "" || claude.Warning != "" {
++		t.Fatalf("while one is asked about: %+v", claude)
++	}
++	if codex.Checking || codex.Models[1].NoWorker != "" {
++		t.Fatalf("another CLI: %+v", codex)
++	}
++	offered, checking, failed = nil, false, errors.New("timed out")
++	if claude, _ = look(); claude.Checking || claude.Models[1].NoWorker != "" || !strings.Contains(claude.Warning, "could not find out") {
++		t.Fatalf("no answer: %+v", claude)
++	}
++}
++
++// The answers are asked for beside the reads, once for the models at hand, and
++// again for a new model, a new version of the CLI, after a while, and some time
++// after a failure.
++func TestChatModels(t *testing.T) {
++	bin := filepath.Join(t.TempDir(), "claude.exe")
++	install := func(content string) {
++		t.Helper()
++		if err := os.WriteFile(bin, []byte(content), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	install("one")
++	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
++	type answer struct {
++		offered map[string]bool
++		err     error
++	}
++	asked, answers := make(chan []string, 1), make(chan answer)
++	m := &chatModels{binary: func(context.Context) (string, error) { return bin, nil }, now: func() time.Time { return now }, log: slog.New(slog.DiscardHandler),
++		ask: func(_ context.Context, binary string, ids []string) (map[string]bool, error) {
++			if binary != bin {
++				t.Errorf("asked %q", binary)
++			}
++			asked <- ids
++			a := <-answers
++			return a.offered, a.err
++		}}
++	read := func(what string, wantOffered map[string]bool, wantChecking bool, wantErr error, ids ...string) {
++		t.Helper()
++		offered, checking, err := m.read(context.Background(), ids)
++		if !maps.Equal(offered, wantOffered) || checking != wantChecking || !errors.Is(err, wantErr) {
++			t.Fatalf("%s: %v, checking %v, %v", what, offered, checking, err)
++		}
++	}
++	reply := func(offered map[string]bool, err error) {
++		t.Helper()
++		select {
++		case <-asked:
++		case <-time.After(5 * time.Second):
++			t.Fatal("the CLI was not asked")
++		}
++		answers <- answer{offered, err}
++		for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
++			m.mu.Lock()
++			running := m.running
++			m.mu.Unlock()
++			if !running {
++				return
++			}
++			if time.Now().After(end) {
++				t.Fatal("the answer was not taken")
++			}
++		}
++	}
++	quiet := func(what string) {
++		t.Helper()
++		m.mu.Lock()
++		defer m.mu.Unlock()
++		if m.running {
++			t.Fatalf("%s: the CLI is asked again", what)
++		}
++	}
++	read("the first time", nil, true, nil, "a", "b")
++	read("while it is asked", nil, true, nil, "a", "b")
++	reply(map[string]bool{"a": true, "b": false}, nil)
++	both := map[string]bool{"a": true, "b": false}
++	read("answered", both, false, nil, "a", "b")
++	quiet("answered")
++
++	read("a new model", both, true, nil, "a", "b", "c")
++	reply(map[string]bool{"a": true, "b": false, "c": true}, nil)
++	all := map[string]bool{"a": true, "b": false, "c": true}
++	read("after a new model", all, false, nil, "a", "b", "c")
++	quiet("after a new model")
++
++	// An old answer is used while a new one is made.
++	now = now.Add(chatModelsFor)
++	read("an old answer", all, false, nil, "a", "b", "c")
++	reply(nil, os.ErrDeadlineExceeded)
++	read("a refresh that failed", all, false, nil, "a", "b", "c")
++	quiet("right after a failure")
++	now = now.Add(chatModelsRetry)
++	read("some time after a failure", all, false, nil, "a", "b", "c")
++	reply(all, nil)
++
++	install("another version")
++	read("another version", nil, true, nil, "a")
++	reply(nil, os.ErrDeadlineExceeded)
++	read("a first try that failed", nil, false, os.ErrDeadlineExceeded, "a")
++	quiet("a first try that failed")
++
++	m.binary = func(context.Context) (string, error) { return "", errors.New("not installed") }
++	read("not installed", nil, false, nil, "a")
++}
++
++type accountList struct {
++	views []agentaccounts.AccountView
++	err   error
++	calls int
++}
++
++func (a *accountList) List(_ context.Context, refresh bool) ([]agentaccounts.AccountView, error) {
++	a.calls++
++	if refresh {
++		return nil, errors.New("AO's own reading must be reused")
++	}
++	return a.views, a.err
++}
++
++// B23 S4: the usage of the CLIs asked for, from AO's account service and from
++// Antigravity's CLI. An account is named by its ID; its e-mail, and AO's
++// error text that can hold one, stay behind. Only AO's plain "signed out" is
++// one: a check without an answer leaves the account unknown.
++func TestManagedRunUsageReadsAOsAccountsAndAntigravity(t *testing.T) {
++	ctx := context.Background()
++	at := time.Date(2030, 1, 7, 12, 0, 0, 0, time.UTC)
++	reset := at.Add(24 * time.Hour)
++	account := func(id string, p domain.AgentAccountProvider) domain.AgentAccount {
++		return domain.AgentAccount{ID: id, Provider: p, Email: "dev@example.com"}
++	}
++	list := &accountList{views: []agentaccounts.AccountView{
++		{Account: account("device-claude", domain.AgentAccountProviderClaude), SignedIn: true, Limits: &domain.AgentAccountLimits{FetchedAt: at,
++			Windows: []domain.AgentAccountLimitWindow{{ID: "seven_day", UsedPercent: 25, ResetsAt: &reset}}}},
++		{Account: account("acc-out", domain.AgentAccountProviderClaude), LimitsErr: "signed out"},
++		{Account: account("acc-other", domain.AgentAccountProviderClaude), IdentityErr: "the folder is now signed in as dev@example.com"},
++		{Account: account("acc-asked", domain.AgentAccountProviderClaude), IdentityErr: "timeout", LimitsErr: "signed out"},
++		{Account: account("acc-slow", domain.AgentAccountProviderClaude), SignedIn: true, LimitsErr: "timeout"},
++		{Account: account("device-codex", domain.AgentAccountProviderCodex), SignedIn: true, Limits: &domain.AgentAccountLimits{FetchedAt: at}},
++	}}
++	var agyErr error
++	asked := 0
++	read := managedRunUsage(list, func(context.Context) ([]agyagent.UsageWindow, error) {
++		asked++
++		if agyErr != nil {
++			return nil, agyErr
++		}
++		return []agyagent.UsageWindow{{Group: "gemini", ID: "gemini-5h", Length: 5 * time.Hour, Remaining: .5, ResetsAt: &reset}}, nil
++	}, slog.New(slog.DiscardHandler))
++
++	got := read(ctx, []string{"claude-code", "agy"})
++	if len(got) != 6 {
++		t.Fatalf("usage %+v", got)
++	}
++	agy := got[5]
++	if agy.ReadAt.IsZero() {
++		t.Fatalf("Antigravity %+v", agy)
++	}
++	got[5].ReadAt = at
++	want := []managedrunsvc.AccountUsage{
++		{CLI: "claude-code", Account: "device-claude", ReadAt: at, Windows: []managedrunsvc.UsageWindow{{ID: "seven_day", Minutes: 7 * 24 * 60, Remaining: .75, ResetsAt: &reset}}},
++		{CLI: "claude-code", Account: "acc-out", SignedOut: true},
++		{CLI: "claude-code", Account: "acc-other", Failed: true},
++		{CLI: "claude-code", Account: "acc-asked", Failed: true},
++		{CLI: "claude-code", Account: "acc-slow", Failed: true},
++		{CLI: "agy", Account: managedrunsvc.AgyAccount, ReadAt: at, Windows: []managedrunsvc.UsageWindow{{ID: "gemini-5h", Group: "gemini", Minutes: 300, Remaining: .5, ResetsAt: &reset}}},
++	}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("usage\n%+v, want\n%+v", got, want)
++	}
++	if got := read(ctx, []string{"codex"}); len(got) != 1 || got[0].Account != "device-codex" || asked != 1 || list.calls != 2 {
++		t.Fatalf("codex alone %+v (agy asked %d times)", got, asked)
++	}
++	agyErr = agyagent.ErrNoUsage
++	if got := read(ctx, []string{"agy"}); len(got) != 1 || !got[0].Failed || !got[0].ReadAt.IsZero() || list.calls != 2 {
++		t.Fatalf("Antigravity without an answer %+v (AO asked %d times)", got, list.calls)
++	}
++	list.err = errors.New("store")
++	if got := read(ctx, []string{"codex"}); len(got) != 0 {
++		t.Fatalf("AO without an answer %+v", got)
++	}
++}
++
++// managedRunSessions is a session manager that starts nothing: the wiring
++// asks only that it can.
++type managedRunSessions struct {
++	fakeSessionLifecycle
++	managedrunsession.SessionManager
++}
++
++func (m *managedRunSessions) Kill(context.Context, domain.SessionID) (bool, error) { return false, nil }
++
++// B12 F67: a daemon whose managed run settings cannot be read starts, and
++// says to who asks what is wrong with them, not only to its log.
++func TestManagedRunServiceSaysWhySettingsAreUnreadable(t *testing.T) {
++	ctx := context.Background()
++	dir := t.TempDir()
++	file := filepath.Join(dir, filepath.FromSlash(managedrunsvc.ConfigFile))
++	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	start := func(settings string) *managedrunsvc.Service {
++		t.Helper()
++		if err := os.WriteFile(file, []byte(settings), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		svc, err := newManagedRunService(config.Config{DataDir: dir}, sqlitetest.MustOpen(t), &managedRunSessions{}, nil, nil, nil, nil, nil, slog.New(slog.DiscardHandler))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return svc
++	}
++	svc := start(`{"projects":{"demo":{"worker_bindings":{"w":"codex"},"reviewer_binding":"r","reviewers":{"r":{"kind":"claude","effort":"hgh"}}}}}`)
++	h, err := svc.HostStatus(ctx)
++	if err != nil || !strings.Contains(h.SettingsError, file) || !strings.Contains(h.SettingsError, `project demo: reviewer "r": effort "hgh"`) {
++		t.Fatalf("wrong settings: %+v, %v", h, err)
++	}
++	if _, err := svc.Readiness(ctx, "demo"); err == nil || !strings.Contains(err.Error(), `effort "hgh"`) {
++		t.Fatalf("readiness with wrong settings: %v", err)
++	}
++	if h, err := start(`{"projects":{}}`).HostStatus(ctx); err != nil || h.SettingsError != "" {
++		t.Fatalf("right settings: %+v, %v", h, err)
++	}
++}
++
++// B12 F71: a worker that reached for the user's browser or desktop is found in
++// its stored calls, once for each tool. Naming the skill, reading its files or
++// its guide is not reaching for it, and another session's calls are not its.
++func TestManagedRunSessionDesktopToolsReadsTheCallsFromTheStore(t *testing.T) {
++	ctx := context.Background()
++	store := sqlitetest.MustOpen(t)
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := store.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: "/tmp/mer", RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	calls := func(attempt string, activities ...domain.ConversationActivity) domain.SessionID {
++		t.Helper()
++		session, err := store.CreateSession(ctx, domain.SessionRecord{
++			ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex, Mode: domain.SessionModeChat,
++			Activity:        domain.Activity{State: domain.ActivityActive, LastActivityAt: now},
++			Metadata:        domain.SessionMetadata{Branch: "managedrun/" + attempt, WorkspacePath: "/ws"},
++			ClientRequestID: managedrunsession.ClientRequestKey(attempt),
++			CreatedAt:       now, UpdatedAt: now,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got, err := managedRunSessionDesktopTools(store, session.ID)(ctx); err != nil || len(got) != 0 {
++			t.Fatalf("without a conversation: %v %v", got, err)
++		}
++		conv, err := store.CreateConversation(ctx, "conv-"+attempt, domain.ConversationScopeSession, "mer", session.ID, now)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err := store.AppendUserMessage(ctx, conv.ID, session.ID, "gen-"+attempt, domain.ConversationMessage{
++			ID: "msg-" + attempt, Text: "do the task", Origin: domain.MessageOriginAutomation}, "turn-"+attempt, now); err != nil {
++			t.Fatal(err)
++		}
++		if err := store.BindTurnToProvider(ctx, "turn-"+attempt, "provider-"+attempt, now); err != nil {
++			t.Fatal(err)
++		}
++		for i, a := range activities {
++			a.ID = attempt + "-" + string(rune('a'+i))
++			a.ProviderItemID, a.Status = "item-"+a.ID, domain.ActivityStatusCompleted
++			if err := store.UpsertActivity(ctx, conv.ID, "provider-"+attempt, a, now); err != nil {
++				t.Fatal(err)
++			}
++		}
++		return session.ID
++	}
++	command := func(line string) domain.ConversationActivity {
++		detail, _ := json.Marshal(map[string]any{"command": line, "exitCode": 1})
++		return domain.ConversationActivity{Kind: domain.ActivityKindCommand, Summary: line[:min(len(line), 12)], Detail: detail}
++	}
++	tool := domain.ConversationActivity{Kind: domain.ActivityKindMCPTool, Summary: "Called cua_repl/js", Detail: []byte(`{"server":"cua_repl"}`)}
++	reached := calls("att-1", command(`powershell -Command 'cd web; ego-browser nodejs -e "x"'`), tool, tool, command("node --test"))
++	kept := calls("att-2", command(`Get-Content "$HOME/.agents/skills/ego-browser/SKILL.md"`), command("ego-browser skill"),
++		domain.ConversationActivity{Kind: domain.ActivityKindMCPTool, Summary: "Called node_repl/js"},
++		domain.ConversationActivity{Kind: domain.ActivityKindReasoning, Summary: "cua_repl could open it"})
++	if got, err := managedRunSessionDesktopTools(store, reached)(ctx); err != nil || !slices.Equal(got, []string{"ego-browser", "cua_repl"}) {
++		t.Fatalf("reached for: %v %v", got, err)
++	}
++	if got, err := managedRunSessionDesktopTools(store, kept)(ctx); err != nil || len(got) != 0 {
++		t.Fatalf("a worker that kept off: %v %v", got, err)
++	}
++}
+diff --git a/backend/internal/ownerproof/ownerproof.go b/backend/internal/ownerproof/ownerproof.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dff623a07d176da06189702bca2deb9a7fa50bdd
+--- /dev/null
++++ b/backend/internal/ownerproof/ownerproof.go
+@@ -0,0 +1,109 @@
++// Package ownerproof is the secret that tells the owner's desktop app from any
++// other process on the daemon's loopback port (B12 F41).
++//
++// AO's desktop app already shares a token with its daemon, derived from a key
++// file in the data directory that only the user can read, and handed over on
++// the daemon's private stdin (frontend/src/main/browser-runtime-token.ts). The
++// owner's proof is derived from that token, so there is no second secret to
++// keep, and a kept-alive daemon still knows the app after an app restart. A
++// daemon started without the app (ao start) derives the same token from the
++// same file.
++//
++// The proof is never written, logged or passed to a child process, and no
++// route or command returns it. It does not stop a program of the same user
++// that goes and reads the key file to compute it: only running the workers
++// and the checks as another user, or in a sandbox, does.
++package ownerproof
++
++import (
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"os"
++	"path/filepath"
++	"strings"
++
++	"github.com/aoagents/agent-orchestrator/backend/internal/errors"
++)
++
++// The key file and the first label are the desktop app's
++// (browser-runtime-token.ts), the second label is this package's and
++// owner-proof.ts's.
++const (
++	keyFile      = "browser-runtime.key"
++	keyBytes     = 32
++	runtimeLabel = "ao-browser-runtime-token-v1"
++	ownerLabel   = "ao-owner-proof-v1"
++)
++
++// New returns the owner's proof. runtimeToken is the token the desktop app
++// handed over, empty for a daemon started without the app: then it comes from
++// the key in dataDir, which is made when it is not there.
++func New(runtimeToken, dataDir string) (string, error) {
++	if runtimeToken == "" {
++		key, err := readOrCreateKey(filepath.Join(dataDir, keyFile))
++		if err != nil {
++			return "", errors.Errorf("owner proof: %w", err)
++		}
++		runtimeToken = derive(key, runtimeLabel)
++	}
++	return derive([]byte(runtimeToken), ownerLabel), nil
++}
++
++func derive(key []byte, label string) string {
++	m := hmac.New(sha256.New, key)
++	m.Write([]byte(label))
++	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
++}
++
++// readOrCreateKey follows the app's rules for the file: a candidate is
++// appended, the first complete one wins, so the app and a daemon that start
++// together agree on it.
++func readOrCreateKey(path string) ([]byte, error) {
++	if key, err := readKey(path); err != nil || key != nil {
++		return key, err
++	}
++	candidate := make([]byte, keyBytes)
++	if _, err := rand.Read(candidate); err != nil {
++		return nil, err
++	}
++	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
++		return nil, err
++	}
++	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
++	if err != nil {
++		return nil, err
++	}
++	_, err = f.WriteString("\n" + base64.RawURLEncoding.EncodeToString(candidate) + "\n")
++	if err = errors.Join(err, f.Close()); err != nil {
++		return nil, err
++	}
++	key, err := readKey(path)
++	if err == nil && key == nil {
++		err = errors.Errorf("%s holds no key after one was written", path)
++	}
++	return key, err
++}
++
++// readKey returns the first complete key of the file, nil when there is none.
++func readKey(path string) ([]byte, error) {
++	raw, err := os.ReadFile(path)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	records := strings.Split(string(raw), "\n")
++	if len(records) > 1 {
++		// Only terminated records count: the last one may be half written.
++		records = records[:len(records)-1]
++	}
++	for _, r := range records {
++		if key, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(r)); err == nil && len(key) == keyBytes {
++			return key, nil
++		}
++	}
++	return nil, nil
++}
+diff --git a/backend/internal/ownerproof/ownerproof_test.go b/backend/internal/ownerproof/ownerproof_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a89476816a8919f4aea81b94ad59c5650385de6
+--- /dev/null
++++ b/backend/internal/ownerproof/ownerproof_test.go
+@@ -0,0 +1,79 @@
++package ownerproof
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// The desktop app derives the same proof from the same key: owner-proof.test.ts
++// holds the same values.
++const (
++	testKey   = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
++	testToken = "LpgScsI6lq5A8E2h1TnNfx3CfiDt4yFcbiTQrja6ckM"
++	testProof = "GS3tSOZs54ot1Mb2LR0alK1tJUKVzbx5S8aJAWfLXe8"
++)
++
++func TestProofMatchesTheDesktopApp(t *testing.T) {
++	dir := t.TempDir()
++	if err := os.WriteFile(filepath.Join(dir, keyFile), []byte("\n"+testKey+"\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	for name, token := range map[string]string{"handed over": testToken, "from the key file": ""} {
++		if got, err := New(token, dir); err != nil || got != testProof {
++			t.Fatalf("%s: %q %v, want %q", name, got, err, testProof)
++		}
++	}
++}
++
++// A daemon started before the app makes the key the app then finds; an
++// incomplete record at the end of the file is not one.
++func TestProofMakesTheKeyOnce(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "data")
++	first, err := New("", dir)
++	if err != nil || first == "" {
++		t.Fatalf("%q %v", first, err)
++	}
++	path := filepath.Join(dir, keyFile)
++	raw, err := os.ReadFile(path)
++	if err != nil || strings.Count(string(raw), "\n") != 2 || strings.Contains(string(raw), first) {
++		t.Fatalf("key file %q %v", raw, err)
++	}
++	if err := os.WriteFile(path, append(raw, testKey...), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if again, err := New("", dir); err != nil || again != first {
++		t.Fatalf("a later start: %q %v, want %q", again, err, first)
++	}
++	// Half a key, cut off while it was written: a new one is made after it.
++	if err := os.WriteFile(path, []byte("\n"+testKey[:20]), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	other, err := New("", dir)
++	if err != nil || other == "" || other == first {
++		t.Fatalf("after half a key: %q %v", other, err)
++	}
++	if again, err := New("", dir); err != nil || again != other {
++		t.Fatalf("a later start: %q %v, want %q", again, err, other)
++	}
++	// The half stays a record of its own that is no key, as for the app.
++	if err := os.WriteFile(path, []byte("\n"+testKey[:20]+"\n"+testKey+"\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := New("", dir); err != nil || got != testProof {
++		t.Fatalf("a key after half a key: %q %v, want %q", got, err, testProof)
++	}
++}
++
++// Without a readable key there is no proof, and the daemon then lets nobody
++// decide.
++func TestProofFailsWithoutAKey(t *testing.T) {
++	dir := t.TempDir()
++	if err := os.Mkdir(filepath.Join(dir, keyFile), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := New("", dir); err == nil || got != "" {
++		t.Fatalf("%q %v", got, err)
++	}
++}

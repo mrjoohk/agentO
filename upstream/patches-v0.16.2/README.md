@@ -1,0 +1,18 @@
+# AO v0.16.2용 AgentO patch
+
+기준: OrchestratorInc/agent-orchestrator 태그 `v0.16.2`(`d3eb90a81d179d9814e5ad280face59c8a16aed4`). 결정 CL-199, 확인 `rd/evaluation_plan.md` 6.148.
+
+v0.14.7용 patch 87개(`../patches`)의 결과를 v0.16.2에 옮기고 기능별로 다시 나눴다. 한 파일은 patch 하나에만 들어 있다. 번호 순서로 모두 적용한 뒤에만 빌드된다(중간 단계는 빌드되지 않는다).
+
+| patch | 내용 |
+|---|---|
+| `p01_ledger` | 관리 실행 원장: migration, 조회, 저장소, 시각 복구에서 원장을 뺌, `go.work`·`go.mod` 연결 |
+| `p02_fork_identity` | AgentO 앱의 이름·데이터 폴더·updater·링크 분리와 포장 |
+| `p03_chat_confinement` | worker 권한 상승 차단(Codex, Claude, Antigravity), 모델 후보와 사용량 읽기 |
+| `p04_managed_session_seams` | 관리 세션에 AO 자동화와 사용자의 입력·이동·계정 전환이 닿지 않게 함 |
+| `p05_managed_run_service` | 관리 실행 서비스, 세션 어댑터, 알림 |
+| `p06_daemon` | daemon 연결, 소유자 증명 |
+| `p07_http_api_remote_boundary` | API와 OpenAPI, 원격 호출자의 범위, 소유자만의 결정 |
+| `p08_frontend` | 관리 실행 화면, 사이드바, 번역 |
+
+엔진(`managedrun/`)은 patch에 없다. `managedrun/scripts/package_check.sh`가 깨끗한 작업 트리에 patch를 적용하고 엔진 사본을 놓은 뒤 빌드·시험한다. 다음 변경은 `p09_`부터 위에 쌓는다.
