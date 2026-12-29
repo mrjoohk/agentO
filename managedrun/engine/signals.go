@@ -490,6 +490,9 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 		in.PassedOn, in.PassedOver, told = append(slices.Clone(tv.PassedOn), passed...), tv.PassedOver+over, 0
 	}
 	in.Decided, in.DecidedOver = decidedBefore(st, pt, told)
+	if now, was := checkTimes(st, pt, tv); was > 0 || told == 0 {
+		in.Checks, in.ChecksWere = now, was
+	}
 	for _, is := range tv.OpenIssues {
 		switch {
 		case is.Answer != "":
@@ -574,7 +577,9 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 			w("- %s\n", d)
 		}
 	}
-	w("\n## 규칙\n")
+	now, _ := checkTimes(st, pt, tv)
+	w("\n%s", router.WriteCheckTime(now, 0))
+	w("## 규칙\n")
 	w("- 로컬 작업만 한다. git push, PR 생성, 배포를 하지 마라.\n")
 	w("- AO 제어 명령(ao report, ao send, ao spawn 등)을 쓰지 마라. 보고는 이 턴의 마지막 메시지로만 한다.\n")
 	w("- 변경 허용 범위 밖 파일, 검증 스크립트·시험 등록·CI 설정 같은 보호 경로, 시험의 skip 표식을 바꾸지 마라.\n")

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/internal/gittest"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
 	"github.com/aoagents/agent-orchestrator/managedrun/validate"
 )
 
@@ -29,6 +31,7 @@ var ctx = context.Background()
 //	sleep SECONDS PIDFILE           start a grandchild that sleeps, write its pid, sleep
 //	junit FILE CASES [COUNTER]      write a JUnit report; CASES like "a:pass,b:fail";
 //	                                with COUNTER, the second call writes CASES2 from env
+//	junit-times FILE                write a JUnit report whose tests have times and files
 //	flaky COUNTER                   fail on the first call, pass afterwards
 //	count COUNTER                   append a line to COUNTER and exit 0
 //	wait FILE                       exit 0 once FILE exists (1 after two minutes)
@@ -87,6 +90,14 @@ func helper(args []string) int {
 		if failed {
 			return 1
 		}
+		return 0
+	case "junit-times":
+		wd, _ := os.Getwd()
+		_ = os.MkdirAll(filepath.Dir(args[1]), 0o755)
+		_ = os.WriteFile(args[1], []byte(fmt.Sprintf(`<testsuite name="ui">
+<testcase name="far" time="4" file="%s"/><testcase name="here" time="3" file="%s"/><testcase name="plain" time="2" file="tests/b.test.js"/>
+<testcase name="up" time="1.5" file="../x.js"/><testcase name="none" time="1.2"/><testcase name="fast" time="0.2" file="tests/b.test.js"/></testsuite>`,
+			filepath.Join(filepath.Dir(wd), "elsewhere", "c.js"), filepath.Join(wd, "tests", "a.test.js"))), 0o644)
 		return 0
 	case "flaky":
 		if bump(args[1]) == 1 {
@@ -316,6 +327,25 @@ func TestRunFlakyQuarantined(t *testing.T) {
 	res = f.run(t, "v2", p, nil)
 	if res.Outcome != validate.Blocked || res.Reason != validate.ReasonFlaky {
 		t.Fatalf("not quarantined: %+v", res)
+	}
+}
+
+// A result names the slow tests of a check and their files as the repository
+// does (B12 F88); one it is reused from keeps them.
+func TestRunNamesTheSlowTests(t *testing.T) {
+	f := newFixture(t)
+	c := check("unit", true, helperArgv("junit-times", "build/junit.xml")...)
+	c.JUnit = []string{"build/junit.xml"}
+	p := validate.Profile{ID: "p", Checks: []validate.Check{c}}
+	res := f.run(t, "v1", p, nil)
+	want := []testresult.Slow{{ID: "ui::far", DurationMS: 4000}, {ID: "ui::here", File: "tests/a.test.js", DurationMS: 3000},
+		{ID: "ui::plain", File: "tests/b.test.js", DurationMS: 2000}, {ID: "ui::up", DurationMS: 1500}, {ID: "ui::none", DurationMS: 1200}}
+	if res.Outcome != validate.Pass || res.TestCount != 6 || !reflect.DeepEqual(res.Checks[0].Slow, want) {
+		t.Fatalf("got %s, %d tests, %+v", res.Outcome, res.TestCount, res.Checks[0].Slow)
+	}
+	again := f.run(t, "v2", p, func(r *validate.Request) { r.Prior = []validate.Result{res} })
+	if again.ReusedFrom != "v1" || !reflect.DeepEqual(again.Checks[0].Slow, want) || again.Checks[0].DurationMS != res.Checks[0].DurationMS {
+		t.Fatalf("reused: %+v", again)
 	}
 }
 

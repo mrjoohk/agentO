@@ -9,6 +9,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/budget"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
 )
 
 func ledger(t *testing.T, fs ...fact.Fact) budget.Ledger {
@@ -581,5 +582,45 @@ func TestBriefDecisions(t *testing.T) {
 	}
 	if text := WritePassedOn([]fact.PassedIssue{waits}, 0); !strings.Contains(text, open) || strings.Contains(text, settled) {
 		t.Errorf("one that waits:\n%s", text)
+	}
+}
+
+// A worker is told how long a validation takes when its session starts, and
+// again when its own candidate made it slower (B12 F88).
+func TestCheckTime(t *testing.T) {
+	now := testresult.Taken{Time: 41_800 * time.Millisecond, Slow: []testresult.Slow{{ID: "ui::two\nmillion", File: "tests/ui.test.js", DurationMS: 8140}, {ID: "core::pi", DurationMS: 1000}}}
+	const apart = "느린 시험을 한 파일에 모으지 말고"
+	start := WriteCheckTime(now, 0)
+	if !strings.HasPrefix(start, "## 검증 시간\n보고하면 관리 실행이 이 저장소의 검증을 통째로 돌린다. 지금 한 번에 42초 걸린다.") ||
+		!strings.Contains(start, "\n느린 시험:\n- 8.1초 `ui::two million` (tests/ui.test.js)\n- 1.0초 `core::pi`\n") || !strings.Contains(start, apart) ||
+		!strings.Contains(start, "완료 조건이 요구하는 입력을 줄이지 마라") || strings.Contains(start, "함께 줄여라") || !strings.HasSuffix(start, "둔다.\n\n") {
+		t.Errorf("at the start:\n%s", start)
+	}
+	if got := WriteCheckTime(testresult.Taken{Time: 400 * time.Millisecond}, 0); !strings.Contains(got, "지금 한 번에 0.4초 걸린다") || strings.Contains(got, "느린 시험:") || !strings.Contains(got, apart) {
+		t.Errorf("a fast one:\n%s", got)
+	}
+	if got := WriteCheckTime(testresult.Taken{}, 0); got != "" {
+		t.Errorf("not known: %q", got)
+	}
+	for d, want := range map[time.Duration]string{9949 * time.Millisecond: "9.9초", 10 * time.Second: "10초", 119 * time.Second: "119초", 200 * time.Second: "3분 20초", time.Hour: "60분 0초"} {
+		if got := took(d); got != want {
+			t.Errorf("%s is %q, want %q", d, got, want)
+		}
+	}
+
+	in := briefInput()
+	if got := BuildRepairBrief(in).Text; strings.Contains(got, "## 검증 시간") {
+		t.Errorf("a repair that is not told:\n%s", got)
+	}
+	in.Checks, in.ChecksWere = now, 12*time.Second
+	got := BuildRepairBrief(in).Text
+	if !strings.Contains(got, "## 검증 시간\n이 태스크의 지난 후보는 검증 한 번이 42초 걸렸다. 이 태스크를 시작한 곳에서는 12초였다.") ||
+		!strings.Contains(got, "네가 더하거나 바꾼 것 때문이면 이번에 함께 줄여라. ") || !strings.Contains(got, apart) || !strings.Contains(got, "둔다.\n\n## 새로 실패한 시험") {
+		t.Errorf("a repair of a slower candidate:\n%s", got)
+	}
+	// It is left out before what the worker cannot do without.
+	in.Goal = strings.Repeat("g", MaxBriefBytes-4000)
+	if b := BuildRepairBrief(in); !b.Short || strings.Contains(b.Text, "## 검증 시간") || !strings.Contains(b.Text, "c::a") {
+		t.Errorf("a brief that is too long (%d bytes, short %v):\n%s", b.Bytes, b.Short, b.Text[len(b.Text)-3000:])
 	}
 }

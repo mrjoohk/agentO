@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const junitSuites = `<?xml version="1.0" encoding="UTF-8"?>
@@ -30,8 +31,8 @@ func TestParseJUnitVariants(t *testing.T) {
 	}
 	want := []Case{
 		{ID: "inner::nested", Status: Failed, Message: "boom"},
-		{ID: "pkg/a::TestBad", Status: Failed, Message: "expected 1, got 2"},
-		{ID: "pkg/a::TestOK", Status: Passed},
+		{ID: "pkg/a::TestBad", Status: Failed, Message: "expected 1, got 2", Took: 20 * time.Millisecond},
+		{ID: "pkg/a::TestOK", Status: Passed, Took: 10 * time.Millisecond},
 		{ID: "pkg/a::TestSkip", Status: Skipped},
 	}
 	if !reflect.DeepEqual(cs, want) {

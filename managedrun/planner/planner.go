@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/quota"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
 )
 
 // ErrRequest is the sentinel for an invalid request package.
@@ -113,6 +115,9 @@ func (r Request) Coverage() plan.Requirements {
 type ProfileInfo struct {
 	ID     string   `json:"id"`
 	Checks []string `json:"checks"`
+	// Taken is what one validation with it took the last time, zero when that is
+	// not known (B12 F88).
+	Taken testresult.Taken `json:"-"`
 }
 
 // WorkerInfo is a worker the agent may assign, as the brief shows it.
@@ -348,7 +353,18 @@ func RenderBrief(b Brief) string {
 		}
 	}
 	for _, pr := range d.Profiles {
-		p("- validation profile %s, checks: %s", pr.ID, strings.Join(pr.Checks, ", "))
+		if pr.Taken.Time <= 0 {
+			p("- validation profile %s, checks: %s", pr.ID, strings.Join(pr.Checks, ", "))
+			continue
+		}
+		p("- validation profile %s, checks: %s; running them once took %s the last time", pr.ID, strings.Join(pr.Checks, ", "), took(pr.Taken.Time))
+		for _, s := range pr.Taken.Slow {
+			in := ""
+			if s.File != "" {
+				in = " in " + fact.CutLine(s.File, 160)
+			}
+			p("  - slow test: %s%s, %s", fact.CutLine(s.ID, 160), in, took(s.Took()))
+		}
 	}
 	p("- default validation profile: %s", d.ValidationProfile)
 	lim := d.Limits.WithDefaults()
@@ -469,6 +485,11 @@ func RenderBrief(b Brief) string {
 	p("  other task's result integrated and checked), order (only after the other).")
 	p("- Every completion criterion has verify: {\"kind\":\"auto\",\"check\":\"<check id of the task's validation profile>\"}")
 	p("  or {\"kind\":\"manual\"}.")
+	p("- A validation runs all checks of its profile again for every candidate, every repair and every merge, and workers run")
+	p("  the tests while they work: a slow test costs its time dozens of times in a run, and in every later run. When a goal")
+	p("  asks for a test with a large input, many repetitions or a wait, have it put into a test file of its own, which most")
+	p("  test tools run side by side with the others, and let the task's write_scope allow that file: with one test file in")
+	p("  the scope all slow tests end up in it, one after the other. Add no task to make the checks faster unless asked.")
 	p("- Task ids are T01, T02, ...; criterion ids are <task>-C1, ...; ids use letters, digits, '.', '_' and '-'.")
 	if len(d.Workers) == 0 {
 		p("- Leave role.allowed_bindings and validation_profile_id out to get the defaults. Do not write any other plan")
@@ -557,6 +578,8 @@ func CheckWorkers(p *plan.Plan, d Defaults, settled map[string]bool) []plan.Issu
 	}
 	return out
 }
+
+func took(d time.Duration) string { return fmt.Sprintf("%.1f s", d.Seconds()) }
 
 func orUnknown(vendor string) string {
 	if vendor == "" {

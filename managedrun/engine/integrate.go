@@ -572,6 +572,7 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 	}); ok {
 		if r := decodeResult(f); r != nil {
 			in.FinalValidationID, in.FinalTests = r.ID, r.TestCount
+			in.SlowerChecks = c.slowerChecks(st, finalPID, r)
 		}
 	}
 	if b := c.baselineResult(st, finalPID); b != nil {

@@ -6,10 +6,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
 )
 
 // MaxBriefBytes is the repair brief size cap (draft 10.5).
@@ -68,6 +70,11 @@ type BriefInput struct {
 	// owner has to decide, and OpenIssues what else it has left open.
 	OwnerDecisions []string
 	OpenIssues     []string
+	// Checks is what a validation of the task takes, for a new session and for
+	// a worker whose last candidate made it slower: then ChecksWere is what it
+	// took before.
+	Checks     testresult.Taken
+	ChecksWere time.Duration
 	// Interrupted is for a report request: the turn was cut short in its
 	// session, so the worker is to finish its work first (B12 F87).
 	Interrupted bool
@@ -94,6 +101,54 @@ func WriteOpenIssues(decisions, open []string) string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// WriteCheckTime renders the section of a worker instruction about how long a
+// validation takes ("" when it is not known), and, when the worker's last
+// candidate made it slower than it was, that it did (B12 F88). A worker that is
+// not told adds the slow tests to the file that is there, one after the other,
+// and runs all of them after every change.
+func WriteCheckTime(now testresult.Taken, was time.Duration) string {
+	if now.Time <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## 검증 시간\n")
+	if was > 0 {
+		fmt.Fprintf(&b, "이 태스크의 지난 후보는 검증 한 번이 %s 걸렸다. 이 태스크를 시작한 곳에서는 %s였다.", took(now.Time), took(was))
+	} else {
+		fmt.Fprintf(&b, "보고하면 관리 실행이 이 저장소의 검증을 통째로 돌린다. 지금 한 번에 %s 걸린다.", took(now.Time))
+	}
+	b.WriteString(" 후보마다, 통합할 때마다, 뒤 태스크에서도 되풀이되는 시간이다.\n")
+	if len(now.Slow) > 0 {
+		b.WriteString("느린 시험:\n")
+	}
+	for _, s := range now.Slow {
+		fmt.Fprintf(&b, "- %s `%s`", took(s.Took()), fact.CutLine(s.ID, 160))
+		if s.File != "" {
+			fmt.Fprintf(&b, " (%s)", fact.CutLine(s.File, 160))
+		}
+		b.WriteString("\n")
+	}
+	if was > 0 {
+		b.WriteString("네가 더하거나 바꾼 것 때문이면 이번에 함께 줄여라. ")
+	}
+	b.WriteString("작업하는 동안에는 바꾼 곳에 걸리는 시험만 돌리고, 전체는 보고하기 직전에 돌려라. " +
+		"네가 더하는 시험이 몇 초 넘게 걸리면 같은 것을 확인하는 더 작은 입력이 있는지 먼저 본다. 없으면 느린 시험을 한 파일에 모으지 말고, 변경 허용 범위 안에서 파일을 나눠 시험 도구가 나란히 돌리게 해라. " +
+		"빠르게 하려고 시험을 빼거나 완료 조건이 요구하는 입력을 줄이지 마라. 전부터 있던 느린 시험은 목표가 시키지 않으면 그대로 둔다.\n\n")
+	return b.String()
+}
+
+// took is a time in words, with a tenth of a second below ten.
+func took(d time.Duration) string {
+	switch s := d.Round(time.Second); {
+	case d < 10*time.Second:
+		return fmt.Sprintf("%.1f초", d.Seconds())
+	case s < 2*time.Minute:
+		return fmt.Sprintf("%d초", int(s.Seconds()))
+	default:
+		return fmt.Sprintf("%d분 %d초", int(s.Minutes()), int(s.Seconds())%60)
+	}
 }
 
 // WritePassedOn renders the section of a worker instruction about what other
@@ -397,10 +452,10 @@ func clipMessages(b *BriefInput, n int) {
 }
 
 // dropMinor leaves out what the task can be finished without: the lighter
-// findings, what others left and the owner said on their tasks, and what the
-// worker itself left open.
+// findings, what others left and the owner said on their tasks, what the
+// worker itself left open, and how long the validation takes.
 func dropMinor(b *BriefInput) {
-	b.PassedOn, b.Decided, b.OwnerDecisions, b.OpenIssues = nil, nil, nil, nil
+	b.PassedOn, b.Decided, b.OwnerDecisions, b.OpenIssues, b.Checks = nil, nil, nil, nil, testresult.Taken{}
 	var keep []FindingRef
 	for _, f := range b.Findings {
 		if sevOrder(f.Severity) >= 2 {
@@ -477,6 +532,7 @@ func renderBrief(in BriefInput, truncated bool) string {
 	}
 	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n%s\n%s\n\n", NoDesktopRule, CommandRule)
 	w("%s", WritePassedOn(in.PassedOn, in.PassedOver))
+	w("%s", WriteCheckTime(in.Checks, in.ChecksWere))
 	if len(in.NewFailures) > 0 {
 		w("## 새로 실패한 시험 (기준선 대비)\n")
 		for _, f := range in.NewFailures {

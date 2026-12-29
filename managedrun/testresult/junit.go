@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 )
 
@@ -25,6 +27,11 @@ type Case struct {
 	ID      string `json:"id"`
 	Status  string `json:"status"`
 	Message string `json:"message,omitempty"`
+	// Took is how long the test ran and File where it is, when the report says
+	// so (B12 F88). They are not kept with the result of every test: Slowest
+	// takes from them what is.
+	Took time.Duration `json:"-"`
+	File string        `json:"-"`
 }
 
 type xmlMsg struct {
@@ -35,6 +42,8 @@ type xmlMsg struct {
 type xmlCase struct {
 	Name      string    `xml:"name,attr"`
 	Classname string    `xml:"classname,attr"`
+	Time      string    `xml:"time,attr"`
+	File      string    `xml:"file,attr"`
 	Failures  []xmlMsg  `xml:"failure"`
 	Errors    []xmlMsg  `xml:"error"`
 	Skipped   *struct{} `xml:"skipped"`
@@ -43,7 +52,7 @@ type xmlCase struct {
 // ParseJUnit reads a JUnit XML report (testsuites or testsuite root, nested
 // suites allowed). Test IDs are "classname::name"; without a classname the
 // enclosing suite name is used. Duplicate IDs are merged: failed beats
-// passed beats skipped.
+// passed beats skipped, and their times add up.
 //
 // Besides UTF-8 the report may be UTF-16 (PowerShell redirection on
 // Windows writes it with a byte order mark) or declare ISO-8859-1 or
@@ -186,7 +195,7 @@ func toCase(xc xmlCase, suites []string) Case {
 	if cls != "" {
 		id = cls + "::" + xc.Name
 	}
-	c := Case{ID: id, Status: Passed}
+	c := Case{ID: id, Status: Passed, Took: seconds(xc.Time), File: xc.File}
 	switch {
 	case len(xc.Failures) > 0 || len(xc.Errors) > 0:
 		c.Status = Failed
@@ -196,6 +205,17 @@ func toCase(xc xmlCase, suites []string) Case {
 		c.Status = Skipped
 	}
 	return c
+}
+
+// seconds reads a time attribute: seconds with a decimal point, and with
+// commas between the thousands from some tools. What is no such number, or no
+// time a test can take, is 0.
+func seconds(s string) time.Duration {
+	f, err := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSpace(s), ",", ""), 64)
+	if err != nil || !(f > 0 && f < 1e6) {
+		return 0
+	}
+	return time.Duration(f * float64(time.Second))
 }
 
 func firstLine(candidates ...string) string {
@@ -223,8 +243,13 @@ func rank(s string) int {
 }
 
 func worse(a, b Case) Case {
-	if rank(b.Status) > rank(a.Status) {
-		return b
+	took, file := a.Took+b.Took, a.File
+	if b.Took > a.Took {
+		file = b.File
 	}
+	if rank(b.Status) > rank(a.Status) {
+		a = b
+	}
+	a.Took, a.File = took, file
 	return a
 }

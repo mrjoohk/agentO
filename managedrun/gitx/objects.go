@@ -44,6 +44,13 @@ func IsCommit(ctx context.Context, r Runner, dir, rev string) bool {
 	return err == nil
 }
 
+// Contains reports whether commit holds other: it is that commit or one made
+// after it. A commit that is not there is not held.
+func Contains(ctx context.Context, r Runner, dir, commit, other string) bool {
+	res, err := r.Run(ctx, Cmd{Dir: dir, Args: []string{"merge-base", "--is-ancestor", other, commit}, OK: []int{1}})
+	return err == nil && res.Code == 0
+}
+
 // CommitTree creates a commit object for tree with the given parents and
 // message; author and committer are id.
 func CommitTree(ctx context.Context, r Runner, dir, tree string, parents []string, msg string, id Ident) (string, error) {

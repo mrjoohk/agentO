@@ -36,6 +36,8 @@ type CheckResult struct {
 	LogPath    string            `json:"log_path,omitempty"`
 	HasTests   bool              `json:"has_tests"`
 	Tests      []testresult.Case `json:"tests,omitempty"`
+	// Slow are the slowest tests, when the reports give their times (B12 F88).
+	Slow       []testresult.Slow `json:"slow,omitempty"`
 	Reruns     []string          `json:"reruns,omitempty"` // statuses of re-runs
 	Flaky      bool              `json:"flaky,omitempty"`
 	FlakyTests []string          `json:"flaky_tests,omitempty"`
@@ -560,10 +562,39 @@ func (r Runner) runCheck(ctx context.Context, ws, logDir, tmp string, base []str
 	}
 	cases, ok, notes := readReports(ws, c.JUnit)
 	if ok {
-		cr.HasTests, cr.Tests = true, cases
+		cr.HasTests, cr.Tests, cr.Slow = true, cases, testresult.Slowest(cases)
+		for i, s := range cr.Slow {
+			cr.Slow[i].File = inTree(ws, s.File)
+		}
 	}
 	cr.Notes = append(cr.Notes, notes...)
 	return cr
+}
+
+// inTree is a test's file as the repository names it, "" for a file outside
+// the work tree ws. A tool may give the path with the links in it resolved.
+func inTree(ws, file string) string {
+	if file == "" {
+		return ""
+	}
+	roots := []string{ws}
+	if real, err := filepath.EvalSymlinks(ws); err == nil && real != ws {
+		roots = append(roots, real)
+	}
+	for _, root := range roots {
+		p := filepath.FromSlash(file)
+		if filepath.IsAbs(p) {
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				continue
+			}
+			p = rel
+		}
+		if filepath.IsLocal(p) {
+			return filepath.ToSlash(filepath.Clean(p))
+		}
+	}
+	return ""
 }
 
 func safeName(s string) string {

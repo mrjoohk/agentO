@@ -2,6 +2,7 @@ package finalpkg
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -97,7 +98,7 @@ func TestGuidanceDigestIsPartOfThePackage(t *testing.T) {
 func TestRenderShowsNone(t *testing.T) {
 	p, _ := Build(Input{RunID: "r1", Tip: "t", Items: []ItemRef{{TaskID: "T01", Commit: "c"}}})
 	txt := Render(p)
-	if strings.Count(txt, ": 없음") != 17 {
+	if strings.Count(txt, ": 없음") != 18 {
 		t.Fatalf("every empty risk item must read 없음:\n%s", txt)
 	}
 	b, _ := json.Marshal(p.Risk)
@@ -113,7 +114,7 @@ func TestRenderShowsNone(t *testing.T) {
 func TestOpenIssuesAndOutsideFindings(t *testing.T) {
 	plain, _ := Build(input())
 	raw, _ := json.Marshal(plain)
-	if strings.Contains(string(raw), "open_issues") || strings.Contains(string(raw), "outside_findings") || strings.Contains(string(raw), "review_notes") || strings.Contains(string(raw), "owner_decisions") {
+	if strings.Contains(string(raw), "open_issues") || strings.Contains(string(raw), "outside_findings") || strings.Contains(string(raw), "review_notes") || strings.Contains(string(raw), "owner_decisions") || strings.Contains(string(raw), "slower_checks") {
 		t.Fatalf("empty lists are in the package: %s", raw)
 	}
 	in := input()
@@ -169,5 +170,24 @@ func TestOpenIssuesAndOutsideFindings(t *testing.T) {
 		if !strings.Contains(txt, want) {
 			t.Errorf("render lacks %q:\n%s", want, txt)
 		}
+	}
+}
+
+// That the run made its validation slower is part of what the owner approves,
+// in the order it was said (B12 F88).
+func TestSlowerChecks(t *testing.T) {
+	plain, _ := Build(input())
+	in := input()
+	in.SlowerChecks = []string{"one validation takes 36.7 s, 10.4 s before the run: T01 +26.3 s", "slow test: ui::big: 8.1 s (new), in tests/ui.test.js"}
+	p, err := Build(in)
+	if err != nil || p.Digest == plain.Digest || !Verify(p) || !slices.Equal(p.Risk.SlowerChecks, in.SlowerChecks) {
+		t.Fatalf("%v, digest %s, plain %s, %q", err, p.Digest, plain.Digest, p.Risk.SlowerChecks)
+	}
+	if txt := Render(p); !strings.Contains(txt, "되풀이됨):\n  - one validation takes 36.7 s, 10.4 s before the run: T01 +26.3 s\n  - slow test: ui::big: 8.1 s (new), in tests/ui.test.js\n") {
+		t.Fatalf("render:\n%s", txt)
+	}
+	p.Risk.SlowerChecks = nil
+	if Verify(p) {
+		t.Fatal("a package with it taken out verified")
 	}
 }

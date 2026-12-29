@@ -199,6 +199,11 @@ func TestE2EContextRotates(t *testing.T) {
 	if got := kinds(w.worker.sends("T01")); got != "start,rotate" {
 		t.Fatalf("sends: %s", got)
 	}
+	// The new session has not read what the one before was told of the time a
+	// validation takes (B12 F88).
+	if got := w.worker.sends("T01")[1].Instruction; !strings.Contains(got, checkTimeTitle) {
+		t.Errorf("the new session is told:\n%s", got)
+	}
 }
 
 // TestE2EReviewerTamperInvalidates: a reviewer that edits its snapshot work
