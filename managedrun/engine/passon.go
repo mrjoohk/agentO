@@ -30,10 +30,14 @@ const maxPassedOn = 20
 // passOn lists what the other tasks' reviews and workers said about the files
 // of scope, which the task may change: the reviews' defects first, the graver
 // before the lighter and without the nits, then the workers' words in the
-// order of the plan. A defect whose quoted
+// order of the plan, what they left for the owner to decide before the rest.
+// A defect whose quoted
 // text is gone from the attempt's base is settled and left out. A sentence of
 // a worker that names no file of the task is the owner's only: nobody can
-// tell whom it concerns. over is how many there were more than are listed.
+// tell whom it concerns. But what a task this one is built on left for the
+// owner to decide concerns it whatever it names: its worker would come upon
+// the same thing, and stop to ask it again (B12 F83). over is how many there
+// were more than are listed.
 func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv *fact.TaskView, scope []string) (out []fact.PassedIssue, over int, err error) {
 	mine := func(path string) bool { return pathglob.MatchAny(scope, path, c.d.IgnoreCase) }
 	type found struct {
@@ -94,9 +98,18 @@ func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv
 				files = append(files, e.Path)
 			}
 		}
-		inBase := tasksIn(st, tv.BaseSHA)
+		slices.SortStableFunc(words, func(a, b said) int {
+			switch {
+			case a.Decide == b.Decide:
+				return 0
+			case a.Decide:
+				return -1
+			}
+			return 1
+		})
+		inBase, built := tasksIn(st, tv.BaseSHA), builtOn(st.plan, pt.ID)
 		for _, w := range words {
-			if !slices.ContainsFunc(files, func(p string) bool { return fact.NamesFile(w.Text, p) }) {
+			if !(w.Decide && built[w.from]) && !slices.ContainsFunc(files, func(p string) bool { return fact.NamesFile(w.Text, p) }) {
 				continue
 			}
 			is := fact.PassedIssue{From: w.from, By: fact.ByWorker, Text: w.Text, Decide: w.Decide}

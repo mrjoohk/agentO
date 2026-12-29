@@ -54,7 +54,7 @@ func TestClassifyTable(t *testing.T) {
 		{Signal{Kind: KindProvider, Provider: "auth"}, FAuth},
 		{Signal{Kind: KindReport, ReportStatus: fact.ReportNone}, FStall},
 		{Signal{Kind: KindReport, ReportStatus: fact.ReportNeedsInput}, FSpec},
-		{Signal{Kind: KindReport, ReportStatus: fact.ReportBlocked}, FUnknown},
+		{Signal{Kind: KindReport, ReportStatus: fact.ReportBlocked}, FBlocked},
 		// A report that asks for paths outside the scope (B12 F8).
 		{Signal{Kind: KindReport, ReportStatus: fact.ReportBlocked, ScopeExtensionRequested: true}, FScope},
 		{Signal{Kind: "weird"}, FUnknown},
@@ -84,6 +84,7 @@ func TestDecideTable(t *testing.T) {
 		{FIntegrity, Signal{TaskID: "T01"}, fact.ActHold, ""},
 		{FAuth, Signal{TaskID: "T01"}, fact.ActHold, ""},
 		{FUnknown, Signal{TaskID: "T01"}, fact.ActHold, ""},
+		{FBlocked, Signal{TaskID: "T01"}, fact.ActHold, ""},
 		{FDispute, Signal{TaskID: "T01"}, fact.ActReReview, budget.Review},
 		{FContract, Signal{TaskID: "T02", Producer: "T01"}, fact.ActReopenProducer, ""},
 		{FSpec, Signal{TaskID: "T01"}, fact.ActClarify, ""},
@@ -479,6 +480,7 @@ func TestBriefPassedOn(t *testing.T) {
 		t.Fatalf("nothing is the owner's to decide:\n%s", b.Text)
 	}
 	if text := WritePassedOn([]fact.PassedIssue{{From: "T03", By: fact.ByWorker, Text: "m.py rounds half up", Decide: true, Since: []fact.FileChange{{Path: "m.py", Tasks: []string{"T04"}}}}, {From: "T03", By: fact.ByWorker, Text: "m.py is slow"}}, 0); !strings.Contains(text, "\"소유자가 정할 것\"이라고 표시된 것은") ||
+		!strings.Contains(text, "멈추고 보고하라\"고 해도 그것 때문에 멈추지 말고") || !strings.Contains(text, "다른 까닭으로 멈출 때도 그것을 까닭으로 들지 말고") ||
 		!strings.Contains(text, "\n- T03 작업자: m.py rounds half up (소유자가 정할 것) (그 뒤에 바뀜: m.py ← T04)\n- T03 작업자: m.py is slow\n") {
 		t.Fatalf("a decision passed on:\n%s", text)
 	}
@@ -504,5 +506,44 @@ func TestBriefPassedOn(t *testing.T) {
 	b = BuildRepairBrief(long)
 	if b.Bytes > MaxBriefBytes || strings.Contains(b.Text, "다른 태스크가 남긴 문제") || !strings.Contains(b.Text, "F000") || !strings.Contains(b.Text, "F099") || !strings.HasSuffix(b.Text, ReportFormat("")+"\n") {
 		t.Fatalf("%d bytes, cut %v:\n%s", b.Bytes, b.Truncated, b.Text)
+	}
+}
+
+// The owner's own words are in every instruction, whole however long the brief
+// (B12 F81); those on the tasks before it go with the first that can tell them,
+// and are cut or left out when the brief is too long (B12 F83).
+func TestBriefOwnerWords(t *testing.T) {
+	in := BriefInput{RunID: "r1", TaskID: "T02", AttemptID: "a2", Action: fact.ActRepair, Class: FReview, Goal: "round money", DecidedOver: 2,
+		Notes: []fact.OwnerWord{{Task: "T02", How: fact.SaidOnHold, Text: "half to even"}, {Task: "T02", How: fact.SaidOnHold, Text: "no new files", Older: true}},
+		Decided: []fact.OwnerWord{{Task: "T01", How: fact.SaidOnHold, Text: "take the first"}, {Task: "T01", How: fact.SaidOnReopen, Text: "once more", Older: true},
+			{Task: "T00", How: fact.SaidOnQuestion, Question: "which?", Text: "that"}}}
+	b := BuildRepairBrief(in)
+	for _, want := range []string{"## 소유자의 메모\n", "\n- half to even\n- (다시 열기 전에 적음. 다시 연 이유와 다르면 다시 연 이유를 따른다) no new files\n",
+		"## 소유자가 앞 태스크에서 정한 것\n", "\n- (앞의 2개는 생략)\n- T01 (멈춘 것을 이어 가게 하며): take the first\n- T01 (끝난 것을 다시 열며, 다시 열기 전): once more\n- T00 (질문에 답하며): 질문: which? / 답: that\n"} {
+		if !strings.Contains(b.Text, want) {
+			t.Errorf("the brief lacks %q:\n%s", want, b.Text)
+		}
+	}
+	if WriteNotes(nil) != "" || WriteDecided(nil, 0) != "" {
+		t.Error("nothing was said")
+	}
+	in.Notes[0].Text = strings.Repeat("다", 1000)
+	in.Decided[0].Text = strings.Repeat("라", 5000)
+	b = BuildRepairBrief(in)
+	if b.Bytes > MaxBriefBytes || !strings.Contains(b.Text, in.Notes[0].Text) || !strings.Contains(b.Text, "하며): 라라") || strings.Contains(b.Text, in.Decided[0].Text) || !strings.HasSuffix(b.Text, ReportFormat("")+"\n") {
+		t.Fatalf("%d bytes:\n%s", b.Bytes, b.Text)
+	}
+	if in.Decided[0].Text != strings.Repeat("라", 5000) {
+		t.Fatal("the input was changed")
+	}
+	for i := 0; i < 10; i++ {
+		in.Decided = append(in.Decided, in.Decided[0])
+	}
+	for i := 0; i < 50; i++ {
+		in.Findings = append(in.Findings, FindingRef{ID: fmt.Sprintf("F%03d", i), Severity: "major", Path: "m.py", Claim: strings.Repeat("나", 500)})
+	}
+	b = BuildRepairBrief(in)
+	if b.Bytes > MaxBriefBytes || strings.Contains(b.Text, "소유자가 앞 태스크에서 정한 것") || !strings.Contains(b.Text, in.Notes[0].Text) || !strings.Contains(b.Text, "F049") || !strings.HasSuffix(b.Text, ReportFormat("")+"\n") {
+		t.Fatalf("%d bytes:\n%s", b.Bytes, b.Text)
 	}
 }

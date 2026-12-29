@@ -24,6 +24,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
   .\b12.ps1 host-summary               # logs\host.csv의 종류별 최대 메모리(추정치와 비교)
   .\b12.ps1 resolve-hold [-Task T01] [-Decision retry|restart|abandon]
   .\b12.ps1 clarify -Task T02 -Text '<답>'          # needs_input 질문에 답
+  .\b12.ps1 reopen -Task T03 -Text '<다시 여는 까닭>'  # 끝난 태스크를 다시 연다(적용 승인 전까지)
   .\b12.ps1 approve-scope -Task T03 -Paths a,b      # 쓰기 범위 확장 승인
   .\b12.ps1 grant-budget -Task T03 -Bucket repair   # 다 쓴 예산을 1 늘리고 멈춘 태스크를 이어 감
   .\b12.ps1 reports                    # 완료 보고·라우팅·보류 사실(logs\reports-<run>.txt)
@@ -42,7 +43,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
 #>
 param(
     [Parameter(Position = 0, Mandatory = $true)]
-    [ValidateSet('setup', 'start', 'register', 'plan-request', 'plan-status', 'plan-answer', 'create', 'status', 'approve-plan', 'plan-export', 'propose-migration', 'approve-migration', 'withdraw-migration', 'watch', 'host', 'host-summary', 'resolve-hold', 'clarify', 'approve-scope', 'grant-budget', 'reports', 'approve-apply', 'sessions', 'pending', 'answer', 'cancel', 'cleanup', 'stop', 'reset', 'isolation-check')]
+    [ValidateSet('setup', 'start', 'register', 'plan-request', 'plan-status', 'plan-answer', 'create', 'status', 'approve-plan', 'plan-export', 'propose-migration', 'approve-migration', 'withdraw-migration', 'watch', 'host', 'host-summary', 'resolve-hold', 'clarify', 'approve-scope', 'grant-budget', 'reopen', 'reports', 'approve-apply', 'sessions', 'pending', 'answer', 'cancel', 'cleanup', 'stop', 'reset', 'isolation-check')]
     [string]$Command,
     [ValidateRange(0, 16)][int]$MaxWorkers = 2,
     [ValidateSet('smoke', 'three', 'fail', 'nine', 'nine-v2', 'ten')][string]$Plan = 'smoke',
@@ -296,6 +297,8 @@ function Show-Status {
         if ($t.hold_reason) { $extra = " 보류: $($t.hold_reason)" }
         if ($t.turn_open) { $extra += ' (turn 진행 중)' }
         Write-Host ("  {0,-4} {1,-14} {2}{3}" -f $t.id, $t.state, $t.wait_reason, $extra)
+        # What a worker that stopped for the owner wrote (B12 F82).
+        if ($t.worker_said) { Write-Host "       작업자의 말: $($t.worker_said)" }
     }
     foreach ($x in $d.pendingDecisions) { Write-Host ("  결정 대기: {0} {1} {2} → {3}" -f $x.scope, $x.taskId, $x.kind, ($x.allowedActions -join ', ')) }
     foreach ($w in $d.hostWaits) { Write-Host ("  host 대기: {0,-4} {1,-14} {2}/{3} {4} (since {5})" -f $w.taskId, $w.kind, $w.scope, $w.reason, $w.detail, $w.since) }
@@ -317,6 +320,8 @@ function Show-PlanJob {
         Write-Host ("  Run {0}  승인 가능 {1}" -f $j.runId, $j.approvable)
         # The run the plan went to becomes the driver's current run.
         Set-Content $StateFile $j.runId
+        # What the planning agent settled itself instead of asking (B12 F85); approving the plan accepts it.
+        foreach ($s in @((Invoke-Api GET "/managed-runs/$($j.runId)/plan").plan.owner_decisions)) { if ($s) { Write-Host "  계획 에이전트가 정한 것: $s" } }
         foreach ($e in @($j.lint.errors)) { if ($e) { Write-Host ("  계획 검사 오류: {0} {1} {2}" -f $e.code, $e.where, $e.msg) } }
         foreach ($w in @($j.lint.warnings)) { if ($w) { Write-Host ("  계획 검사 경고: {0} {1} {2}" -f $w.code, $w.where, $w.msg) } }
     }
@@ -621,9 +626,9 @@ switch ($Command) {
         Send-Command 'approve_apply' $payload
     }
     'resolve-hold' {
-        $note = 'B12 operator'
-        if ($Text) { $note = $Text }
-        $payload = @{ decision = $Decision; note = $note }
+        # The note is the owner's word to the worker and the reviewer (B12 F81): only what was given.
+        $payload = @{ decision = $Decision }
+        if ($Text) { $payload.note = $Text }
         if ($Task) {
             $t = (Get-Run).projection.tasks | Where-Object { $_.id -eq $Task }
             $payload.task_id = $Task; $payload.expected_seq = $t.last_seq
@@ -649,6 +654,14 @@ switch ($Command) {
         if (-not ($Task -and $Bucket)) { throw '-Task와 -Bucket이 필요하다' }
         $r = (Get-Run).projection
         Send-Command 'grant_budget' @{ task_id = $Task; bucket = $Bucket; delta = $Delta; plan_digest = $r.run.plan_digest }
+    }
+    'reopen' {
+        # A finished (adopted, integrated or abandoned) task again, until the apply is approved. The
+        # text goes to the worker and to the reviewer as part of the requirement. A later task that is
+        # held stays held: restart it once the reworked one is integrated.
+        if (-not ($Task -and $Text)) { throw '-Task와 -Text가 필요하다' }
+        $t = (Get-Run).projection.tasks | Where-Object { $_.id -eq $Task }
+        Send-Command 'reopen_task' @{ task_id = $Task; expected_seq = $t.last_seq; reason = $Text }
     }
     'reports' {
         # Worker completion reports and routing decisions of the run, from the ledger.

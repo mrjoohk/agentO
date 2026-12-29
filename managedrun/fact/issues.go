@@ -100,6 +100,24 @@ const (
 	maxOpenIssueText = 500
 )
 
+// maxSaid bounds what a worker that stopped says to the owner.
+const maxSaid = 1500
+
+// StoppedSaying is what the worker wrote in a report that ended its work
+// before it was done (blocked, needs_input), on one line; "" for any other
+// fact. The report format asks for the question there, and a worker that
+// cannot go on says why (B12 F82).
+func StoppedSaying(f Fact) string {
+	if f.Type != CompletionReported {
+		return ""
+	}
+	pl, _ := Decode[CompletionReportedPayload](f)
+	if pl.Status != ReportBlocked && pl.Status != ReportNeedsInput {
+		return ""
+	}
+	return CutLine(pl.Summary, maxSaid)
+}
+
 // ReportedIssues reads the open issues of a completion report: its
 // owner_decisions, its open_issues, and, when the work is reported done, its
 // contract_concerns.

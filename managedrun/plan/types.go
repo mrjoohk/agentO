@@ -71,6 +71,12 @@ type Plan struct {
 	Resources     map[string]Resource `json:"resources,omitempty"`
 	Artifacts     []Artifact          `json:"artifacts,omitempty"`
 	Tasks         []Task              `json:"tasks"`
+	// OwnerDecisions are what the planning agent settled in the tasks instead
+	// of asking: a side taken between two things asked for that cannot both be
+	// kept, something the request leaves open that shows in the result. The
+	// owner accepts them with the plan, so they are a part of it, but nothing
+	// acts on them (B12 F85).
+	OwnerDecisions []string `json:"owner_decisions,omitempty"`
 }
 
 // Request ties the plan to a request package revision.

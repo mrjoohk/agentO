@@ -162,7 +162,7 @@ func TestE2ESameSignatureHolds(t *testing.T) {
 		t.Fatalf("after retry: %s %s", pr.Run.Phase, pr.Run.WaitReason)
 	}
 	last := w.worker.sends("T01")[2].Instruction
-	if !strings.Contains(last, "사용자 메모: try 2+2=4") {
+	if !strings.HasSuffix(section(last, notesTitle), "\n- try 2+2=4") {
 		t.Fatalf("owner note missing from brief:\n%s", last)
 	}
 }

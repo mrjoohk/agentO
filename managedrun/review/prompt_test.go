@@ -114,6 +114,34 @@ func TestRenderBriefExtended(t *testing.T) {
 	}
 }
 
+// The owner's words on a hold are part of what the change is judged by, in a
+// dispute re-review too, which raises nothing new from them (B12 F81); those on
+// the tasks before it are settled and ask nothing of it (B12 F83).
+func TestRenderBriefOwnerWords(t *testing.T) {
+	b := Brief{TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb", OwnerNotes: []OwnerNote{{Text: "keep the values first"}, {Text: "old", BeforeReopen: true}},
+		Decided: []string{"T01, when it was held: up"}}
+	const notes, finding, older, settled = "This task was held, and the owner let it go on", "one that is not followed is a finding", "which comes first)", "what it settles is settled"
+	for _, mode := range []string{ModeFull, ModeDelta, ModeDispute} {
+		b.Mode, b.Reopens = mode, nil
+		text := RenderBrief(b)
+		for _, want := range []string{notes, settled, "\"owner_notes\": [", "\"text\": \"keep the values first\"", "\"before_reopen\": true", "\"decided_before\": [", "T01, when it was held: up"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: the brief lacks %q:\n%s", mode, want, text)
+			}
+		}
+		if strings.Contains(text, finding) == (mode == ModeDispute) || strings.Contains(text, older) {
+			t.Errorf("%s:\n%s", mode, text)
+		}
+		b.Reopens = []Reopen{{By: "owner", Reason: "again"}}
+		if text = RenderBrief(b); !strings.Contains(text, older) {
+			t.Errorf("%s: what an old note is worth:\n%s", mode, text)
+		}
+	}
+	if text := RenderBrief(Brief{Mode: ModeFull}); strings.Contains(text, notes) || strings.Contains(text, settled) || strings.Contains(text, "owner_notes") || strings.Contains(text, "decided_before") {
+		t.Errorf("the owner said nothing:\n%s", text)
+	}
+}
+
 // A task that was opened again is judged against the reason; a dispute
 // re-review still judges only the disputed findings (B12 F39).
 func TestRenderBriefReopened(t *testing.T) {
@@ -245,6 +273,9 @@ func TestRenderBriefReported(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("the brief lacks %q:\n%s", want, text)
 		}
+	}
+	if !strings.Contains(text, "leaving it as it is is no finding, in this task's files or outside them") || !strings.Contains(text, "Neither is going on without stopping for it") {
+		t.Errorf("what is the owner's to decide is not told apart:\n%s", text)
 	}
 	b.Mode = ModeDispute
 	if text := RenderBrief(b); strings.Contains(text, "claims, not requirements") {

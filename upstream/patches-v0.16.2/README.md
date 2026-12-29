@@ -2,7 +2,7 @@
 
 기준: OrchestratorInc/agent-orchestrator 태그 `v0.16.2`(`d3eb90a81d179d9814e5ad280face59c8a16aed4`). 결정 CL-199, 확인 `rd/evaluation_plan.md` 6.148.
 
-v0.14.7용 patch 87개(`../patches`)의 결과를 v0.16.2에 옮기고 기능별로 다시 나눴다. 한 파일은 patch 하나에만 들어 있다. 번호 순서로 모두 적용한 뒤에만 빌드된다(중간 단계는 빌드되지 않는다).
+v0.14.7용 patch 87개(`../patches`)의 결과를 v0.16.2에 옮기고 기능별로 다시 나눴다(p01~p08). 이 여덟에서 한 파일은 patch 하나에만 들어 있다. p09부터는 그 위에 쌓은 변경이다. 번호 순서로 모두 적용한 뒤에만 빌드된다(중간 단계는 빌드되지 않는다).
 
 | patch | 내용 |
 |---|---|
@@ -14,5 +14,6 @@ v0.14.7용 patch 87개(`../patches`)의 결과를 v0.16.2에 옮기고 기능별
 | `p06_daemon` | daemon 연결, 소유자 증명 |
 | `p07_http_api_remote_boundary` | API와 OpenAPI, 원격 호출자의 범위, 소유자만의 결정 |
 | `p08_frontend` | 관리 실행 화면, 사이드바, 번역 |
+| `p09_managed_run_owners_word_screen` | v0.14.7의 b100(F81~F85): 멈춘 worker의 말, 메모와 "처음부터 다시", 계획 에이전트가 정한 것을 화면에 보임 |
 
-엔진(`managedrun/`)은 patch에 없다. `managedrun/scripts/package_check.sh`가 깨끗한 작업 트리에 patch를 적용하고 엔진 사본을 놓은 뒤 빌드·시험한다. 다음 변경은 `p09_`부터 위에 쌓는다.
+엔진(`managedrun/`)은 patch에 없다. `managedrun/scripts/package_check.sh`가 깨끗한 작업 트리에 patch를 적용하고 엔진 사본을 놓은 뒤 빌드·시험한다. 다음 변경은 `p10_`부터 위에 쌓는다.
