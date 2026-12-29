@@ -111,11 +111,36 @@ func (a *app) prepare() error {
 		return err
 	}
 	a.ok("%d patches on %s, tree %.12s, and the engine beside them", len(patches), release, tree)
+	a.say("  the engine under test: %s", engineState(a.agento))
 	return nil
 }
 
 // checkout puts tree at the untouched release. It keeps what git ignores: the
 // installed node_modules.
+// engineState says which engine the run tests: it is copied from this folder
+// as it is, with what is not committed. Git runs with this PC's own settings,
+// or files checked out with CRLF would count as changed.
+func engineState(agento string) string {
+	git := func(args ...string) (string, error) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir, cmd.Env = agento, environ()
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	at, err := git("rev-parse", "--short", "HEAD")
+	if err != nil {
+		return "of no known commit"
+	}
+	changed, err := git("status", "--porcelain", "--untracked-files=all", "--", "managedrun", ":(exclude)managedrun/scripts")
+	if err != nil {
+		return "commit " + at + ", changes unknown"
+	}
+	if changed == "" {
+		return "commit " + at
+	}
+	return fmt.Sprintf("commit %s WITH %d FILES CHANGED OR NEW since", at, strings.Count(changed, "\n")+1)
+}
+
 func (a *app) checkout(tree string) error {
 	top, err := a.git(tree, nil, "rev-parse", "--show-toplevel")
 	if err != nil || !sameDir(strings.TrimSpace(top), tree) {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -262,4 +263,33 @@ func TestOnlyOneRunPerFolder(t *testing.T) {
 		t.Fatalf("after the first ended: %v", err)
 	}
 	again()
+}
+
+func TestEngineStateCountsWhatIsNotCommitted(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := &app{log: io.Discard}
+	write("managedrun/engine/a.go", "package engine\n")
+	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"commit", "-q", "-m", "x"}} {
+		if _, err := a.git(dir, nil, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("managedrun/scripts/x.log", "not the engine")
+	if got := engineState(dir); strings.Contains(got, "CHANGED") || !strings.HasPrefix(got, "commit ") {
+		t.Fatalf("clean: %q", got)
+	}
+	write("managedrun/engine/a.go", "package engine // more\n")
+	write("managedrun/fact/b.go", "package fact\n")
+	if got := engineState(dir); !strings.Contains(got, "WITH 2 FILES") {
+		t.Fatalf("changed: %q", got)
+	}
 }
