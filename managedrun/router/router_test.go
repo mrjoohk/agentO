@@ -547,3 +547,31 @@ func TestBriefOwnerWords(t *testing.T) {
 		t.Fatalf("%d bytes:\n%s", b.Bytes, b.Text)
 	}
 }
+
+// What the owner decided on something a worker had left to decide is told with
+// the question, to the task's own worker, to one built on the task, and to one
+// that may change the file it is about (B12 F86).
+func TestBriefDecisions(t *testing.T) {
+	word := fact.OwnerWord{Task: "T01", How: fact.SaidOnDecision, Question: "up or even?", Text: "even"}
+	older := word
+	older.Older = true
+	if text := WriteNotes([]fact.OwnerWord{word, older}); !strings.HasSuffix(text, "\n- 정할 것: up or even? / 소유자가 정함: even\n- (다시 열기 전에 적음. 다시 연 이유와 다르면 다시 연 이유를 따른다) 정할 것: up or even? / 소유자가 정함: even\n\n") {
+		t.Errorf("the notes:\n%s", text)
+	}
+	if text := WriteDecided([]fact.OwnerWord{word, older}, 0); !strings.HasSuffix(text, "\n- T01 (정해 달라고 남긴 것에 답하며): 정할 것: up or even? / 소유자가 정함: even\n- T01 (정해 달라고 남긴 것에 답하며, 다시 열기 전): 정할 것: up or even? / 소유자가 정함: even\n\n") {
+		t.Errorf("what was decided before:\n%s", text)
+	}
+	const open, settled = "네가 정하지 말고 그대로 둔다", "그 답으로 정해졌다"
+	answered := fact.PassedIssue{From: "T01", By: fact.ByWorker, Text: "m.py: up or even?", Decide: true, Answer: "even,\nas in A1"}
+	if text := WritePassedOn([]fact.PassedIssue{answered}, 0); strings.Contains(text, open) || !strings.Contains(text, settled) || !strings.HasSuffix(text, "\n- T01 작업자: m.py: up or even? (소유자가 정함: even, as in A1)\n\n") {
+		t.Errorf("one that is decided:\n%s", text)
+	}
+	waits := answered
+	waits.Answer = ""
+	if text := WritePassedOn([]fact.PassedIssue{answered, waits}, 0); !strings.Contains(text, open) || !strings.Contains(text, settled) {
+		t.Errorf("one of each:\n%s", text)
+	}
+	if text := WritePassedOn([]fact.PassedIssue{waits}, 0); !strings.Contains(text, open) || strings.Contains(text, settled) {
+		t.Errorf("one that waits:\n%s", text)
+	}
+}

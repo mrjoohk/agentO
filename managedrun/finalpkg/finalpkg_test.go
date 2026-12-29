@@ -97,7 +97,7 @@ func TestGuidanceDigestIsPartOfThePackage(t *testing.T) {
 func TestRenderShowsNone(t *testing.T) {
 	p, _ := Build(Input{RunID: "r1", Tip: "t", Items: []ItemRef{{TaskID: "T01", Commit: "c"}}})
 	txt := Render(p)
-	if strings.Count(txt, ": 없음") != 16 {
+	if strings.Count(txt, ": 없음") != 17 {
 		t.Fatalf("every empty risk item must read 없음:\n%s", txt)
 	}
 	b, _ := json.Marshal(p.Risk)
@@ -148,8 +148,20 @@ func TestOpenIssuesAndOutsideFindings(t *testing.T) {
 	if Verify(tampered) {
 		t.Fatal("a package with its decisions taken out verified")
 	}
-	if txt := Render(with); !strings.Contains(txt, "위험 요약\n- 소유자가 정할 것(작업자가 적음, 적용하면 지금 상태 그대로 받아들임):\n  - T02: REQ-05 is not kept\n  - T02: a choice\n- 작업자가 남긴 문제") {
+	if txt := Render(with); !strings.Contains(txt, "위험 요약\n- 소유자가 정할 것(작업자가 적음, 적용하면 지금 상태 그대로 받아들임):\n  - T02: REQ-05 is not kept\n  - T02: a choice\n- 소유자가 도중에 정한 것: 없음\n- 작업자가 남긴 문제") {
 		t.Errorf("the decisions are not first:\n%s", txt)
+	}
+	// What the owner decided on the way is told apart (B12 F86).
+	in.Tasks[0].Decided = []string{"round up? → yes", "a? → no"}
+	decided, err := Build(in)
+	if err != nil || decided.Digest == with.Digest || !Verify(decided) || strings.Join(decided.Risk.Decided, "|") != "T02: a? → no|T02: round up? → yes" ||
+		!strings.Contains(Render(decided), "- 소유자가 도중에 정한 것:\n  - T02: a? → no\n  - T02: round up? → yes\n") {
+		t.Fatalf("digest %s, without the answer %s, %q, %v", decided.Digest, with.Digest, decided.Risk.Decided, err)
+	}
+	tampered = decided
+	tampered.Risk.Decided = nil
+	if Verify(tampered) {
+		t.Fatal("a package with the owner's answer taken out verified")
 	}
 	txt := Render(p)
 	for _, want := range []string{"소유자가 정할 것(작업자가 적음, 적용하면 지금 상태 그대로 받아들임): 없음", "T02: the screen was not looked at", "T02: src/a.js:3 (from T01) [major] rounds down",

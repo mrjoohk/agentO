@@ -51,7 +51,7 @@ Step 반복 ─ ref 무결성 → 적용 효과(A1/A2/A3) ─ ApplyCompleted 또
 | `planner` | 요청 패키지 검사, 계획 에이전트 지시문(결정적), 응답 해석, 소유자 값으로 계획 조립(B18). 계획 에이전트가 스스로 고른 것은 `owner_decisions`로 받는다(CL-204) | `Request.Normalize`, `RenderBrief`, `ParseProposal`, `Assemble` | — |
 | `hostcap` | host 메모리 측정: 지금 쓸 수 있는 물리 메모리와 commit 여유. 측정값으로 새 worker·검증을 시작해도 되는지 정하는 것은 `engine`이다(B17, CL-65~69) | `System`, `Fixed`, `Snapshot` | — |
 | `guidance` | 지침 스냅숏: 문서별 hash·본문·전체 digest, 크기 상한에서 자르기, 스냅숏 사이에 바뀐 문서 찾기(CL-86) | `Build`, `Changed` | — |
-| `router` | 실패 분류·서명·경로 결정·RepairBrief·인계 결정. 다른 태스크가 남긴 문제(CL-190), 자기가 남긴 문제(CL-196), 소유자의 메모(CL-201)와 앞 태스크에서 정한 것(CL-203)을 작업 지시에 싣는 절도 여기 있다 | `Classify`, `Decide`, `BuildRepairBrief`, `WritePassedOn`, `WriteOpenIssues`, `WriteNotes`, `WriteDecided`, `DecideHandoff` | UF-24~28 |
+| `router` | 실패 분류·서명·경로 결정·RepairBrief·인계 결정. 다른 태스크가 남긴 문제(CL-190), 자기가 남긴 문제(CL-196), 소유자의 메모(CL-201)와 도중에 정한 것(CL-205), 앞 태스크에서 정한 것(CL-203)을 작업 지시에 싣는 절도 여기 있다 | `Classify`, `Decide`, `BuildRepairBrief`, `WritePassedOn`, `WriteOpenIssues`, `WriteNotes`, `WriteDecided`, `DecideHandoff` | UF-24~28 |
 | `manifest` | 통합 매니페스트(squash + trailer), 재구성, 계약 digest | `Integrator.Append/Remove/Replace/Rebase`, `ContractDigest` | UF-30, 32 |
 | `finalpkg` | 최종 패키지와 위험 요약. 패키지는 계획 digest와, 지침이 있으면 그 일을 한 지침 스냅숏의 digest를 담는다(CL-121). worker가 남긴 문제와 리뷰가 찾은 다른 태스크의 결함도 담는다(CL-187, CL-188). 남긴 문제가 가리킨 파일을 그 뒤 다른 태스크가 바꿨으면 그렇게 적는다(CL-191). 승인한 리뷰의 가벼운 지적도 담는다(CL-195). worker가 소유자가 정할 것이라고 적은 것은 남긴 문제와 따로 맨 앞에 둔다(CL-198) | `Build`, `Verify`, `Render` | UF-33 |
 | `apply` | 적용 모드 A1/A2/A3, 사전·사후 점검, 잠금 탐침, 재시작 뒤 사후 대조 | `Applier.Apply`, `Applier.Recheck` | UF-34 |
@@ -188,7 +188,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | daemon 배선 | **B15b**: `startSession`이 `EnvOverlay`(`managedrunsession.Overlay`)를 등록. `AOSessions`·`AOConversations` wrapper. **B16**: `service/managedrun`(프로젝트별 Controller, Run마다 실행 루프, AO 시작 재조정 뒤 시작), `daemon/managedrun_wiring.go`. 설정은 `<AO_DATA_DIR>/managedrun/config.json`(CL-58) | SEAM-01, SEAM-11 |
 | `gitx.Runner`(daemon) | **B16**: `managedrunsession.ProcessGit`(AO `process`, `ExecRunner`와 같은 규칙). 검증 명령·리뷰 CLI도 `validate.SetCommandFactory(process.CommandContext)`로(CL-61) | SEAM-09 |
 | 상태 노출·명령 API | **B16**: `/api/v1/managed-runs`(목록, 생성, 조회 — 도출된 state·wait_reason·allowed_actions·blocked_reasons와 결정 대기 목록, 명령 envelope). 명령은 loopback만(CL-59). OpenAPI는 생성기로 | SEAM-06, SEAM-07 |
-| 결정 요청 알림 | **B16**: AO 세션이 있는 결정을 needs_input 알림으로 보낸다(CL-60). 태스크 보류는 그 태스크의 세션에, Run의 적용 승인·보류는 그 Run의 첫 태스크 세션에. 세션 없는 결정(계획 승인, 계획 새 버전 승인)은 AO 알림 표에 넣지 않고, Run 목록의 `decisions`와 사이드바의 기다리는 Run 수, OS 알림으로 알린다(b51, CL-118) | SEAM-10 |
+| 결정 요청 알림 | **B16**: AO 세션이 있는 결정을 needs_input 알림으로 보낸다(CL-60). 태스크 보류는 그 태스크의 세션에, Run의 적용 승인·보류는 그 Run의 첫 태스크 세션에. 작업자가 소유자에게 남긴 것은 적힌 때 그 태스크의 세션에 물음을 담아 보낸다(CL-205, `answer_decision`으로 답한다). 세션 없는 결정(계획 승인, 계획 새 버전 승인)은 AO 알림 표에 넣지 않고, Run 목록의 `decisions`와 사이드바의 기다리는 Run 수, OS 알림으로 알린다(b51, CL-118) | SEAM-10 |
 | 재조정 순서 | daemon 시작 때 AO 재조정 뒤에 managedrun 재조정 | SEAM-11 |
 | 상태 노출 | 관리 실행 상태를 별도 필드로(`pkg/contract`의 switch는 그대로) | SEAM-06, SEAM-07 |
 

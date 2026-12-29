@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/budget"
@@ -788,6 +789,50 @@ func (c *Controller) AnswerClarification(ctx context.Context, principal string, 
 			return fact.Fact{}, err
 		}
 		return c.resolveHold(ctx, st, cmd.ID, principal, hold)
+	})
+}
+
+// AnswerDecisionCmd decides something a task's worker left for the owner to
+// decide. The run does not wait for it.
+type AnswerDecisionCmd struct {
+	ID     string `json:"-"`
+	RunID  string `json:"run_id"`
+	TaskID string `json:"task_id"`
+	// Decision is the text of the open issue, as the task's view has it: a
+	// worker that wrote its list again meanwhile may have changed it.
+	Decision string `json:"decision"`
+	Answer   string `json:"answer"`
+}
+
+// AnswerDecision records DecisionAnswered (B12 F86). The answer is for the
+// worker of the task, as far as it still gets an instruction, for its reviewer,
+// and for the tasks built on it. It opens nothing again: a finished task that is
+// to be changed is reopened. Another answer to the same decision replaces it.
+func (c *Controller) AnswerDecision(ctx context.Context, principal string, cmd AnswerDecisionCmd) (fact.Fact, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.withReceipt(ctx, principal, "answer_decision", cmd.ID, cmd, func() (fact.Fact, error) {
+		st, err := c.load(ctx, cmd.RunID)
+		if err != nil {
+			return fact.Fact{}, err
+		}
+		tv, answer := st.proj.Task(cmd.TaskID), strings.TrimSpace(cmd.Answer)
+		switch {
+		case tv == nil:
+			return fact.Fact{}, fmt.Errorf("%w: unknown task %s", ErrInvalidCommand, cmd.TaskID)
+		case answer == "":
+			return fact.Fact{}, fmt.Errorf("%w: the answer is empty", ErrInvalidCommand)
+		}
+		switch r := st.proj.Run; {
+		case r.Cancelled || r.Applied || r.ApplyApproved != nil:
+			return fact.Fact{}, fmt.Errorf("%w: run is %s", ErrInvalidState, r.Phase)
+		case r.DecisionsClosed:
+			return fact.Fact{}, fmt.Errorf("%w: the final package holds the decision as it is: approve it, or reopen %s", ErrInvalidState, cmd.TaskID)
+		}
+		if tv.Attempt == "" || !slices.ContainsFunc(tv.OpenIssues, func(i fact.OpenIssue) bool { return i.Decide && i.Text == cmd.Decision }) {
+			return fact.Fact{}, fmt.Errorf("%w: %s has no such decision open: its worker may have written it again", ErrStalePrecondition, cmd.TaskID)
+		}
+		return c.recordCmd(ctx, st, cmd.ID, fact.DecisionAnswered, cmd.TaskID, principal, fact.DecisionAnsweredPayload{Decision: cmd.Decision, Answer: answer})
 	})
 }
 

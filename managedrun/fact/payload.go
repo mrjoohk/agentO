@@ -594,6 +594,15 @@ type HoldResolvedPayload struct {
 	Note     string `json:"note,omitempty"`
 }
 
+// DecisionAnsweredPayload is the owner's answer to what a worker left for the
+// owner to decide, given while the run goes on (B12 F86). A later one to the
+// same decision replaces it.
+type DecisionAnsweredPayload struct {
+	// Decision is what the worker wrote, as the task's view has it.
+	Decision string `json:"decision"`
+	Answer   string `json:"answer"`
+}
+
 // BudgetGrantedPayload raises a cap without changing the plan digest.
 type BudgetGrantedPayload struct {
 	PlanDigest digest.Digest `json:"plan_digest"`

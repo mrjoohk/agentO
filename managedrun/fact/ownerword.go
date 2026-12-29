@@ -10,6 +10,9 @@ const (
 	SaidOnReopen = "reopen"
 	// SaidOnQuestion answers a question of the task's worker.
 	SaidOnQuestion = "question"
+	// SaidOnDecision answers what the task's worker left for the owner to
+	// decide (OpenIssue.Decide), which holds nothing up.
+	SaidOnDecision = "decision"
 )
 
 // OwnerWord is something the owner said about a task while the run worked. It
@@ -18,7 +21,8 @@ const (
 type OwnerWord struct {
 	Task string `json:"task"`
 	How  string `json:"how"`
-	// Question is what the worker had asked (SaidOnQuestion).
+	// Question is what the worker had asked (SaidOnQuestion) or left to decide
+	// (SaidOnDecision).
 	Question string `json:"question,omitempty"`
 	Text     string `json:"text"`
 	// Older is true for what was said before the owner opened the task again:
@@ -36,6 +40,8 @@ func (w OwnerWord) String() string {
 		s += ", when it was opened again"
 	case SaidOnQuestion:
 		s += ", asked \"" + strings.Join(strings.Fields(w.Question), " ") + "\""
+	case SaidOnDecision:
+		s += ", on what its worker left to decide, \"" + strings.Join(strings.Fields(w.Question), " ") + "\""
 	default:
 		s += ", when it was held"
 	}

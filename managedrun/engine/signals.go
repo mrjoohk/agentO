@@ -488,9 +488,12 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 	}
 	in.Decided, in.DecidedOver = decidedBefore(st, pt, told)
 	for _, is := range tv.OpenIssues {
-		if is.Decide {
+		switch {
+		case is.Answer != "":
+			// Among the owner's words (notesOn).
+		case is.Decide:
 			in.OwnerDecisions = append(in.OwnerDecisions, is.Text)
-		} else {
+		default:
 			in.OpenIssues = append(in.OpenIssues, is.Text)
 		}
 	}
@@ -621,7 +624,7 @@ func (c *Controller) reviewBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 		b.Clarifications = append(b.Clarifications, review.Clarification{Question: cl.Question, Answer: cl.Answer, RequestRevision: cl.RequestRevision})
 	}
 	for _, n := range notesOn(st, pt.ID) {
-		b.OwnerNotes = append(b.OwnerNotes, review.OwnerNote{Text: n.Text, BeforeReopen: n.Older})
+		b.OwnerNotes = append(b.OwnerNotes, review.OwnerNote{On: n.Question, Text: n.Text, BeforeReopen: n.Older})
 	}
 	decided, _ := decidedBefore(st, pt, 0)
 	for _, d := range decided {

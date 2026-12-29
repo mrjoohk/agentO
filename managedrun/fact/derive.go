@@ -2,6 +2,7 @@ package fact
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -62,6 +63,7 @@ const (
 	ActionGrantBudget         = "grant_budget"
 	ActionAnswerClarification = "answer_clarification"
 	ActionReopenTask          = "reopen_task"
+	ActionAnswerDecision      = "answer_decision"
 	ActionResolveEffect       = "resolve_effect"
 	ActionRepinGuidance       = "repin_guidance"
 )
@@ -148,6 +150,10 @@ type TaskView struct {
 	ScopeExtension []string `json:"scope_extension,omitempty"`
 	// OpenIssues are what the attempt's worker said it left open.
 	OpenIssues []OpenIssue `json:"open_issues,omitempty"`
+	// DecideSince is the fact since which something of them waits for the
+	// owner's decision, 0 when nothing does. It stays while the worker writes
+	// its list again, each time in other words: the owner is called once.
+	DecideSince int64 `json:"decide_since,omitempty"`
 	// PassedOn is what the attempt's worker was told of what other tasks left
 	// in the files it may change, PassedOver how much more there was.
 	PassedOn   []PassedIssue `json:"passed_on,omitempty"`
@@ -219,6 +225,9 @@ type RunView struct {
 	WaitReason     string   `json:"wait_reason,omitempty"`
 	AllowedActions []string `json:"allowed_actions"`
 	BlockedReasons []string `json:"blocked_reasons"`
+	// DecisionsClosed is true when it is too late to answer what a worker left
+	// to decide: the final package holds it as it is, or the run is over.
+	DecisionsClosed bool `json:"decisions_closed,omitempty"`
 
 	Created    bool          `json:"created"`
 	PlanDigest digest.Digest `json:"plan_digest,omitempty"`
@@ -519,6 +528,7 @@ func Derive(facts []Fact, pl *plan.Plan) Projection {
 	}
 	d.resolve()
 	d.phase()
+	d.openDecisions()
 	d.changedSince()
 	if d.p.Run.FinalPackage != nil {
 		d.p.Run.ResultBranch = ResultBranch(d.p.Run.ID)
@@ -557,6 +567,8 @@ type deriver struct {
 	// asked for the whole list (RepairSentPayload.OpenTold), and which findings
 	// of its last review its worker may dispute (blockingFindings).
 	openTold map[string]bool
+	// The final package holds the run as it is.
+	packaged bool
 	blocking map[string]map[string]bool
 	// What the reports of workers that stopped said, by the report's fact.
 	said map[int64]string
@@ -617,10 +629,23 @@ func decode[T any](f Fact) T {
 
 func (d *deriver) task(f Fact) *TaskView {
 	t := d.tasks[f.TaskID]
-	if t != nil {
+	// An answer to what a worker left to decide does not move the task: a
+	// decision on its hold that was made meanwhile is not a stale one.
+	if t != nil && f.Type != DecisionAnswered {
 		t.LastSeq = f.Seq
 	}
 	return t
+}
+
+// decides notes since when something the task's worker left waits for the
+// owner's decision.
+func (t *TaskView) decides(seq int64) {
+	switch {
+	case !slices.ContainsFunc(t.OpenIssues, OpenIssue.Waits):
+		t.DecideSince = 0
+	case t.DecideSince == 0:
+		t.DecideSince = seq
+	}
 }
 
 // current reports whether attempt-scoped fact f belongs to the task's
@@ -978,6 +1003,7 @@ func (d *deriver) applyTask(f Fact) {
 			before = notReplaced(before, pl.Report)
 		}
 		t.OpenIssues = mergeIssues(before, said)
+		t.decides(f.Seq)
 		delete(d.openTold, t.ID)
 		t.AgentStopped = pl.Stopped == StoppedAgent
 		if limit := t.LimitKey(); pl.Signal == "quota" && limit != "" {
@@ -1088,6 +1114,14 @@ func (d *deriver) applyTask(f Fact) {
 		}
 		t.State, t.Attempt, t.HoldReason, t.HoldClass, t.Said, t.Abandoned = stateWaiting, "", "", "", "", false
 		t.RepairPending, t.DeferredRepair, t.TurnOpen, t.Resuming = false, false, false, false
+	case DecisionAnswered:
+		pl := decode[DecisionAnsweredPayload](f)
+		for i := range t.OpenIssues {
+			if is := &t.OpenIssues[i]; is.Decide && is.Text == pl.Decision {
+				is.Answer, is.Earlier = pl.Answer, false
+			}
+		}
+		t.decides(f.Seq)
 	case StaleMarked:
 		t.State = StateStale
 	case ScopeExtensionApproved:
@@ -1359,6 +1393,24 @@ func taskActions(s TaskState) []string {
 	return []string{}
 }
 
+// openDecisions says which tasks have something the owner can decide, or decide
+// anew, while the run goes on (B12 F86). What an attempt that is over left is not among it: the
+// next one says what is open then. Neither is what the final package holds,
+// whatever else the run waits for: approving that accepts it as it is.
+func (d *deriver) openDecisions() {
+	r := &d.p.Run
+	r.DecisionsClosed = d.packaged || r.ApplyApproved != nil || r.Applied || r.Cancelled
+	for _, id := range d.order {
+		t := d.tasks[id]
+		if t.Attempt == "" {
+			t.DecideSince = 0
+		}
+		if !r.DecisionsClosed && t.Attempt != "" && slices.ContainsFunc(t.OpenIssues, func(i OpenIssue) bool { return i.Decide }) {
+			t.AllowedActions = append(t.AllowedActions, ActionAnswerDecision)
+		}
+	}
+}
+
 func (d *deriver) phase() {
 	r := &d.p.Run
 	count := map[TaskState]int{}
@@ -1378,6 +1430,7 @@ func (d *deriver) phase() {
 	}
 	allIntegrated := allDone && anyIntegrated
 	finalCurrent := r.FinalPackage != nil && r.FinalPackage.Tip == r.Manifest.Tip
+	d.packaged = finalCurrent && allIntegrated
 	migrating := r.Migration != nil && r.Migration.State == MigrationStateApproved
 	if migrating {
 		// The package of the plan in force is not applied once the owner

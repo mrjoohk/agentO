@@ -45,6 +45,7 @@ const (
 	PlanApproved           Type = "PlanApproved"
 	BudgetGranted          Type = "BudgetGranted"
 	HoldResolved           Type = "HoldResolved"
+	DecisionAnswered       Type = "DecisionAnswered"
 	ApplyApproved          Type = "ApplyApproved"
 	ScopeExtensionApproved Type = "ScopeExtensionApproved"
 	DispatchReserved       Type = "DispatchReserved"
@@ -91,6 +92,7 @@ var owners = map[Type]Module{
 	PlanApproved:           ModApproval,
 	BudgetGranted:          ModApproval,
 	HoldResolved:           ModApproval,
+	DecisionAnswered:       ModApproval,
 	ApplyApproved:          ModApproval,
 	ScopeExtensionApproved: ModApproval,
 	DispatchReserved:       ModRun,

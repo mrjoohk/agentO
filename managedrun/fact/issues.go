@@ -21,6 +21,8 @@ type OpenIssue struct {
 	// something that behaves otherwise than before. It is the worker's word,
 	// which the host does not guess from the sentence (B12 F80).
 	Decide bool `json:"owner_decides,omitempty"`
+	// Answer is what the owner decided on it while the run went on (B12 F86).
+	Answer string `json:"owner_answer,omitempty"`
 	// Earlier is true for one of an earlier report of the attempt that the
 	// last report does not repeat: it may have been settled since, and the
 	// worker did not say so. A worker that was asked for the whole list
@@ -33,6 +35,9 @@ type OpenIssue struct {
 	// sentence is about.
 	Since []FileChange `json:"changed_since,omitempty"`
 }
+
+// Waits is true for what the owner has yet to decide.
+func (i OpenIssue) Waits() bool { return i.Decide && i.Answer == "" }
 
 // FileChange is a file and the tasks that changed it, in the order their work
 // was integrated.
@@ -60,8 +65,9 @@ type PassedIssue struct {
 	Text     string `json:"text"`
 	// Since is as in OpenIssue, for what the attempt's base holds.
 	Since []FileChange `json:"changed_since,omitempty"`
-	// Decide is as in OpenIssue.
-	Decide bool `json:"owner_decides,omitempty"`
+	// Decide and Answer are as in OpenIssue.
+	Decide bool   `json:"owner_decides,omitempty"`
+	Answer string `json:"owner_answer,omitempty"`
 }
 
 // String is the issue on one line: "T01's review [major] src/a.go:12: rounds
@@ -75,7 +81,10 @@ func (p PassedIssue) String() string {
 		s += " " + p.Place
 	}
 	s += ": " + p.Text
-	if p.Decide {
+	switch {
+	case p.Answer != "":
+		s += " (the owner decided: " + OneLine(p.Answer) + ")"
+	case p.Decide:
 		s += " (for the owner to decide)"
 	}
 	if len(p.Since) > 0 {
@@ -162,7 +171,8 @@ func hasIssue(is []OpenIssue, text string) bool {
 // notReplaced are the open issues that stay when the report of a worker that
 // was asked for the whole of both lists comes in: those of a list the report
 // has, were it an empty one, are gone. A report without the list says nothing
-// about what is still open.
+// about what is still open. What the owner decided stays: the worker is told
+// not to write it again.
 func notReplaced(is []OpenIssue, report json.RawMessage) []OpenIssue {
 	var rep struct {
 		Decisions json.RawMessage `json:"owner_decisions"`
@@ -174,7 +184,7 @@ func notReplaced(is []OpenIssue, report json.RawMessage) []OpenIssue {
 	has := func(list json.RawMessage) bool { return len(list) > 0 && string(list) != "null" }
 	var out []OpenIssue
 	for _, i := range is {
-		if i.Decide && !has(rep.Decisions) || !i.Decide && !has(rep.Open) {
+		if i.Answer != "" || i.Decide && !has(rep.Decisions) || !i.Decide && !has(rep.Open) {
 			out = append(out, i)
 		}
 	}
@@ -348,9 +358,9 @@ func mergeIssues(before, now []OpenIssue) []OpenIssue {
 	out := slices.Clone(now)
 	for _, is := range before {
 		if i := slices.IndexFunc(out, func(o OpenIssue) bool { return o.Text == is.Text }); i >= 0 {
-			out[i].Decide = out[i].Decide || is.Decide
+			out[i].Decide, out[i].Answer = out[i].Decide || is.Decide, is.Answer
 		} else {
-			out = append(out, OpenIssue{Text: is.Text, Decide: is.Decide, Earlier: true})
+			out = append(out, OpenIssue{Text: is.Text, Decide: is.Decide, Answer: is.Answer, Earlier: is.Answer == ""})
 		}
 	}
 	return out
