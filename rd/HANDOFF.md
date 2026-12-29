@@ -21,7 +21,7 @@ PC에서 이어 갈 순서:
 
 1. AO 작업본(`upstream/agent-orchestrator`)은 건드리지 않는다: v0.14.7의 변경이 커밋되지 않은 채 들어 있다. v0.16.2 작업은 따로 만든 작업 트리에서 한다: 고칠 때는 `git fetch origin tag v0.16.2` 뒤 `KEEP=1 managedrun/scripts/package_check.sh`(Git Bash)로 만든다.
 2. 새 cmd 창에서 `managedrun\scripts\v0162_verify_windows.cmd`를 돌린다(CL-200, 6.149). 작업 트리와 의존성은 스크립트가 `%TEMP%\ao-regress-v0162`에 만든다(약 4 GB, NTFS). 로그는 옆의 `v0162_verify_windows.log`, 시험별 원본 출력은 그 폴더의 `out`. 한 부분만 다시 돌리려면 `go`, `screen`, `engine`, AO 전체는 `full`, 지우려면 `clean`. 도는 동안 소스를 고치지 않는다. **2026-12-29 PC에서 전체 통과**(commit `928cd84`, F81~F85 포함, 2시간 34분, 이식본에서만 실패 0, 6.149). 다른 세션과 폴더를 나눠 쓴다: `git worktree add --detach ..\agentO-v0162 origin/v0.16.2`로 만든 폴더에서 `set AO=<agentO>\upstream\agent-orchestrator`를 주고 돌린다. 다음은 3번.
-3. 쓰던 데이터 폴더를 복사해 그 사본으로 daemon을 띄우고 원장을 확인한다. v0.16.2가 연 DB는 v0.14.7로 되돌릴 수 없다고 본다.
+3. 쓰던 데이터를 확인한다: 같은 창에서 `managedrun\scripts\v0162_db_check_windows.cmd`(기본 `%USERPROFILE%\.ao-t27`, 다른 폴더는 뒤에 적는다). 폴더는 읽기만 하고 사본을 v0.16.2로 연다(CL-200, 6.149). 로그는 옆의 `v0162_db_check_windows.log`. 실제 데이터로는 아직 돌리지 않았다. v0.14.7의 daemon은 v0.16.2가 올린 DB를 경고 없이 여니, 되돌아갈 때는 올리기 전에 복사해 둔 폴더를 쓴다.
 4. 포장(`AO_APP_VARIANT=agento npm run make`)하고 설치하지 않은 채 띄워 본다.
 5. 작은 실제 Run 하나(`approve-plan`은 구독을 쓴다: 먼저 묻는다).
 6. 모두 되면 `main`에 합칠지 사용자가 정한다.

@@ -10,7 +10,7 @@
 //
 // The AO checkout's files are not touched, only its list of work trees and,
 // when it lacks the release, its objects. Nothing is pushed, no daemon is
-// started and no agent runs.
+// started and no agent runs. The db part, a check of its own, is in db.go.
 package main
 
 import (
@@ -89,7 +89,7 @@ type app struct {
 	mu     sync.Mutex
 	log    io.Writer // through a.Write
 
-	fails, unsteady, known int
+	fails, unsteady, known, looks int
 }
 
 // Write adds to the log. A command's output and the timer lines share it.
@@ -146,13 +146,23 @@ func (a *app) step(err error, label string) bool {
 
 func main() { os.Exit(run()) }
 
+func logName(clean bool) string {
+	if clean {
+		return ""
+	}
+	return "v0162_verify_windows.log"
+}
+
 func run() int {
+	if len(os.Args) > 1 && os.Args[1] == "db" {
+		return runDB(os.Args[2:])
+	}
 	opts, err := parseArgs(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n\n%s\n", err, usage)
 		return 2
 	}
-	a, closeLog, err := setup(opts.clean)
+	a, closeLog, err := setup(logName(opts.clean))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "FAIL -", err)
 		return 1
@@ -189,7 +199,9 @@ func run() int {
 	return 0
 }
 
-func setup(clean bool) (*app, func(), error) {
+// setup finds the folders. Without the name of a log nothing is written to one:
+// the last run's log stays.
+func setup(log string) (*app, func(), error) {
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil, nil, err
@@ -237,11 +249,11 @@ func setup(clean bool) (*app, func(), error) {
 	if err := os.WriteFile(filepath.Join(root, marker), []byte("made by managedrun/scripts/regress; safe to remove with: v0162_verify_windows.cmd clean\n"), 0o644); err != nil {
 		return nil, nil, err
 	}
-	if clean {
-		a.log = io.Discard // the last run's log stays
+	if log == "" {
+		a.log = io.Discard
 		return a, done, nil
 	}
-	f, err := os.Create(filepath.Join(wd, "..", "v0162_verify_windows.log"))
+	f, err := os.Create(filepath.Join(wd, "..", log))
 	if err != nil {
 		return nil, nil, err
 	}

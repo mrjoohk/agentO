@@ -106,6 +106,12 @@ cd /d K:\01.workspace\AI_workspace\agentO\managedrun
 scripts\v0162_verify_windows.cmd
 ```
 
+v0.14.7에서 쓰던 데이터 폴더가 v0.16.2에서 그대로 열리는지는 사본으로 확인한다. 폴더는 읽기만 하고, 구독과 바깥 연결을 쓰지 않는다(기본 폴더 `%USERPROFILE%\.ao-t27`):
+
+```bat
+scripts\v0162_db_check_windows.cmd
+```
+
 관리 실행 전체 흐름(E2E)만 자세히 보려면:
 
 ```bat
