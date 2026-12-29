@@ -246,3 +246,20 @@ func TestNpmErrorsAreShown(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestOnlyOneRunPerFolder(t *testing.T) {
+	root := t.TempDir()
+	release, err := alone(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alone(root); err == nil {
+		t.Fatal("a second run on the same folder was let in")
+	}
+	release()
+	again, err := alone(root)
+	if err != nil {
+		t.Fatalf("after the first ended: %v", err)
+	}
+	again()
+}

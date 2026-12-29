@@ -226,6 +226,10 @@ func setup(clean bool) (*app, func(), error) {
 			return nil, nil, fmt.Errorf("%s exists and is not from this script; move it away", root)
 		}
 	}
+	done, err := alone(root)
+	if err != nil {
+		return nil, nil, err
+	}
 	a := &app{agento: agento, ao: ao, root: root, out: filepath.Join(root, "out"), here: filepath.Join(root, "here"), base: filepath.Join(root, "base")}
 	if err := os.MkdirAll(a.out, 0o755); err != nil {
 		return nil, nil, err
@@ -235,12 +239,12 @@ func setup(clean bool) (*app, func(), error) {
 	}
 	if clean {
 		a.log = io.Discard // the last run's log stays
-		return a, func() {}, nil
+		return a, done, nil
 	}
 	f, err := os.Create(filepath.Join(wd, "..", "v0162_verify_windows.log"))
 	if err != nil {
 		return nil, nil, err
 	}
 	a.log = f
-	return a, func() { f.Close() }, nil
+	return a, func() { f.Close(); done() }, nil
 }

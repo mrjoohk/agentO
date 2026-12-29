@@ -24,6 +24,7 @@ set "GOWORK=off"
 set "GOFLAGS=-buildvcs=false"
 rem Its own tests first, among them that taking a link away leaves what it
 rem points to: a program that fails them must not touch the work trees.
+echo checking the script itself first; this prints nothing for about a minute ...
 go test -count=1 .
 if errorlevel 1 goto :selftest
 go run . %*

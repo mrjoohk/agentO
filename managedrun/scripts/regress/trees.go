@@ -72,6 +72,7 @@ func (a *app) prepare() error {
 			return err
 		}
 	}
+	a.say("setting up the work trees")
 	if err := a.unlinkBase(); err != nil {
 		return err
 	}
