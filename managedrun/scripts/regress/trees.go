@@ -223,7 +223,7 @@ func (a *app) install(tree string) error {
 			continue
 		}
 		a.say("npm ci in %s of %s", dir, filepath.Base(tree))
-		if err := a.command(at, nil, npm(), "ci", "--no-audit", "--no-fund"); err != nil {
+		if err := a.npmCI(at); err != nil {
 			return fmt.Errorf("npm ci in %s: %w", dir, err)
 		}
 		if err := os.WriteFile(stamp, []byte(want), 0o644); err != nil {
@@ -231,6 +231,37 @@ func (a *app) install(tree string) error {
 		}
 	}
 	return nil
+}
+
+// npmCI installs what the lockfile names. One package of AO's desktop app
+// (@electron/node-gyp, pinned to a commit) comes from git, which npm 12
+// refuses unless told otherwise; an older npm does not know the setting. The
+// error carries what npm said.
+func (a *app) npmCI(dir string) error {
+	a.note("$ %s ci --no-audit --no-fund, npm_config_allow_git=all", npm())
+	cmd := exec.Command(npm(), "ci", "--no-audit", "--no-fund")
+	var out bytes.Buffer
+	both := io.MultiWriter(a, &out)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = dir, environ("npm_config_allow_git=all"), both, both
+	defer a.alive(npm() + " ci")()
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%w%s", err, npmErrors(out.String()))
+	}
+	if strings.Contains(out.String(), "install scripts blocked") {
+		a.say("  npm left out the install scripts of some packages (see the log); tests that need better-sqlite3 fail in both trees")
+	}
+	return nil
+}
+
+// npmErrors picks the lines in which npm says why it failed.
+func npmErrors(out string) string {
+	var said []string
+	for _, l := range strings.Split(out, "\n") {
+		if l = strings.TrimSpace(l); strings.HasPrefix(l, "npm error ") && len(said) < 8 {
+			said = append(said, "\n    "+l)
+		}
+	}
+	return strings.Join(said, "")
 }
 
 // linkBase gives the release tree the packages of the patched one, or its own

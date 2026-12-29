@@ -3054,4 +3054,16 @@ F76의 리뷰가 실제로 무엇이라 판정했을지는 계산할 수 없다.
 
 **한계.** 실제 Windows에서 확인할 것: junction 만들기와 떼기(이 wine에는 junction이 없다. 스크립트가 시작할 때 자기 시험으로 먼저 본다), `npm ci`, 백신, 걸리는 시간(Linux에서 약 35분. 이 PC의 v0.14.7 회귀는 70분이었다). 데이터베이스 올리기, 포장, 실제 Run은 이 스크립트에 없다(HANDOFF 0-1의 3~5번).
 
-진척: 값 그대로(도구. Windows 결과 전).
+**Windows 첫 실행 (사용자 PC, 2026-12-29, 화면 출력으로 확인. 도는 중에 받은 것이라 엔진 결과는 아직 없다).**
+
+| 부분 | 결과 |
+|---|---|
+| 스크립트 자신의 시험 | 통과(38초). junction 시험 포함 |
+| patch 적용 | 8개, tree `1efec6052f9d`(Linux와 같음) |
+| backend | **통과**. 28개 패키지, 시험 7,272개, 30분 7초. 이식본에서만 실패한 것 0. 실패한 것은 v0.16.2에서도 5번 가운데 4~5번 실패했다. 3개는 한 번 실패한 뒤 두 트리에서 모두 통과(`TestForcedProviderSwitchStopsASendStuckInTheProvider` 둘, `TestSpawn_AfterStartPromptReservesCallerDeadlineForFallbackDelivery`). patch가 더한 시험 206개가 돌았고 2개는 스스로 건너뜀 |
+| 가장 많이 실패한 `codexappserver` | 원본도 같다. 시험이 `/tmp/ws`를 작업 폴더로 쓰는데 Windows에서는 절대 경로가 아니다(v0.14.7에서도 같은 이유, HANDOFF의 알려진 무관 실패) |
+| 화면 | **돌지 못함**. `npm ci`가 실패. 로그는 받지 못했지만 같은 npm 12.2로 여기서 재현했다: `EALLOWGIT`, `@electron/node-gyp`를 git에서 받는 것을 npm 12가 기본으로 막는다(6.72의 준비 칸에 이미 적혀 있던 것을 스크립트가 빠뜨렸다) |
+
+고친 것: `npm ci`에 `npm_config_allow_git=all`을 준다(받는 것은 lockfile에 commit으로 고정된 그 하나. npm 10도 문제없이 설치). npm의 오류 줄이 화면에도 나온다. npm 12.2로 화면 부분 전체를 여기서 다시 돌려 통과(22,874개, 실패 58개는 v0.16.2에서도 실패). npm 12는 `better-sqlite3`의 설치 스크립트도 막으므로 브라우저 쿠키·프로필 가져오기 시험(여기서 55개)은 두 트리에서 함께 실패한다. patch가 건드리지 않은 부분이라 켜지 않고, 스크립트가 그렇게 알린다.
+
+진척: 값 그대로(Windows의 화면과 엔진 결과 전).

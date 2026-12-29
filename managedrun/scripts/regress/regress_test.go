@@ -239,3 +239,10 @@ func TestLinksComeOffWithoutTheirTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNpmErrorsAreShown(t *testing.T) {
+	got := npmErrors("npm warn deprecated glob@7.2.3\r\nnpm error code EALLOWGIT\r\nnpm error Fetching packages of type \"git\" have been disabled\r\n")
+	if want := "\n    npm error code EALLOWGIT\n    npm error Fetching packages of type \"git\" have been disabled"; got != want {
+		t.Fatalf("got %q", got)
+	}
+}
