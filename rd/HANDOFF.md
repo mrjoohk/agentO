@@ -20,7 +20,7 @@
 PC에서 이어 갈 순서:
 
 1. AO 작업본(`upstream/agent-orchestrator`)은 건드리지 않는다: v0.14.7의 변경이 커밋되지 않은 채 들어 있다. v0.16.2 작업은 따로 만든 작업 트리에서 한다: 고칠 때는 `git fetch origin tag v0.16.2` 뒤 `KEEP=1 managedrun/scripts/package_check.sh`(Git Bash)로 만든다.
-2. 새 cmd 창에서 `managedrun\scripts\v0162_verify_windows.cmd`를 돌린다(CL-200, 6.149). 작업 트리와 의존성은 스크립트가 `%TEMP%\ao-regress-v0162`에 만든다(약 4 GB, NTFS). 로그는 옆의 `v0162_verify_windows.log`, 시험별 원본 출력은 그 폴더의 `out`. 한 부분만 다시 돌리려면 `go`, `screen`, `engine`, AO 전체는 `full`, 지우려면 `clean`. 도는 동안 소스를 고치지 않는다. 2026-12-29 PC 첫 실행: backend 통과(7,272개, 30분), 화면은 `npm ci`가 막혀 돌지 못함(고침), 엔진 결과는 아직 받지 못함. 그때 `agentO` 폴더에는 다른 세션의 엔진 수정이 있어 어느 엔진의 결과인지 모른다. 그 뒤 F81~F85를 옮겼으니 전체를 다시 돌린다. 다른 세션과 폴더를 나눠 쓴다: `git worktree add --detach ..\agentO-v0162 origin/v0.16.2`로 만든 폴더에서 `set AO=<agentO>\upstream\agent-orchestrator`를 주고 돌린다.
+2. 새 cmd 창에서 `managedrun\scripts\v0162_verify_windows.cmd`를 돌린다(CL-200, 6.149). 작업 트리와 의존성은 스크립트가 `%TEMP%\ao-regress-v0162`에 만든다(약 4 GB, NTFS). 로그는 옆의 `v0162_verify_windows.log`, 시험별 원본 출력은 그 폴더의 `out`. 한 부분만 다시 돌리려면 `go`, `screen`, `engine`, AO 전체는 `full`, 지우려면 `clean`. 도는 동안 소스를 고치지 않는다. **2026-12-29 PC에서 전체 통과**(commit `928cd84`, F81~F85 포함, 2시간 34분, 이식본에서만 실패 0, 6.149). 다른 세션과 폴더를 나눠 쓴다: `git worktree add --detach ..\agentO-v0162 origin/v0.16.2`로 만든 폴더에서 `set AO=<agentO>\upstream\agent-orchestrator`를 주고 돌린다. 다음은 3번.
 3. 쓰던 데이터 폴더를 복사해 그 사본으로 daemon을 띄우고 원장을 확인한다. v0.16.2가 연 DB는 v0.14.7로 되돌릴 수 없다고 본다.
 4. 포장(`AO_APP_VARIANT=agento npm run make`)하고 설치하지 않은 채 띄워 본다.
 5. 작은 실제 Run 하나(`approve-plan`은 구독을 쓴다: 먼저 묻는다).
