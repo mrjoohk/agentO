@@ -1,0 +1,1402 @@
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 139319216b..094c531dc9 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -38,9 +38,11 @@ var _ managedrunsession.SessionManager = (*sessionmanager.Manager)(nil)
+ 
+ // AO's notification writer closes a replaced managed run notification as
+ // read (B12 F29), and its store is the one that marks rows read: without
+-// either the bell would count the replaced notification again.
++// either the bell would count the replaced notification again. It also names
++// those that are open when the daemon starts: nobody else closes them (B12 F89).
+ var (
+ 	_ managedrunsvc.ReplacedResolver = (*notify.Manager)(nil)
++	_ managedrunsvc.OpenNotices      = (*notify.Manager)(nil)
+ 	_ interface {
+ 		MarkNotificationsRead(ctx context.Context, ids []string) (int64, error)
+ 	} = (*sqlite.Store)(nil)
+diff --git a/backend/internal/domain/notification.go b/backend/internal/domain/notification.go
+index 46b066041f..4a31467533 100644
+--- a/backend/internal/domain/notification.go
++++ b/backend/internal/domain/notification.go
+@@ -103,7 +103,9 @@ type NotificationRecord struct {
+ 	// Only AO writes it; there is no user-facing "resolve" action.
+ 	ResolvedAt time.Time
+ 	// SourceKey identifies the durable transition that produced a terminal
+-	// notification. It is internal dedupe metadata and is not exposed over HTTP.
++	// notification, or the decision of a source that a needs-input one tells of:
++	// that one is closed by its source alone, whatever the session does. It is
++	// internal dedupe metadata and is not exposed over HTTP.
+ 	SourceKey string
+ }
+ 
+diff --git a/backend/internal/notify/manager.go b/backend/internal/notify/manager.go
+index 96b984e9a7..1c6b4c207c 100644
+--- a/backend/internal/notify/manager.go
++++ b/backend/internal/notify/manager.go
+@@ -29,6 +29,8 @@ type Store interface {
+ 		typ domain.NotificationType,
+ 		at time.Time,
+ 	) ([]domain.NotificationRecord, error)
++	ResolveSourceNotification(ctx context.Context, sourceKey string, at time.Time) ([]domain.NotificationRecord, error)
++	ListOpenSourceNotifications(ctx context.Context, prefix string) ([]domain.NotificationRecord, error)
+ 	ReconcileResolvedNotifications(ctx context.Context, at time.Time) ([]domain.NotificationRecord, error)
+ }
+ 
+@@ -128,11 +130,13 @@ func (m *Manager) Resolve(ctx context.Context, res Resolution) error {
+ 		resolved []domain.NotificationRecord
+ 		err      error
+ 	)
+-	if res.PRURL != "" {
++	if res.SourceKey != "" {
++		resolved, err = m.store.ResolveSourceNotification(ctx, res.SourceKey, at)
++	} else if res.PRURL != "" {
+ 		resolved, err = m.store.ResolvePRNotifications(ctx, res.PRURL, res.Type, at)
+ 	} else {
+ 		if res.SessionID == "" {
+-			return errors.New("notify resolve: session id or pr url is required")
++			return errors.New("notify resolve: source key, session id or pr url is required")
+ 		}
+ 		resolved, err = m.store.ResolveSessionNotifications(ctx, res.SessionID, res.Type, at)
+ 	}
+@@ -148,10 +152,20 @@ type readMarker interface {
+ 	MarkNotificationsRead(ctx context.Context, ids []string) (int64, error)
+ }
+ 
+-// ResolveReplaced is Resolve for notifications a newer one replaces: the
+-// managed run decision they told of was replaced by another (its package
+-// was built again, its task held again) and the newer notification follows.
+-// They are closed and marked read, so the bell counts only the newer one
++// OpenOfSource returns the open notifications of the sources whose key starts
++// with prefix, oldest first. A source reads them when the daemon starts: it
++// closes them itself, so it has to know of those it raised before (B12 F89).
++func (m *Manager) OpenOfSource(ctx context.Context, prefix string) ([]domain.NotificationRecord, error) {
++	if m == nil || m.store == nil {
++		return nil, errors.New("notify: store is required")
++	}
++	return m.store.ListOpenSourceNotifications(ctx, prefix)
++}
++
++// ResolveReplaced is Resolve for the notification of a source that a newer one
++// replaces: the managed run decision it told of was replaced by another (its
++// package was built again, its task held again) and the newer notification
++// follows. It is closed and marked read, so the bell counts only the newer one
+ // (B12 F29). Other resolutions keep what the owner has seen as it was.
+ func (m *Manager) ResolveReplaced(ctx context.Context, res Resolution) error {
+ 	if m == nil || m.store == nil {
+@@ -160,8 +174,8 @@ func (m *Manager) ResolveReplaced(ctx context.Context, res Resolution) error {
+ 	if !res.Type.Valid() {
+ 		return fmt.Errorf("notify resolve: %w", domain.ErrInvalidNotificationType)
+ 	}
+-	if res.SessionID == "" || res.PRURL != "" {
+-		return errors.New("notify resolve replaced: a session id and no pr url are required")
++	if res.SourceKey == "" {
++		return errors.New("notify resolve replaced: a source key is required")
+ 	}
+ 	at := res.ResolvedAt
+ 	if at.IsZero() {
+@@ -169,7 +183,7 @@ func (m *Manager) ResolveReplaced(ctx context.Context, res Resolution) error {
+ 	}
+ 	m.barrier.Lock()
+ 	defer m.barrier.Unlock()
+-	resolved, err := m.store.ResolveSessionNotifications(ctx, res.SessionID, res.Type, at)
++	resolved, err := m.store.ResolveSourceNotification(ctx, res.SourceKey, at)
+ 	if err != nil {
+ 		return fmt.Errorf("notify resolve: %w", err)
+ 	}
+diff --git a/backend/internal/notify/manager_test.go b/backend/internal/notify/manager_test.go
+index 3ea17a2bbc..29b6efb648 100644
+--- a/backend/internal/notify/manager_test.go
++++ b/backend/internal/notify/manager_test.go
+@@ -3,6 +3,7 @@ package notify
+ import (
+ 	"context"
+ 	"errors"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -36,10 +37,27 @@ func (f *fakeStore) ResolveSessionNotifications(
+ 		return nil, f.err
+ 	}
+ 	return f.resolveMatching(at, func(rec domain.NotificationRecord) bool {
+-		return rec.SessionID == id && rec.Type == typ
++		return rec.SessionID == id && rec.Type == typ && rec.SourceKey == ""
+ 	}), nil
+ }
+ 
++func (f *fakeStore) ResolveSourceNotification(_ context.Context, sourceKey string, at time.Time) ([]domain.NotificationRecord, error) {
++	if f.err != nil {
++		return nil, f.err
++	}
++	return f.resolveMatching(at, func(rec domain.NotificationRecord) bool { return rec.SourceKey == sourceKey }), nil
++}
++
++func (f *fakeStore) ListOpenSourceNotifications(_ context.Context, prefix string) ([]domain.NotificationRecord, error) {
++	var out []domain.NotificationRecord
++	for _, rec := range f.rows {
++		if rec.SourceKey != "" && strings.HasPrefix(rec.SourceKey, prefix) && !rec.Resolved() {
++			out = append(out, rec)
++		}
++	}
++	return out, f.err
++}
++
+ func (f *fakeStore) ResolvePRNotifications(
+ 	_ context.Context,
+ 	prURL string,
+@@ -258,22 +276,26 @@ func (r *readingStore) MarkNotificationsRead(_ context.Context, ids []string) (i
+ func TestManagerResolveReplacedMarksTheClosedRowsRead(t *testing.T) {
+ 	now := time.Date(2026, 12, 20, 16, 24, 0, 0, time.UTC)
+ 	st := &readingStore{fakeStore: &fakeStore{rows: []domain.NotificationRecord{
+-		{ID: "ntf_1", SessionID: "b12-sample-2", ProjectID: "b12", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
+-		{ID: "ntf_2", SessionID: "b12-sample-1", ProjectID: "b12", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++		{ID: "ntf_1", SessionID: "b12-sample-2", ProjectID: "b12", SourceKey: "run:1", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++		{ID: "ntf_2", SessionID: "b12-sample-2", ProjectID: "b12", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++		{ID: "ntf_3", SessionID: "b12-sample-2", ProjectID: "b12", SourceKey: "run:2", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
+ 	}}}
+ 	hub := NewHub()
+ 	ch, unsub := hub.Subscribe("")
+ 	defer unsub()
+ 	mgr := New(Deps{Store: st, Publisher: hub, Clock: func() time.Time { return now }})
+ 
+-	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2"}); err != nil {
++	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2", SourceKey: "run:1"}); err != nil {
+ 		t.Fatalf("ResolveReplaced: %v", err)
+ 	}
+ 	if got := st.rows[0]; !got.Resolved() || got.Status != domain.NotificationRead {
+ 		t.Fatalf("replaced row = %+v, want resolved and read", got)
+ 	}
+ 	if got := st.rows[1]; got.Resolved() || got.Status != domain.NotificationUnread {
+-		t.Fatalf("other session's row = %+v, want untouched", got)
++		t.Fatalf("the session's own row = %+v, want untouched", got)
++	}
++	if got := st.rows[2]; got.Resolved() || got.Status != domain.NotificationUnread {
++		t.Fatalf("the row of another decision = %+v, want untouched", got)
+ 	}
+ 	select {
+ 	case got := <-ch:
+@@ -283,33 +305,46 @@ func TestManagerResolveReplacedMarksTheClosedRowsRead(t *testing.T) {
+ 	default:
+ 		t.Fatal("expected published resolution")
+ 	}
+-	// Nothing open on the session: nothing to mark.
+-	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2"}); err != nil {
++	// Nothing open of that source: nothing to mark.
++	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2", SourceKey: "run:1"}); err != nil {
+ 		t.Fatalf("ResolveReplaced again: %v", err)
+ 	}
+ 	if len(st.read) != 1 {
+ 		t.Fatalf("mark-read calls %v, want one", st.read)
+ 	}
+-	// Resolve itself leaves the row unread.
+-	if err := mgr.Resolve(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-1"}); err != nil {
++	// Resolve itself leaves the row unread. The session's resolution leaves the
++	// row of a source open, the source's leaves the session's (B12 F89).
++	if open, err := mgr.OpenOfSource(context.Background(), "run:"); err != nil || len(open) != 1 || open[0].ID != "ntf_3" {
++		t.Fatalf("open of source = %+v %v", open, err)
++	}
++	if err := mgr.Resolve(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2"}); err != nil {
+ 		t.Fatalf("Resolve: %v", err)
+ 	}
+ 	if got := st.rows[1]; !got.Resolved() || got.Status != domain.NotificationUnread {
+ 		t.Fatalf("resolved row = %+v, want resolved and still unread", got)
+ 	}
++	if got := st.rows[2]; got.Resolved() {
++		t.Fatalf("the session closed the row of a source: %+v", got)
++	}
++	if err := mgr.Resolve(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "b12-sample-2", SourceKey: "run:2"}); err != nil {
++		t.Fatalf("Resolve of a source: %v", err)
++	}
++	if got := st.rows[2]; !got.Resolved() || got.Status != domain.NotificationUnread {
++		t.Fatalf("the source's row = %+v, want resolved and still unread", got)
++	}
+ }
+ 
+ // A store that cannot mark rows read still closes them, and the failure is
+-// told; a PR or an empty session is refused.
++// told; without a source it is refused.
+ func TestManagerResolveReplacedFailures(t *testing.T) {
+ 	st := &readingStore{fakeStore: &fakeStore{rows: []domain.NotificationRecord{
+-		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", SourceKey: "run:1", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
+ 	}}, readErr: errors.New("disk full")}
+ 	hub := NewHub()
+ 	ch, unsub := hub.Subscribe("")
+ 	defer unsub()
+ 	mgr := New(Deps{Store: st, Publisher: hub, Clock: func() time.Time { return time.Now() }})
+-	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "mer-1"}); err == nil {
++	if err := mgr.ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SourceKey: "run:1"}); err == nil {
+ 		t.Fatal("a failed mark-read was not told")
+ 	}
+ 	if got := st.rows[0]; !got.Resolved() || got.Status != domain.NotificationUnread {
+@@ -324,9 +359,9 @@ func TestManagerResolveReplacedFailures(t *testing.T) {
+ 		t.Fatal("expected published resolution")
+ 	}
+ 	for _, res := range []Resolution{
+-		{Type: domain.NotificationNeedsInput},
++		{Type: domain.NotificationNeedsInput, SessionID: "mer-1"},
+ 		{Type: domain.NotificationReadyToMerge, SessionID: "mer-1", PRURL: "https://x/pull/1"},
+-		{Type: "surprise", SessionID: "mer-1"},
++		{Type: "surprise", SourceKey: "run:1"},
+ 	} {
+ 		if err := mgr.ResolveReplaced(context.Background(), res); err == nil {
+ 			t.Fatalf("ResolveReplaced(%+v) was accepted", res)
+@@ -334,9 +369,9 @@ func TestManagerResolveReplacedFailures(t *testing.T) {
+ 	}
+ 	// A store without mark-read closes the row as Resolve does.
+ 	plain := &fakeStore{rows: []domain.NotificationRecord{
+-		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
++		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", SourceKey: "run:1", Type: domain.NotificationNeedsInput, Status: domain.NotificationUnread},
+ 	}}
+-	if err := New(Deps{Store: plain}).ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SessionID: "mer-1"}); err != nil {
++	if err := New(Deps{Store: plain}).ResolveReplaced(context.Background(), Resolution{Type: domain.NotificationNeedsInput, SourceKey: "run:1"}); err != nil {
+ 		t.Fatalf("ResolveReplaced on a plain store: %v", err)
+ 	}
+ 	if got := plain.rows[0]; !got.Resolved() || got.Status != domain.NotificationUnread {
+@@ -357,7 +392,7 @@ func TestManagerResolveRejectsUnknownType(t *testing.T) {
+ func TestManagerReconcilePublishesRecoveredResolutions(t *testing.T) {
+ 	now := time.Date(2026, 6, 11, 10, 0, 0, 0, time.UTC)
+ 	st := &fakeStore{rows: []domain.NotificationRecord{
+-		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", Type: domain.NotificationNeedsInput},
++		{ID: "ntf_1", SessionID: "mer-1", ProjectID: "mer", SourceKey: "run:1", Type: domain.NotificationNeedsInput},
+ 		{ID: "ntf_2", SessionID: "mer-2", ProjectID: "mer", Type: domain.NotificationPRMerged},
+ 	}}
+ 	hub := NewHub()
+diff --git a/backend/internal/ports/notifications.go b/backend/internal/ports/notifications.go
+index 3e77ad5207..4b613d9fac 100644
+--- a/backend/internal/ports/notifications.go
++++ b/backend/internal/ports/notifications.go
+@@ -38,9 +38,12 @@ type NotificationIntent struct {
+ // after the durable fact that resolves the issue is written — the session left
+ // the needs-input family, the PR stopped waiting on a merge.
+ //
+-// PRURL wins when set (a PR-scoped notification can outlive its session's
+-// activity churn); otherwise the resolution is scoped to SessionID.
++// SourceKey wins when set: it closes the one notification that source raised
++// (a managed run's decision). Then PRURL (a PR-scoped notification can outlive
++// its session's activity churn); otherwise the resolution is scoped to
++// SessionID, and leaves the notifications of a source open.
+ type NotificationResolution struct {
++	SourceKey  string
+ 	Type       domain.NotificationType
+ 	SessionID  domain.SessionID
+ 	PRURL      string
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 7758ee7635..279dbfec33 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -7,6 +7,7 @@ import (
+ 	"log/slog"
+ 	"path/filepath"
+ 	"sort"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -41,11 +42,18 @@ type Notifier interface {
+ 
+ // ReplacedResolver is implemented by notifiers that close a replaced
+ // notification as read (notify.Manager): the newer notification of the
+-// same session follows, and the bell counts only it (B12 F29).
++// same decision follows, and the bell counts only it (B12 F29).
+ type ReplacedResolver interface {
+ 	ResolveReplaced(ctx context.Context, res ports.NotificationResolution) error
+ }
+ 
++// OpenNotices is implemented by notifiers that know which notifications are
++// still open (notify.Manager). AO leaves those of a source to the source, so
++// the service takes them up again when the daemon starts (B12 F89).
++type OpenNotices interface {
++	OpenOfSource(ctx context.Context, prefix string) ([]domain.NotificationRecord, error)
++}
++
+ // Agents builds the work tree, worker and reviewer ports of a project. The
+ // default (AOAgents) uses AO sessions and the headless CLI reviewer; tests
+ // replace it.
+@@ -353,6 +361,9 @@ func (s *Service) Start(ctx context.Context) <-chan struct{} {
+ 		}
+ 		s.gate.observe(ctx, pr)
+ 	}
++	if err == nil {
++		s.adoptNotices(ctx, runs)
++	}
+ 	for _, r := range runs {
+ 		// The run view here has no plan; Applied and Cancelled come from
+ 		// the facts alone.
+@@ -619,6 +630,8 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 			}
+ 		}
+ 	}
++	// Each notification is closed by its source: the session may carry another
++	// decision, or wait for the user itself.
+ 	s.mu.Lock()
+ 	var gone []notice
+ 	for k, n := range s.notified {
+@@ -627,22 +640,9 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 			delete(s.notified, k)
+ 		}
+ 	}
+-	// A session can carry a task decision and the run decision at once; its
+-	// notification is closed only when neither is open.
+-	open := map[domain.SessionID]bool{}
+-	for k, n := range s.notified {
+-		if _, still := want[k]; still {
+-			open[n.session] = true
+-		}
+-	}
+ 	s.mu.Unlock()
+ 	for _, n := range gone {
+-		if open[n.session] {
+-			continue
+-		}
+-		if err := s.d.Notify.Resolve(ctx, ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: n.session, ResolvedAt: s.d.Now()}); err != nil {
+-			s.d.Logger.Warn("managedrun: resolve notification", "session", n.session, "error", err)
+-		}
++		s.closeNotice(ctx, n, false)
+ 	}
+ 	for k, w := range want {
+ 		s.mu.Lock()
+@@ -658,31 +658,11 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 		// A decision that replaced an earlier one (the package was built again
+ 		// after the target moved, the task was held again): the earlier
+ 		// notification is not the owner's to act on any more. It is closed
+-		// before the new one comes, unless another decision of its session is
+-		// still open (B12 F28: two "needs your input" for one session), and
+-		// marked read where the notifier can: the bell counts the new one
+-		// only (B12 F29).
++		// before the new one comes (B12 F28: two "needs your input" for one
++		// session), and marked read where the notifier can: the bell counts
++		// the new one only (B12 F29).
+ 		if had {
+-			s.mu.Lock()
+-			other := false
+-			for k2, n := range s.notified {
+-				if _, still := want[k2]; still && k2 != k && n.session == prev.session {
+-					other = true
+-				}
+-			}
+-			s.mu.Unlock()
+-			if !other {
+-				res := ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: prev.session, ResolvedAt: s.d.Now()}
+-				var err error
+-				if rr, ok := s.d.Notify.(ReplacedResolver); ok {
+-					err = rr.ResolveReplaced(ctx, res)
+-				} else {
+-					err = s.d.Notify.Resolve(ctx, res)
+-				}
+-				if err != nil {
+-					s.d.Logger.Warn("managedrun: resolve notification", "session", prev.session, "error", err)
+-				}
+-			}
++			s.closeNotice(ctx, prev, true)
+ 		}
+ 		if err := s.d.Notify.Notify(ctx, ports.NotificationIntent{Type: domain.NotificationNeedsInput, SessionID: id,
+ 			ProjectID: domain.ProjectID(pr.Run.ProjectID), CreatedAt: s.d.Now(), SourceKey: w.source, Body: w.body}); err != nil {
+@@ -695,6 +675,83 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 	}
+ }
+ 
++// closeNotice closes the notification of a decision that is made, or that
++// another replaced.
++func (s *Service) closeNotice(ctx context.Context, n notice, replaced bool) {
++	res := ports.NotificationResolution{SourceKey: n.key, Type: domain.NotificationNeedsInput, SessionID: n.session, ResolvedAt: s.d.Now()}
++	resolve := s.d.Notify.Resolve
++	if rr, ok := s.d.Notify.(ReplacedResolver); ok && replaced {
++		resolve = rr.ResolveReplaced
++	}
++	if err := resolve(ctx, res); err != nil {
++		s.d.Logger.Warn("managedrun: resolve notification", "source", n.key, "session", n.session, "error", err)
++	}
++}
++
++// adoptNotices takes up the notifications that are open from before the daemon
++// started (B12 F89), so that each run's first look at its decisions leaves, closes
++// or replaces them as if the daemon had gone on. Those of a run that ended are
++// closed here: it is not looked at again.
++func (s *Service) adoptNotices(ctx context.Context, runs []fact.RunView) {
++	on, ok := s.d.Notify.(OpenNotices)
++	if !ok {
++		return
++	}
++	open, err := on.OpenOfSource(ctx, noticeSource)
++	if err != nil {
++		s.d.Logger.Warn("managedrun: open notifications at start", "error", err)
++		return
++	}
++	going := map[string]bool{}
++	for _, r := range runs {
++		going[r.ID] = !r.Applied && !r.Cancelled
++	}
++	before := map[string]notice{}
++	for _, rec := range open {
++		n := notice{key: rec.SourceKey, session: rec.SessionID}
++		run, key := decisionOf(rec.SourceKey)
++		if !going[run] {
++			s.closeNotice(ctx, n, false)
++			continue
++		}
++		if older, two := before[run+"|"+key]; two {
++			s.closeNotice(ctx, older, true)
++		}
++		before[run+"|"+key] = n
++	}
++	for k, n := range before {
++		// A command may have had its run stepped by now: that look is newer.
++		s.mu.Lock()
++		now, looked := s.notified[k]
++		if !looked {
++			s.notified[k] = n
++		}
++		s.mu.Unlock()
++		if looked && now.key != n.key {
++			s.closeNotice(ctx, n, true)
++		}
++	}
++}
++
++// noticeSource starts the source key of every notification of a managed run:
++// managedrun:<run>:<task>:<seq> for a hold of a task,
++// managedrun:<run>:<task>:decide:<seq> for what its worker left to decide, and
++// managedrun:<run>:run:<phase>:<seq> for the run's own decision.
++const noticeSource = "managedrun:"
++
++// decisionOf reads the run and the task (or runNoticeKey) of a source key. IDs
++// hold no colon.
++func decisionOf(source string) (run, key string) {
++	p := strings.Split(strings.TrimPrefix(source, noticeSource), ":")
++	switch {
++	case len(p) < 2:
++		return "", ""
++	case len(p) == 4 && p[2] != "decide":
++		return p[0], runNoticeKey
++	}
++	return p[0], p[1]
++}
++
+ // maxNoticeText is how much of what a worker wrote a notification shows.
+ const maxNoticeText = 200
+ 
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index dd7bca8a04..3a8a4be1f8 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"runtime"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+@@ -14,6 +15,7 @@ import (
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/httpd/apierr"
++	"github.com/aoagents/agent-orchestrator/backend/internal/notify"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/ports"
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/storage/sqlite/sqlitetest"
+ 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
+@@ -104,7 +106,7 @@ type notifier struct {
+ 	mu       sync.Mutex
+ 	intents  []ports.NotificationIntent
+ 	resolved []ports.NotificationResolution
+-	// calls is both in order: "notify <source>" and "resolve <session>".
++	// calls is both in order: "notify <source>" and "resolve <source>".
+ 	calls []string
+ }
+ 
+@@ -120,7 +122,7 @@ func (n *notifier) Resolve(_ context.Context, r ports.NotificationResolution) er
+ 	n.mu.Lock()
+ 	defer n.mu.Unlock()
+ 	n.resolved = append(n.resolved, r)
+-	n.calls = append(n.calls, "resolve "+string(r.SessionID))
++	n.calls = append(n.calls, "resolve "+r.SourceKey)
+ 	return nil
+ }
+ 
+@@ -476,7 +478,7 @@ type replacingNotifier struct{ *notifier }
+ func (n replacingNotifier) ResolveReplaced(_ context.Context, r ports.NotificationResolution) error {
+ 	n.mu.Lock()
+ 	defer n.mu.Unlock()
+-	n.calls = append(n.calls, "replace "+string(r.SessionID))
++	n.calls = append(n.calls, "replace "+r.SourceKey)
+ 	return nil
+ }
+ 
+@@ -496,7 +498,7 @@ func TestServiceClosesReplacedNoticesAsRead(t *testing.T) {
+ 	held := apply
+ 	held.Run.Phase, held.Run.LastSeq = fact.PhaseApplied, 27
+ 	f.svc.syncNotices(ctx, held)
+-	want := "notify managedrun:run-1:run:apply:20, replace mer-att-1, notify managedrun:run-1:run:apply:26, resolve mer-att-1"
++	want := "notify managedrun:run-1:run:apply:20, replace managedrun:run-1:run:apply:20, notify managedrun:run-1:run:apply:26, resolve managedrun:run-1:run:apply:26"
+ 	if got := strings.Join(rn.calls, ", "); got != want {
+ 		t.Fatalf("calls %s, want %s", got, want)
+ 	}
+@@ -528,7 +530,7 @@ func TestServiceKeepsTheApplyNoticeWhileTheRunIsRebuilt(t *testing.T) {
+ 	for _, pr := range []fact.Projection{apply, refused, rebuilt, rebuilt, again, applied} {
+ 		f.svc.syncNotices(ctx, pr)
+ 	}
+-	want := "notify managedrun:run-1:run:apply:20, replace mer-att-1, notify managedrun:run-1:run:apply:28, resolve mer-att-1"
++	want := "notify managedrun:run-1:run:apply:20, replace managedrun:run-1:run:apply:20, notify managedrun:run-1:run:apply:28, resolve managedrun:run-1:run:apply:28"
+ 	if got := strings.Join(rn.calls, ", "); got != want {
+ 		t.Fatalf("calls %s, want %s", got, want)
+ 	}
+@@ -542,7 +544,7 @@ func TestServiceKeepsTheApplyNoticeWhileTheRunIsRebuilt(t *testing.T) {
+ 	for _, pr := range []fact.Projection{apply, refused, rebuilt, cancelled} {
+ 		f.svc.syncNotices(ctx, pr)
+ 	}
+-	want = "notify managedrun:run-1:run:apply:20, resolve mer-att-1"
++	want = "notify managedrun:run-1:run:apply:20, resolve managedrun:run-1:run:apply:20"
+ 	if got := strings.Join(rn.calls, ", "); got != want {
+ 		t.Fatalf("cancelled while rebuilt: calls %s, want %s", got, want)
+ 	}
+@@ -556,11 +558,25 @@ func TestServiceKeepsTheApplyNoticeWhileTheRunIsRebuilt(t *testing.T) {
+ 	for _, pr := range []fact.Projection{apply, refused, rebuilt, held} {
+ 		f.svc.syncNotices(ctx, pr)
+ 	}
+-	want = "notify managedrun:run-1:run:apply:20, replace mer-att-1, notify managedrun:run-1:run:held:26"
++	want = "notify managedrun:run-1:run:apply:20, replace managedrun:run-1:run:apply:20, notify managedrun:run-1:run:held:26"
+ 	if got := strings.Join(rn.calls, ", "); got != want {
+ 		t.Fatalf("held after the rebuild: calls %s, want %s", got, want)
+ 	}
+ 
++	// The daemon starts again while the run is rebuilt (B12 F89).
++	f = newFixture(t)
++	on := openNotifier{replacingNotifier: replacingNotifier{&notifier{}}, open: []domain.NotificationRecord{
++		{SourceKey: "managedrun:run-1:run:apply:20", SessionID: "mer-att-1", Type: domain.NotificationNeedsInput}}}
++	f.svc.d.Notify = on
++	f.svc.adoptNotices(ctx, []fact.RunView{rebuilt.Run})
++	for _, pr := range []fact.Projection{rebuilt, again} {
++		f.svc.syncNotices(ctx, pr)
++	}
++	want = "replace managedrun:run-1:run:apply:20, notify managedrun:run-1:run:apply:28"
++	if got := strings.Join(on.calls, ", "); got != want {
++		t.Fatalf("started again: calls %s, want %s", got, want)
++	}
++
+ 	// A run that leaves the apply approval for another reason (the owner
+ 	// reopened a task) closes the notification as an ended decision.
+ 	f = newFixture(t)
+@@ -571,7 +587,7 @@ func TestServiceKeepsTheApplyNoticeWhileTheRunIsRebuilt(t *testing.T) {
+ 	for _, pr := range []fact.Projection{apply, reopened} {
+ 		f.svc.syncNotices(ctx, pr)
+ 	}
+-	want = "notify managedrun:run-1:run:apply:20, resolve mer-att-1"
++	want = "notify managedrun:run-1:run:apply:20, resolve managedrun:run-1:run:apply:20"
+ 	if got := strings.Join(rn.calls, ", "); got != want {
+ 		t.Fatalf("reopened: calls %s, want %s", got, want)
+ 	}
+@@ -598,7 +614,7 @@ func TestServiceNotifiesTaskDecisions(t *testing.T) {
+ 	if len(f.note.intents) != 2 || f.note.intents[1].SourceKey != "managedrun:run-1:T01:9" {
+ 		t.Fatalf("intents %+v", f.note.intents)
+ 	}
+-	if strings.Join(f.note.calls, ", ") != "notify managedrun:run-1:T01:7, resolve mer-att-1, notify managedrun:run-1:T01:9" {
++	if strings.Join(f.note.calls, ", ") != "notify managedrun:run-1:T01:7, resolve managedrun:run-1:T01:7, notify managedrun:run-1:T01:9" {
+ 		t.Fatalf("calls %v", f.note.calls)
+ 	}
+ 	held.Tasks[0].State = fact.StateImplementing
+@@ -639,14 +655,16 @@ func TestServiceNotifiesWhatAWorkerLeftToDecide(t *testing.T) {
+ 	calls(told)
+ 	// Held as well: what holds the task up comes first in the notification.
+ 	pr.Tasks[0].State, pr.Tasks[0].LastSeq = fact.StateHeld, 13
+-	calls(told + ", replace mer-att-1, notify managedrun:run-1:T01:13")
++	const held = told + ", replace managedrun:run-1:T01:decide:7, notify managedrun:run-1:T01:13"
++	calls(held)
+ 	if ds := PendingDecisions(pr); len(ds) != 2 || ds[0].Kind != "hold" || ds[1].Kind != "owner_decision" {
+ 		t.Fatalf("decisions of a held task %+v", ds)
+ 	}
+ 	pr.Tasks[0].State = fact.StateIntegrated
+-	calls(told + ", replace mer-att-1, notify managedrun:run-1:T01:13, replace mer-att-1, " + told)
++	const again = held + ", replace managedrun:run-1:T01:13, " + told
++	calls(again)
+ 	pr.Tasks[0].DecideSince = 0
+-	calls(told + ", replace mer-att-1, notify managedrun:run-1:T01:13, replace mer-att-1, " + told + ", resolve mer-att-1")
++	calls(again + ", resolve managedrun:run-1:T01:decide:7")
+ 	if ds := PendingDecisions(pr); len(ds) != 0 {
+ 		t.Fatalf("decisions once all is answered %+v", ds)
+ 	}
+@@ -896,9 +914,9 @@ func TestServiceWaitsForHostMemory(t *testing.T) {
+ // The run's own decisions are notified too (B16): the apply approval and a
+ // run hold show on the session of the run's first started task, once per
+ // decision, and close when the decision is made. A run that waits for its
+-// plan approval has no session yet and no notification. A session that
+-// carries a task hold and the run's decision stays notified until both are
+-// gone.
++// plan approval has no session yet and no notification. A session can carry
++// a task hold and the run's decision: each notification is closed with its own
++// decision.
+ func TestServiceNotifiesRunDecisions(t *testing.T) {
+ 	f := newFixture(t)
+ 	ctx := context.Background()
+@@ -922,7 +940,7 @@ func TestServiceNotifiesRunDecisions(t *testing.T) {
+ 	apply.Run.FinalPackageSeq, apply.Run.LastSeq = 26, 26
+ 	f.svc.syncNotices(ctx, apply)
+ 	if len(f.note.intents) != 2 || f.note.intents[1].SourceKey != "managedrun:run-1:run:apply:26" ||
+-		strings.Join(f.note.calls, ", ") != "notify managedrun:run-1:run:apply:20, resolve mer-att-1, notify managedrun:run-1:run:apply:26" {
++		strings.Join(f.note.calls, ", ") != "notify managedrun:run-1:run:apply:20, resolve managedrun:run-1:run:apply:20, notify managedrun:run-1:run:apply:26" {
+ 		t.Fatalf("rebuilt package: %v", f.note.calls)
+ 	}
+ 	applied := apply
+@@ -949,22 +967,247 @@ func TestServiceNotifiesRunDecisions(t *testing.T) {
+ 	if !sources["managedrun:run-2:run:held:30"] || !sources["managedrun:run-2:T01:29"] {
+ 		t.Fatalf("sources %v", sources)
+ 	}
+-	// The task is held again while the run is held: the session's notification
+-	// stays open for the run's decision, so the new one comes without a close.
+-	held.Tasks[0].LastSeq = 30
+-	f.svc.syncNotices(ctx, held)
+-	if len(f.note.intents) != 5 || f.note.intents[4].SourceKey != "managedrun:run-2:T01:30" || len(f.note.resolved) != 2 {
+-		t.Fatalf("held again: intents %+v resolved %+v", f.note.intents, f.note.resolved)
++	// The task is held again while the run is held: its notification is
++	// replaced, the run's stays.
++	f.note.calls = nil
++	calls := func(want string) {
++		t.Helper()
++		f.svc.syncNotices(ctx, held)
++		if got := strings.Join(f.note.calls, ", "); got != want {
++			t.Fatalf("calls %s, want %s", got, want)
++		}
+ 	}
+-	// The run hold is resolved, the task is still held: the session stays notified.
++	held.Tasks[0].LastSeq = 30
++	calls("resolve managedrun:run-2:T01:29, notify managedrun:run-2:T01:30")
++	// The run hold is resolved, the task is still held.
+ 	held.Run.Phase, held.Run.LastSeq = fact.PhaseWaiting, 31
+-	f.svc.syncNotices(ctx, held)
+-	if len(f.note.resolved) != 2 {
+-		t.Fatalf("closed while the task is still held: %+v", f.note.resolved)
+-	}
++	calls("resolve managedrun:run-2:T01:29, notify managedrun:run-2:T01:30, resolve managedrun:run-2:run:held:30")
+ 	held.Tasks[0].State = fact.StateImplementing
+-	f.svc.syncNotices(ctx, held)
+-	if len(f.note.resolved) != 3 || f.note.resolved[2].SessionID != "mer-att-5" {
+-		t.Fatalf("after both decisions: %+v", f.note.resolved)
++	calls("resolve managedrun:run-2:T01:29, notify managedrun:run-2:T01:30, resolve managedrun:run-2:run:held:30, resolve managedrun:run-2:T01:30")
++}
++
++// On AO's own store: the daemon starts again while a worker's question is open
++// and its session waits for nobody. The notification stays, is not raised a
++// second time and is closed with the answer. It is there again after a hold of
++// the task took its place, and the session's own notification is another
++// matter (B12 F89).
++func TestServiceNoticesOutliveARestart(t *testing.T) {
++	ctx := context.Background()
++	db := sqlitetest.MustOpenAt(t, t.TempDir())
++	now := time.Now().UTC().Truncate(time.Second)
++	if err := db.UpsertProject(ctx, domain.ProjectRecord{ID: "mer", Path: t.TempDir(), RegisteredAt: now}); err != nil {
++		t.Fatal(err)
++	}
++	sess, err := db.CreateSession(ctx, domain.SessionRecord{ProjectID: "mer", Kind: domain.KindWorker, Harness: domain.HarnessCodex,
++		Activity: domain.Activity{State: domain.ActivityIdle, LastActivityAt: now}, CreatedAt: now, UpdatedAt: now})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pr := fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseRunning},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateIntegrated, Attempt: strings.TrimPrefix(string(sess.ID), "mer-"), LastSeq: 9, DecideSince: 7,
++			OpenIssues: []fact.OpenIssue{{Text: "up or even?", Decide: true}}}}}
++	var f fixture
++	var mgr *notify.Manager
++	start := func() {
++		t.Helper()
++		mgr = notify.New(notify.Deps{Store: db})
++		if err := mgr.Reconcile(ctx); err != nil {
++			t.Fatal(err)
++		}
++		f = newFixture(t)
++		f.svc.d.Notify = mgr
++		f.svc.adoptNotices(ctx, []fact.RunView{pr.Run})
++	}
++	look := func(when, want string) {
++		t.Helper()
++		f.svc.syncNotices(ctx, pr)
++		recs, err := db.ListNotifications(ctx, domain.NotificationListUnresolved, time.Time{}, "", 10)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var got []string
++		for _, r := range recs {
++			got = append(got, string(r.Status)+" "+r.SourceKey)
++		}
++		if slices.Sort(got); strings.Join(got, ", ") != want {
++			t.Fatalf("%s: open %q, want %q", when, got, want)
++		}
++	}
++	const asked, held = "unread managedrun:run-1:T01:decide:7", "unread managedrun:run-1:T01:12"
++	start()
++	look("asked", asked)
++	first, err := db.ListNotifications(ctx, domain.NotificationListAll, time.Time{}, "", 10)
++	if err != nil || len(first) != 1 {
++		t.Fatalf("%+v %v", first, err)
++	}
++	start()
++	look("after a restart", asked)
++	if all, err := db.ListNotifications(ctx, domain.NotificationListAll, time.Time{}, "", 10); err != nil || len(all) != 1 || all[0].ID != first[0].ID {
++		t.Fatalf("raised again: %+v %v", all, err)
++	}
++	// The session waits for the user itself, and goes on.
++	own := ports.NotificationIntent{Type: domain.NotificationNeedsInput, SessionID: sess.ID, ProjectID: "mer", CreatedAt: now}
++	if err := mgr.Notify(ctx, own); err != nil {
++		t.Fatal(err)
++	}
++	look("the session waits as well", "unread , "+asked)
++	if err := mgr.Resolve(ctx, ports.NotificationResolution{Type: domain.NotificationNeedsInput, SessionID: sess.ID}); err != nil {
++		t.Fatal(err)
++	}
++	look("the session goes on", asked)
++	// A hold takes its place, over a restart too, and gives it back.
++	pr.Tasks[0].State, pr.Tasks[0].LastSeq = fact.StateHeld, 12
++	start()
++	look("held", held)
++	pr.Tasks[0].State = fact.StateImplementing
++	look("let go on", asked)
++	// Dismissed is not answered: it does not come back with a restart.
++	if _, err := db.ClearAllNotifications(ctx); err != nil {
++		t.Fatal(err)
++	}
++	start()
++	look("dismissed", "")
++	pr.Tasks[0].DecideSince, pr.Tasks[0].OpenIssues[0].Answer = 0, "even"
++	look("answered", "")
++	// The worker asks something else: that is told.
++	pr.Tasks[0].DecideSince, pr.Tasks[0].OpenIssues = 20, []fact.OpenIssue{{Text: "short names?", Decide: true}}
++	look("asked again", "unread managedrun:run-1:T01:decide:20")
++	// The run ended just before the daemon did.
++	pr.Run.Cancelled, pr.Run.Phase = true, fact.PhaseCancelled
++	start()
++	if recs, err := db.ListNotifications(ctx, domain.NotificationListUnresolved, time.Time{}, "", 10); err != nil || len(recs) != 0 {
++		t.Fatalf("open after the run ended: %+v %v", recs, err)
++	}
++}
++
++func TestDecisionOf(t *testing.T) {
++	for source, want := range map[string][2]string{
++		"managedrun:run-1:T01:7":        {"run-1", "T01"},
++		"managedrun:run-1:T01:decide:7": {"run-1", "T01"},
++		"managedrun:run-1:run:apply:20": {"run-1", runNoticeKey},
++		"managedrun:run-1:run:held:30":  {"run-1", runNoticeKey},
++		"managedrun:run-1:run:7":        {"run-1", "run"}, // a task with that name
++		"managedrun:run-1:run:decide:7": {"run-1", "run"},
++		"managedrun:":                   {"", ""},
++	} {
++		if run, key := decisionOf(source); run != want[0] || key != want[1] {
++			t.Errorf("%s: %s %s, want %v", source, run, key, want)
++		}
++	}
++}
++
++// openNotifier knows which notifications are open, like notify.Manager.
++type openNotifier struct {
++	replacingNotifier
++	open []domain.NotificationRecord
++	err  error
++}
++
++func (n openNotifier) OpenOfSource(_ context.Context, prefix string) ([]domain.NotificationRecord, error) {
++	var out []domain.NotificationRecord
++	for _, r := range n.open {
++		if strings.HasPrefix(r.SourceKey, prefix) {
++			out = append(out, r)
++		}
++	}
++	return out, n.err
++}
++
++// When the daemon starts, the notifications that are open from before are the
++// service's to close: at once those of a run that ended or is not known, with
++// the first look at the run those whose decision is gone (B12 F89).
++func TestServiceClosesStaleNoticesAtStart(t *testing.T) {
++	st := memStores()
++	f := newFixtureWith(t, st)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	create := func(id string) {
++		t.Helper()
++		if _, err := f.svc.Create(ctx, CreateInput{RunID: id, ProjectID: "mer", Plan: f.plan(t)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	create("run-2")
++	if _, err := f.svc.Command(ctx, "run-2", Command{CommandID: "c1", Type: CmdCancel}); err != nil {
++		t.Fatal(err)
++	}
++	create("run-1")
++	rec := func(source string) domain.NotificationRecord {
++		return domain.NotificationRecord{SourceKey: source, SessionID: "mer-1", Type: domain.NotificationNeedsInput}
++	}
++	again := newFixtureWith(t, st)
++	on := openNotifier{replacingNotifier: replacingNotifier{&notifier{}}, open: []domain.NotificationRecord{rec("managedrun:run-1:T01:5"), rec("managedrun:run-2:run:apply:9"), rec("managedrun:gone:T01:decide:3"), rec("review_run:1")}}
++	again.svc.d.Notify = on
++	done := again.svc.Start(ctx)
++	want := []string{"resolve managedrun:gone:T01:decide:3", "resolve managedrun:run-1:T01:5", "resolve managedrun:run-2:run:apply:9"}
++	deadline := time.Now().Add(time.Minute)
++	for {
++		on.mu.Lock()
++		got := slices.Sorted(slices.Values(on.calls))
++		on.mu.Unlock()
++		if slices.Equal(got, want) {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("calls %v, want %v", got, want)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	cancel()
++	<-done
++}
++
++// The open notifications of a run are taken up as they are: the same decision
++// is not told again, one that changed replaces its notification, and of two for
++// one decision the older is closed. A look at the run that came first is newer
++// than anything from before the start (B12 F89).
++func TestServiceTakesUpOpenNotices(t *testing.T) {
++	ctx := context.Background()
++	rec := func(source string) domain.NotificationRecord {
++		return domain.NotificationRecord{SourceKey: source, SessionID: "mer-att-1", Type: domain.NotificationNeedsInput}
++	}
++	held := fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseWaiting},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateHeld, Attempt: "att-1", LastSeq: 7}}}
++	for name, tt := range map[string]struct {
++		open         []string
++		looked, fail bool
++		want         string
++	}{
++		"the same decision":    {open: []string{"managedrun:run-1:T01:7"}},
++		"another one now":      {open: []string{"managedrun:run-1:T01:5"}, want: "replace managedrun:run-1:T01:5, notify managedrun:run-1:T01:7"},
++		"two for one decision": {open: []string{"managedrun:run-1:T01:5", "managedrun:run-1:T01:7"}, want: "replace managedrun:run-1:T01:5"},
++		"also the run's":       {open: []string{"managedrun:run-1:run:held:6", "managedrun:run-1:T01:7"}, want: "resolve managedrun:run-1:run:held:6"},
++		"looked at before":     {open: []string{"managedrun:run-1:T01:5"}, looked: true, want: "notify managedrun:run-1:T01:7, replace managedrun:run-1:T01:5"},
++		"told before":          {open: []string{"managedrun:run-1:T01:7"}, looked: true, want: "notify managedrun:run-1:T01:7"},
++		"not readable":         {open: []string{"managedrun:run-1:T01:5"}, fail: true, want: "notify managedrun:run-1:T01:7"},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := newFixture(t)
++			on := openNotifier{replacingNotifier: replacingNotifier{f.note}}
++			for _, s := range tt.open {
++				on.open = append(on.open, rec(s))
++			}
++			if tt.fail {
++				on.err = errors.New("disk full")
++			}
++			f.svc.d.Notify = on
++			if tt.looked {
++				f.svc.syncNotices(ctx, held)
++			}
++			f.svc.adoptNotices(ctx, []fact.RunView{held.Run})
++			f.svc.syncNotices(ctx, held)
++			if got := strings.Join(f.note.calls, ", "); got != tt.want {
++				t.Fatalf("calls %s, want %s", got, tt.want)
++			}
++		})
++	}
++	// Either end of a run closes what is left of it.
++	for name, run := range map[string]fact.RunView{"applied": {ID: "run-1", Applied: true}, "cancelled": {ID: "run-1", Cancelled: true}} {
++		f := newFixture(t)
++		f.svc.d.Notify = openNotifier{replacingNotifier: replacingNotifier{f.note}, open: []domain.NotificationRecord{rec("managedrun:run-1:T01:decide:7")}}
++		f.svc.adoptNotices(ctx, []fact.RunView{run})
++		if got := strings.Join(f.note.calls, ", "); got != "resolve managedrun:run-1:T01:decide:7" {
++			t.Fatalf("%s: calls %s", name, got)
++		}
+ 	}
+ }
+diff --git a/backend/internal/storage/sqlite/gen/notifications.sql.go b/backend/internal/storage/sqlite/gen/notifications.sql.go
+index 7fd36b3b4c..184218f146 100644
+--- a/backend/internal/storage/sqlite/gen/notifications.sql.go
++++ b/backend/internal/storage/sqlite/gen/notifications.sql.go
+@@ -133,6 +133,7 @@ const deleteDismissedSessionNotificationsByType = `-- name: DeleteDismissedSessi
+ DELETE FROM notifications
+ WHERE session_id = ?1
+   AND type = ?2
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NOT NULL
+ `
+@@ -152,6 +153,21 @@ func (q *Queries) DeleteDismissedSessionNotificationsByType(ctx context.Context,
+ 	return result.RowsAffected()
+ }
+ 
++const deleteDismissedSourceNotification = `-- name: DeleteDismissedSourceNotification :execrows
++DELETE FROM notifications
++WHERE source_key = ?
++  AND resolved_at IS NULL
++  AND dismissed_at IS NOT NULL
++`
++
++func (q *Queries) DeleteDismissedSourceNotification(ctx context.Context, sourceKey string) (int64, error) {
++	result, err := q.db.ExecContext(ctx, deleteDismissedSourceNotification, sourceKey)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected()
++}
++
+ const deleteResolvedDismissedNotifications = `-- name: DeleteResolvedDismissedNotifications :execrows
+ DELETE FROM notifications
+ WHERE dismissed_at IS NOT NULL
+@@ -169,9 +185,27 @@ func (q *Queries) DeleteResolvedDismissedNotifications(ctx context.Context) (int
+ 	return result.RowsAffected()
+ }
+ 
++const deleteResolvedSourceNotification = `-- name: DeleteResolvedSourceNotification :execrows
++DELETE FROM notifications
++WHERE source_key = ?
++  AND type = 'needs_input'
++  AND resolved_at IS NOT NULL
++`
++
++// A source that raises its decision again (it was told of something else
++// meanwhile) gets a new row: the closed one would swallow it.
++func (q *Queries) DeleteResolvedSourceNotification(ctx context.Context, sourceKey string) (int64, error) {
++	result, err := q.db.ExecContext(ctx, deleteResolvedSourceNotification, sourceKey)
++	if err != nil {
++		return 0, err
++	}
++	return result.RowsAffected()
++}
++
+ const deleteStaleDismissedNeedsInputNotifications = `-- name: DeleteStaleDismissedNeedsInputNotifications :execrows
+ DELETE FROM notifications
+ WHERE type = 'needs_input'
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NOT NULL
+   AND session_id IN (
+@@ -264,6 +298,7 @@ FROM notifications
+ WHERE session_id = ?
+   AND type = ?
+   AND pr_url = ?
++  AND source_key = ''
+   AND (status = 'unread' OR resolved_at IS NULL)
+ LIMIT 1
+ `
+@@ -396,6 +431,52 @@ func (q *Queries) ListOpenReadyToMergeNotifications(ctx context.Context) ([]Noti
+ 	return items, nil
+ }
+ 
++const listOpenSourceNotifications = `-- name: ListOpenSourceNotifications :many
++SELECT id, session_id, project_id, pr_url, type, title, body, status, created_at, resolved_at, dismissed_at, source_key
++FROM notifications
++WHERE type = 'needs_input'
++  AND source_key <> ''
++  AND resolved_at IS NULL
++ORDER BY created_at, id
++`
++
++// Dismissed rows are listed too: they are still the open decision's.
++func (q *Queries) ListOpenSourceNotifications(ctx context.Context) ([]Notification, error) {
++	rows, err := q.db.QueryContext(ctx, listOpenSourceNotifications)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	items := []Notification{}
++	for rows.Next() {
++		var i Notification
++		if err := rows.Scan(
++			&i.ID,
++			&i.SessionID,
++			&i.ProjectID,
++			&i.PRURL,
++			&i.Type,
++			&i.Title,
++			&i.Body,
++			&i.Status,
++			&i.CreatedAt,
++			&i.ResolvedAt,
++			&i.DismissedAt,
++			&i.SourceKey,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Close(); err != nil {
++		return nil, err
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
+ const listUnreadNotificationsPage = `-- name: ListUnreadNotificationsPage :many
+ SELECT id, session_id, project_id, pr_url, type, title, body, status, created_at, resolved_at, dismissed_at, source_key
+ FROM notifications
+@@ -613,6 +694,7 @@ UPDATE notifications
+ SET resolved_at = ?1
+ WHERE session_id = ?2
+   AND type = ?3
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NULL
+ RETURNING id, session_id, project_id, pr_url, type, title, body, status, created_at, resolved_at, dismissed_at, source_key
+@@ -624,6 +706,8 @@ type ResolveSessionNotificationsByTypeParams struct {
+ 	Type       domain.NotificationType
+ }
+ 
++// A row with a source key is its source's to close, not the session's: the
++// decision it tells of stays open when the session moves on.
+ func (q *Queries) ResolveSessionNotificationsByType(ctx context.Context, arg ResolveSessionNotificationsByTypeParams) ([]Notification, error) {
+ 	rows, err := q.db.QueryContext(ctx, resolveSessionNotificationsByType, arg.ResolvedAt, arg.SessionID, arg.Type)
+ 	if err != nil {
+@@ -660,10 +744,61 @@ func (q *Queries) ResolveSessionNotificationsByType(ctx context.Context, arg Res
+ 	return items, nil
+ }
+ 
++const resolveSourceNotification = `-- name: ResolveSourceNotification :many
++UPDATE notifications
++SET resolved_at = ?1
++WHERE source_key = ?2
++  AND resolved_at IS NULL
++  AND dismissed_at IS NULL
++RETURNING id, session_id, project_id, pr_url, type, title, body, status, created_at, resolved_at, dismissed_at, source_key
++`
++
++type ResolveSourceNotificationParams struct {
++	ResolvedAt sql.NullTime
++	SourceKey  string
++}
++
++func (q *Queries) ResolveSourceNotification(ctx context.Context, arg ResolveSourceNotificationParams) ([]Notification, error) {
++	rows, err := q.db.QueryContext(ctx, resolveSourceNotification, arg.ResolvedAt, arg.SourceKey)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	items := []Notification{}
++	for rows.Next() {
++		var i Notification
++		if err := rows.Scan(
++			&i.ID,
++			&i.SessionID,
++			&i.ProjectID,
++			&i.PRURL,
++			&i.Type,
++			&i.Title,
++			&i.Body,
++			&i.Status,
++			&i.CreatedAt,
++			&i.ResolvedAt,
++			&i.DismissedAt,
++			&i.SourceKey,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, i)
++	}
++	if err := rows.Close(); err != nil {
++		return nil, err
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
+ const resolveStaleNeedsInputNotifications = `-- name: ResolveStaleNeedsInputNotifications :many
+ UPDATE notifications
+ SET resolved_at = ?1
+ WHERE type = 'needs_input'
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NULL
+   AND session_id IN (
+@@ -676,7 +811,8 @@ RETURNING id, session_id, project_id, pr_url, type, title, body, status, created
+ 
+ // Restart reconciliation: a resolution transition observed while the daemon was
+ // down never reaches lifecycle, so open rows are re-checked against the durable
+-// session/PR facts on startup.
++// session/PR facts on startup. Rows with a source key are left to their source:
++// what the session does says nothing of the decision they tell of.
+ func (q *Queries) ResolveStaleNeedsInputNotifications(ctx context.Context, resolvedAt sql.NullTime) ([]Notification, error) {
+ 	rows, err := q.db.QueryContext(ctx, resolveStaleNeedsInputNotifications, resolvedAt)
+ 	if err != nil {
+diff --git a/backend/internal/storage/sqlite/queries/notifications.sql b/backend/internal/storage/sqlite/queries/notifications.sql
+index 9d2c4216e3..8998b1f63d 100644
+--- a/backend/internal/storage/sqlite/queries/notifications.sql
++++ b/backend/internal/storage/sqlite/queries/notifications.sql
+@@ -76,11 +76,14 @@ SET status = 'read'
+ WHERE status = 'unread'
+   AND dismissed_at IS NULL;
+ 
++-- A row with a source key is its source's to close, not the session's: the
++-- decision it tells of stays open when the session moves on.
+ -- name: ResolveSessionNotificationsByType :many
+ UPDATE notifications
+ SET resolved_at = sqlc.arg(resolved_at)
+ WHERE session_id = sqlc.arg(session_id)
+   AND type = sqlc.arg(type)
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NULL
+ RETURNING *;
+@@ -91,9 +94,41 @@ RETURNING *;
+ DELETE FROM notifications
+ WHERE session_id = sqlc.arg(session_id)
+   AND type = sqlc.arg(type)
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NOT NULL;
+ 
++-- name: ResolveSourceNotification :many
++UPDATE notifications
++SET resolved_at = sqlc.arg(resolved_at)
++WHERE source_key = sqlc.arg(source_key)
++  AND resolved_at IS NULL
++  AND dismissed_at IS NULL
++RETURNING *;
++
++-- name: DeleteDismissedSourceNotification :execrows
++DELETE FROM notifications
++WHERE source_key = ?
++  AND resolved_at IS NULL
++  AND dismissed_at IS NOT NULL;
++
++-- A source that raises its decision again (it was told of something else
++-- meanwhile) gets a new row: the closed one would swallow it.
++-- name: DeleteResolvedSourceNotification :execrows
++DELETE FROM notifications
++WHERE source_key = ?
++  AND type = 'needs_input'
++  AND resolved_at IS NOT NULL;
++
++-- Dismissed rows are listed too: they are still the open decision's.
++-- name: ListOpenSourceNotifications :many
++SELECT *
++FROM notifications
++WHERE type = 'needs_input'
++  AND source_key <> ''
++  AND resolved_at IS NULL
++ORDER BY created_at, id;
++
+ -- name: ResolvePRNotificationsByType :many
+ UPDATE notifications
+ SET resolved_at = sqlc.arg(resolved_at)
+@@ -122,11 +157,13 @@ WHERE type = 'ready_to_merge'
+ 
+ -- Restart reconciliation: a resolution transition observed while the daemon was
+ -- down never reaches lifecycle, so open rows are re-checked against the durable
+--- session/PR facts on startup.
++-- session/PR facts on startup. Rows with a source key are left to their source:
++-- what the session does says nothing of the decision they tell of.
+ -- name: ResolveStaleNeedsInputNotifications :many
+ UPDATE notifications
+ SET resolved_at = sqlc.arg(resolved_at)
+ WHERE type = 'needs_input'
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NULL
+   AND session_id IN (
+@@ -139,6 +176,7 @@ RETURNING *;
+ -- name: DeleteStaleDismissedNeedsInputNotifications :execrows
+ DELETE FROM notifications
+ WHERE type = 'needs_input'
++  AND source_key = ''
+   AND resolved_at IS NULL
+   AND dismissed_at IS NOT NULL
+   AND session_id IN (
+@@ -153,6 +191,7 @@ FROM notifications
+ WHERE session_id = ?
+   AND type = ?
+   AND pr_url = ?
++  AND source_key = ''
+   AND (status = 'unread' OR resolved_at IS NULL)
+ LIMIT 1;
+ 
+diff --git a/backend/internal/storage/sqlite/store/notification_store.go b/backend/internal/storage/sqlite/store/notification_store.go
+index 44b006b99b..be8bb4ab69 100644
+--- a/backend/internal/storage/sqlite/store/notification_store.go
++++ b/backend/internal/storage/sqlite/store/notification_store.go
+@@ -5,6 +5,8 @@ import (
+ 	"database/sql"
+ 	"errors"
+ 	"fmt"
++	"slices"
++	"strings"
+ 	"time"
+ 
+ 	moderncsqlite "modernc.org/sqlite"
+@@ -26,8 +28,14 @@ func (s *Store) CreateNotification(ctx context.Context, rec domain.NotificationR
+ 	defer s.writeMu.Unlock()
+ 	if existing, ok, err := s.getNotificationByDedupe(ctx, rec); err != nil {
+ 		return domain.NotificationRecord{}, false, err
+-	} else if ok {
++	} else if ok && !existing.Resolved() {
+ 		return existing, false, nil
++	} else if ok {
++		// Only the row of a source is found closed: it raises the same
++		// decision again.
++		if _, err := s.qw.DeleteResolvedSourceNotification(ctx, rec.SourceKey); err != nil {
++			return domain.NotificationRecord{}, false, fmt.Errorf("replace closed notification of %s: %w", rec.SourceKey, err)
++		}
+ 	}
+ 	row, err := s.qw.CreateNotification(ctx, gen.CreateNotificationParams{
+ 		ID:        rec.ID,
+@@ -126,8 +134,41 @@ func (s *Store) CountUnresolvedNotifications(ctx context.Context) (int64, error)
+ 	return count, nil
+ }
+ 
++// ResolveSourceNotification closes the open notification a source raised and
++// returns the row it changed; none when it is closed or was dismissed.
++func (s *Store) ResolveSourceNotification(ctx context.Context, sourceKey string, at time.Time) ([]domain.NotificationRecord, error) {
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	var rows []gen.Notification
++	err := s.inTx(ctx, "resolve source notification", func(q *gen.Queries) error {
++		var err error
++		if rows, err = q.ResolveSourceNotification(ctx, gen.ResolveSourceNotificationParams{ResolvedAt: nullTime(at), SourceKey: sourceKey}); err != nil {
++			return err
++		}
++		_, err = q.DeleteDismissedSourceNotification(ctx, sourceKey)
++		return err
++	})
++	if err != nil {
++		return nil, fmt.Errorf("resolve source notification %s: %w", sourceKey, err)
++	}
++	return notificationsFromGen(rows), nil
++}
++
++// ListOpenSourceNotifications returns the open needs-input notifications whose
++// source key starts with prefix, oldest first. Dismissed ones are among them:
++// the decision they tell of is open all the same.
++func (s *Store) ListOpenSourceNotifications(ctx context.Context, prefix string) ([]domain.NotificationRecord, error) {
++	rows, err := s.qr.ListOpenSourceNotifications(ctx)
++	if err != nil {
++		return nil, fmt.Errorf("list open source notifications: %w", err)
++	}
++	rows = slices.DeleteFunc(rows, func(r gen.Notification) bool { return !strings.HasPrefix(r.SourceKey, prefix) })
++	return notificationsFromGen(rows), nil
++}
++
+ // ResolveSessionNotifications marks every open notification of one type on a
+-// session resolved and returns the rows it changed.
++// session resolved and returns the rows it changed. Those of a source are not
++// among them (ResolveSourceNotification).
+ func (s *Store) ResolveSessionNotifications(
+ 	ctx context.Context,
+ 	id domain.SessionID,
+@@ -195,7 +236,8 @@ func (s *Store) ResolvePRNotifications(
+ // ReconcileResolvedNotifications closes open notifications whose resolving
+ // transition happened while the daemon was down, by re-reading the durable
+ // session and PR facts. Without it a restart can strand a needs-input row in
+-// the unresolved list forever.
++// the unresolved list forever. The rows of a source are the source's to
++// reconcile (ListOpenSourceNotifications).
+ //
+ // Ready-to-merge is judged in Go rather than SQL: readiness is more than
+ // open/closed, and the SCM observer persists PR facts before it asks lifecycle
+diff --git a/backend/internal/storage/sqlite/store/notification_store_test.go b/backend/internal/storage/sqlite/store/notification_store_test.go
+index b71fcae781..e1f4f0608c 100644
+--- a/backend/internal/storage/sqlite/store/notification_store_test.go
++++ b/backend/internal/storage/sqlite/store/notification_store_test.go
+@@ -3,6 +3,8 @@ package store_test
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -681,3 +683,100 @@ func TestNotificationStore_MarkNotificationsReadOnlyTouchesGivenIDs(t *testing.T
+ 		t.Fatalf("unread count = %d err=%v, want 1 (ntf_3 must stay reachable)", count, err)
+ 	}
+ }
++
++// The needs-input notification of a source is closed by that source alone:
++// neither the session that goes on nor a restart closes it, or forgets that it
++// was dismissed, and it does not stand in for the session's own (B12 F89).
++func TestNotificationStore_SourceNotificationsAreTheirSourcesToClose(t *testing.T) {
++	s := newTestStore(t)
++	ctx := context.Background()
++	seedProject(t, s, "mer")
++	rec := sampleRecord("mer")
++	rec.Activity.State = domain.ActivityIdle
++	sess, err := s.CreateSession(ctx, rec)
++	if err != nil {
++		t.Fatalf("CreateSession: %v", err)
++	}
++	now := time.Now().UTC().Truncate(time.Second)
++	n := 0
++	create := func(typ domain.NotificationType, source string) bool {
++		t.Helper()
++		n++
++		_, inserted, err := s.CreateNotification(ctx, domain.NotificationRecord{ID: fmt.Sprintf("ntf_%d", n), SessionID: sess.ID, ProjectID: sess.ProjectID,
++			Type: typ, Title: "x", Status: domain.NotificationUnread, CreatedAt: now.Add(time.Duration(n) * time.Second), SourceKey: source})
++		if err != nil {
++			t.Fatalf("CreateNotification %s: %v", source, err)
++		}
++		return inserted
++	}
++	open := func(prefix string) string {
++		t.Helper()
++		recs, err := s.ListOpenSourceNotifications(ctx, prefix)
++		if err != nil {
++			t.Fatalf("ListOpenSourceNotifications: %v", err)
++		}
++		var ids []string
++		for _, r := range recs {
++			ids = append(ids, r.ID+" "+r.SourceKey)
++		}
++		return strings.Join(ids, ", ")
++	}
++	if !create(domain.NotificationNeedsInput, "run:1") || !create(domain.NotificationNeedsInput, "run:2") || create(domain.NotificationNeedsInput, "run:1") {
++		t.Fatal("one row for each source")
++	}
++	if !create(domain.NotificationNeedsInput, "") {
++		t.Fatal("the session's own notification was taken for the source's")
++	}
++	if create(domain.NotificationNeedsInput, "") {
++		t.Fatal("the session's own notification came twice")
++	}
++	if !create(domain.NotificationReviewCompleted, "run:3") {
++		t.Fatal("review result")
++	}
++	resolved, err := s.ResolveSessionNotifications(ctx, sess.ID, domain.NotificationNeedsInput, now)
++	if err != nil || len(resolved) != 1 || resolved[0].SourceKey != "" {
++		t.Fatalf("resolved with the session: %+v %v", resolved, err)
++	}
++	if got := open("run:"); got != "ntf_1 run:1, ntf_2 run:2" {
++		t.Fatalf("open %s", got)
++	}
++	if got := open("run:2"); got != "ntf_2 run:2" {
++		t.Fatalf("open %s", got)
++	}
++	if _, ok, err := s.DeleteNotification(ctx, "ntf_1"); err != nil || !ok {
++		t.Fatalf("DeleteNotification: %v %v", ok, err)
++	}
++	if _, err := s.ResolveSessionNotifications(ctx, sess.ID, domain.NotificationNeedsInput, now); err != nil {
++		t.Fatal(err)
++	}
++	if resolved, err := s.ReconcileResolvedNotifications(ctx, now); err != nil || len(resolved) != 0 {
++		t.Fatalf("closed by a restart: %+v %v", resolved, err)
++	}
++	if got := open("run:"); got != "ntf_1 run:1, ntf_2 run:2" {
++		t.Fatalf("open after a restart: %s", got)
++	}
++	if create(domain.NotificationNeedsInput, "run:1") {
++		t.Fatal("a dismissed one came back while its decision is open")
++	}
++	for source, want := range map[string]int{"run:1": 0, "run:2": 1, "run:4": 0} { // run:1 is dismissed: nothing to tell of
++		if resolved, err := s.ResolveSourceNotification(ctx, source, now); err != nil || len(resolved) != want {
++			t.Fatalf("resolve %s: %+v %v", source, resolved, err)
++		}
++	}
++	if resolved, err := s.ResolveSourceNotification(ctx, "run:2", now.Add(time.Hour)); err != nil || len(resolved) != 0 {
++		t.Fatalf("closed twice: %+v %v", resolved, err)
++	}
++	if got := open(""); got != "" {
++		t.Fatalf("open at last: %s", got)
++	}
++	// Raised again: a new notification. A result is told once for ever.
++	if !create(domain.NotificationNeedsInput, "run:1") || !create(domain.NotificationNeedsInput, "run:2") {
++		t.Fatal("not raised again")
++	}
++	if create(domain.NotificationReviewCompleted, "run:3") {
++		t.Fatal("a review result came twice")
++	}
++	if all, err := s.ListNotifications(ctx, domain.NotificationListUnresolved, time.Time{}, "", 10); err != nil || len(all) != 2 {
++		t.Fatalf("%+v %v", all, err)
++	}
++}
