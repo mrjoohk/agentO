@@ -99,6 +99,13 @@ scripts\b16_verify_windows.cmd
 
 같은 방식의 스크립트가 b17·b18·b19·b24·b36까지 있다(`scripts\b<번호>_verify_windows.cmd`, 로그는 같은 이름의 `.log`). 그 뒤의 AO patch는 스크립트를 따로 만들지 않고 바뀐 패키지의 시험을 직접 돌려 `rd/evaluation_plan.md` 6.x에 적는다. 누적 patch 전체는 Git Bash에서 `scripts/package_check.sh <기준 commit> <확인한 tree의 commit>`으로 확인한다: 기준 commit에 patch를 순서대로 적용해 확인한 tree와 같은지 보고, `ao.exe`를 빌드하고, 서비스·HTTP 시험을 돌린다(약 10분).
 
+AO v0.16.2 기준(브랜치 `v0.16.2`)의 전체 회귀는 하나로 한다. 작업 트리와 의존성을 `%TEMP%\ao-regress-v0162`에 스스로 만들고, 실패한 시험은 손대지 않은 v0.16.2에서도 돌려 견준다(CL-200):
+
+```bat
+cd /d K:\01.workspace\AI_workspace\agentO\managedrun
+scripts\v0162_verify_windows.cmd
+```
+
 관리 실행 전체 흐름(E2E)만 자세히 보려면:
 
 ```bat
