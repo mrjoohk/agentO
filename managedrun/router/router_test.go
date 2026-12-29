@@ -212,6 +212,14 @@ func TestBriefContainsFailures(t *testing.T) {
 	if !strings.Contains(r.Text, "완료 보고 요청") || strings.Contains(r.Text, "수정 지시") {
 		t.Fatal("report request brief")
 	}
+	// A turn that ended by itself is done working; one that was cut short is not
+	// (B12 F87). No worker is to let a command hang.
+	const stop = "코드는 더 바꾸지 말고 보고만 남겨라"
+	cut := BuildRepairBrief(BriefInput{Action: fact.ActRequestReport, RunID: "r1", TaskID: "T01", AttemptID: "a1", RulesDigest: "d", Interrupted: true})
+	if !strings.Contains(r.Text, stop) || strings.Contains(cut.Text, stop) || !strings.Contains(cut.Text, "남은 일을 마저 끝낸 뒤") ||
+		!strings.Contains(cut.Text, CommandRule) || !strings.Contains(b.Text, CommandRule) || strings.Contains(r.Text, CommandRule) {
+		t.Fatalf("a turn that was cut short:\n%s\none that ended:\n%s", cut.Text, r.Text)
+	}
 }
 
 func TestDecideHandoff(t *testing.T) {

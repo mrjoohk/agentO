@@ -68,6 +68,9 @@ type BriefInput struct {
 	// owner has to decide, and OpenIssues what else it has left open.
 	OwnerDecisions []string
 	OpenIssues     []string
+	// Interrupted is for a report request: the turn was cut short in its
+	// session, so the worker is to finish its work first (B12 F87).
+	Interrupted bool
 }
 
 // WriteOpenIssues renders the sections of a worker instruction about what it
@@ -290,6 +293,11 @@ open_issues는 소유자가 최종 패키지에서 그대로 읽는다. owner_de
 // say which window it may use.
 const NoDesktopRule = "사용자의 브라우저와 데스크톱을 열거나 조작하지 마라(브라우저 스킬, Computer Use, Chrome 연결 포함). 화면은 저장소의 시험이나 창을 띄우지 않는 도구로 확인하고, 확인하지 못한 것은 open_issues에 적어라."
 
+// CommandRule keeps a worker's command from using up its turn (B12 F87). The
+// two that did waited for input and ran an endless loop, each under the ten
+// minutes its CLI gives a command.
+const CommandRule = "입력을 기다리는 명령(파일 없이 부른 `cat`, 답을 묻는 프로그램, 편집기)을 쓰지 마라. 직접 쓴 스크립트, 반복·성능 시험, 서버처럼 끝나지 않을 수 있는 명령에는 예상 시간의 몇 배쯤 되는 짧은 시간 한도를 걸고, 띄운 서버는 쓴 뒤 멈춰라. 한도에 걸린 명령은 그대로 다시 돌리지 말고 까닭부터 찾아라."
+
 // BuildRepairBrief writes the brief. Sections and list order are fixed; if
 // the text exceeds MaxBriefBytes, log tails shrink first, then messages,
 // then minor findings and what other tasks left, and an omission note is added.
@@ -431,7 +439,12 @@ func renderBrief(in BriefInput, truncated bool) string {
 	if in.Action == fact.ActRequestReport {
 		w("# 완료 보고 요청 (AO managed run)\n\n")
 		w("- Run: %s · Task: %s · Attempt: %s\n\n", in.RunID, in.TaskID, in.AttemptID)
-		w("완료 보고 없이 작업이 끝났다. 코드는 더 바꾸지 말고 보고만 남겨라.\n\n")
+		if in.Interrupted {
+			w("완료 보고 전에 이전 turn이 세션에서 멈춰졌다. 작업 트리에 남은 변경을 확인하고, 처음 지시의 목표·변경 허용 범위·규칙대로 남은 일을 마저 끝낸 뒤 보고해라. 그 사이 소유자가 이 세션에서 한 말이 있으면 그 범위 안에서 그 말을 따른다. "+
+				"끝나지 않던 명령이 있었으면 그대로 다시 돌리지 마라.\n\n%s\n\n", CommandRule)
+		} else {
+			w("완료 보고 없이 작업이 끝났다. 코드는 더 바꾸지 말고 보고만 남겨라.\n\n")
+		}
 		w("%s", WriteOpenIssues(in.OwnerDecisions, in.OpenIssues))
 		w("## 보고 형식\n%s\n", ReportFormat(in.RulesDigest))
 		return b.String()
@@ -462,7 +475,7 @@ func renderBrief(in BriefInput, truncated bool) string {
 	for _, s := range append(append([]string{}, in.WriteScope...), in.Extensions...) {
 		w("- `%s`\n", s)
 	}
-	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n%s\n\n", NoDesktopRule)
+	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n%s\n%s\n\n", NoDesktopRule, CommandRule)
 	w("%s", WritePassedOn(in.PassedOn, in.PassedOver))
 	if len(in.NewFailures) > 0 {
 		w("## 새로 실패한 시험 (기준선 대비)\n")

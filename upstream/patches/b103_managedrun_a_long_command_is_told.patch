@@ -1,0 +1,1212 @@
+diff --git a/backend/internal/adapters/managedrunsession/interrupt_test.go b/backend/internal/adapters/managedrunsession/interrupt_test.go
+index bc4f2b0456..3beea572c0 100644
+--- a/backend/internal/adapters/managedrunsession/interrupt_test.go
++++ b/backend/internal/adapters/managedrunsession/interrupt_test.go
+@@ -58,8 +58,12 @@ func TestInterruptTurnStopsTheInstructionsTurn(t *testing.T) {
+ 	if err := a.InterruptTurn(ctx, spec.AttemptID, "T01-a1:7"); err != nil || len(f.interrupts) != 2 {
+ 		t.Fatalf("interrupt: %v, interrupts %v", err, f.interrupts)
+ 	}
++	if out, _, err := a.PollRequest(ctx, spec.AttemptID, "start:T01-a1"); err != nil || out.Status != fact.ReportDone || out.Interrupted {
++		t.Fatalf("a turn that ended by itself: %+v, %v", out, err)
++	}
++	// Whoever stopped it, the engine learns that it was cut short (B12 F87).
+ 	out, done, err := a.PollRequest(ctx, spec.AttemptID, "T01-a1:7")
+-	if err != nil || !done || out.Status != fact.ReportNone {
++	if err != nil || !done || out.Status != fact.ReportNone || !out.Interrupted {
+ 		t.Fatalf("the interrupted turn: %+v done %v, %v", out, done, err)
+ 	}
+ }
+diff --git a/backend/internal/adapters/managedrunsession/session.go b/backend/internal/adapters/managedrunsession/session.go
+index 2398a30723..8588542ac9 100644
+--- a/backend/internal/adapters/managedrunsession/session.go
++++ b/backend/internal/adapters/managedrunsession/session.go
+@@ -580,6 +580,7 @@ func (a *Adapter) outcome(ctx context.Context, id domain.SessionID, turn domain.
+ 	if turn.StartedAt != nil && turn.CompletedAt != nil && turn.CompletedAt.After(*turn.StartedAt) {
+ 		out.DurationMS = turn.CompletedAt.Sub(*turn.StartedAt).Milliseconds()
+ 	}
++	out.Interrupted = turn.State == domain.TurnStateInterrupted
+ 	if turn.UsageLimit != nil {
+ 		out.Signal = "quota"
+ 		out.ResetAt = turn.UsageLimit.ResetsAt
+diff --git a/backend/internal/daemon/managedrun_wiring.go b/backend/internal/daemon/managedrun_wiring.go
+index 094c531dc9..e70bd8a590 100644
+--- a/backend/internal/daemon/managedrun_wiring.go
++++ b/backend/internal/daemon/managedrun_wiring.go
+@@ -414,40 +414,24 @@ func managedRunSessionRequests(store *sqlite.Store) func(context.Context, domain
+ }
+ 
+ // managedRunSessionProgress reads when a managed session's conversation last
+-// moved (B12 F40): the latest change of a message, an activity or a turn in
+-// its latest page. AO keeps that time while an agent writes or a command
+-// prints. Zero: the session has no conversation yet.
+-func managedRunSessionProgress(store *sqlite.Store) func(context.Context, domain.SessionID) (time.Time, error) {
+-	return func(ctx context.Context, session domain.SessionID) (time.Time, error) {
++// moved (B12 F40), the latest change of a message, an activity or a turn in
++// its latest page, and which command its turn waits for (B12 F87). AO keeps
++// that time while an agent writes or a command prints. Zero: the session has
++// no conversation yet.
++func managedRunSessionProgress(store *sqlite.Store) func(context.Context, domain.SessionID) (managedrunsvc.SessionProgress, error) {
++	return func(ctx context.Context, session domain.SessionID) (managedrunsvc.SessionProgress, error) {
+ 		conv, err := store.ConversationForSession(ctx, session)
+ 		if errors.Is(err, domain.ErrNoConversation) {
+-			return time.Time{}, nil
++			return managedrunsvc.SessionProgress{}, nil
+ 		}
+ 		if err != nil {
+-			return time.Time{}, err
++			return managedrunsvc.SessionProgress{}, err
+ 		}
+ 		snap, err := store.LoadConversationSnapshotPage(ctx, conv.ID, 0, managedRunRequestPage)
+ 		if err != nil {
+-			return time.Time{}, err
++			return managedrunsvc.SessionProgress{}, err
+ 		}
+-		var last time.Time
+-		moved := func(at time.Time) {
+-			if at.After(last) {
+-				last = at
+-			}
+-		}
+-		for _, m := range snap.Messages {
+-			moved(m.UpdatedAt)
+-		}
+-		for _, a := range snap.Activities {
+-			moved(a.UpdatedAt)
+-		}
+-		for _, t := range snap.Turns {
+-			if t.StartedAt != nil {
+-				moved(*t.StartedAt)
+-			}
+-		}
+-		return last, nil
++		return managedrunsvc.ProgressOf(snap.Messages, snap.Activities, snap.Turns), nil
+ 	}
+ }
+ 
+diff --git a/backend/internal/daemon/managedrun_wiring_test.go b/backend/internal/daemon/managedrun_wiring_test.go
+index 56da14578d..d36a9fc98c 100644
+--- a/backend/internal/daemon/managedrun_wiring_test.go
++++ b/backend/internal/daemon/managedrun_wiring_test.go
+@@ -126,8 +126,8 @@ func TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore(t *testing.T)
+ 		t.Fatalf("without a conversation: %+v %v", got, err)
+ 	}
+ 	progress := managedRunSessionProgress(store)
+-	if at, err := progress(ctx, session.ID); err != nil || !at.IsZero() {
+-		t.Fatalf("progress without a conversation: %v %v", at, err)
++	if p, err := progress(ctx, session.ID); err != nil || !p.Moved.IsZero() || p.Command != nil {
++		t.Fatalf("progress without a conversation: %+v %v", p, err)
+ 	}
+ 	conv, err := store.CreateConversation(ctx, "conv-att-1", domain.ConversationScopeSession, "mer", session.ID, now)
+ 	if err != nil {
+@@ -145,16 +145,35 @@ func TestManagedRunSessionRequestsReadsWaitingRequestsFromTheStore(t *testing.T)
+ 	}
+ 	// The conversation moved when its message came, and moves with what the
+ 	// agent does later (B12 F40).
+-	if at, err := progress(ctx, session.ID); err != nil || !at.Equal(now) {
+-		t.Fatalf("progress after the message: %v %v, want %v", at, err, now)
++	if p, err := progress(ctx, session.ID); err != nil || !p.Moved.Equal(now) || p.Command != nil {
++		t.Fatalf("progress after the message: %+v %v, want %v", p, err, now)
+ 	}
+ 	later := now.Add(7 * time.Minute)
++	// A command keeps its start however often its CLI shows it as running
++	// (B12 F87).
++	for _, at := range []time.Time{now.Add(time.Minute), now.Add(6 * time.Minute)} {
++		if err := store.UpsertActivity(ctx, conv.ID, "provider-turn-1", domain.ConversationActivity{ID: "a0", Kind: domain.ActivityKindCommand,
++			Status: domain.ActivityStatusRunning, Summary: "go build ./...", ProviderItemID: "item-0", Detail: []byte(`{"command":"go build ./... 2>&1"}`)}, at); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if p, err := progress(ctx, session.ID); err != nil || !p.Moved.Equal(now.Add(6*time.Minute)) || p.Command == nil || p.Command.Text != "go build ./... 2>&1" ||
++		!p.Command.Since.Equal(now.Add(time.Minute)) || !p.Command.Alone.Equal(now.Add(time.Minute)) {
++		t.Fatalf("progress while a command runs: %+v %+v %v", p, p.Command, err)
++	}
+ 	if err := store.UpsertActivity(ctx, conv.ID, "provider-turn-1", domain.ConversationActivity{ID: "a0", Kind: domain.ActivityKindCommand,
+ 		Status: domain.ActivityStatusCompleted, Summary: "go build ./...", ProviderItemID: "item-0"}, later); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if at, err := progress(ctx, session.ID); err != nil || !at.Equal(later) {
+-		t.Fatalf("progress after a command: %v %v, want %v", at, err, later)
++	if p, err := progress(ctx, session.ID); err != nil || !p.Moved.Equal(later) || p.Command != nil {
++		t.Fatalf("progress after a command: %+v %v, want %v", p, err, later)
++	}
++	// What the agent says moves the conversation too.
++	if err := store.SettleAssistantMessage(ctx, conv.ID, "item-9", "provider-turn-1", "the build is done", "words-1", later.Add(time.Minute)); err != nil {
++		t.Fatal(err)
++	}
++	if p, err := progress(ctx, session.ID); err != nil || !p.Moved.Equal(later.Add(time.Minute)) {
++		t.Fatalf("progress after the agent's words: %+v %v, want %v", p, err, later.Add(time.Minute))
+ 	}
+ 	offered := `{"command":"pip install requests","decisions":[{"id":"allow_once","label":"Allow once","kind":"allow"}]}`
+ 	for _, a := range []domain.ConversationActivity{
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index de5a0b8d06..f379a5c404 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -15817,8 +15817,10 @@ components:
+         kind:
+           description: 'approval or user_input: a request that waits for an answer.
+             quiet: the worker''s turn is open, asks nothing and has shown nothing
+-            new for 10 minutes. Empty for a request the latest part of the conversation
+-            does not show.'
++            new for 10 minutes. long_command: the turn waits for one command that
++            has run for 5 minutes, or for three times the run''s longest check when
++            that is more; the owner is notified once for each. Empty for a request
++            the latest part of the conversation does not show.'
+           type: string
+         requestId:
+           type: string
+@@ -15826,16 +15828,16 @@ components:
+           description: The AO session where the request is answered.
+           type: string
+         since:
+-          description: When the agent asked, or for quiet when the session last showed
+-            something; absent for a request the latest part of the conversation does
+-            not show.
++          description: When the agent asked, for quiet when the session last showed
++            something, or for long_command when the command started; absent for a
++            request the latest part of the conversation does not show.
+           format: date-time
+           type:
+           - "null"
+           - string
+         summary:
+           description: What was asked, on one line and cut at 200 characters; for
+-            quiet, that nothing is new.
++            quiet, that nothing is new; for long_command, the command.
+           type: string
+         taskId:
+           type: string
+@@ -19290,8 +19292,9 @@ components:
+         workerWaits:
+           description: 'Workers of the run to look at, in the order of the plan''s
+             tasks: requests that wait for the owner''s answer, and open turns that
+-            show nothing new. They are observations beside the derived state, not
+-            recorded facts. The owner answers in the worker''s AO session.'
++            show nothing new or wait for a long command. They are observations beside
++            the derived state, not recorded facts. The owner answers in the worker''s
++            AO session.'
+           items:
+             $ref: '#/components/schemas/ControllersManagedRunWorkerWait'
+           type: array
+@@ -19352,7 +19355,7 @@ components:
+         workerWaits:
+           description: 'Workers of the run to look at: requests that wait for the
+             owner''s answer in their AO sessions, and open turns that show nothing
+-            new.'
++            new or wait for a long command.'
+           type: integer
+       required:
+       - id
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index 4dac2cf8ff..e11a26d0cd 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -3900,7 +3900,7 @@ type ManagedRunSummary struct {
+ 	PendingDecisions int      `json:"pendingDecisions"`
+ 	Decisions        []string `json:"decisions" description:"Kinds of the run's open decisions, each once: plan_approval, plan_version_approval, apply_approval, hold, unknown_effect, clarification."`
+ 	HostWaits        int      `json:"hostWaits" description:"Tasks of the run waiting for host or run capacity."`
+-	WorkerWaits      int      `json:"workerWaits" description:"Workers of the run to look at: requests that wait for the owner's answer in their AO sessions, and open turns that show nothing new."`
++	WorkerWaits      int      `json:"workerWaits" description:"Workers of the run to look at: requests that wait for the owner's answer in their AO sessions, and open turns that show nothing new or wait for a long command."`
+ 	Activities       []string `json:"activities" description:"Kinds of the run's validations and reviews running in the background now, each once, the oldest first: baseline, candidate, integration, final, review."`
+ 	LastSeq          int64    `json:"lastSeq"`
+ 	HostRef          string   `json:"hostRef" description:"The host the run executes on; local is this daemon's."`
+@@ -3950,7 +3950,7 @@ type ManagedRunResponse struct {
+ 	PendingDecisions   []ManagedRunDecision   `json:"pendingDecisions"`
+ 	HostWaits          []ManagedRunHostWait   `json:"hostWaits" description:"Capacity waits: observations beside the derived state, not recorded facts."`
+ 	Activities         []ManagedRunActivity   `json:"activities" description:"Validations and reviews of the run running in the background now, the oldest first: observations beside the derived state, not recorded facts. A task that is validating or reviewing and is not listed is waiting: for its turn, for capacity, or for its ended check or review to be recorded."`
+-	WorkerWaits        []ManagedRunWorkerWait `json:"workerWaits" description:"Workers of the run to look at, in the order of the plan's tasks: requests that wait for the owner's answer, and open turns that show nothing new. They are observations beside the derived state, not recorded facts. The owner answers in the worker's AO session."`
++	WorkerWaits        []ManagedRunWorkerWait `json:"workerWaits" description:"Workers of the run to look at, in the order of the plan's tasks: requests that wait for the owner's answer, and open turns that show nothing new or wait for a long command. They are observations beside the derived state, not recorded facts. The owner answers in the worker's AO session."`
+ 	Choices            []ManagedRunTaskChoice `json:"choices" description:"Where the tasks that wait to start would go now if what is left of the subscriptions decided, in the order of the plan's tasks: observations beside the derived state, not recorded facts. Empty when the project does not compare workers (assignment.mode)."`
+ 	LastSeq            int64                  `json:"lastSeq" description:"The run's last fact sequence; pass it to the changes route to learn whether the run moved."`
+ 	HostRef            string                 `json:"hostRef"`
+@@ -4195,15 +4195,15 @@ type ManagedRunHostWait struct {
+ // ManagedRunWorkerWait is a worker of a managed run to look at: a request
+ // that waits for the owner's answer in the worker's AO session (an approval
+ // of something the agent wants to run, or an answer to its question), or an
+-// open turn whose session shows nothing new.
++// open turn whose session shows nothing new or waits for a long command.
+ type ManagedRunWorkerWait struct {
+ 	TaskID    string     `json:"taskId"`
+ 	AttemptID string     `json:"attemptId"`
+ 	SessionID string     `json:"sessionId" description:"The AO session where the request is answered."`
+-	Kind      string     `json:"kind" description:"approval or user_input: a request that waits for an answer. quiet: the worker's turn is open, asks nothing and has shown nothing new for 10 minutes. Empty for a request the latest part of the conversation does not show."`
++	Kind      string     `json:"kind" description:"approval or user_input: a request that waits for an answer. quiet: the worker's turn is open, asks nothing and has shown nothing new for 10 minutes. long_command: the turn waits for one command that has run for 5 minutes, or for three times the run's longest check when that is more; the owner is notified once for each. Empty for a request the latest part of the conversation does not show."`
+ 	RequestID string     `json:"requestId,omitempty"`
+-	Summary   string     `json:"summary" description:"What was asked, on one line and cut at 200 characters; for quiet, that nothing is new."`
+-	Since     *time.Time `json:"since,omitempty" description:"When the agent asked, or for quiet when the session last showed something; absent for a request the latest part of the conversation does not show."`
++	Summary   string     `json:"summary" description:"What was asked, on one line and cut at 200 characters; for quiet, that nothing is new; for long_command, the command."`
++	Since     *time.Time `json:"since,omitempty" description:"When the agent asked, for quiet when the session last showed something, or for long_command when the command started; absent for a request the latest part of the conversation does not show."`
+ }
+ 
+ // ManagedRunChangeEvent is one event of the managed run stream: the run
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index 4585d577a8..370169a62a 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -32,8 +32,8 @@ type RunSummary struct {
+ 	Decisions []string `json:"decisions"`
+ 	// HostWaits counts the run's tasks waiting for capacity (B17).
+ 	HostWaits int `json:"hostWaits"`
+-	// WorkerWaits counts the requests of the run's workers that wait for
+-	// the owner's answer in their AO sessions (B15).
++	// WorkerWaits counts the workers of the run to look at (B15, B12 F40,
++	// F87).
+ 	WorkerWaits int `json:"workerWaits"`
+ 	// Activities are the kinds of the validations and reviews of the run
+ 	// that run in the background now, each once, the oldest first
+@@ -70,8 +70,9 @@ type RunDetail struct {
+ 	// check or review to be recorded.
+ 	Activities []engine.Activity `json:"activities"`
+ 	// WorkerWaits are the requests of the run's workers that wait for the
+-	// owner's answer in their AO sessions (B15): observations beside the
+-	// derived state, not facts. The owner answers in the session.
++	// owner's answer in their AO sessions (B15), and the workers that show
++	// nothing new or wait for a long command: observations beside the derived
++	// state, not facts. The owner answers in the session.
+ 	WorkerWaits []WorkerWait `json:"workerWaits"`
+ 	// Choices are where the rule would send the tasks that wait to start,
+ 	// by what was last read of the subscriptions (B23 S4): observations
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index 279dbfec33..eee1b9885e 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -123,10 +123,11 @@ type Deps struct {
+ 	// is open. Nil: the run shows none.
+ 	SessionRequests func(ctx context.Context, session domain.SessionID) ([]SessionRequest, error)
+ 	// SessionProgress reads when the conversation of an AO session last
+-	// moved (zero: unknown), so that a run shows a worker whose open turn
+-	// has nothing new (B12 F40). Read at most every 30 seconds for a
++	// moved (zero: unknown) and which command its turn waits for, so that a
++	// run shows a worker whose open turn has nothing new (B12 F40) or waits
++	// for a long command (B12 F87). Read at most every 30 seconds for a
+ 	// session. Nil: the run shows none.
+-	SessionProgress func(ctx context.Context, session domain.SessionID) (time.Time, error)
++	SessionProgress func(ctx context.Context, session domain.SessionID) (SessionProgress, error)
+ 	// SessionChanges subscribes to the AO sessions that changed (B01: AO's
+ 	// change data capture, `session_updated`; the daemon passes on a change
+ 	// of the session's activity state or end only, B12 F33): fn gets the
+@@ -154,8 +155,7 @@ type Service struct {
+ 	// workerWaits are the requests the run's workers wait for the owner to
+ 	// answer, as last observed (B15): observations, not facts.
+ 	workerWaits map[string][]WorkerWait
+-	// progress is when the conversations of a run's open worker turns last
+-	// moved, as last read.
++	// progress is that of a run's open worker turns, as last read.
+ 	progress map[string]map[domain.SessionID]progressLook
+ 	// turnSessions are the AO sessions where a run's worker turns are open,
+ 	// as last observed (session -> run): a change of one wakes the run.
+@@ -493,10 +493,7 @@ func (s *Service) loop(ctx context.Context, runID string, wake chan struct{}) {
+ 			s.d.Logger.Warn("managedrun: step", "run", runID, "error", err)
+ 		}
+ 		if err == nil {
+-			s.gate.observe(ctx, pr)
+-			s.syncNotices(ctx, pr)
+-			s.observeWorkerWaits(ctx, pr)
+-			s.readUsage(ctx, pr)
++			s.look(ctx, pr)
+ 			if finished(pr.Run.Phase) {
+ 				return
+ 			}
+@@ -510,6 +507,15 @@ func (s *Service) loop(ctx context.Context, runID string, wake chan struct{}) {
+ 	}
+ }
+ 
++// look observes a run after its step. The workers come before the
++// notifications, which tell of a command that observeWorkerWaits saw run long.
++func (s *Service) look(ctx context.Context, pr fact.Projection) {
++	s.gate.observe(ctx, pr)
++	s.observeWorkerWaits(ctx, pr)
++	s.syncNotices(ctx, pr)
++	s.readUsage(ctx, pr)
++}
++
+ func (s *Service) stepRun(ctx context.Context, runID string) (fact.Projection, error) {
+ 	pc, _, err := s.controllerOfRun(ctx, runID)
+ 	if err != nil {
+@@ -569,7 +575,8 @@ func rebuildingAfterRefusedApply(rv fact.RunView) bool {
+ // attempt has an AO session, once per decision, and resolves it when the
+ // decision is gone (CL-60). What a worker left for the owner to decide is one
+ // too, though nothing waits for it: the tasks built on it start sooner than the
+-// owner would find it (B12 F86).
++// owner would find it (B12 F86). So is a command that has run long, as
++// observeWorkerWaits last saw it, for as long as it runs (B12 F87).
+ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 	if s.d.Notify == nil {
+ 		return
+@@ -601,6 +608,12 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 			want[pr.Run.ID+"|"+tv.ID] = wanted{attempt: tv.Attempt, source: fmt.Sprintf("managedrun:%s:%s:decide:%d", pr.Run.ID, tv.ID, tv.DecideSince), body: body}
+ 		}
+ 	}
++	for _, w := range s.workerWaitsOf(pr.Run.ID) {
++		if w.Kind == WaitCommand {
++			want[pr.Run.ID+"|"+w.TaskID+commandNoticeKey] = wanted{attempt: w.AttemptID,
++				source: fmt.Sprintf("managedrun:%s:%s:command:%d", pr.Run.ID, w.TaskID, w.Since.Unix()), body: longCommandBody(w, s.d.Now())}
++		}
++	}
+ 	runSource := ""
+ 	switch pr.Run.Phase {
+ 	case fact.PhaseAwaitingApplyApproval:
+@@ -735,26 +748,42 @@ func (s *Service) adoptNotices(ctx context.Context, runs []fact.RunView) {
+ 
+ // noticeSource starts the source key of every notification of a managed run:
+ // managedrun:<run>:<task>:<seq> for a hold of a task,
+-// managedrun:<run>:<task>:decide:<seq> for what its worker left to decide, and
+-// managedrun:<run>:run:<phase>:<seq> for the run's own decision.
++// managedrun:<run>:<task>:decide:<seq> for what its worker left to decide,
++// managedrun:<run>:<task>:command:<start> for a command of its that runs long,
++// and managedrun:<run>:run:<phase>:<seq> for the run's own decision.
+ const noticeSource = "managedrun:"
+ 
+-// decisionOf reads the run and the task (or runNoticeKey) of a source key. IDs
+-// hold no colon.
++// decisionOf reads the run and the notified-map key of a source key. IDs hold
++// no colon.
+ func decisionOf(source string) (run, key string) {
+ 	p := strings.Split(strings.TrimPrefix(source, noticeSource), ":")
+ 	switch {
+ 	case len(p) < 2:
+ 		return "", ""
++	case len(p) == 4 && p[2] == "command":
++		return p[0], p[1] + commandNoticeKey
+ 	case len(p) == 4 && p[2] != "decide":
+ 		return p[0], runNoticeKey
+ 	}
+ 	return p[0], p[1]
+ }
+ 
++// longCommandBody is what the notification of a command that runs long says.
++func longCommandBody(w WorkerWait, now time.Time) string {
++	body := fmt.Sprintf("%s has waited %d min for one command, which may hang: “%s”.", w.TaskID, int(now.Sub(w.Since).Minutes()), w.Summary)
++	if w.check > 0 {
++		body += fmt.Sprintf(" The run's longest check took %s.", max(w.check.Round(time.Second), time.Second))
++	}
++	return body + " If you stop the turn in its session, the worker is told to finish its work."
++}
++
+ // maxNoticeText is how much of what a worker wrote a notification shows.
+ const maxNoticeText = 200
+ 
+ // runNoticeKey is the notified-map key of a run's own decision. Task IDs are
+ // plan IDs and never hold "@".
+ const runNoticeKey = "@run"
++
++// commandNoticeKey follows the task in the notified-map key of a command that
++// runs long: the task may have a decision to notify as well.
++const commandNoticeKey = "@command"
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 3a8a4be1f8..d9536af9af 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -1082,13 +1082,14 @@ func TestServiceNoticesOutliveARestart(t *testing.T) {
+ 
+ func TestDecisionOf(t *testing.T) {
+ 	for source, want := range map[string][2]string{
+-		"managedrun:run-1:T01:7":        {"run-1", "T01"},
+-		"managedrun:run-1:T01:decide:7": {"run-1", "T01"},
+-		"managedrun:run-1:run:apply:20": {"run-1", runNoticeKey},
+-		"managedrun:run-1:run:held:30":  {"run-1", runNoticeKey},
+-		"managedrun:run-1:run:7":        {"run-1", "run"}, // a task with that name
+-		"managedrun:run-1:run:decide:7": {"run-1", "run"},
+-		"managedrun:":                   {"", ""},
++		"managedrun:run-1:T01:7":                  {"run-1", "T01"},
++		"managedrun:run-1:T01:decide:7":           {"run-1", "T01"},
++		"managedrun:run-1:run:apply:20":           {"run-1", runNoticeKey},
++		"managedrun:run-1:run:held:30":            {"run-1", runNoticeKey},
++		"managedrun:run-1:run:7":                  {"run-1", "run"}, // a task with that name
++		"managedrun:run-1:run:decide:7":           {"run-1", "run"},
++		"managedrun:run-1:T01:command:1798507573": {"run-1", "T01" + commandNoticeKey},
++		"managedrun:":                             {"", ""},
+ 	} {
+ 		if run, key := decisionOf(source); run != want[0] || key != want[1] {
+ 			t.Errorf("%s: %s %s, want %v", source, run, key, want)
+diff --git a/backend/internal/service/managedrun/workerwaits.go b/backend/internal/service/managedrun/workerwaits.go
+index d8886184c2..389c30c029 100644
+--- a/backend/internal/service/managedrun/workerwaits.go
++++ b/backend/internal/service/managedrun/workerwaits.go
+@@ -2,6 +2,9 @@ package managedrun
+ 
+ import (
+ 	"context"
++	"encoding/json"
++	"regexp"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/aoagents/agent-orchestrator/backend/internal/domain"
+@@ -23,6 +26,13 @@ import (
+ // long silent command looks the same) and decides nothing: the engine stops a
+ // turn at the task's agent time only.
+ 
++// Or its turn waits for one command that does not end (B12 F87): one that waits
++// for input, or an endless loop. The CLI of the worker ends a command after ten
++// minutes at best, and shows it as running until then, so nothing is quiet. The
++// run shows such a command, and tells the owner once, when it has run well past
++// what the run's own checks take. This too is an observation and decides
++// nothing: some commands are long.
++
+ const (
+ 	// WaitQuiet is the kind of a worker whose open turn shows nothing new.
+ 	WaitQuiet = "quiet"
+@@ -32,11 +42,115 @@ const (
+ 	progressEvery = 30 * time.Second
+ 
+ 	quietSummary = "nothing new in the session"
++
++	// WaitCommand is the kind of a worker whose open turn waits for a command
++	// that has run long.
++	WaitCommand = "long_command"
++	// A command has run long after longCommandAfter, or longCommandChecks times
++	// the run's longest check when that is more: a worker may run the same
++	// checks. In five measured runs 353 of 355 commands took at most 135
++	// seconds, and the two others hung.
++	longCommandAfter  = 5 * time.Minute
++	longCommandChecks = 3
+ )
+ 
+-// progressLook is when a session's conversation last moved, read at at.
++// SessionProgress is what an AO session's conversation shows of its work.
++type SessionProgress struct {
++	// Moved is when the conversation last moved; zero: there is none yet.
++	Moved time.Time
++	// Command is the command its running turn waits for; nil: none.
++	Command *RunningCommand
++}
++
++// RunningCommand is a command, or another tool call, that has not ended.
++type RunningCommand struct {
++	// Text is the command on one line.
++	Text string
++	// Since is when it started.
++	Since time.Time
++	// Alone is since when the agent shows nothing but it. An agent that works on
++	// beside a command (a server it started) does not wait for it.
++	Alone time.Time
++}
++
++// ProgressOf reads the progress of a session out of the latest part of its
++// conversation. Of several running commands it tells the oldest.
++func ProgressOf(messages []domain.ConversationMessage, activities []domain.ConversationActivity, turns []domain.ConversationTurn) SessionProgress {
++	var p SessionProgress
++	var beside time.Time
++	later := func(at *time.Time, t time.Time) {
++		if t.After(*at) {
++			*at = t
++		}
++	}
++	running := map[string]bool{}
++	for _, t := range turns {
++		running[t.ID] = t.State == domain.TurnStateRunning
++		if t.StartedAt != nil {
++			later(&p.Moved, *t.StartedAt)
++		}
++	}
++	for _, m := range messages {
++		later(&p.Moved, m.UpdatedAt)
++		if m.Role == domain.MessageRoleAssistant {
++			later(&beside, m.UpdatedAt)
++		}
++	}
++	for _, a := range activities {
++		later(&p.Moved, a.UpdatedAt)
++		// Claude Code shows a call as pending until it is half a minute old. A
++		// turn that was cut off can leave its call open.
++		open := a.Status == domain.ActivityStatusRunning || a.Status == domain.ActivityStatusPending
++		if !open || !running[a.TurnID] || (a.Kind != domain.ActivityKindCommand && a.Kind != domain.ActivityKindMCPTool) {
++			later(&beside, a.UpdatedAt)
++			continue
++		}
++		if p.Command == nil || a.CreatedAt.Before(p.Command.Since) {
++			p.Command = &RunningCommand{Text: commandText(a), Since: a.CreatedAt}
++		}
++	}
++	if p.Command != nil {
++		p.Command.Alone = p.Command.Since
++		later(&p.Command.Alone, beside)
++	}
++	return p
++}
++
++// shellCall is a command as a CLI hands it to a shell; what it runs is the
++// last group.
++var shellCall = regexp.MustCompile(`(?s)^(?:"[^"]*[\\/]|\S*[\\/])?(?:powershell|pwsh|bash|zsh|sh)(?:\.exe)?"? (?:-Command|-lc|-c) (.+)$`)
++
++// commandText is a command as it was given, on one line. The activity's summary
++// is cut by some CLIs before it says more than the shell's path.
++func commandText(a domain.ConversationActivity) string {
++	var d struct {
++		Command string `json:"command"`
++		Input   struct {
++			Command string `json:"command"`
++		} `json:"input"`
++	}
++	// What is not there, or is no text, stays empty.
++	_ = json.Unmarshal(a.Detail, &d)
++	text := a.Summary
++	for _, c := range []string{d.Input.Command, d.Command} {
++		if strings.TrimSpace(c) != "" {
++			text = c
++		}
++	}
++	if m := shellCall.FindStringSubmatch(text); m != nil {
++		text = m[1]
++		if n := len(text); n > 1 && text[0] == text[n-1] && (text[0] == '\'' || text[0] == '"') {
++			text = text[1 : n-1]
++		}
++		text = strings.TrimPrefix(text, "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;")
++	}
++	return oneLine(text)
++}
++
++// progressLook is the progress of a session, read at at.
+ type progressLook struct {
+-	at, moved time.Time
++	at time.Time
++	SessionProgress
+ }
+ 
+ // SessionRequest is one request of a session's agent that waits for an
+@@ -54,8 +168,8 @@ type SessionRequest struct {
+ }
+ 
+ // WorkerWait is a worker of a run to look at: a request that waits for the
+-// owner's answer in the worker's AO session, or an open turn that shows
+-// nothing new (WaitQuiet).
++// owner's answer in the worker's AO session, an open turn that shows nothing
++// new (WaitQuiet), or one that waits for a long command (WaitCommand).
+ type WorkerWait struct {
+ 	TaskID    string    `json:"taskId"`
+ 	AttemptID string    `json:"attemptId"`
+@@ -64,6 +178,8 @@ type WorkerWait struct {
+ 	RequestID string    `json:"requestId,omitempty"`
+ 	Summary   string    `json:"summary"`
+ 	Since     time.Time `json:"since,omitempty"`
++	// check is how long the run's longest check took (WaitCommand).
++	check time.Duration
+ }
+ 
+ // outOfViewSummary stands for a request the store says waits but the latest
+@@ -142,9 +258,26 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 			}
+ 			look := s.lookAtProgress(ctx, pr.Run.ID, id)
+ 			looks[id] = look
+-			if !look.moved.IsZero() && s.d.Now().Sub(look.moved) >= quietAfter {
++			// How long it has run counts up to the look: it may have ended since. A
++			// held task is told of already, and one whose agent died leaves its
++			// turn and its command open.
++			if cmd := look.Command; cmd != nil && tv.State != fact.StateHeld && look.at.Sub(cmd.Alone) >= longCommandAfter {
++				check, err := s.longestCheck(ctx, pr.Run.ID)
++				if err != nil {
++					if ctx.Err() == nil {
++						s.d.Logger.Warn("managedrun: the run's checks", "run", pr.Run.ID, "error", err)
++					}
++					return
++				}
++				if look.at.Sub(cmd.Alone) >= longCommandChecks*check {
++					waits = append(waits, WorkerWait{TaskID: tv.ID, AttemptID: tv.Attempt, SessionID: string(id), Kind: WaitCommand,
++						Summary: cmd.Text, Since: cmd.Since, check: check})
++					continue
++				}
++			}
++			if !look.Moved.IsZero() && s.d.Now().Sub(look.Moved) >= quietAfter {
+ 				waits = append(waits, WorkerWait{TaskID: tv.ID, AttemptID: tv.Attempt, SessionID: string(id), Kind: WaitQuiet,
+-					Summary: quietSummary, Since: look.moved})
++					Summary: quietSummary, Since: look.Moved})
+ 			}
+ 		}
+ 	}
+@@ -170,8 +303,26 @@ func (s *Service) observeWorkerWaits(ctx context.Context, pr fact.Projection) {
+ 	}
+ }
+ 
+-// lookAtProgress is when the session's conversation last moved, read again
+-// when the last look is progressEvery old. What cannot be read keeps the last
++// longestCheck is how long the longest validation of the run took so far.
++func (s *Service) longestCheck(ctx context.Context, runID string) (time.Duration, error) {
++	fs, err := s.d.Facts.List(ctx, runID, 0)
++	if err != nil {
++		return 0, err
++	}
++	var longest time.Duration
++	for _, f := range fs {
++		switch f.Type {
++		case fact.BaselineCompleted, fact.ValidationCompleted, fact.IntegrationValidated:
++			if pl, err := fact.Decode[fact.ValidationPayload](f); err == nil {
++				longest = max(longest, time.Duration(pl.DurationMS)*time.Millisecond)
++			}
++		}
++	}
++	return longest, nil
++}
++
++// lookAtProgress is the session's progress, read again when the last look is
++// progressEvery old. What cannot be read keeps the last
+ // look: it is no sign of a worker that stopped.
+ func (s *Service) lookAtProgress(ctx context.Context, runID string, session domain.SessionID) progressLook {
+ 	s.mu.Lock()
+@@ -181,14 +332,14 @@ func (s *Service) lookAtProgress(ctx context.Context, runID string, session doma
+ 	if seen && now.Sub(look.at) < progressEvery {
+ 		return look
+ 	}
+-	moved, err := s.d.SessionProgress(ctx, session)
++	progress, err := s.d.SessionProgress(ctx, session)
+ 	if err != nil {
+ 		if ctx.Err() == nil {
+ 			s.d.Logger.Warn("managedrun: worker progress", "run", runID, "session", session, "error", err)
+ 		}
+ 		return look
+ 	}
+-	return progressLook{at: now, moved: moved}
++	return progressLook{at: now, SessionProgress: progress}
+ }
+ 
+ // workerWaitsOf is what the run's workers wait for, as last observed.
+diff --git a/backend/internal/service/managedrun/workerwaits_test.go b/backend/internal/service/managedrun/workerwaits_test.go
+index a0bc4c34f7..7fd8bb213a 100644
+--- a/backend/internal/service/managedrun/workerwaits_test.go
++++ b/backend/internal/service/managedrun/workerwaits_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+@@ -264,19 +265,26 @@ func TestRunShowsWorkerRequestsThatWaitForTheOwner(t *testing.T) {
+ 	}
+ }
+ 
+-// progressBoard is SessionProgress over a time the test sets.
++// progressBoard is SessionProgress over what the test sets.
+ type progressBoard struct {
+-	mu    sync.Mutex
+-	moved time.Time
+-	err   error
+-	reads int
++	mu      sync.Mutex
++	moved   time.Time
++	command *RunningCommand
++	err     error
++	reads   int
+ }
+ 
+-func (b *progressBoard) read(context.Context, domain.SessionID) (time.Time, error) {
++func (b *progressBoard) read(context.Context, domain.SessionID) (SessionProgress, error) {
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+ 	b.reads++
+-	return b.moved, b.err
++	return SessionProgress{Moved: b.moved, Command: b.command}, b.err
++}
++
++func (b *progressBoard) run(command *RunningCommand) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.command = command
+ }
+ 
+ func (b *progressBoard) set(moved time.Time, err error) {
+@@ -308,8 +316,8 @@ func TestRunShowsAWorkerThatShowsNothingNew(t *testing.T) {
+ 	now := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+ 	f.svc.d.Now = func() time.Time { return now }
+ 	reqs := &requestBoard{reqs: map[domain.SessionID][]SessionRequest{}, asked: map[domain.SessionID]int{}}
+-	board := &progressBoard{moved: now}
+-	f.svc.d.SessionRequests, f.svc.d.SessionProgress = reqs.read, board.read
++	board, calls := &progressBoard{moved: now}, &notifier{}
++	f.svc.d.SessionRequests, f.svc.d.SessionProgress, f.svc.d.Notify = reqs.read, board.read, calls
+ 	f.svc.controllers["mer"] = &projectController{worker: fixedSessions{}}
+ 	pr := fact.Projection{Tasks: []fact.TaskView{{ID: "T01", Attempt: "a1", TurnOpen: true}, {ID: "T02"}}}
+ 	pr.Run.ID, pr.Run.ProjectID, pr.Run.Phase = "run-1", "mer", fact.PhaseRunning
+@@ -333,6 +341,14 @@ func TestRunShowsAWorkerThatShowsNothingNew(t *testing.T) {
+ 	if w := look(time.Second); !sameWaits(w, quiet) {
+ 		t.Fatalf("after ten minutes: %+v, want %+v", w, quiet)
+ 	}
++	// It shows on the run; the owner is not called for it.
++	silent := func() {
++		t.Helper()
++		if f.svc.syncNotices(ctx, pr); len(calls.calls) != 0 {
++			t.Fatalf("notified: %v", calls.calls)
++		}
++	}
++	silent()
+ 	board.set(time.Time{}, errors.New("store is busy"))
+ 	if w := look(time.Minute); !sameWaits(w, quiet) {
+ 		t.Fatalf("a failed read changed what was seen: %+v", w)
+@@ -345,6 +361,7 @@ func TestRunShowsAWorkerThatShowsNothingNew(t *testing.T) {
+ 	if w := look(20 * time.Minute); len(w) != 1 || w[0].Kind != "approval" {
+ 		t.Fatalf("while it asks: %+v", w)
+ 	}
++	silent() // AO tells of its sessions' own requests
+ 	reqs.set("mer-a1", nil, nil)
+ 	if w := look(time.Second); len(w) != 1 || w[0].Kind != WaitQuiet {
+ 		t.Fatalf("answered, and still nothing new: %+v", w)
+@@ -362,6 +379,241 @@ func TestRunShowsAWorkerThatShowsNothingNew(t *testing.T) {
+ 	}
+ }
+ 
++// checkedRun is a fact store of a run whose validations took so long.
++type checkedRun struct {
++	fact.Store
++	took []time.Duration
++	err  error
++}
++
++func (c *checkedRun) List(context.Context, string, int64) ([]fact.Fact, error) {
++	types := []fact.Type{fact.BaselineCompleted, fact.ValidationCompleted, fact.IntegrationValidated}
++	var out []fact.Fact
++	for i, d := range c.took {
++		raw, _ := json.Marshal(fact.ValidationPayload{DurationMS: d.Milliseconds()})
++		out = append(out, fact.Fact{Seq: int64(i + 1), Type: types[i%len(types)], Payload: raw})
++	}
++	// A turn's time is not a check's.
++	raw, _ := json.Marshal(fact.CompletionReportedPayload{DurationMS: time.Hour.Milliseconds()})
++	return append(out, fact.Fact{Seq: 99, Type: fact.CompletionReported, Payload: raw}), c.err
++}
++
++// B12 F87: a worker whose turn waits for a command that has run long shows on
++// its run, and the owner is told once, for as long as it runs. Long is five
++// minutes, or three times the run's longest check when that is more.
++func TestRunTellsOfALongCommand(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	now := time.Date(2026, 12, 29, 1, 26, 13, 0, time.UTC)
++	f.svc.d.Now = func() time.Time { return now }
++	board := &progressBoard{moved: now}
++	checks := &checkedRun{Store: f.svc.d.Facts, took: []time.Duration{40 * time.Second, 55*time.Second + 400*time.Millisecond, 11 * time.Second}}
++	rn := replacingNotifier{&notifier{}}
++	f.svc.d.SessionRequests = (&requestBoard{reqs: map[domain.SessionID][]SessionRequest{}, asked: map[domain.SessionID]int{}}).read
++	f.svc.d.SessionProgress, f.svc.d.Facts, f.svc.d.Notify = board.read, checks, rn
++	f.svc.controllers["mer"] = &projectController{worker: fixedSessions{}}
++	pr := fact.Projection{Tasks: []fact.TaskView{{ID: "T01", Attempt: "a1", TurnOpen: true, State: fact.StateImplementing}}}
++	pr.Run.ID, pr.Run.ProjectID, pr.Run.Phase = "run-1", "mer", fact.PhaseRunning
++	look := func(after time.Duration) []WorkerWait {
++		t.Helper()
++		now = now.Add(after)
++		board.set(now, nil) // it is shown as running every half minute: nothing is quiet
++		f.svc.look(ctx, pr)
++		return f.svc.workerWaitsOf("run-1")
++	}
++	told := func(want ...string) {
++		t.Helper()
++		if got := strings.Join(rn.calls, ", "); got != strings.Join(want, ", ") {
++			t.Fatalf("calls %s, want %s", got, strings.Join(want, ", "))
++		}
++	}
++	start := now
++	board.run(&RunningCommand{Text: "cat > /dev/null; python -I -", Since: start, Alone: start})
++	look(0)
++	// The last look is 20 seconds old: the command may have ended since.
++	if look(4*time.Minute + 45*time.Second); len(look(20*time.Second)) != 0 {
++		t.Fatalf("told of a command last seen before five minutes")
++	}
++	told()
++	want := []WorkerWait{{TaskID: "T01", AttemptID: "a1", SessionID: "mer-a1", Kind: WaitCommand, Summary: "cat > /dev/null; python -I -", Since: start}}
++	if w := look(10 * time.Second); !sameWaits(w, want) {
++		t.Fatalf("after five minutes: %+v", w)
++	}
++	source := "managedrun:run-1:T01:command:" + strconv.FormatInt(start.Unix(), 10)
++	told("notify " + source)
++	if in := rn.intents[0]; in.SessionID != "mer-a1" || in.Type != domain.NotificationNeedsInput ||
++		in.Body != "T01 has waited 5 min for one command, which may hang: “cat > /dev/null; python -I -”. The run's longest check took 55s. If you stop the turn in its session, the worker is told to finish its work." {
++		t.Fatalf("%+v", in)
++	}
++	// Told once, also while the task has a decision to tell.
++	pr.Tasks[0].DecideSince, pr.Tasks[0].OpenIssues = 7, []fact.OpenIssue{{Text: "up or even?", Decide: true}}
++	pr.Tasks[0].AllowedActions = []string{fact.ActionAnswerDecision}
++	look(6 * time.Minute)
++	told("notify "+source, "notify managedrun:run-1:T01:decide:7")
++	// What cannot be read ends nothing.
++	checks.err = errors.New("store is busy")
++	if w := look(time.Minute); !sameWaits(w, want) {
++		t.Fatalf("a failed read changed what was seen: %+v", w)
++	}
++	checks.err = nil
++	// It ended, and another began: seen at the next look.
++	board.run(&RunningCommand{Text: "node --test", Since: now, Alone: now})
++	if w := look(time.Minute); len(w) != 0 {
++		t.Fatalf("a command that ended: %+v", w)
++	}
++	told("notify "+source, "notify managedrun:run-1:T01:decide:7", "resolve "+source)
++	// An agent that works on beside a command does not wait for it.
++	board.run(&RunningCommand{Text: "node server.js", Since: now.Add(-time.Hour), Alone: now})
++	if w := look(4 * time.Minute); len(w) != 0 {
++		t.Fatalf("a command beside the agent's work: %+v", w)
++	}
++	if look(20 * time.Minute); len(f.svc.workerWaitsOf("run-1")) != 1 {
++		t.Fatal("the agent stopped at the command, and nothing is said")
++	}
++	// The checks of this run take longer, and so may the worker's.
++	checks.took = append(checks.took, 4*time.Minute)
++	board.run(&RunningCommand{Text: "node --test", Since: now, Alone: now})
++	if w := look(11 * time.Minute); len(w) != 0 {
++		t.Fatalf("within three times the longest check: %+v", w)
++	}
++	if w := look(time.Minute); len(w) != 1 || w[0].Kind != WaitCommand || w[0].Summary != "node --test" {
++		t.Fatalf("after three times the longest check: %+v", w)
++	}
++	// The hold of a task whose agent died tells of it; a closed turn waits for nothing.
++	pr.Tasks[0].State = fact.StateHeld
++	if w := look(time.Second); len(w) != 0 {
++		t.Fatalf("a held task: %+v", w)
++	}
++	pr.Tasks[0].State = fact.StateImplementing
++	if w := look(time.Second); len(w) != 1 {
++		t.Fatalf("the task goes on: %+v", w)
++	}
++	pr.Tasks[0].TurnOpen = false
++	if w := look(time.Second); len(w) != 0 {
++		t.Fatalf("a closed turn: %+v", w)
++	}
++}
++
++// B12 F87, F89: the notification of a command that still runs when the daemon
++// starts again stays as it is, and is closed when the command ends.
++func TestLongestCheckIsOfEveryKind(t *testing.T) {
++	f := newFixture(t)
++	for i := range 3 {
++		took := []time.Duration{time.Second, time.Second, time.Second}
++		took[i] = time.Minute
++		f.svc.d.Facts = &checkedRun{took: took}
++		if d, err := f.svc.longestCheck(context.Background(), "run-1"); err != nil || d != time.Minute {
++			t.Fatalf("the longest is check %d: %v, %v", i, d, err)
++		}
++	}
++}
++
++func TestLongCommandNoticeOutlivesARestart(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	now := time.Date(2026, 12, 29, 1, 36, 0, 0, time.UTC)
++	f.svc.d.Now = func() time.Time { return now }
++	start := now.Add(-9 * time.Minute)
++	source := "managedrun:run-1:T01:command:" + strconv.FormatInt(start.Unix(), 10)
++	on := openNotifier{replacingNotifier: replacingNotifier{&notifier{}}, open: []domain.NotificationRecord{
++		{SourceKey: source, SessionID: "mer-a1", Type: domain.NotificationNeedsInput}}}
++	board := &progressBoard{moved: now, command: &RunningCommand{Text: "cat", Since: start, Alone: start}}
++	f.svc.d.SessionRequests = (&requestBoard{reqs: map[domain.SessionID][]SessionRequest{}, asked: map[domain.SessionID]int{}}).read
++	f.svc.d.SessionProgress, f.svc.d.Notify = board.read, on
++	f.svc.controllers["mer"] = &projectController{worker: fixedSessions{}}
++	pr := fact.Projection{Tasks: []fact.TaskView{{ID: "T01", Attempt: "a1", TurnOpen: true, State: fact.StateImplementing}}}
++	pr.Run.ID, pr.Run.ProjectID, pr.Run.Phase = "run-1", "mer", fact.PhaseRunning
++	f.svc.adoptNotices(ctx, []fact.RunView{pr.Run})
++	f.svc.look(ctx, pr)
++	if len(on.calls) != 0 || len(f.svc.workerWaitsOf("run-1")) != 1 {
++		t.Fatalf("calls %v, waits %+v", on.calls, f.svc.workerWaitsOf("run-1"))
++	}
++	now = now.Add(time.Minute)
++	board.run(nil)
++	f.svc.look(ctx, pr)
++	if got := strings.Join(on.calls, ", "); got != "resolve "+source {
++		t.Fatalf("calls %s", got)
++	}
++}
++
++func TestProgressOf(t *testing.T) {
++	at := func(sec int) time.Time { return time.Date(2026, 12, 29, 1, 0, sec, 0, time.UTC) }
++	started := at(1)
++	turns := []domain.ConversationTurn{{ID: "t0", State: domain.TurnStateInterrupted}, {ID: "t1", State: domain.TurnStateRunning, StartedAt: &started}}
++	act := func(turn string, kind domain.ActivityKind, st domain.ActivityStatus, summary string, from, to int) domain.ConversationActivity {
++		return domain.ConversationActivity{TurnID: turn, Kind: kind, Status: st, Summary: summary, CreatedAt: at(from), UpdatedAt: at(to)}
++	}
++	const running, completed = domain.ActivityStatusRunning, domain.ActivityStatusCompleted
++	left := act("t0", domain.ActivityKindCommand, running, "left behind", 0, 0)
++	said := func(role domain.MessageRole, sec int) domain.ConversationMessage {
++		return domain.ConversationMessage{Role: role, UpdatedAt: at(sec)}
++	}
++	for name, tc := range map[string]struct {
++		messages   []domain.ConversationMessage
++		activities []domain.ConversationActivity
++		moved      time.Time
++		command    *RunningCommand
++	}{
++		"nothing but the turn": {moved: at(1)},
++		"a command of a turn that was cut off, a thought that goes on": {activities: []domain.ConversationActivity{left,
++			act("t1", domain.ActivityKindReasoning, running, "Reasoning", 2, 9)}, moved: at(9)},
++		"a command that is shown as running again and again": {messages: []domain.ConversationMessage{said(domain.MessageRoleAssistant, 3)},
++			activities: []domain.ConversationActivity{act("t1", domain.ActivityKindCommand, completed, "ls", 2, 3), act("t1", domain.ActivityKindCommand, running, "cat", 4, 40)},
++			moved:      at(40), command: &RunningCommand{Text: "cat", Since: at(4), Alone: at(4)}},
++		"another tool, that its CLI shows as pending": {activities: []domain.ConversationActivity{act("t1", domain.ActivityKindMCPTool, domain.ActivityStatusPending, "PowerShell", 4, 4)},
++			moved: at(4), command: &RunningCommand{Text: "PowerShell", Since: at(4), Alone: at(4)}},
++		"the older of two, however they are listed": {activities: []domain.ConversationActivity{act("t1", domain.ActivityKindCommand, running, "second", 6, 50),
++			act("t1", domain.ActivityKindCommand, running, "first", 5, 45)},
++			moved: at(50), command: &RunningCommand{Text: "first", Since: at(5), Alone: at(5)}},
++		"the agent works on beside it": {messages: []domain.ConversationMessage{said(domain.MessageRoleAssistant, 20)},
++			activities: []domain.ConversationActivity{act("t1", domain.ActivityKindCommand, running, "node server.js", 4, 4), act("t1", domain.ActivityKindCommand, completed, "curl", 9, 30)},
++			moved:      at(30), command: &RunningCommand{Text: "node server.js", Since: at(4), Alone: at(30)}},
++		"only the owner writes beside it": {messages: []domain.ConversationMessage{said(domain.MessageRoleUser, 33)},
++			activities: []domain.ConversationActivity{act("t1", domain.ActivityKindCommand, running, "cat", 4, 4)},
++			moved:      at(33), command: &RunningCommand{Text: "cat", Since: at(4), Alone: at(4)}},
++	} {
++		p := ProgressOf(tc.messages, tc.activities, turns)
++		if !p.Moved.Equal(tc.moved) || (p.Command == nil) != (tc.command == nil) || (p.Command != nil && *p.Command != *tc.command) {
++			t.Errorf("%s: moved %v, command %+v", name, p.Moved, p.Command)
++		}
++	}
++	if p := ProgressOf(nil, nil, nil); !p.Moved.IsZero() || p.Command != nil {
++		t.Errorf("no conversation: %+v", p)
++	}
++}
++
++func TestCommandText(t *testing.T) {
++	const ps = `"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command `
++	for _, tc := range []struct{ summary, command, input, want string }{
++		{summary: "cat > /dev/null; python …", command: "cat > /dev/null; python -I - <<'EOF'\nimport io\nEOF", want: "cat > /dev/null; python -I - <<'EOF' import io EOF"},
++		{summary: ps + "'[Console]::Outp…", command: ps + "'[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; node --test'", want: "node --test"},
++		{summary: ps + "…", command: ps + "\"node --test\nnode bench.js\"", want: "node --test node bench.js"},
++		{summary: "x", command: `/bin/bash -lc 'go test ./...'`, want: "go test ./..."},
++		{summary: "x", command: `bash -c "a" && echo "b`, want: `"a" && echo "b`},
++		{summary: "x", command: `python -c 'print(1)'`, want: `python -c 'print(1)'`},
++		{summary: "PowerShell", input: "Get-Process", want: "Get-Process"},
++		{summary: "browser/click", want: "browser/click"},
++		{summary: "x", command: strings.Repeat("가", 300), want: strings.Repeat("가", 200) + "…"},
++	} {
++		d := map[string]any{"cwd": "C:/x"}
++		if tc.command != "" {
++			d["command"] = tc.command
++		}
++		if tc.input != "" {
++			d["input"] = map[string]string{"command": tc.input}
++		}
++		raw, _ := json.Marshal(d)
++		if got := commandText(domain.ConversationActivity{Summary: tc.summary, Detail: raw}); got != tc.want {
++			t.Errorf("%+v: %s", tc, got)
++		}
++	}
++	for _, raw := range []string{"", "null", "{", `{"command":["bash","-lc","x"],"input":"y"}`} {
++		if got := commandText(domain.ConversationActivity{Summary: "as shown", Detail: []byte(raw)}); got != "as shown" {
++			t.Errorf("%s: %s", raw, got)
++		}
++	}
++}
++
+ // sessionFeed is SessionChanges over changes the test sends.
+ type sessionFeed struct {
+ 	mu           sync.Mutex
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index b57843d09c..89a8f789f7 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -5398,17 +5398,17 @@ export interface components {
+         };
+         ControllersManagedRunWorkerWait: {
+             attemptId: string;
+-            /** @description approval or user_input: a request that waits for an answer. quiet: the worker's turn is open, asks nothing and has shown nothing new for 10 minutes. Empty for a request the latest part of the conversation does not show. */
++            /** @description approval or user_input: a request that waits for an answer. quiet: the worker's turn is open, asks nothing and has shown nothing new for 10 minutes. long_command: the turn waits for one command that has run for 5 minutes, or for three times the run's longest check when that is more; the owner is notified once for each. Empty for a request the latest part of the conversation does not show. */
+             kind: string;
+             requestId?: string;
+             /** @description The AO session where the request is answered. */
+             sessionId: string;
+             /**
+              * Format: date-time
+-             * @description When the agent asked, or for quiet when the session last showed something; absent for a request the latest part of the conversation does not show.
++             * @description When the agent asked, for quiet when the session last showed something, or for long_command when the command started; absent for a request the latest part of the conversation does not show.
+              */
+             since?: null | string;
+-            /** @description What was asked, on one line and cut at 200 characters; for quiet, that nothing is new. */
++            /** @description What was asked, on one line and cut at 200 characters; for quiet, that nothing is new; for long_command, the command. */
+             summary: string;
+             taskId: string;
+         };
+@@ -6708,7 +6708,7 @@ export interface components {
+             planningRoundsLeft?: null | number;
+             /** @description Derived run and task state. */
+             projection: unknown;
+-            /** @description Workers of the run to look at, in the order of the plan's tasks: requests that wait for the owner's answer, and open turns that show nothing new. They are observations beside the derived state, not recorded facts. The owner answers in the worker's AO session. */
++            /** @description Workers of the run to look at, in the order of the plan's tasks: requests that wait for the owner's answer, and open turns that show nothing new or wait for a long command. They are observations beside the derived state, not recorded facts. The owner answers in the worker's AO session. */
+             workerWaits: components["schemas"]["ControllersManagedRunWorkerWait"][];
+         };
+         ManagedRunSummary: {
+@@ -6730,7 +6730,7 @@ export interface components {
+             projectId: string;
+             targetRef: string;
+             waitReason?: string;
+-            /** @description Workers of the run to look at: requests that wait for the owner's answer in their AO sessions, and open turns that show nothing new. */
++            /** @description Workers of the run to look at: requests that wait for the owner's answer in their AO sessions, and open turns that show nothing new or wait for a long command. */
+             workerWaits: number;
+         };
+         ManagedRunTaskChoice: {
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index f005b6b2a4..0bb00d69eb 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -561,6 +561,7 @@ describe("ManagedRunsView", () => {
+ 				{ taskId: "T01", attemptId: "att-1", sessionId: "demo-7", kind: "approval", requestId: "req-1", summary: "pip install requests", since: "2026-12-16T09:00:00Z" },
+ 				{ taskId: "T03", attemptId: "att-3", sessionId: "demo-9", kind: "", summary: "a request waits that is not in the latest part of the conversation: open the session to answer it" },
+ 				{ taskId: "T04", attemptId: "att-4", sessionId: "demo-11", kind: "quiet", summary: "nothing new in the session", since: "2026-12-16T08:40:00Z" },
++				{ taskId: "T06", attemptId: "att-6", sessionId: "demo-13", kind: "long_command", summary: "cat > /dev/null; python -I -", since: "2026-12-16T08:50:00Z" },
+ 			],
+ 		});
+ 		renderView();
+@@ -571,7 +572,7 @@ describe("ManagedRunsView", () => {
+ 		await user.click(screen.getByRole("button", { name: "Show details of run-a" }));
+ 		const section = await screen.findByRole("region", { name: "Workers that may need you" });
+ 		const items = within(section).getAllByRole("listitem");
+-		expect(items).toHaveLength(3);
++		expect(items).toHaveLength(4);
+ 		expect(items[0]).toHaveTextContent("T01");
+ 		expect(items[0]).toHaveTextContent("Approval");
+ 		expect(items[0]).toHaveTextContent("pip install requests");
+@@ -582,8 +583,12 @@ describe("ManagedRunsView", () => {
+ 		// A worker that only stopped moving asks nothing: it shows since when (B12 F40).
+ 		expect(items[2]).toHaveTextContent(/T04\s*No activity\s*nothing new in the session/);
+ 		expect(within(items[2]).getByText(/^since /)).toBeInTheDocument();
++		// One that waits for a command that does not end shows the command, and what to do about it (B12 F87).
++		expect(items[3]).toHaveTextContent(/T06\s*Long command\s*cat > \/dev\/null; python -I -/);
++		expect(within(items[3]).getByText(/^since /)).toBeInTheDocument();
++		expect(within(section).getByText(/If a command hangs, stop the turn there/)).toBeInTheDocument();
+ 		// The request is answered in the worker's session; the run offers no answer of its own.
+-		expect(within(section).getAllByRole("button").map((button) => button.textContent)).toEqual(["Open session", "Open session", "Open session"]);
++		expect(within(section).getAllByRole("button").map((button) => button.textContent)).toEqual(["Open session", "Open session", "Open session", "Open session"]);
+ 		await user.click(within(section).getByRole("button", { name: "Open the session of task T03" }));
+ 		expect(mocks.navigateToSession).toHaveBeenCalledWith("demo", "demo-9");
+ 		expect(mocks.post).not.toHaveBeenCalled();
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index 81bb13f6be..0206311e68 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -542,7 +542,8 @@ function DecisionsToAccept({ decisions, of }: { decisions: string[]; of: "result
+ 
+ // The run's workers to look at (B15): a worker's agent stopped in its turn to
+ // ask the owner, an approval of something it wants to run or an answer to its
+-// question, or its open turn shows nothing new (B12 F40). They are answered,
++// question, or its open turn shows nothing new (B12 F40) or waits for a
++// command that has run long (B12 F87). They are answered,
+ // and looked at, in the worker's AO session, where AO shows the request's
+ // card: this screen only leads there.
+ function WorkerWaitsSection({ waits, projectId }: { waits: ManagedRunWorkerWait[]; projectId: string }) {
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index c140d2a3a1..98d6fd4059 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3659,10 +3659,11 @@
+ 	"managedRuns.activities.since": "seit {{time}}",
+ 	"managedRuns.activities.by": "durch {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Worker, die dich brauchen könnten",
+-	"managedRuns.workerWaits.hint": "Ein Worker hat in seinem Zug angehalten, um dich zu fragen, oder zeigt seit 10 Minuten nichts Neues. Öffne seine Sitzung, um zu antworten oder nachzusehen: Der Lauf geht weiter, wenn der Worker weitermacht.",
++	"managedRuns.workerWaits.hint": "Ein Worker hat in seinem Zug angehalten, um dich zu fragen, zeigt seit 10 Minuten nichts Neues oder wartet auf einen Befehl, der viel länger läuft als die Prüfungen dieses Laufs. Öffne seine Sitzung, um zu antworten oder nachzusehen: Der Lauf geht weiter, wenn der Worker weitermacht. Hängt ein Befehl, stoppe dort den Zug: Der Worker wird dann angewiesen, seine Arbeit zu beenden.",
+ 	"managedRuns.workerWaits.kind.approval": "Freigabe",
+ 	"managedRuns.workerWaits.kind.user_input": "Frage",
+ 	"managedRuns.workerWaits.kind.quiet": "Keine Aktivität",
++	"managedRuns.workerWaits.kind.long_command": "Langer Befehl",
+ 	"managedRuns.workerWaits.kind.unknown": "Anfrage",
+ 	"managedRuns.workerWaits.since": "seit {{time}}",
+ 	"managedRuns.workerWaits.open": "Sitzung öffnen",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index 85531a7ba6..a76abdcbf8 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3640,10 +3640,11 @@
+ 	"managedRuns.activities.since": "since {{time}}",
+ 	"managedRuns.activities.by": "by {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers that may need you",
+-	"managedRuns.workerWaits.hint": "A worker stopped in its turn to ask you, or has shown nothing new for 10 minutes. Open its session to answer or to see what it is doing: the run goes on when the worker does.",
++	"managedRuns.workerWaits.hint": "A worker stopped in its turn to ask you, has shown nothing new for 10 minutes, or waits for a command that runs much longer than the run's checks. Open its session to answer or to see what it is doing: the run goes on when the worker does. If a command hangs, stop the turn there: the worker is then told to finish its work.",
+ 	"managedRuns.workerWaits.kind.approval": "Approval",
+ 	"managedRuns.workerWaits.kind.user_input": "Question",
+ 	"managedRuns.workerWaits.kind.quiet": "No activity",
++	"managedRuns.workerWaits.kind.long_command": "Long command",
+ 	"managedRuns.workerWaits.kind.unknown": "Request",
+ 	"managedRuns.workerWaits.since": "since {{time}}",
+ 	"managedRuns.workerWaits.open": "Open session",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 15e3a4e2f7..fc3c2ec881 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3728,10 +3728,11 @@
+ 	"managedRuns.activities.since": "desde {{time}}",
+ 	"managedRuns.activities.by": "por {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers que pueden necesitarte",
+-	"managedRuns.workerWaits.hint": "Un worker se detuvo en su turno para preguntarte o no muestra nada nuevo desde hace 10 minutos. Abre su sesión para responder o ver qué hace: la ejecución sigue cuando el worker sigue.",
++	"managedRuns.workerWaits.hint": "Un worker se detuvo en su turno para preguntarte, no muestra nada nuevo desde hace 10 minutos o espera un comando que tarda mucho más que las comprobaciones de la ejecución. Abre su sesión para responder o ver qué hace: la ejecución sigue cuando el worker sigue. Si un comando está colgado, detén allí el turno: se le indicará al worker que termine su trabajo.",
+ 	"managedRuns.workerWaits.kind.approval": "Aprobación",
+ 	"managedRuns.workerWaits.kind.user_input": "Pregunta",
+ 	"managedRuns.workerWaits.kind.quiet": "Sin actividad",
++	"managedRuns.workerWaits.kind.long_command": "Comando prolongado",
+ 	"managedRuns.workerWaits.kind.unknown": "Solicitud",
+ 	"managedRuns.workerWaits.since": "desde {{time}}",
+ 	"managedRuns.workerWaits.open": "Abrir sesión",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index bb7e84595f..b672f64925 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3728,10 +3728,11 @@
+ 	"managedRuns.activities.since": "depuis {{time}}",
+ 	"managedRuns.activities.by": "par {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers qui ont peut-être besoin de vous",
+-	"managedRuns.workerWaits.hint": "Un worker s'est arrêté pendant son tour pour vous demander quelque chose, ou ne montre rien de nouveau depuis 10 minutes. Ouvrez sa session pour répondre ou voir ce qu'il fait : l'exécution reprend quand le worker reprend.",
++	"managedRuns.workerWaits.hint": "Un worker s'est arrêté pendant son tour pour vous demander quelque chose, ne montre rien de nouveau depuis 10 minutes, ou attend une commande bien plus longue que les vérifications de l'exécution. Ouvrez sa session pour répondre ou voir ce qu'il fait : l'exécution reprend quand le worker reprend. Si une commande est bloquée, arrêtez-y le tour : le worker est alors invité à terminer son travail.",
+ 	"managedRuns.workerWaits.kind.approval": "Approbation",
+ 	"managedRuns.workerWaits.kind.user_input": "Question",
+ 	"managedRuns.workerWaits.kind.quiet": "Aucune activité",
++	"managedRuns.workerWaits.kind.long_command": "Commande longue",
+ 	"managedRuns.workerWaits.kind.unknown": "Demande",
+ 	"managedRuns.workerWaits.since": "depuis {{time}}",
+ 	"managedRuns.workerWaits.open": "Ouvrir la session",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index 49d250d96b..cf045d1329 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3659,10 +3659,11 @@
+ 	"managedRuns.activities.since": "{{time}} から",
+ 	"managedRuns.activities.by": "担当 {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "確認が必要なワーカー",
+-	"managedRuns.workerWaits.hint": "ワーカーがターンの途中で止まってあなたに尋ねているか、10 分以上新しい動きがありません。セッションを開いて回答するか、状況を確認してください。ワーカーが続くとランも続きます。",
++	"managedRuns.workerWaits.hint": "ワーカーがターンの途中で止まってあなたに尋ねているか、10 分以上新しい動きがないか、このランの検証よりはるかに長く動いているコマンドを待っています。セッションを開いて回答するか、状況を確認してください。ワーカーが続くとランも続きます。コマンドが止まっている場合は、セッションでターンを停止してください。ワーカーには残りの作業を終えるよう伝えます。",
+ 	"managedRuns.workerWaits.kind.approval": "承認",
+ 	"managedRuns.workerWaits.kind.user_input": "質問",
+ 	"managedRuns.workerWaits.kind.quiet": "動きなし",
++	"managedRuns.workerWaits.kind.long_command": "長時間のコマンド",
+ 	"managedRuns.workerWaits.kind.unknown": "要求",
+ 	"managedRuns.workerWaits.since": "{{time}} から",
+ 	"managedRuns.workerWaits.open": "セッションを開く",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index e6b22460f1..fad9c7de20 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3659,10 +3659,11 @@
+ 	"managedRuns.activities.since": "{{time}}부터",
+ 	"managedRuns.activities.by": "리뷰어 {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "살펴볼 worker",
+-	"managedRuns.workerWaits.hint": "worker가 turn 중에 멈추고 묻고 있거나, 10분 넘게 새 움직임이 없습니다. 세션을 열어 답하거나 무엇을 하는지 살펴보세요. worker가 이어 가면 Run도 이어집니다.",
++	"managedRuns.workerWaits.hint": "worker가 turn 중에 멈추고 묻고 있거나, 10분 넘게 새 움직임이 없거나, 이 Run의 검증보다 훨씬 오래 도는 명령을 기다리고 있습니다. 세션을 열어 답하거나 무엇을 하는지 살펴보세요. worker가 이어 가면 Run도 이어집니다. 명령이 멈춘 것이면 세션에서 turn을 멈추세요. 그러면 worker에게 남은 일을 마저 끝내라고 전합니다.",
+ 	"managedRuns.workerWaits.kind.approval": "승인",
+ 	"managedRuns.workerWaits.kind.user_input": "질문",
+ 	"managedRuns.workerWaits.kind.quiet": "움직임 없음",
++	"managedRuns.workerWaits.kind.long_command": "오래 도는 명령",
+ 	"managedRuns.workerWaits.kind.unknown": "요청",
+ 	"managedRuns.workerWaits.since": "{{time}}부터",
+ 	"managedRuns.workerWaits.open": "세션 열기",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index a20e559d9c..75c7370b7c 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3728,10 +3728,11 @@
+ 	"managedRuns.activities.since": "desde {{time}}",
+ 	"managedRuns.activities.by": "por {{reviewer}}",
+ 	"managedRuns.workerWaits.title": "Workers que podem precisar de você",
+-	"managedRuns.workerWaits.hint": "Um worker parou no seu turno para perguntar a você ou não mostra nada novo há 10 minutos. Abra a sessão dele para responder ou ver o que está fazendo: a execução continua quando o worker continuar.",
++	"managedRuns.workerWaits.hint": "Um worker parou no seu turno para perguntar a você, não mostra nada novo há 10 minutos ou espera um comando muito mais demorado que as verificações da execução. Abra a sessão dele para responder ou ver o que está fazendo: a execução continua quando o worker continuar. Se um comando travou, pare o turno ali: o worker recebe a instrução de terminar o trabalho.",
+ 	"managedRuns.workerWaits.kind.approval": "Aprovação",
+ 	"managedRuns.workerWaits.kind.user_input": "Pergunta",
+ 	"managedRuns.workerWaits.kind.quiet": "Sem atividade",
++	"managedRuns.workerWaits.kind.long_command": "Comando demorado",
+ 	"managedRuns.workerWaits.kind.unknown": "Pedido",
+ 	"managedRuns.workerWaits.since": "desde {{time}}",
+ 	"managedRuns.workerWaits.open": "Abrir sessão",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 808339c3a4..9e87b77adb 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3641,10 +3641,11 @@
+ 	"managedRuns.activities.since": "自 {{time}} 起",
+ 	"managedRuns.activities.by": "由 {{reviewer}} 进行",
+ 	"managedRuns.workerWaits.title": "可能需要你的 worker",
+-	"managedRuns.workerWaits.hint": "某个 worker 在其轮次中停下来向你提问，或已超过 10 分钟没有新动静。请打开它的会话回复或查看：worker 继续后，运行也会继续。",
++	"managedRuns.workerWaits.hint": "某个 worker 在其轮次中停下来向你提问，或已超过 10 分钟没有新动静，或正在等待一条远比本次运行的检查更久的命令。请打开它的会话回复或查看：worker 继续后，运行也会继续。如果命令卡住了，请在会话中停止该轮次：系统会让 worker 完成剩余工作。",
+ 	"managedRuns.workerWaits.kind.approval": "批准",
+ 	"managedRuns.workerWaits.kind.user_input": "问题",
+ 	"managedRuns.workerWaits.kind.quiet": "没有动静",
++	"managedRuns.workerWaits.kind.long_command": "耗时过长的命令",
+ 	"managedRuns.workerWaits.kind.unknown": "请求",
+ 	"managedRuns.workerWaits.since": "自 {{time}} 起",
+ 	"managedRuns.workerWaits.open": "打开会话",

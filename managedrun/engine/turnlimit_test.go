@@ -121,7 +121,7 @@ func grantMinutes(t *testing.T, w *world, run string) {
 // is held on that budget. A grant continues it in the same session, with an
 // instruction that says what happened.
 func TestE2EStuckTurnIsInterruptedAtItsTime(t *testing.T) {
-	w, s, run := stuckWorld(t, 1, engine.WorkerOutcome{Status: fact.ReportNone})
+	w, s, run := stuckWorld(t, 1, engine.WorkerOutcome{Status: fact.ReportNone, Interrupted: true})
 	s.obeys = true
 	tv := stepsUntilHeld(t, s, run, 40)
 	if tv.State != fact.StateHeld || tv.HoldReason != "budget_exhausted:agent_minutes" || tv.HoldClass != "F-STALL" || tv.TurnOpen {
@@ -131,7 +131,7 @@ func TestE2EStuckTurnIsInterruptedAtItsTime(t *testing.T) {
 		t.Fatalf("interrupts %v, agents stopped %v", s.interrupts, w.worker.stops)
 	}
 	rep := payload[fact.CompletionReportedPayload](t, w.factsOf(run, fact.CompletionReported)[0])
-	if rep.Stopped != fact.StoppedTurn || rep.Status != fact.ReportNone || rep.DurationMS < 60_000 || rep.DurationMS > 90_000 {
+	if rep.Stopped != fact.StoppedTurn || rep.Interrupted || rep.Status != fact.ReportNone || rep.DurationMS < 60_000 || rep.DurationMS > 90_000 {
 		t.Fatalf("report %+v", rep)
 	}
 	grantMinutes(t, w, run)

@@ -311,6 +311,9 @@ type CompletionReportedPayload struct {
 	// time was used up, and how (StoppedTurn, StoppedAgent); empty: the turn
 	// ended by itself.
 	Stopped string `json:"stopped,omitempty"`
+	// Interrupted says that the turn was cut short in the worker's session, not
+	// by the engine, before it could report (B12 F87).
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // How the engine ended a turn (CompletionReportedPayload.Stopped).

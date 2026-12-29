@@ -188,7 +188,7 @@ pr, err = c.RunUntilQuiescent(ctx, run, 1000) // 사람의 결정이 필요한 �
 | daemon 배선 | **B15b**: `startSession`이 `EnvOverlay`(`managedrunsession.Overlay`)를 등록. `AOSessions`·`AOConversations` wrapper. **B16**: `service/managedrun`(프로젝트별 Controller, Run마다 실행 루프, AO 시작 재조정 뒤 시작), `daemon/managedrun_wiring.go`. 설정은 `<AO_DATA_DIR>/managedrun/config.json`(CL-58) | SEAM-01, SEAM-11 |
 | `gitx.Runner`(daemon) | **B16**: `managedrunsession.ProcessGit`(AO `process`, `ExecRunner`와 같은 규칙). 검증 명령·리뷰 CLI도 `validate.SetCommandFactory(process.CommandContext)`로(CL-61) | SEAM-09 |
 | 상태 노출·명령 API | **B16**: `/api/v1/managed-runs`(목록, 생성, 조회 — 도출된 state·wait_reason·allowed_actions·blocked_reasons와 결정 대기 목록, 명령 envelope). 명령은 loopback만(CL-59). OpenAPI는 생성기로 | SEAM-06, SEAM-07 |
-| 결정 요청 알림 | **B16**: AO 세션이 있는 결정을 needs_input 알림으로 보낸다(CL-60). 태스크 보류는 그 태스크의 세션에, Run의 적용 승인·보류는 그 Run의 첫 태스크 세션에. 작업자가 소유자에게 남긴 것은 적힌 때 그 태스크의 세션에 물음을 담아 보낸다(CL-205, `answer_decision`으로 답한다). 이 알림은 관리 실행 서비스만 닫는다: AO가 세션의 상태를 보고 닫지 않으며, daemon이 시작할 때 서비스가 열린 것을 이어받는다(CL-206). 세션 없는 결정(계획 승인, 계획 새 버전 승인)은 AO 알림 표에 넣지 않고, Run 목록의 `decisions`와 사이드바의 기다리는 Run 수, OS 알림으로 알린다(b51, CL-118) | SEAM-10 |
+| 결정 요청 알림 | **B16**: AO 세션이 있는 결정을 needs_input 알림으로 보낸다(CL-60). 태스크 보류는 그 태스크의 세션에, Run의 적용 승인·보류는 그 Run의 첫 태스크 세션에. 작업자가 소유자에게 남긴 것은 적힌 때 그 태스크의 세션에 물음을 담아 보낸다(CL-205, `answer_decision`으로 답한다). 이 알림은 관리 실행 서비스만 닫는다: AO가 세션의 상태를 보고 닫지 않으며, daemon이 시작할 때 서비스가 열린 것을 이어받는다(CL-206). 결정은 아니지만 worker의 명령 하나가 오래 돌 때도 그 세션에 한 번 알린다(CL-207). 세션 없는 결정(계획 승인, 계획 새 버전 승인)은 AO 알림 표에 넣지 않고, Run 목록의 `decisions`와 사이드바의 기다리는 Run 수, OS 알림으로 알린다(b51, CL-118) | SEAM-10 |
 | 재조정 순서 | daemon 시작 때 AO 재조정 뒤에 managedrun 재조정 | SEAM-11 |
 | 상태 노출 | 관리 실행 상태를 별도 필드로(`pkg/contract`의 switch는 그대로) | SEAM-06, SEAM-07 |
 

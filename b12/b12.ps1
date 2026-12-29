@@ -314,6 +314,8 @@ function Show-Status {
     }
     foreach ($x in $d.pendingDecisions) { Write-Host ("  결정 대기: {0} {1} {2} → {3}" -f $x.scope, $x.taskId, $x.kind, ($x.allowedActions -join ', ')) }
     foreach ($w in $d.hostWaits) { Write-Host ("  host 대기: {0,-4} {1,-14} {2}/{3} {4} (since {5})" -f $w.taskId, $w.kind, $w.scope, $w.reason, $w.detail, $w.since) }
+    # Workers to look at in their AO sessions: a request, nothing new for ten minutes, or a command that runs long (B12 F87).
+    foreach ($w in $d.workerWaits) { Write-Host ("  살펴볼 worker: {0,-4} {1} {2} (세션 {3}, since {4})" -f $w.taskId, $w.kind, $w.summary, $w.sessionId, $w.since) }
     return $d
 }
 

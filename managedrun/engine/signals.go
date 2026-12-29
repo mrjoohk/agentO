@@ -29,8 +29,10 @@ type evidence struct {
 	detail    string
 	// stopped is how long a turn ran that the engine stopped; 0: it did not.
 	stopped time.Duration
-	result  *validate.Result
-	gate    *gate.Result
+	// interrupted: the worker's turn was cut short in its session.
+	interrupted bool
+	result      *validate.Result
+	gate        *gate.Result
 }
 
 func lastLines(s string, n int) []string {
@@ -111,6 +113,7 @@ func evidenceOf(cause fact.Fact) evidence {
 		if pl.Stopped != "" {
 			ev.stopped = time.Duration(pl.DurationMS) * time.Millisecond
 		}
+		ev.interrupted = pl.Interrupted
 	case fact.AdoptionDecided:
 		pl, _ := fact.Decode[fact.AdoptionDecidedPayload](cause)
 		ev.detail = strings.Join(pl.Reasons, "; ")
@@ -399,7 +402,7 @@ func (c *Controller) signal(st *runState, pt *plan.Task, tv *fact.TaskView, caus
 			}
 			s.Detail = "disputed: " + strings.Join(ids, ", ")
 		default:
-			s.Kind, s.ReportStatus = router.KindReport, pl.Status
+			s.Kind, s.ReportStatus, s.Interrupted = router.KindReport, pl.Status, pl.Interrupted
 		}
 	case fact.CandidateFrozen:
 		pl, _ := fact.Decode[fact.CandidateFrozenPayload](cause)
@@ -502,7 +505,7 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 		in.Class, in.Reason = router.Class(pl.Class), pl.Reason
 		if cause, ok := st.factBySeq(rf.Cause); ok {
 			ev := evidenceOf(cause)
-			in.NewFailures, in.FailedChecks, in.Findings, in.ConflictPaths = ev.tests, ev.checks, ev.findings, ev.conflicts
+			in.NewFailures, in.FailedChecks, in.Findings, in.ConflictPaths, in.Interrupted = ev.tests, ev.checks, ev.findings, ev.conflicts, ev.interrupted
 			if ev.stopped > 0 {
 				in.Reason = fmt.Sprintf("승인된 작업 시간을 다 써서 AO가 이전 turn을 중단했다(%d분). 작업 트리에 남은 변경을 확인하고 이어서 끝낸다", int(ev.stopped.Minutes()))
 			}
@@ -576,7 +579,7 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 	w("- AO 제어 명령(ao report, ao send, ao spawn 등)을 쓰지 마라. 보고는 이 턴의 마지막 메시지로만 한다.\n")
 	w("- 변경 허용 범위 밖 파일, 검증 스크립트·시험 등록·CI 설정 같은 보호 경로, 시험의 skip 표식을 바꾸지 마라.\n")
 	w("- 완료 판정은 관리 실행이 실제 검증과 독립 리뷰로 한다. 스스로 통과를 선언하지 마라.\n")
-	w("- %s\n", router.NoDesktopRule)
+	w("- %s\n- %s\n", router.NoDesktopRule, router.CommandRule)
 	if text := st.guidanceText(); text != "" {
 		w("\n## 프로젝트 지침\n이 Run에 고정된 지침 문서다(digest `%s`). 위 규칙과 변경 허용 범위 안에서 따른다.\n\n%s", c.rulesDigest(st), text)
 	}
