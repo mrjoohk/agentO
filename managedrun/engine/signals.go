@@ -480,11 +480,13 @@ func (st *runState) lastRouteFact(tv *fact.TaskView) (fact.Fact, bool) {
 func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView, passed []fact.PassedIssue, over int) router.Brief {
 	in := router.BriefInput{RunID: st.runID, TaskID: pt.ID, AttemptID: tv.Attempt, Round: repairRounds(tv), Action: tv.RepairAction,
 		Goal: pt.Goal, Criteria: criteriaText(pt), WriteScope: writeScope(pt, tv), Remaining: st.led.TaskRemaining(pt.ID), RulesDigest: c.rulesDigest(st),
-		Clarifications: clarificationsOf(st, pt.ID), Reopens: reopensOf(st, pt.ID), PassedOn: passed, PassedOver: over}
+		Clarifications: clarificationsOf(st, pt.ID), Reopens: reopensOf(st, pt.ID), Notes: notesOn(st, pt.ID), PassedOn: passed, PassedOver: over}
+	told := instructedAt(st, tv.Attempt)
 	if startsSession[sendKinds[tv.RepairAction]] {
 		// The session that was told is not there any more.
-		in.PassedOn, in.PassedOver = append(slices.Clone(tv.PassedOn), passed...), tv.PassedOver+over
+		in.PassedOn, in.PassedOver, told = append(slices.Clone(tv.PassedOn), passed...), tv.PassedOver+over, 0
 	}
+	in.Decided, in.DecidedOver = decidedBefore(st, pt, told)
 	for _, is := range tv.OpenIssues {
 		if is.Decide {
 			in.OwnerDecisions = append(in.OwnerDecisions, is.Text)
@@ -511,8 +513,10 @@ func (c *Controller) repairBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 			}
 		}
 		if hf, ok := st.last(fact.HoldResolved, func(f fact.Fact) bool { return f.TaskID == pt.ID && f.Seq > rf.Seq }); ok {
+			// The owner's own words have a section; what the engine notes for
+			// a grant, an answer or a limit that has passed does not.
 			hp, _ := fact.Decode[fact.HoldResolvedPayload](hf)
-			if hp.Note != "" {
+			if hp.Note != "" && !slices.ContainsFunc(in.Notes, func(w fact.OwnerWord) bool { return w.Seq == hf.Seq }) {
 				in.Reason += " / 사용자 메모: " + hp.Note
 			}
 		}
@@ -533,7 +537,9 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 	}
 	w("\n## 목표\n%s\n\n", pt.Goal)
 	w("%s", router.WriteReopens(reopensOf(st, pt.ID)))
+	w("%s", router.WriteNotes(notesOn(st, pt.ID)))
 	w("%s", router.WriteClarifications(clarificationsOf(st, pt.ID)))
+	w("%s", router.WriteDecided(decidedBefore(st, pt, 0)))
 	w("## 완료 조건\n")
 	for _, cr := range criteriaText(pt) {
 		w("- %s\n", cr)
@@ -576,6 +582,9 @@ func (c *Controller) startInstruction(st *runState, pt *plan.Task, tv *fact.Task
 		w("\n## 이전 시도에서 생긴 문제\n- 분류: %s — %s\n", pl.Class, pl.Reason)
 		if cause, ok := st.factBySeq(rf.Cause); ok {
 			ev := evidenceOf(cause)
+			if said := fact.StoppedSaying(cause); said != "" {
+				w("- 이전 작업자가 멈추며 한 말: %s\n", said)
+			}
 			for _, t := range ev.tests {
 				w("- 실패 시험 `%s` %s\n", t.ID, t.Message)
 			}
@@ -610,6 +619,13 @@ func (c *Controller) reviewBrief(st *runState, pt *plan.Task, tv *fact.TaskView,
 	}
 	for _, cl := range clarificationsOf(st, pt.ID) {
 		b.Clarifications = append(b.Clarifications, review.Clarification{Question: cl.Question, Answer: cl.Answer, RequestRevision: cl.RequestRevision})
+	}
+	for _, n := range notesOn(st, pt.ID) {
+		b.OwnerNotes = append(b.OwnerNotes, review.OwnerNote{Text: n.Text, BeforeReopen: n.Older})
+	}
+	decided, _ := decidedBefore(st, pt, 0)
+	for _, d := range decided {
+		b.Decided = append(b.Decided, d.String())
 	}
 	b.Extended = extensionsOf(st, pt.ID)
 	for _, is := range tv.PassedOn {

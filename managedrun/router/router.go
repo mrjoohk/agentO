@@ -38,7 +38,10 @@ const (
 	FContext     Class = "F-CONTEXT"
 	FAuth        Class = "F-AUTH"
 	FStall       Class = "F-STALL"
-	FUnknown     Class = "F-UNKNOWN"
+	// FBlocked: the worker stopped before it was done, for a reason that is
+	// none of the others: what it says is for the owner to read (B12 F82).
+	FBlocked Class = "F-BLOCKED"
+	FUnknown Class = "F-UNKNOWN"
 	// FReviewVoid: a review that could not be used (the reviewer failed, or
 	// changed its snapshot work tree). It says nothing about the candidate.
 	FReviewVoid Class = "F-REVIEW-VOID"
@@ -166,6 +169,8 @@ func Classify(s Signal) Class {
 			return FSpec
 		case fact.ReportNone:
 			return FStall
+		case fact.ReportBlocked:
+			return FBlocked
 		}
 		return FUnknown
 	case KindStall:
@@ -263,6 +268,8 @@ func Decide(s Signal, c Class, led budget.Ledger, history []fact.Route) Decision
 		}
 		d.Action, d.Producer, d.Reason = fact.ActReopenProducer, s.Producer, "contract defect reported against "+s.Producer
 		return d
+	case FBlocked:
+		return hold("the worker stopped before it was done and leaves it to the owner")
 	case FSpec:
 		d.Action, d.Escalate, d.Reason = fact.ActClarify, true, "requirement is ambiguous or conflicting"
 		return d

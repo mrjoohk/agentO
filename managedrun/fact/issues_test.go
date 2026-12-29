@@ -178,3 +178,50 @@ func TestNamesFile(t *testing.T) {
 		}
 	}
 }
+
+// What a worker that stopped said is shown while the task waits for the owner
+// over that report, and no longer (B12 F82).
+func TestDeriveWhatAWorkerThatStoppedSaid(t *testing.T) {
+	hold := RouteDecidedPayload{Class: "F-BLOCKED", Action: ActHold, Signature: "sha256:s", Reason: "stopped"}
+	for _, tt := range []struct {
+		name   string
+		report CompletionReportedPayload
+		route  RouteDecidedPayload
+		want   string
+	}{
+		{"blocked", CompletionReportedPayload{Status: ReportBlocked, Summary: " two\n ways "}, hold, "two ways"},
+		{"a question", CompletionReportedPayload{Status: ReportNeedsInput, Summary: "which?"}, RouteDecidedPayload{Class: "F-SPEC", Action: ActClarify, Signature: "sha256:s"}, "which?"},
+		{"paths", CompletionReportedPayload{Status: ReportBlocked, Summary: "needs a.go"}, RouteDecidedPayload{Class: "F-SCOPE", Action: ActRequestScopeExtension, Signature: "sha256:s"}, "needs a.go"},
+		{"long", CompletionReportedPayload{Status: ReportBlocked, Summary: strings.Repeat("가", 2000)}, hold, strings.Repeat("가", 1500) + "…"},
+		{"no report", CompletionReportedPayload{Status: ReportNone, Summary: "went idle"}, hold, ""},
+		{"goes on by itself", CompletionReportedPayload{Status: ReportBlocked, Summary: "F1 is wrong"}, RouteDecidedPayload{Class: "F-DISPUTE", Action: ActReReview, Signature: "sha256:s"}, ""},
+	} {
+		held := func(then ...func(*ledger)) string {
+			p, l := onePlan(), newLedger(t)
+			l.start(p)
+			l.add(DispatchReserved, "T01", "a1", DispatchReservedPayload{N: 1})
+			l.add(AttemptStarted, "T01", "a1", AttemptStartedPayload{Workspace: "/ws"})
+			f, _ := New(l.run, RouteDecided, tt.route)
+			f.TaskID, f.AttemptID, f.Cause = "T01", "a1", l.add(CompletionReported, "T01", "a1", tt.report).Seq
+			if _, err := l.s.Append(ctx, f); err != nil {
+				t.Fatal(err)
+			}
+			for _, do := range then {
+				do(l)
+			}
+			return l.derive(p).Tasks[0].Said
+		}
+		if got := held(); got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+		for name, do := range map[string]func(*ledger){
+			"the hold resolved": func(l *ledger) { l.add(HoldResolved, "T01", "", HoldResolvedPayload{Decision: DecisionRetry}) },
+			"another hold":      func(l *ledger) { l.add(HoldRaised, "T01", "", HoldRaisedPayload{Reason: "another"}) },
+			"opened again":      func(l *ledger) { l.add(TaskReopened, "T01", "", TaskReopenedPayload{Reason: "r"}) },
+		} {
+			if got := held(do); got != "" {
+				t.Errorf("%s, %s: %q", tt.name, name, got)
+			}
+		}
+	}
+}

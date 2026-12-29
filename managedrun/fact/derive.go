@@ -140,7 +140,11 @@ type TaskView struct {
 	Resuming     bool `json:"resuming,omitempty"`
 	WaitCapacity bool `json:"wait_capacity,omitempty"`
 
-	LastReport     string   `json:"last_report,omitempty"`
+	LastReport string `json:"last_report,omitempty"`
+	// Said is what the worker wrote when it stopped for the owner, while the
+	// task is held or waits for that: its question, or why it could not go on
+	// (StoppedSaying). The hold reason is the host's word, this is the worker's.
+	Said           string   `json:"worker_said,omitempty"`
 	ScopeExtension []string `json:"scope_extension,omitempty"`
 	// OpenIssues are what the attempt's worker said it left open.
 	OpenIssues []OpenIssue `json:"open_issues,omitempty"`
@@ -489,7 +493,7 @@ func (p Projection) Task(id string) *TaskView {
 // pure function of the inputs.
 func Derive(facts []Fact, pl *plan.Plan) Projection {
 	d := deriver{pl: pl, tasks: map[string]*TaskView{}, began: map[string]int64{}, in: map[string]integrated{}, changed: map[string][]string{},
-		openTold: map[string]bool{}, blocking: map[string]map[string]bool{}}
+		openTold: map[string]bool{}, blocking: map[string]map[string]bool{}, said: map[int64]string{}}
 	d.p.Run.Breakers = map[string]string{}
 	d.p.Run.BreakerResetAt = map[string]time.Time{}
 	d.p.Run.UnknownEffects = []string{}
@@ -554,6 +558,8 @@ type deriver struct {
 	// of its last review its worker may dispute (blockingFindings).
 	openTold map[string]bool
 	blocking map[string]map[string]bool
+	// What the reports of workers that stopped said, by the report's fact.
+	said map[int64]string
 }
 
 // integrated is the snapshot of a task the manifest holds.
@@ -853,7 +859,7 @@ func (d *deriver) apply(f Fact) {
 			break
 		}
 		if t := d.task(f); t != nil {
-			t.State, t.HoldReason, t.HoldClass, t.Resuming = StateHeld, pl.Reason, pl.Class, false
+			t.State, t.HoldReason, t.HoldClass, t.Said, t.Resuming = StateHeld, pl.Reason, pl.Class, "", false
 		}
 	case HoldResolved:
 		pl := decode[HoldResolvedPayload](f)
@@ -868,7 +874,7 @@ func (d *deriver) apply(f Fact) {
 		}
 		if t := d.task(f); t != nil && (t.State == StateHeld || t.State == StateWaitingInput) {
 			heldOn := t.HoldReason
-			t.HoldReason, t.HoldClass = "", ""
+			t.HoldReason, t.HoldClass, t.Said = "", "", ""
 			if strings.HasPrefix(heldOn, HoldNoWorker) && pl.Decision != DecisionAbandon {
 				d.tryWorkersAgain(t.ID)
 			}
@@ -960,6 +966,7 @@ func (d *deriver) applyTask(f Fact) {
 			t.DeferredRepair = true
 		}
 	case CompletionReported:
+		d.said[f.Seq] = StoppedSaying(f)
 		pl := decode[CompletionReportedPayload](f)
 		if !current(t, f.AttemptID) {
 			return
@@ -1071,12 +1078,15 @@ func (d *deriver) applyTask(f Fact) {
 		default: // hold, wait_quota, request_scope_extension
 			t.State, t.HoldReason, t.HoldClass = StateHeld, holdReason(pl), pl.Class
 		}
+		if t.State == StateHeld || t.State == StateWaitingInput {
+			t.Said = d.said[f.Cause]
+		}
 	case TaskReopened:
 		pl := decode[TaskReopenedPayload](f)
 		if pl.Bucket == "reopen" {
 			t.Reopens++
 		}
-		t.State, t.Attempt, t.HoldReason, t.HoldClass, t.Abandoned = stateWaiting, "", "", "", false
+		t.State, t.Attempt, t.HoldReason, t.HoldClass, t.Said, t.Abandoned = stateWaiting, "", "", "", "", false
 		t.RepairPending, t.DeferredRepair, t.TurnOpen, t.Resuming = false, false, false, false
 	case StaleMarked:
 		t.State = StateStale

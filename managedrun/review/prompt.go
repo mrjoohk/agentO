@@ -63,6 +63,23 @@ func RenderBrief(b Brief) string {
 		w("This task had been finished and was opened again (\"reopened_because\" in the brief). The reasons are part of the requirement: ")
 		w("check that the change resolves them, report one that is not resolved as a finding, and do not report following them as a defect.\n\n")
 	}
+	if len(b.OwnerNotes) > 0 {
+		w("This task was held, and the owner let it go on with a word of their own (\"owner_notes\" in the brief, oldest first). ")
+		w("What they say of the work is part of the requirement: where it settles something the goal, the criteria or the documents leave open or say otherwise, ")
+		w("judge the change against the note, and against a later note before an earlier one")
+		if len(b.Reopens) > 0 {
+			w(" (one marked before_reopen is older than the last reason in \"reopened_because\", which comes first)")
+		}
+		w(". Following a note is no defect")
+		if b.Mode != ModeDispute {
+			w("; one that is not followed is a finding")
+		}
+		w(".\n\n")
+	}
+	if len(b.Decided) > 0 {
+		w("The owner said something on tasks this one is built on (\"decided_before\" in the brief). It asks nothing of this change, but what it settles is settled: ")
+		w("do not report what follows from it as a defect, in this task's files or outside them, whatever the goal or the documents say.\n\n")
+	}
 	if len(b.Extended) > 0 {
 		w("The owner widened what this task may change while it ran (\"scope_extended\" in the brief: the paths, and what the worker said when it asked for them). ")
 		w("That came after the goal and the criteria were written: where they say that such files are not to be changed, it does not hold for these paths, ")
@@ -70,11 +87,14 @@ func RenderBrief(b Brief) string {
 		w("Judge the change in them like any other: whether it is right, goes no further than what they were opened for, and breaks nothing the task is to keep.\n\n")
 	}
 	if len(b.Reported) > 0 && b.Mode != ModeDispute {
-		w("Other tasks of this run reported problems in files this task may change (\"reported_before\" in the brief). ")
+		w("Other tasks of this run reported problems in files this task may change, or left something for the owner to decide (\"reported_before\" in the brief). ")
 		w("The worker was told of them: to settle what touches this task's goal or criteria, and to leave the rest as it is. ")
 		w("They are claims, not requirements, and may be settled or wrong: check them against the commit. ")
 		w("One that still holds and breaks the goal, a requirement or a criterion of this task is a finding like any other; ")
-		w("one that does not is no reason for %s. Do not report settling one as a change outside the task.\n\n", VerdictChanges)
+		w("one that does not is no reason for %s. Do not report settling one as a change outside the task. ", VerdictChanges)
+		w("One marked \"for the owner to decide\" is with the owner already, who reads it before the result is applied: ")
+		w("unless the goal or a criterion of this task gives the answer itself, leaving it as it is is no finding, in this task's files or outside them. " +
+			"Neither is going on without stopping for it, where the goal says to stop and report what does not fit: it has been reported.\n\n")
 	}
 	if b.Inline == nil {
 		w("Use `git diff %s %s`, `git show`, `git log` and reading files to inspect the change.\n\n", b.Base, b.Commit)

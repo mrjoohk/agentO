@@ -170,6 +170,9 @@ func TestAssemble(t *testing.T) {
 	if err != nil || !strings.Contains(part, `"tasks"`) || strings.Contains(part, "owner_policy_version") {
 		t.Fatalf("part %q %v", part, err)
 	}
+	if strings.Contains(string(raw), "owner_decisions") {
+		t.Fatalf("a plan that settled nothing says so: %s", raw)
+	}
 	for name, body := range map[string]string{
 		"owner field": `{"tasks": [{"id": "T01", "goal": "x"}], "publication": {"allow_push": true}}`,
 		"paid api":    `{"tasks": [{"id": "T01", "goal": "x"}], "providers": {"allow_paid_api_fallback": true}}`,
@@ -178,6 +181,46 @@ func TestAssemble(t *testing.T) {
 	} {
 		if _, err := planner.Assemble(json.RawMessage(body), r, d); !errors.Is(err, plan.ErrSchema) {
 			t.Errorf("%s: err %v", name, err)
+		}
+	}
+}
+
+// What the agent settled instead of asking is a part of the plan the owner
+// approves (B12 F85), and nothing in it is a reason to run the agent again.
+func TestAssembleKeepsWhatTheAgentSettled(t *testing.T) {
+	r, _ := request().Normalize()
+	d, _ := defaults().Normalize()
+	many := make([]string, 25)
+	for i := range many {
+		many[i] = `"d` + strings.Repeat("i", i) + `"`
+	}
+	for name, tc := range map[string]struct{ said, want string }{
+		"sentences":  {`["REQ-01 and the tests\n disagree: REQ-01 holds (T01)", "", " ", "x", "x"]`, "REQ-01 and the tests disagree: REQ-01 holds (T01)|x"},
+		"none":       {`[]`, ""},
+		"null":       {`null`, ""},
+		"no list":    {`"only one"`, "only one"},
+		"an object":  {`[{"what":"x"}, "y"]`, `{"what":"x"}|y`},
+		"a long one": {`["` + strings.Repeat("가", 1200) + `"]`, strings.Repeat("가", 1000) + "…"},
+		"too many":   {`[` + strings.Join(many, ",") + `]`, strings.ReplaceAll(strings.Join(many[:20], "|"), `"`, "")},
+	} {
+		raw, err := planner.Assemble(json.RawMessage(`{"tasks": [{"id": "T01", "goal": "x"}], "owner_decisions": `+tc.said+`}`), r, d)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		p, err := plan.Parse(raw)
+		if err != nil || strings.Join(p.OwnerDecisions, "|") != tc.want {
+			t.Errorf("%s: %q, %v", name, p.OwnerDecisions, err)
+			continue
+		}
+		if part, err := planner.Part(raw); err != nil || strings.Contains(part, "owner_decisions") != (tc.want != "") {
+			t.Errorf("%s: the agent reads of its plan %s, %v", name, part, err)
+		}
+	}
+	text := planner.RenderBrief(planner.Brief{Request: r, Defaults: d})
+	for _, want := range []string{"goes into owner_decisions, as well as into the goal of its task", "in the language of the\n", ` "owner_decisions": ["..."]}}`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the brief lacks %q:\n%s", want, text)
 		}
 	}
 }

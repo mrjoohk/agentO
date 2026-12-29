@@ -317,7 +317,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 ### UF-24 실패 분류
 - 위치: `router.Classify(s Signal) Class`
 - 연결: IF-10 · REQ-027
-- 규칙: engine이 원인 사실을 신호로 바꾼다(`engine.signal`). 완료 보고가 done이 아니고 `contract_concerns`에 이 태스크가 contract 간선으로 쓰는 산출물이 있으면 계약 신호(생산자 포함)다. 분류: 게이트(blocked_secret·fail_integrity → F-INTEGRITY, fail_scope → F-SCOPE), 검증(무결성 → F-INTEGRITY, infra → F-INFRA, flaky → F-FLAKY, baseline → F-PREEXISTING, regression → F-REGRESSION), 통합 검증 → F-INTEG, 충돌 → F-MERGE, 리뷰 차단 → F-REVIEW, 리뷰 무효 → F-UNKNOWN, 이의 → F-DISPUTE, 계약 → F-CONTRACT, 요구 → F-SPEC, provider(quota/context/auth) → F-QUOTA/F-CONTEXT/F-AUTH, 보고 없음·무진행·엔진이 멈춘 turn → F-STALL, 그 밖 → F-UNKNOWN.
+- 규칙: engine이 원인 사실을 신호로 바꾼다(`engine.signal`). 완료 보고가 done이 아니고 `contract_concerns`에 이 태스크가 contract 간선으로 쓰는 산출물이 있으면 계약 신호(생산자 포함)다. 분류: 게이트(blocked_secret·fail_integrity → F-INTEGRITY, fail_scope → F-SCOPE), 검증(무결성 → F-INTEGRITY, infra → F-INFRA, flaky → F-FLAKY, baseline → F-PREEXISTING, regression → F-REGRESSION), 통합 검증 → F-INTEG, 충돌 → F-MERGE, 리뷰 차단 → F-REVIEW, 리뷰 무효 → F-UNKNOWN, 이의 → F-DISPUTE, 계약 → F-CONTRACT, 요구 → F-SPEC, provider(quota/context/auth) → F-QUOTA/F-CONTEXT/F-AUTH, 보고 없음·무진행·엔진이 멈춘 turn → F-STALL, 위에 들지 않는 `blocked` 보고 → F-BLOCKED(CL-202), 그 밖 → F-UNKNOWN.
 - 시험: `TestClassifyTable`
 
 ### UF-25 경로 결정
@@ -330,7 +330,7 @@ UF는 한 패키지 안에서 시험할 수 있는 단위 기능이다. 블록�
 | F-REGRESSION, F-REVIEW, F-SCOPE | repair | repair | 직전 실패와 같은 서명, repair 잔여 0 |
 | F-SCOPE + 범위 확장 요청 | request_scope_extension | — | 항상(승인 대기) |
 | F-INFRA | retry_validation | infra_retry | infra_retry 잔여 0 |
-| F-FLAKY, F-PREEXISTING, F-INTEGRITY, F-AUTH, F-UNKNOWN | hold | — | 항상 |
+| F-FLAKY, F-PREEXISTING, F-INTEGRITY, F-AUTH, F-BLOCKED, F-UNKNOWN | hold | — | 항상 |
 | F-DISPUTE | re_review | review | review 잔여 0 |
 | F-REVIEW-VOID | re_review | review | 같은 후보의 두 번째 무효 리뷰, review 잔여 0 |
 | F-CONTRACT | reopen_producer | reopen(생산자) | 생산자 reopen 잔여 0 |

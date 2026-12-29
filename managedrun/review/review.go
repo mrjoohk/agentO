@@ -117,6 +117,13 @@ type Brief struct {
 	// owner's words, or the contract defect a consumer reported. The worker
 	// was told to resolve them, so the review checks that it did.
 	Reopens []Reopen `json:"reopened_because,omitempty"`
+	// OwnerNotes are the owner's words when the task was held, oldest first
+	// (B12 F81). The worker was told to follow them.
+	OwnerNotes []OwnerNote `json:"owner_notes,omitempty"`
+	// Decided are the owner's words on the tasks this one is built on, one
+	// line each, oldest first (B12 F83). They are settled, and ask nothing of
+	// this task.
+	Decided []string `json:"decided_before,omitempty"`
 	// Extended is what the owner added to the write scope while the task ran,
 	// oldest first (B12 F75). The goal was written before that, so it may
 	// still say that such files are not to be changed.
@@ -144,6 +151,14 @@ type Reopen struct {
 	// By is "owner" or "contract_defect".
 	By     string `json:"by"`
 	Reason string `json:"reason"`
+}
+
+// OwnerNote is what the owner said when the task was held.
+type OwnerNote struct {
+	Text string `json:"text"`
+	// BeforeReopen is true for one older than the last time the owner opened
+	// the task again: the reason for that comes first.
+	BeforeReopen bool `json:"before_reopen,omitempty"`
 }
 
 // Extension is one widening of the task's write scope.

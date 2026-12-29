@@ -495,6 +495,11 @@ func RenderBrief(b Brief) string {
 		p("  format below: the owner's settings fill the rest.")
 	}
 	p("- If the request cannot be planned without an answer from the owner, ask instead of guessing.")
+	p("- What you settle yourself instead goes into owner_decisions, as well as into the goal of its task: a side taken between")
+	p("  two things that cannot both be kept (requirements, the documents they name, the tests and behaviour there are now), and")
+	p("  what the request leaves open where another choice would show in the result. One sentence each, in the language of the")
+	p("  request: what it is about, what you chose and in which task. The owner reads them before approving the plan; [] when")
+	p("  there are none. How the work is split and who does it does not belong there.")
 	p("")
 	p("## Answer format")
 	p("End your answer with one JSON object and nothing after it. Either the plan:")
@@ -507,7 +512,8 @@ func RenderBrief(b Brief) string {
 	}
 	p(` "limits": {"repair_rounds": 2, "agent_minutes": 30}}],`)
 	p(` "resources": {"<name>": {"paths": ["..."]}},`)
-	p(` "artifacts": [{"id": "A1", "kind": "interface", "producer": "T01", "paths": ["..."]}]}}`)
+	p(` "artifacts": [{"id": "A1", "kind": "interface", "producer": "T01", "paths": ["..."]}],`)
+	p(` "owner_decisions": ["..."]}}`)
 	p("```")
 	p("or your questions:")
 	p("```json")
@@ -630,6 +636,8 @@ type part struct {
 	Tasks     []plan.Task              `json:"tasks"`
 	Resources map[string]plan.Resource `json:"resources,omitempty"`
 	Artifacts []plan.Artifact          `json:"artifacts,omitempty"`
+	// OwnerDecisions is as in plan.Plan.
+	OwnerDecisions decisions `json:"owner_decisions,omitempty"`
 }
 
 // Assemble builds the schema v2 plan from the agent's part, the request and
@@ -686,8 +694,53 @@ func Assemble(agent json.RawMessage, r Request, d Defaults) ([]byte, error) {
 		Resources: pt.Resources,
 		Artifacts: pt.Artifacts,
 		Tasks:     pt.Tasks,
+
+		OwnerDecisions: decisionsOf(pt.OwnerDecisions),
 	}
 	return json.Marshal(p)
+}
+
+// Bounds of what a plan tells the owner of what it settled.
+const (
+	maxDecisions    = 20
+	maxDecisionText = 1000
+)
+
+// decisions reads what the agent wrote as owner_decisions: nothing acts on
+// them, so one that is not a list of sentences is no reason to run the agent
+// again. A sentence alone is a list of one, anything else its JSON.
+type decisions []string
+
+func (d *decisions) UnmarshalJSON(raw []byte) error {
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		items = []json.RawMessage{raw}
+	}
+	*d = nil
+	for _, it := range items {
+		var s string
+		if json.Unmarshal(it, &s) != nil {
+			s = string(it)
+		}
+		*d = append(*d, s)
+	}
+	return nil
+}
+
+// decisionsOf are the agent's owner_decisions, one line each, without empty
+// and repeated ones.
+func decisionsOf(said []string) []string {
+	var out []string
+	for _, s := range said {
+		s = oneLine(s)
+		if r := []rune(s); len(r) > maxDecisionText {
+			s = string(r[:maxDecisionText]) + "…"
+		}
+		if s != "" && !has(out, s) && len(out) < maxDecisions {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Part returns the agent's part of a full plan, indented, for the brief of
@@ -698,7 +751,7 @@ func Part(full []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := json.MarshalIndent(part{Tasks: p.Tasks, Resources: p.Resources, Artifacts: p.Artifacts}, "", " ")
+	out, err := json.MarshalIndent(part{Tasks: p.Tasks, Resources: p.Resources, Artifacts: p.Artifacts, OwnerDecisions: p.OwnerDecisions}, "", " ")
 	return string(out), err
 }
 

@@ -104,6 +104,9 @@ func TestE2EContractDefectReachesProducer(t *testing.T) {
 			if want := "- 계약 결함 보고: contract defect reported by T02: A1: add takes two operands (REQ-02 needs three)\n"; !strings.Contains(producer[1].Instruction, want) {
 				t.Errorf("the producer is not told the defect:\n%s", producer[1].Instruction)
 			}
+			if strings.Contains(consumer[1].Instruction, decidedTitle) {
+				t.Errorf("the defect is told as the owner's word:\n%s", consumer[1].Instruction)
+			}
 			if strings.Contains(consumer[1].Instruction, "다시 연 이유") {
 				t.Errorf("the consumer was opened again by the engine:\n%s", consumer[1].Instruction)
 			}
