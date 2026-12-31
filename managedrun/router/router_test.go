@@ -9,6 +9,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/budget"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
 )
 
 func ledger(t *testing.T, fs ...fact.Fact) budget.Ledger {
@@ -211,6 +212,14 @@ func TestBriefContainsFailures(t *testing.T) {
 	r := BuildRepairBrief(BriefInput{Action: fact.ActRequestReport, RunID: "r1", TaskID: "T01", AttemptID: "a1", RulesDigest: "d"})
 	if !strings.Contains(r.Text, "완료 보고 요청") || strings.Contains(r.Text, "수정 지시") {
 		t.Fatal("report request brief")
+	}
+	// A turn that ended by itself is done working; one that was cut short is not
+	// (B12 F87). No worker is to let a command hang.
+	const stop = "코드는 더 바꾸지 말고 보고만 남겨라"
+	cut := BuildRepairBrief(BriefInput{Action: fact.ActRequestReport, RunID: "r1", TaskID: "T01", AttemptID: "a1", RulesDigest: "d", Interrupted: true})
+	if !strings.Contains(r.Text, stop) || strings.Contains(cut.Text, stop) || !strings.Contains(cut.Text, "남은 일을 마저 끝낸 뒤") ||
+		!strings.Contains(cut.Text, CommandRule) || !strings.Contains(b.Text, CommandRule) || strings.Contains(r.Text, CommandRule) {
+		t.Fatalf("a turn that was cut short:\n%s\none that ended:\n%s", cut.Text, r.Text)
 	}
 }
 
@@ -545,5 +554,73 @@ func TestBriefOwnerWords(t *testing.T) {
 	b = BuildRepairBrief(in)
 	if b.Bytes > MaxBriefBytes || strings.Contains(b.Text, "소유자가 앞 태스크에서 정한 것") || !strings.Contains(b.Text, in.Notes[0].Text) || !strings.Contains(b.Text, "F049") || !strings.HasSuffix(b.Text, ReportFormat("")+"\n") {
 		t.Fatalf("%d bytes:\n%s", b.Bytes, b.Text)
+	}
+}
+
+// What the owner decided on something a worker had left to decide is told with
+// the question, to the task's own worker, to one built on the task, and to one
+// that may change the file it is about (B12 F86).
+func TestBriefDecisions(t *testing.T) {
+	word := fact.OwnerWord{Task: "T01", How: fact.SaidOnDecision, Question: "up or even?", Text: "even"}
+	older := word
+	older.Older = true
+	if text := WriteNotes([]fact.OwnerWord{word, older}); !strings.HasSuffix(text, "\n- 정할 것: up or even? / 소유자가 정함: even\n- (다시 열기 전에 적음. 다시 연 이유와 다르면 다시 연 이유를 따른다) 정할 것: up or even? / 소유자가 정함: even\n\n") {
+		t.Errorf("the notes:\n%s", text)
+	}
+	if text := WriteDecided([]fact.OwnerWord{word, older}, 0); !strings.HasSuffix(text, "\n- T01 (정해 달라고 남긴 것에 답하며): 정할 것: up or even? / 소유자가 정함: even\n- T01 (정해 달라고 남긴 것에 답하며, 다시 열기 전): 정할 것: up or even? / 소유자가 정함: even\n\n") {
+		t.Errorf("what was decided before:\n%s", text)
+	}
+	const open, settled = "네가 정하지 말고 그대로 둔다", "그 답으로 정해졌다"
+	answered := fact.PassedIssue{From: "T01", By: fact.ByWorker, Text: "m.py: up or even?", Decide: true, Answer: "even,\nas in A1"}
+	if text := WritePassedOn([]fact.PassedIssue{answered}, 0); strings.Contains(text, open) || !strings.Contains(text, settled) || !strings.HasSuffix(text, "\n- T01 작업자: m.py: up or even? (소유자가 정함: even, as in A1)\n\n") {
+		t.Errorf("one that is decided:\n%s", text)
+	}
+	waits := answered
+	waits.Answer = ""
+	if text := WritePassedOn([]fact.PassedIssue{answered, waits}, 0); !strings.Contains(text, open) || !strings.Contains(text, settled) {
+		t.Errorf("one of each:\n%s", text)
+	}
+	if text := WritePassedOn([]fact.PassedIssue{waits}, 0); !strings.Contains(text, open) || strings.Contains(text, settled) {
+		t.Errorf("one that waits:\n%s", text)
+	}
+}
+
+// A worker is told how long a validation takes when its session starts, and
+// again when its own candidate made it slower (B12 F88).
+func TestCheckTime(t *testing.T) {
+	now := testresult.Taken{Time: 41_800 * time.Millisecond, Slow: []testresult.Slow{{ID: "ui::two\nmillion", File: "tests/ui.test.js", DurationMS: 8140}, {ID: "core::pi", DurationMS: 1000}}}
+	const apart = "느린 시험을 한 파일에 모으지 말고"
+	start := WriteCheckTime(now, 0)
+	if !strings.HasPrefix(start, "## 검증 시간\n보고하면 관리 실행이 이 저장소의 검증을 통째로 돌린다. 지금 한 번에 42초 걸린다.") ||
+		!strings.Contains(start, "\n느린 시험:\n- 8.1초 `ui::two million` (tests/ui.test.js)\n- 1.0초 `core::pi`\n") || !strings.Contains(start, apart) ||
+		!strings.Contains(start, "완료 조건이 요구하는 입력을 줄이지 마라") || strings.Contains(start, "함께 줄여라") || !strings.HasSuffix(start, "둔다.\n\n") {
+		t.Errorf("at the start:\n%s", start)
+	}
+	if got := WriteCheckTime(testresult.Taken{Time: 400 * time.Millisecond}, 0); !strings.Contains(got, "지금 한 번에 0.4초 걸린다") || strings.Contains(got, "느린 시험:") || !strings.Contains(got, apart) {
+		t.Errorf("a fast one:\n%s", got)
+	}
+	if got := WriteCheckTime(testresult.Taken{}, 0); got != "" {
+		t.Errorf("not known: %q", got)
+	}
+	for d, want := range map[time.Duration]string{9949 * time.Millisecond: "9.9초", 10 * time.Second: "10초", 119 * time.Second: "119초", 200 * time.Second: "3분 20초", time.Hour: "60분 0초"} {
+		if got := took(d); got != want {
+			t.Errorf("%s is %q, want %q", d, got, want)
+		}
+	}
+
+	in := briefInput()
+	if got := BuildRepairBrief(in).Text; strings.Contains(got, "## 검증 시간") {
+		t.Errorf("a repair that is not told:\n%s", got)
+	}
+	in.Checks, in.ChecksWere = now, 12*time.Second
+	got := BuildRepairBrief(in).Text
+	if !strings.Contains(got, "## 검증 시간\n이 태스크의 지난 후보는 검증 한 번이 42초 걸렸다. 이 태스크를 시작한 곳에서는 12초였다.") ||
+		!strings.Contains(got, "네가 더하거나 바꾼 것 때문이면 이번에 함께 줄여라. ") || !strings.Contains(got, apart) || !strings.Contains(got, "둔다.\n\n## 새로 실패한 시험") {
+		t.Errorf("a repair of a slower candidate:\n%s", got)
+	}
+	// It is left out before what the worker cannot do without.
+	in.Goal = strings.Repeat("g", MaxBriefBytes-4000)
+	if b := BuildRepairBrief(in); !b.Short || strings.Contains(b.Text, "## 검증 시간") || !strings.Contains(b.Text, "c::a") {
+		t.Errorf("a brief that is too long (%d bytes, short %v):\n%s", b.Bytes, b.Short, b.Text[len(b.Text)-3000:])
 	}
 }

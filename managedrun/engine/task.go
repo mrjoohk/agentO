@@ -288,7 +288,8 @@ func (c *Controller) reportTurn(ctx context.Context, st *runState, tv *fact.Task
 	// One fact: the report and, for a quota signal, the account breaker.
 	_, err := c.record(ctx, st.runID, fact.CompletionReported, tv.ID, tv.Attempt, "", fact.CompletionReportedPayload{
 		AttemptID: tv.Attempt, Status: status, Summary: out.Summary, ScopeExtension: out.ScopeExtension,
-		RulesDigest: out.RulesDigest, DurationMS: out.DurationMS, Signal: out.Signal, ResetAt: resetAt, Report: out.Report, Stopped: stopped})
+		RulesDigest: out.RulesDigest, DurationMS: out.DurationMS, Signal: out.Signal, ResetAt: resetAt, Report: out.Report, Stopped: stopped,
+		Interrupted: out.Interrupted && stopped == "" && status == fact.ReportNone})
 	if err == nil {
 		delete(c.turns, tv.Attempt)
 	}

@@ -3,6 +3,7 @@ package fact
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -71,6 +72,72 @@ func TestNotReplaced(t *testing.T) {
 	}
 }
 
+// Since when something waits for the owner's decision stays the same while the
+// worker says its list again, and starts anew once nothing was left (B12 F86).
+func TestDeriveDecideSince(t *testing.T) {
+	p, l := onePlan(), newLedger(t)
+	report := func(text string) {
+		l.add(RepairSent, "T01", "a1", RepairSentPayload{Round: 1, OpenTold: true})
+		l.add(CompletionReported, "T01", "a1", CompletionReportedPayload{Status: ReportDone, Report: json.RawMessage(text)})
+	}
+	answer := func(decision, text string) {
+		l.add(DecisionAnswered, "T01", "", DecisionAnsweredPayload{Decision: decision, Answer: text})
+	}
+	l.start(p)
+	l.add(DispatchReserved, "T01", "a1", DispatchReservedPayload{N: 1})
+	l.add(AttemptStarted, "T01", "a1", AttemptStartedPayload{Workspace: "/ws"})
+	last := func() int64 { return l.derive(p).Run.LastSeq }
+	want := func(when string, since int64) {
+		t.Helper()
+		tv := l.derive(p).Tasks[0]
+		if tv.DecideSince != since || slices.Contains(tv.AllowedActions, ActionAnswerDecision) != slices.ContainsFunc(tv.OpenIssues, func(i OpenIssue) bool { return i.Decide }) {
+			t.Fatalf("%s: since %d, want %d, may %v: %+v", when, tv.DecideSince, since, tv.AllowedActions, tv.OpenIssues)
+		}
+	}
+	report(`{"open_issues":["o"],"owner_decisions":[]}`)
+	want("nothing for the owner", 0)
+	report(`{"open_issues":["o"],"owner_decisions":["a","b"]}`)
+	first := last()
+	want("two decisions", first)
+	report(`{"open_issues":["o"],"owner_decisions":["a, in other words","b"]}`)
+	want("said again", first)
+	answer("a", "yes")
+	want("one that is no longer said", first)
+	answer("o", "yes")
+	answer("b", "no")
+	want("one answered", first)
+	answer("a, in other words", "yes")
+	want("both answered", 0)
+	tv := l.derive(p).Tasks[0]
+	if got := tv.OpenIssues; !reflect.DeepEqual(got, []OpenIssue{{Text: "a, in other words", Decide: true, Answer: "yes"}, {Text: "b", Decide: true, Answer: "no"}, {Text: "o"}}) {
+		t.Fatalf("%+v", got)
+	}
+	report(`{"open_issues":[],"owner_decisions":["c"]}`)
+	want("another one", last())
+	if got := l.derive(p).Tasks[0].OpenIssues; !reflect.DeepEqual(got, []OpenIssue{{Text: "c", Decide: true}, {Text: "a, in other words", Decide: true, Answer: "yes"}, {Text: "b", Decide: true, Answer: "no"}}) {
+		t.Fatalf("what was decided stays: %+v", got)
+	}
+	// One of an earlier report, not said again, is decided like the others.
+	l.add(RepairSent, "T01", "a1", RepairSentPayload{Round: 1})
+	l.add(CompletionReported, "T01", "a1", CompletionReportedPayload{Status: ReportDone, Report: json.RawMessage(`{"owner_decisions":[]}`)})
+	since := l.derive(p).Tasks[0].DecideSince
+	answer("c", "yes")
+	if tv := l.derive(p).Tasks[0]; since == 0 || tv.DecideSince != 0 || tv.OpenIssues[0].Text != "c" || tv.OpenIssues[0].Earlier || tv.OpenIssues[0].Answer != "yes" {
+		t.Fatalf("since %d, then %+v", since, tv.OpenIssues)
+	}
+	// The task is opened again: its next worker says what is open then.
+	report(`{"owner_decisions":["d"]}`)
+	want("before it is opened again", last())
+	l.add(TaskReopened, "T01", "", TaskReopenedPayload{Reason: "once more"})
+	if tv := l.derive(p).Tasks[0]; tv.DecideSince != 0 || slices.Contains(tv.AllowedActions, ActionAnswerDecision) {
+		t.Fatalf("opened again: since %d, %v", tv.DecideSince, tv.AllowedActions)
+	}
+	l.add(CancelRequested, "", "", nil)
+	if pr := l.derive(p); !pr.Run.DecisionsClosed || slices.Contains(pr.Tasks[0].AllowedActions, ActionAnswerDecision) {
+		t.Fatalf("a run that is over takes no decision: %+v", pr.Tasks[0].AllowedActions)
+	}
+}
+
 // The next report's list stands for all that was open only when the
 // instruction said so (B12 F78); the reports of an earlier ledger, and of one
 // whose instruction was too long to say it, are put together as they were.
@@ -134,6 +201,12 @@ func TestMergeIssues(t *testing.T) {
 	// What is the owner's to decide stays it, said again or not.
 	now := said("a", "c")
 	if got, want := mergeIssues(said("!a", "!b", "c"), now), []OpenIssue{{Text: "a", Decide: true}, {Text: "c"}, {Text: "b", Decide: true, Earlier: true}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v, want %+v", got, want)
+	}
+	// What the owner decided on stays so, and is not a thing of the past.
+	before := said("!a", "!b")
+	before[0].Answer, before[1].Answer = "yes", "no"
+	if got, want := mergeIssues(before, now), []OpenIssue{{Text: "a", Decide: true, Answer: "yes"}, {Text: "c"}, {Text: "b", Decide: true, Answer: "no"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("%+v, want %+v", got, want)
 	}
 	if !reflect.DeepEqual(now, said("a", "c")) {

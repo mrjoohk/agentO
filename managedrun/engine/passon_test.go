@@ -69,7 +69,7 @@ func TestE2EWhatATaskLeavesReachesTheTaskOfTheFile(t *testing.T) {
 	if strings.Contains(first("T01"), passedOnTitle) {
 		t.Errorf("T01 is told of something:\n%s", first("T01"))
 	}
-	if got := first("T02"); !strings.Contains(got, passedOnTitle) || !strings.Contains(got, "\n- T01 리뷰 [major] src/t02.txt:1: the sum is wrong\n- T01 작업자: src/t02.txt:1 says three\n\n## 규칙") ||
+	if got := first("T02"); !strings.Contains(got, passedOnTitle) || !strings.Contains(got, "\n- T01 리뷰 [major] src/t02.txt:1: the sum is wrong\n- T01 작업자: src/t02.txt:1 says three\n\n## 검증 시간") ||
 		strings.Contains(got, "the screen was not looked at") || strings.Contains(got, "t03.txt") || strings.Contains(got, ".bak") {
 		t.Errorf("T02 is told:\n%s", got)
 	}

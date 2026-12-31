@@ -63,6 +63,9 @@ type DraftInput struct {
 	// run's base and settings, the agent reads the run's integrated results,
 	// and the brief says where each task stands.
 	RunID string
+	// EarlierRuns are runs of the same project, the newest first. The brief
+	// says how long a validation took in them (B12 F88).
+	EarlierRuns []string
 	// MaxAttempts bounds the agent runs (default DefaultDraftAttempts).
 	MaxAttempts int
 }
@@ -163,6 +166,10 @@ func (c *Controller) DraftPlan(ctx context.Context, in DraftInput) (DraftOutcome
 	}
 	if readAt == "" {
 		readAt = d.BaseSHA
+	}
+	taken := c.measured(ctx, in, readAt)
+	for i, p := range d.Profiles {
+		d.Profiles[i].Taken = taken[p.ID]
 	}
 	// LFS files that cannot come into a work tree are the repository's
 	// problem, not the plan's: say so before the agent runs, whose attempts

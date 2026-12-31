@@ -64,7 +64,7 @@ func RenderBrief(b Brief) string {
 		w("check that the change resolves them, report one that is not resolved as a finding, and do not report following them as a defect.\n\n")
 	}
 	if len(b.OwnerNotes) > 0 {
-		w("This task was held, and the owner let it go on with a word of their own (\"owner_notes\" in the brief, oldest first). ")
+		w("The owner said something on this task while the run worked, when it was held or on what its worker had left for the owner to decide (\"owner_notes\" in the brief, oldest first; \"on\" is what the worker had left to decide). ")
 		w("What they say of the work is part of the requirement: where it settles something the goal, the criteria or the documents leave open or say otherwise, ")
 		w("judge the change against the note, and against a later note before an earlier one")
 		if len(b.Reopens) > 0 {
@@ -92,6 +92,7 @@ func RenderBrief(b Brief) string {
 		w("They are claims, not requirements, and may be settled or wrong: check them against the commit. ")
 		w("One that still holds and breaks the goal, a requirement or a criterion of this task is a finding like any other; ")
 		w("one that does not is no reason for %s. Do not report settling one as a change outside the task. ", VerdictChanges)
+		w("One marked \"the owner decided\" is settled by the answer with it, whatever the goal or the documents say: do not report it. ")
 		w("One marked \"for the owner to decide\" is with the owner already, who reads it before the result is applied: ")
 		w("unless the goal or a criterion of this task gives the answer itself, leaving it as it is is no finding, in this task's files or outside them. " +
 			"Neither is going on without stopping for it, where the goal says to stop and report what does not fit: it has been reported.\n\n")

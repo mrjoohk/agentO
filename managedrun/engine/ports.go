@@ -118,6 +118,9 @@ type WorkerOutcome struct {
 	Signal  string
 	ResetAt *time.Time
 	Report  json.RawMessage
+	// Interrupted: the turn was cut short in its session (AO: the owner pressed
+	// Stop there), so its work may be half done.
+	Interrupted bool
 }
 
 // SessionState is a worker session state.

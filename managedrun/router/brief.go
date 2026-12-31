@@ -6,10 +6,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/aoagents/agent-orchestrator/managedrun/digest"
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
 )
 
 // MaxBriefBytes is the repair brief size cap (draft 10.5).
@@ -51,7 +53,8 @@ type BriefInput struct {
 	Clarifications []Clarification
 	// Reopens are why the task was opened again, oldest first.
 	Reopens []Reopen
-	// Notes are the owner's words on the task's holds, oldest first, and
+	// Notes are the owner's words on the task's holds and on what its worker
+	// left to decide, oldest first, and
 	// Decided those on the tasks it is built on that this session was not told
 	// yet; DecidedOver counts what there was more.
 	Notes       []fact.OwnerWord
@@ -67,6 +70,14 @@ type BriefInput struct {
 	// owner has to decide, and OpenIssues what else it has left open.
 	OwnerDecisions []string
 	OpenIssues     []string
+	// Checks is what a validation of the task takes, for a new session and for
+	// a worker whose last candidate made it slower: then ChecksWere is what it
+	// took before.
+	Checks     testresult.Taken
+	ChecksWere time.Duration
+	// Interrupted is for a report request: the turn was cut short in its
+	// session, so the worker is to finish its work first (B12 F87).
+	Interrupted bool
 }
 
 // WriteOpenIssues renders the sections of a worker instruction about what it
@@ -92,6 +103,54 @@ func WriteOpenIssues(decisions, open []string) string {
 	return b.String()
 }
 
+// WriteCheckTime renders the section of a worker instruction about how long a
+// validation takes ("" when it is not known), and, when the worker's last
+// candidate made it slower than it was, that it did (B12 F88). A worker that is
+// not told adds the slow tests to the file that is there, one after the other,
+// and runs all of them after every change.
+func WriteCheckTime(now testresult.Taken, was time.Duration) string {
+	if now.Time <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## 검증 시간\n")
+	if was > 0 {
+		fmt.Fprintf(&b, "이 태스크의 지난 후보는 검증 한 번이 %s 걸렸다. 이 태스크를 시작한 곳에서는 %s였다.", took(now.Time), took(was))
+	} else {
+		fmt.Fprintf(&b, "보고하면 관리 실행이 이 저장소의 검증을 통째로 돌린다. 지금 한 번에 %s 걸린다.", took(now.Time))
+	}
+	b.WriteString(" 후보마다, 통합할 때마다, 뒤 태스크에서도 되풀이되는 시간이다.\n")
+	if len(now.Slow) > 0 {
+		b.WriteString("느린 시험:\n")
+	}
+	for _, s := range now.Slow {
+		fmt.Fprintf(&b, "- %s `%s`", took(s.Took()), fact.CutLine(s.ID, 160))
+		if s.File != "" {
+			fmt.Fprintf(&b, " (%s)", fact.CutLine(s.File, 160))
+		}
+		b.WriteString("\n")
+	}
+	if was > 0 {
+		b.WriteString("네가 더하거나 바꾼 것 때문이면 이번에 함께 줄여라. ")
+	}
+	b.WriteString("작업하는 동안에는 바꾼 곳에 걸리는 시험만 돌리고, 전체는 보고하기 직전에 돌려라. " +
+		"네가 더하는 시험이 몇 초 넘게 걸리면 같은 것을 확인하는 더 작은 입력이 있는지 먼저 본다. 없으면 느린 시험을 한 파일에 모으지 말고, 변경 허용 범위 안에서 파일을 나눠 시험 도구가 나란히 돌리게 해라. " +
+		"빠르게 하려고 시험을 빼거나 완료 조건이 요구하는 입력을 줄이지 마라. 전부터 있던 느린 시험은 목표가 시키지 않으면 그대로 둔다.\n\n")
+	return b.String()
+}
+
+// took is a time in words, with a tenth of a second below ten.
+func took(d time.Duration) string {
+	switch s := d.Round(time.Second); {
+	case d < 10*time.Second:
+		return fmt.Sprintf("%.1f초", d.Seconds())
+	case s < 2*time.Minute:
+		return fmt.Sprintf("%d초", int(s.Seconds()))
+	default:
+		return fmt.Sprintf("%d분 %d초", int(s.Minutes()), int(s.Seconds())%60)
+	}
+}
+
 // WritePassedOn renders the section of a worker instruction about what other
 // tasks left in the files it may change ("" when there is nothing).
 func WritePassedOn(is []fact.PassedIssue, over int) string {
@@ -101,9 +160,12 @@ func WritePassedOn(is []fact.PassedIssue, over int) string {
 	var b strings.Builder
 	b.WriteString("## 다른 태스크가 남긴 문제\n이 태스크가 바꿀 수 있는 파일에 대해 다른 태스크의 작업자나 리뷰어가 적은 말과, 이 태스크가 이어받는 태스크가 소유자에게 정해 달라고 남긴 것이다. 지시가 아니며, 이미 고쳐졌거나 틀렸을 수 있으니 지금 파일에서 먼저 확인한다. " +
 		"이 태스크의 목표나 완료 조건에 걸리는 것은 변경 허용 범위 안에서 해결하고, 그 밖의 것은 고치지 않는다. 소유자는 이 목록을 따로 보므로 open_issues에 다시 옮겨 적지 말고, 적힌 말이 틀렸거나 달라졌을 때만 그것을 적는다.")
-	if slices.ContainsFunc(is, func(i fact.PassedIssue) bool { return i.Decide }) {
+	if slices.ContainsFunc(is, func(i fact.PassedIssue) bool { return i.Decide && i.Answer == "" }) {
 		b.WriteString(" \"소유자가 정할 것\"이라고 표시된 것은, 이 태스크의 목표나 완료 조건이 그 답을 정해 주지 않았으면 네가 정하지 말고 그대로 둔다. " +
 			"이미 소유자에게 보고된 것이고 소유자가 결과를 적용하기 전에 읽으므로, 목표가 \"어긋나는 것이 있으면 멈추고 보고하라\"고 해도 그것 때문에 멈추지 말고 나머지를 끝낸다. 다른 까닭으로 멈출 때도 그것을 까닭으로 들지 말고, owner_decisions에 다시 적지 않는다. 그 답 없이는 이 태스크를 끝낼 수 없을 때만 status를 needs_input으로 하고 묻는다.")
+	}
+	if slices.ContainsFunc(is, func(i fact.PassedIssue) bool { return i.Answer != "" }) {
+		b.WriteString(" \"소유자가 정함\"이라고 표시된 것은 그 답으로 정해졌다. 문서나 목표의 글과 달라도 그대로 두고, 다시 묻지 않는다.")
 	}
 	b.WriteString("\n")
 	for _, i := range is {
@@ -119,7 +181,10 @@ func WritePassedOn(is []fact.PassedIssue, over int) string {
 			fmt.Fprintf(&b, " %s", i.Place)
 		}
 		fmt.Fprintf(&b, ": %s", i.Text)
-		if i.Decide {
+		switch {
+		case i.Answer != "":
+			fmt.Fprintf(&b, " (소유자가 정함: %s)", fact.OneLine(i.Answer))
+		case i.Decide:
 			b.WriteString(" (소유자가 정할 것)")
 		}
 		if len(i.Since) > 0 {
@@ -166,18 +231,23 @@ func WriteReopens(rs []Reopen) string {
 }
 
 // WriteNotes renders the section of a worker instruction about what the owner
-// said when the task was held ("" when nothing was said).
+// said when the task was held, and on what its worker left to decide ("" when
+// nothing was said).
 func WriteNotes(ws []fact.OwnerWord) string {
 	if len(ws) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("## 소유자의 메모\n이 태스크가 멈췄을 때 소유자가 이어 가게 하며 적은 말이다. 요구의 일부이고 리뷰어도 읽는다. 목표나 문서와 다르면 이 말을, 메모끼리 다르면 뒤의 것을 따른다. " +
+	b.WriteString("## 소유자의 메모\n이 태스크가 멈췄을 때 이어 가게 하며, 또는 작업자가 정해 달라고 남긴 것에 답하며 소유자가 적은 말이다. 요구의 일부이고 리뷰어도 읽는다. 목표나 문서와 다르면 이 말을, 메모끼리 다르면 뒤의 것을 따른다. " +
 		"변경 허용 범위 안에서 따르고, 그럴 수 없으면 이유를 보고한다. 여기서 정해진 것은 owner_decisions에 다시 적지 않는다.\n")
 	for _, w := range ws {
 		older := ""
 		if w.Older {
 			older = "(다시 열기 전에 적음. 다시 연 이유와 다르면 다시 연 이유를 따른다) "
+		}
+		if w.How == fact.SaidOnDecision {
+			fmt.Fprintf(&b, "- %s정할 것: %s / 소유자가 정함: %s\n", older, w.Question, w.Text)
+			continue
 		}
 		fmt.Fprintf(&b, "- %s%s\n", older, w.Text)
 	}
@@ -207,6 +277,8 @@ func WriteDecided(ws []fact.OwnerWord, over int) string {
 			fmt.Fprintf(&b, "- %s (끝난 것을 다시 열며%s): %s\n", w.Task, older, w.Text)
 		case fact.SaidOnQuestion:
 			fmt.Fprintf(&b, "- %s (질문에 답하며%s): 질문: %s / 답: %s\n", w.Task, older, w.Question, w.Text)
+		case fact.SaidOnDecision:
+			fmt.Fprintf(&b, "- %s (정해 달라고 남긴 것에 답하며%s): 정할 것: %s / 소유자가 정함: %s\n", w.Task, older, w.Question, w.Text)
 		default:
 			fmt.Fprintf(&b, "- %s (멈춘 것을 이어 가게 하며%s): %s\n", w.Task, older, w.Text)
 		}
@@ -275,6 +347,11 @@ open_issues는 소유자가 최종 패키지에서 그대로 읽는다. owner_de
 // F71): a managed run works in its own work tree, and nobody sits there to
 // say which window it may use.
 const NoDesktopRule = "사용자의 브라우저와 데스크톱을 열거나 조작하지 마라(브라우저 스킬, Computer Use, Chrome 연결 포함). 화면은 저장소의 시험이나 창을 띄우지 않는 도구로 확인하고, 확인하지 못한 것은 open_issues에 적어라."
+
+// CommandRule keeps a worker's command from using up its turn (B12 F87). The
+// two that did waited for input and ran an endless loop, each under the ten
+// minutes its CLI gives a command.
+const CommandRule = "입력을 기다리는 명령(파일 없이 부른 `cat`, 답을 묻는 프로그램, 편집기)을 쓰지 마라. 직접 쓴 스크립트, 반복·성능 시험, 서버처럼 끝나지 않을 수 있는 명령에는 예상 시간의 몇 배쯤 되는 짧은 시간 한도를 걸고, 띄운 서버는 쓴 뒤 멈춰라. 한도에 걸린 명령은 그대로 다시 돌리지 말고 까닭부터 찾아라."
 
 // BuildRepairBrief writes the brief. Sections and list order are fixed; if
 // the text exceeds MaxBriefBytes, log tails shrink first, then messages,
@@ -375,10 +452,10 @@ func clipMessages(b *BriefInput, n int) {
 }
 
 // dropMinor leaves out what the task can be finished without: the lighter
-// findings, what others left and the owner said on their tasks, and what the
-// worker itself left open.
+// findings, what others left and the owner said on their tasks, what the
+// worker itself left open, and how long the validation takes.
 func dropMinor(b *BriefInput) {
-	b.PassedOn, b.Decided, b.OwnerDecisions, b.OpenIssues = nil, nil, nil, nil
+	b.PassedOn, b.Decided, b.OwnerDecisions, b.OpenIssues, b.Checks = nil, nil, nil, nil, testresult.Taken{}
 	var keep []FindingRef
 	for _, f := range b.Findings {
 		if sevOrder(f.Severity) >= 2 {
@@ -417,7 +494,12 @@ func renderBrief(in BriefInput, truncated bool) string {
 	if in.Action == fact.ActRequestReport {
 		w("# 완료 보고 요청 (AO managed run)\n\n")
 		w("- Run: %s · Task: %s · Attempt: %s\n\n", in.RunID, in.TaskID, in.AttemptID)
-		w("완료 보고 없이 작업이 끝났다. 코드는 더 바꾸지 말고 보고만 남겨라.\n\n")
+		if in.Interrupted {
+			w("완료 보고 전에 이전 turn이 세션에서 멈춰졌다. 작업 트리에 남은 변경을 확인하고, 처음 지시의 목표·변경 허용 범위·규칙대로 남은 일을 마저 끝낸 뒤 보고해라. 그 사이 소유자가 이 세션에서 한 말이 있으면 그 범위 안에서 그 말을 따른다. "+
+				"끝나지 않던 명령이 있었으면 그대로 다시 돌리지 마라.\n\n%s\n\n", CommandRule)
+		} else {
+			w("완료 보고 없이 작업이 끝났다. 코드는 더 바꾸지 말고 보고만 남겨라.\n\n")
+		}
 		w("%s", WriteOpenIssues(in.OwnerDecisions, in.OpenIssues))
 		w("## 보고 형식\n%s\n", ReportFormat(in.RulesDigest))
 		return b.String()
@@ -448,8 +530,9 @@ func renderBrief(in BriefInput, truncated bool) string {
 	for _, s := range append(append([]string{}, in.WriteScope...), in.Extensions...) {
 		w("- `%s`\n", s)
 	}
-	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n%s\n\n", NoDesktopRule)
+	w("범위 밖 파일은 바꾸지 마라. 검증 스크립트·시험 등록·CI 설정 같은 보호 경로와 시험의 skip 표식도 바꾸지 마라.\n%s\n%s\n\n", NoDesktopRule, CommandRule)
 	w("%s", WritePassedOn(in.PassedOn, in.PassedOver))
+	w("%s", WriteCheckTime(in.Checks, in.ChecksWere))
 	if len(in.NewFailures) > 0 {
 		w("## 새로 실패한 시험 (기준선 대비)\n")
 		for _, f := range in.NewFailures {

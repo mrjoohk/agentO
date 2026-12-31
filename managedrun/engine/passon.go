@@ -100,19 +100,23 @@ func (c *Controller) passOn(ctx context.Context, st *runState, pt *plan.Task, tv
 		}
 		slices.SortStableFunc(words, func(a, b said) int {
 			switch {
-			case a.Decide == b.Decide:
+			case a.Waits() == b.Waits():
 				return 0
-			case a.Decide:
+			case a.Waits():
 				return -1
 			}
 			return 1
 		})
 		inBase, built := tasksIn(st, tv.BaseSHA), builtOn(st.plan, pt.ID)
 		for _, w := range words {
+			if w.Answer != "" && built[w.from] {
+				// It is told as what the owner settled (decidedBefore).
+				continue
+			}
 			if !(w.Decide && built[w.from]) && !slices.ContainsFunc(files, func(p string) bool { return fact.NamesFile(w.Text, p) }) {
 				continue
 			}
-			is := fact.PassedIssue{From: w.from, By: fact.ByWorker, Text: w.Text, Decide: w.Decide}
+			is := fact.PassedIssue{From: w.from, By: fact.ByWorker, Text: w.Text, Decide: w.Decide, Answer: w.Answer}
 			for _, ch := range w.Since {
 				var by []string
 				for _, t := range ch.Tasks {

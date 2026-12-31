@@ -24,6 +24,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
   .\b12.ps1 host-summary               # logs\host.csv의 종류별 최대 메모리(추정치와 비교)
   .\b12.ps1 resolve-hold [-Task T01] [-Decision retry|restart|abandon]
   .\b12.ps1 clarify -Task T02 -Text '<답>'          # needs_input 질문에 답
+  .\b12.ps1 decide -Task T03 -Item 1 -Text '<정한 것>'   # 작업자가 소유자에게 남긴 것을 Run을 멈추지 않고 정한다. -Item은 status에 보이는 번호나 그 글의 일부
   .\b12.ps1 reopen -Task T03 -Text '<다시 여는 까닭>'  # 끝난 태스크를 다시 연다(적용 승인 전까지)
   .\b12.ps1 approve-scope -Task T03 -Paths a,b      # 쓰기 범위 확장 승인
   .\b12.ps1 grant-budget -Task T03 -Bucket repair   # 다 쓴 예산을 1 늘리고 멈춘 태스크를 이어 감
@@ -43,7 +44,7 @@ B12 실측 드라이버: 격리된 AO daemon에서 관리 실행 하나를 끝�
 #>
 param(
     [Parameter(Position = 0, Mandatory = $true)]
-    [ValidateSet('setup', 'start', 'register', 'plan-request', 'plan-status', 'plan-answer', 'create', 'status', 'approve-plan', 'plan-export', 'propose-migration', 'approve-migration', 'withdraw-migration', 'watch', 'host', 'host-summary', 'resolve-hold', 'clarify', 'approve-scope', 'grant-budget', 'reopen', 'reports', 'approve-apply', 'sessions', 'pending', 'answer', 'cancel', 'cleanup', 'stop', 'reset', 'isolation-check')]
+    [ValidateSet('setup', 'start', 'register', 'plan-request', 'plan-status', 'plan-answer', 'create', 'status', 'approve-plan', 'plan-export', 'propose-migration', 'approve-migration', 'withdraw-migration', 'watch', 'host', 'host-summary', 'resolve-hold', 'clarify', 'decide', 'approve-scope', 'grant-budget', 'reopen', 'reports', 'approve-apply', 'sessions', 'pending', 'answer', 'cancel', 'cleanup', 'stop', 'reset', 'isolation-check')]
     [string]$Command,
     [ValidateRange(0, 16)][int]$MaxWorkers = 2,
     [ValidateSet('smoke', 'three', 'fail', 'nine', 'nine-v2', 'ten')][string]$Plan = 'smoke',
@@ -51,6 +52,7 @@ param(
     [string[]]$Paths = @(),
     [ValidateSet('worker-codex', 'worker-claude')][string]$Binding = 'worker-codex',
     [string]$Task = '',
+    [string]$Item = '',
     [ValidateSet('retry', 'restart', 'abandon')][string]$Decision = 'retry',
     [string]$Bucket = '',
     [ValidateRange(1, 60)][int]$Delta = 1,
@@ -268,6 +270,10 @@ function Send-Command([string]$Type, $Payload) {
     Write-Host "$Type -> fact $($res.fact) (seq $($res.seq))"
 }
 
+function Get-OwnerDecisions($t) {
+    return @(@($t.open_issues) | Where-Object { $_ -and $_.owner_decides })
+}
+
 function Show-Status {
     $d = Get-Run
     $r = $d.projection.run
@@ -299,9 +305,17 @@ function Show-Status {
         Write-Host ("  {0,-4} {1,-14} {2}{3}" -f $t.id, $t.state, $t.wait_reason, $extra)
         # What a worker that stopped for the owner wrote (B12 F82).
         if ($t.worker_said) { Write-Host "       작업자의 말: $($t.worker_said)" }
+        # What its worker left for the owner to decide, by the number `decide -Item` takes (B12 F86).
+        $n = 0
+        foreach ($i in Get-OwnerDecisions $t) {
+            $n++
+            if ($i.owner_answer) { Write-Host "       정한 것 ${n}: $($i.text) → $($i.owner_answer)" } else { Write-Host "       정할 것 ${n}: $($i.text)" }
+        }
     }
     foreach ($x in $d.pendingDecisions) { Write-Host ("  결정 대기: {0} {1} {2} → {3}" -f $x.scope, $x.taskId, $x.kind, ($x.allowedActions -join ', ')) }
     foreach ($w in $d.hostWaits) { Write-Host ("  host 대기: {0,-4} {1,-14} {2}/{3} {4} (since {5})" -f $w.taskId, $w.kind, $w.scope, $w.reason, $w.detail, $w.since) }
+    # Workers to look at in their AO sessions: a request, nothing new for ten minutes, or a command that runs long (B12 F87).
+    foreach ($w in $d.workerWaits) { Write-Host ("  살펴볼 worker: {0,-4} {1} {2} (세션 {3}, since {4})" -f $w.taskId, $w.kind, $w.summary, $w.sessionId, $w.since) }
     return $d
 }
 
@@ -642,6 +656,18 @@ switch ($Command) {
         $t = (Get-Run).projection.tasks | Where-Object { $_.id -eq $Task }
         Send-Command 'answer_clarification' @{ task_id = $Task; expected_seq = $t.last_seq; answer = $Text }
     }
+    'decide' {
+        # What a worker left for the owner to decide, answered while the run goes on (B12 F86). The
+        # answer goes to the tasks built on this one, to its reviewer, and to its worker as long as
+        # that still works. Finished work is not changed by it: that takes `reopen`.
+        if (-not ($Task -and $Item -and $Text)) { throw '-Task와 -Item, -Text가 필요하다' }
+        $t = (Get-Run).projection.tasks | Where-Object { $_.id -eq $Task }
+        $all = @(Get-OwnerDecisions $t)
+        if ($Item -match '^\d+$') { $hit = @($all | Select-Object -Skip ([int]$Item - 1) -First 1) } else { $hit = @($all | Where-Object { $_.text.Contains($Item) }) }
+        if ($Item -eq '0' -or $hit.Count -ne 1) { throw "${Task}에서 '$Item'에 맞는 정할 것이 하나가 아니다($($hit.Count)개). status로 확인한다" }
+        Write-Host "정할 것: $($hit[0].text)"
+        Send-Command 'answer_decision' @{ task_id = $Task; decision = $hit[0].text; answer = $Text }
+    }
     'approve-scope' {
         if (-not ($Task -and $Paths)) { throw '-Task와 -Paths가 필요하다' }
         $r = (Get-Run).projection
@@ -669,9 +695,9 @@ switch ($Command) {
 import io, json, sqlite3, sys
 out = io.open(sys.argv[3], "w", encoding="utf-8-sig")
 c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-for seq, at, typ, task, p in c.execute("select seq, at, type, task_id, payload from managedrun_facts where run_id=? and type in ('CompletionReported','RouteDecided','HoldRaised','HoldResolved','RequestRevised','ScopeExtensionApproved','ValidationCompleted','ReviewCompleted','CandidateFrozen') order by seq", (sys.argv[2],)):
+for seq, at, typ, task, p in c.execute("select seq, at, type, task_id, payload from managedrun_facts where run_id=? and type in ('CompletionReported','RouteDecided','HoldRaised','HoldResolved','DecisionAnswered','RequestRevised','ScopeExtensionApproved','ValidationCompleted','ReviewCompleted','CandidateFrozen') order by seq", (sys.argv[2],)):
     d = json.loads(p) if p else {}
-    keep = {k: d[k] for k in ("status", "summary", "scope_extension", "class", "action", "reason", "decision", "note", "outcome", "verdict", "valid", "kind", "paths", "revision", "duration_ms") if k in d}
+    keep = {k: d[k] for k in ("status", "summary", "scope_extension", "class", "action", "reason", "decision", "answer", "note", "outcome", "verdict", "valid", "kind", "paths", "revision", "duration_ms") if k in d}
     r = d.get("report")
     if isinstance(r, dict) and r.get("scope_extension"):
         keep["scope_extension"] = r["scope_extension"]

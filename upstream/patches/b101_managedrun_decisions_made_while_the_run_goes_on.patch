@@ -1,0 +1,942 @@
+diff --git a/backend/internal/httpd/apispec/openapi.yaml b/backend/internal/httpd/apispec/openapi.yaml
+index 7f20115f3f..de5a0b8d06 100644
+--- a/backend/internal/httpd/apispec/openapi.yaml
++++ b/backend/internal/httpd/apispec/openapi.yaml
+@@ -18510,6 +18510,7 @@ components:
+           - approve_scope_extension
+           - resolve_hold
+           - answer_clarification
++          - answer_decision
+           - reopen_task
+           - cancel
+           - approve_apply
+diff --git a/backend/internal/httpd/controllers/dto.go b/backend/internal/httpd/controllers/dto.go
+index e6651d3942..4dac2cf8ff 100644
+--- a/backend/internal/httpd/controllers/dto.go
++++ b/backend/internal/httpd/controllers/dto.go
+@@ -4351,7 +4351,7 @@ type ListManagedRunPlansResponse struct {
+ // payload with its preconditions.
+ type ManagedRunCommandRequest struct {
+ 	CommandID string `json:"commandId" required:"true"`
+-	Type      string `json:"type" required:"true" enum:"propose_plan,withdraw_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,reopen_task,cancel,approve_apply,resolve_effect,cleanup_run,repin_guidance"`
++	Type      string `json:"type" required:"true" enum:"propose_plan,withdraw_plan,approve_plan,grant_budget,approve_scope_extension,resolve_hold,answer_clarification,answer_decision,reopen_task,cancel,approve_apply,resolve_effect,cleanup_run,repin_guidance"`
+ 	Payload   any    `json:"payload,omitempty"`
+ }
+ 
+diff --git a/backend/internal/notify/enrich.go b/backend/internal/notify/enrich.go
+index 6b294baa24..c1ea62166b 100644
+--- a/backend/internal/notify/enrich.go
++++ b/backend/internal/notify/enrich.go
+@@ -57,6 +57,9 @@ func titleForIntent(intent Intent) string {
+ }
+ 
+ func bodyForIntent(intent Intent) string {
++	if body := strings.TrimSpace(intent.Body); body != "" {
++		return body
++	}
+ 	switch intent.Type {
+ 	case domain.NotificationNeedsInput:
+ 		return "Your agent is waiting on you to continue."
+diff --git a/backend/internal/notify/manager_test.go b/backend/internal/notify/manager_test.go
+index f6c234452c..3ea17a2bbc 100644
+--- a/backend/internal/notify/manager_test.go
++++ b/backend/internal/notify/manager_test.go
+@@ -100,6 +100,21 @@ func TestManagerNotifyPersistsThenPublishes(t *testing.T) {
+ 	}
+ }
+ 
++// A source that knows better what the user is wanted for says it (a managed
++// run's decision that holds nothing up); the others keep the type's text.
++func TestManagerNotifyTakesTheBodyOfTheIntent(t *testing.T) {
++	st := &fakeStore{}
++	mgr := New(Deps{Store: st, Publisher: NewHub(), NewID: func() string { return "ntf_1" }})
++	for _, body := range []string{"T01 left something for you to decide.", " "} {
++		if err := mgr.Notify(context.Background(), Intent{Type: domain.NotificationNeedsInput, SessionID: "mer-1", ProjectID: "mer", Body: body}); err != nil {
++			t.Fatalf("Notify: %v", err)
++		}
++	}
++	if st.rows[0].Body != "T01 left something for you to decide." || st.rows[1].Body != "Your agent is waiting on you to continue." {
++		t.Fatalf("bodies %q, %q", st.rows[0].Body, st.rows[1].Body)
++	}
++}
++
+ func TestManagerNotifyDuplicateDoesNotPublish(t *testing.T) {
+ 	st := &fakeStore{duplicate: true}
+ 	hub := NewHub()
+diff --git a/backend/internal/ports/notifications.go b/backend/internal/ports/notifications.go
+index aa4163189e..3e77ad5207 100644
+--- a/backend/internal/ports/notifications.go
++++ b/backend/internal/ports/notifications.go
+@@ -18,6 +18,11 @@ type NotificationIntent struct {
+ 	// SourceKey makes one terminal fact idempotent across retries and restarts.
+ 	SourceKey string
+ 
++	// Body replaces the text that the type has, for a source that knows better
++	// what the user is wanted for (a managed run's decision that holds nothing
++	// up).
++	Body string
++
+ 	// Enrichment hints. These avoid storage reads on the hot path.
+ 	SessionDisplayName string
+ 	PRNumber           int
+diff --git a/backend/internal/service/managedrun/api.go b/backend/internal/service/managedrun/api.go
+index fb5468852d..4585d577a8 100644
+--- a/backend/internal/service/managedrun/api.go
++++ b/backend/internal/service/managedrun/api.go
+@@ -165,10 +165,12 @@ const (
+ 	CmdApproveScopeExtension = "approve_scope_extension"
+ 	CmdResolveHold           = "resolve_hold"
+ 	CmdAnswerClarification   = "answer_clarification"
+-	CmdReopenTask            = "reopen_task"
+-	CmdCancel                = "cancel"
+-	CmdApproveApply          = "approve_apply"
+-	CmdResolveEffect         = "resolve_effect"
++	// CmdAnswerDecision decides what a worker left to the owner (B12 F86).
++	CmdAnswerDecision = "answer_decision"
++	CmdReopenTask     = "reopen_task"
++	CmdCancel         = "cancel"
++	CmdApproveApply   = "approve_apply"
++	CmdResolveEffect  = "resolve_effect"
+ 	// CmdCleanupRun removes the work trees of a finished run (B19), the
+ 	// branches of its attempts and its validation work tree.
+ 	CmdCleanupRun = "cleanup_run"
+@@ -529,6 +531,11 @@ func (s *Service) dispatch(ctx context.Context, c *engine.Controller, principal,
+ 		if v, err = decode(cmd, func(x *engine.AnswerClarificationCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+ 			f, err = c.AnswerClarification(ctx, principal, v)
+ 		}
++	case CmdAnswerDecision:
++		var v engine.AnswerDecisionCmd
++		if v, err = decode(cmd, func(x *engine.AnswerDecisionCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
++			f, err = c.AnswerDecision(ctx, principal, v)
++		}
+ 	case CmdReopenTask:
+ 		var v engine.ReopenTaskCmd
+ 		if v, err = decode(cmd, func(x *engine.ReopenTaskCmd) { x.ID, x.RunID = cmd.CommandID, runID }); err == nil {
+@@ -673,6 +680,25 @@ func PendingDecisions(pr fact.Projection) []Decision {
+ 		case fact.StateWaitingInput:
+ 			out = append(out, Decision{Scope: "task", TaskID: tv.ID, Kind: "clarification", Reason: tv.WaitReason, AllowedActions: nonNil(tv.AllowedActions)})
+ 		}
++		// What its worker left for the owner to decide holds nothing up, and
++		// comes beside a hold of the task (B12 F86).
++		if open := openDecisions(pr, tv); len(open) > 0 {
++			out = append(out, Decision{Scope: "task", TaskID: tv.ID, Kind: "owner_decision", Reason: open[0], AllowedActions: nonNil(tv.AllowedActions)})
++		}
++	}
++	return out
++}
++
++// openDecisions are the texts of what the task's worker left for the owner to
++// decide, as long as an answer is of use.
++func openDecisions(pr fact.Projection, tv fact.TaskView) (out []string) {
++	if tv.DecideSince == 0 || pr.Run.DecisionsClosed {
++		return nil
++	}
++	for _, is := range tv.OpenIssues {
++		if is.Waits() {
++			out = append(out, is.Text)
++		}
+ 	}
+ 	return out
+ }
+diff --git a/backend/internal/service/managedrun/remote_test.go b/backend/internal/service/managedrun/remote_test.go
+index 4c16057995..4d8687e9c4 100644
+--- a/backend/internal/service/managedrun/remote_test.go
++++ b/backend/internal/service/managedrun/remote_test.go
+@@ -258,6 +258,33 @@ func TestRemoteOperateNeverApproves(t *testing.T) {
+ 	}
+ }
+ 
++// What a worker left to decide is answered like a hold is resolved: by the
++// owner, or with "operate" from another device (B12 F86). The engine says
++// whether there is such a thing.
++func TestAnswerDecisionReachesTheEngine(t *testing.T) {
++	f, grant := remoteFixture(t)
++	f.start(t)
++	run := f.createRun(t, "mer")
++	f.waitPhase(t, run, fact.PhaseAwaitingPlanApproval)
++	local, remote := context.Background(), WithRemoteCaller(context.Background())
++	cmd := func(id, answer string) Command {
++		return Command{CommandID: id, Type: CmdAnswerDecision, Payload: mustJSON(t, map[string]any{"task_id": "T01", "decision": "up or even?", "answer": answer})}
++	}
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}}
++	if _, err := f.svc.Command(remote, run, cmd("r-view", "even")); apiCode(err) != "MANAGED_RUN_REMOTE_FORBIDDEN" {
++		t.Fatalf("remote without operate: %v", err)
++	}
++	*grant = RemoteConfig{Enabled: true, Projects: []string{"mer"}, Capabilities: []string{CapOperate}}
++	for name, ctx := range map[string]context.Context{"local": local, "remote": remote} {
++		if _, err := f.svc.Command(ctx, run, cmd(name, "even")); err == nil || !strings.Contains(err.Error(), "T01 has no such decision open") {
++			t.Fatalf("%s: %v", name, err)
++		}
++	}
++	if _, err := f.svc.Command(local, run, cmd("empty", " ")); err == nil || !strings.Contains(err.Error(), "the answer is empty") {
++		t.Fatalf("an empty answer: %v", err)
++	}
++}
++
+ // AT30: the grant is read for every request. Taking a project or the whole
+ // grant back ends the access at the next request; a grant that cannot be
+ // read is no grant.
+diff --git a/backend/internal/service/managedrun/service.go b/backend/internal/service/managedrun/service.go
+index f73ceaaea7..7758ee7635 100644
+--- a/backend/internal/service/managedrun/service.go
++++ b/backend/internal/service/managedrun/service.go
+@@ -556,7 +556,9 @@ func rebuildingAfterRefusedApply(rv fact.RunView) bool {
+ 
+ // syncNotices sends a needs-input notification for each task decision whose
+ // attempt has an AO session, once per decision, and resolves it when the
+-// decision is gone (CL-60).
++// decision is gone (CL-60). What a worker left for the owner to decide is one
++// too, though nothing waits for it: the tasks built on it start sooner than the
++// owner would find it (B12 F86).
+ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 	if s.d.Notify == nil {
+ 		return
+@@ -574,11 +576,18 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 	// belong to a session, so a run decision is shown on the session of the
+ 	// run's first started task; a run that has no session yet (it waits for
+ 	// its plan approval) has no notification and shows in the run list only.
+-	type wanted struct{ attempt, source string }
++	type wanted struct{ attempt, source, body string }
+ 	want := map[string]wanted{}
+ 	for _, tv := range pr.Tasks {
+ 		if tv.State == fact.StateHeld && tv.Attempt != "" {
+ 			want[pr.Run.ID+"|"+tv.ID] = wanted{attempt: tv.Attempt, source: fmt.Sprintf("managedrun:%s:%s:%d", pr.Run.ID, tv.ID, tv.LastSeq)}
++		} else if open := openDecisions(pr, tv); len(open) > 0 {
++			// Once for all the worker left, however often it says them again.
++			body := fmt.Sprintf("%s left something for you to decide, and the run goes on: “%s”", tv.ID, fact.CutLine(open[0], maxNoticeText))
++			if n := len(open) - 1; n > 0 {
++				body += fmt.Sprintf(" (and %d more)", n)
++			}
++			want[pr.Run.ID+"|"+tv.ID] = wanted{attempt: tv.Attempt, source: fmt.Sprintf("managedrun:%s:%s:decide:%d", pr.Run.ID, tv.ID, tv.DecideSince), body: body}
+ 		}
+ 	}
+ 	runSource := ""
+@@ -676,7 +685,7 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 			}
+ 		}
+ 		if err := s.d.Notify.Notify(ctx, ports.NotificationIntent{Type: domain.NotificationNeedsInput, SessionID: id,
+-			ProjectID: domain.ProjectID(pr.Run.ProjectID), CreatedAt: s.d.Now(), SourceKey: w.source}); err != nil {
++			ProjectID: domain.ProjectID(pr.Run.ProjectID), CreatedAt: s.d.Now(), SourceKey: w.source, Body: w.body}); err != nil {
+ 			s.d.Logger.Warn("managedrun: notify", "run", pr.Run.ID, "decision", k, "error", err)
+ 			continue
+ 		}
+@@ -686,6 +695,9 @@ func (s *Service) syncNotices(ctx context.Context, pr fact.Projection) {
+ 	}
+ }
+ 
++// maxNoticeText is how much of what a worker wrote a notification shows.
++const maxNoticeText = 200
++
+ // runNoticeKey is the notified-map key of a run's own decision. Task IDs are
+ // plan IDs and never hold "@".
+ const runNoticeKey = "@run"
+diff --git a/backend/internal/service/managedrun/service_test.go b/backend/internal/service/managedrun/service_test.go
+index 2104d91099..dd7bca8a04 100644
+--- a/backend/internal/service/managedrun/service_test.go
++++ b/backend/internal/service/managedrun/service_test.go
+@@ -608,6 +608,57 @@ func TestServiceNotifiesTaskDecisions(t *testing.T) {
+ 	}
+ }
+ 
++// What a worker left for the owner to decide is told at once, while the run
++// goes on, and once however often the worker says it again; a hold of the task
++// takes its place, and an answer or the final package ends it (B12 F86).
++func TestServiceNotifiesWhatAWorkerLeftToDecide(t *testing.T) {
++	f := newFixture(t)
++	ctx := context.Background()
++	rn := replacingNotifier{&notifier{}}
++	f.svc.d.Notify = rn
++	pr := fact.Projection{Run: fact.RunView{ID: "run-1", ProjectID: "mer", Phase: fact.PhaseRunning},
++		Tasks: []fact.TaskView{{ID: "T01", State: fact.StateValidating, Attempt: "att-1", LastSeq: 7, DecideSince: 7, AllowedActions: []string{fact.ActionAnswerDecision},
++			OpenIssues: []fact.OpenIssue{{Text: "done before", Decide: true, Answer: "yes"}, {Text: "up or even?", Decide: true}, {Text: "not looked at"}, {Text: "short names?", Decide: true}}}}}
++	calls := func(want string) {
++		t.Helper()
++		f.svc.syncNotices(ctx, pr)
++		if got := strings.Join(rn.calls, ", "); got != want {
++			t.Fatalf("calls %s, want %s", got, want)
++		}
++	}
++	const told = "notify managedrun:run-1:T01:decide:7"
++	calls(told)
++	if in := rn.intents[0]; in.SessionID != "mer-att-1" || in.Type != domain.NotificationNeedsInput || in.Body != "T01 left something for you to decide, and the run goes on: “up or even?” (and 1 more)" {
++		t.Fatalf("%+v", in)
++	}
++	if ds := PendingDecisions(pr); len(ds) != 1 || ds[0].Kind != "owner_decision" || ds[0].TaskID != "T01" || ds[0].Reason != "up or even?" || strings.Join(ds[0].AllowedActions, ",") != fact.ActionAnswerDecision {
++		t.Fatalf("decisions %+v", ds)
++	}
++	// Integrated, and said again in other words: it has been told.
++	pr.Tasks[0].State, pr.Tasks[0].LastSeq, pr.Tasks[0].OpenIssues[1].Text = fact.StateIntegrated, 12, "round up?"
++	calls(told)
++	// Held as well: what holds the task up comes first in the notification.
++	pr.Tasks[0].State, pr.Tasks[0].LastSeq = fact.StateHeld, 13
++	calls(told + ", replace mer-att-1, notify managedrun:run-1:T01:13")
++	if ds := PendingDecisions(pr); len(ds) != 2 || ds[0].Kind != "hold" || ds[1].Kind != "owner_decision" {
++		t.Fatalf("decisions of a held task %+v", ds)
++	}
++	pr.Tasks[0].State = fact.StateIntegrated
++	calls(told + ", replace mer-att-1, notify managedrun:run-1:T01:13, replace mer-att-1, " + told)
++	pr.Tasks[0].DecideSince = 0
++	calls(told + ", replace mer-att-1, notify managedrun:run-1:T01:13, replace mer-att-1, " + told + ", resolve mer-att-1")
++	if ds := PendingDecisions(pr); len(ds) != 0 {
++		t.Fatalf("decisions once all is answered %+v", ds)
++	}
++	// Not answered, and too late to: the approval of the package shows it.
++	rn.calls = nil
++	pr.Tasks[0].DecideSince, pr.Run.DecisionsClosed, pr.Run.Phase, pr.Run.FinalPackageSeq = 20, true, fact.PhaseAwaitingApplyApproval, 25
++	calls("notify managedrun:run-1:run:apply:25")
++	if ds := PendingDecisions(pr); len(ds) != 1 || ds[0].Kind != "apply_approval" {
++		t.Fatalf("decisions at the apply approval %+v", ds)
++	}
++}
++
+ func TestLoadConfig(t *testing.T) {
+ 	dir := t.TempDir()
+ 	if c, err := LoadConfig(dir); err != nil || len(c.Projects) != 0 {
+diff --git a/frontend/src/api/schema.ts b/frontend/src/api/schema.ts
+index f4183a0e11..b57843d09c 100644
+--- a/frontend/src/api/schema.ts
++++ b/frontend/src/api/schema.ts
+@@ -6393,7 +6393,7 @@ export interface components {
+             commandId: string;
+             payload?: unknown;
+             /** @enum {string} */
+-            type: "propose_plan" | "withdraw_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run" | "repin_guidance";
++            type: "propose_plan" | "withdraw_plan" | "approve_plan" | "grant_budget" | "approve_scope_extension" | "resolve_hold" | "answer_clarification" | "answer_decision" | "reopen_task" | "cancel" | "approve_apply" | "resolve_effect" | "cleanup_run" | "repin_guidance";
+         };
+         ManagedRunCommandResponse: {
+             /** @description cleanup_run: what was done with each attempt work tree and its branch (dry_run, items: action, branch_action) and with the run's validation work tree (validation). A dry run records no fact (seq 0). */
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+index 31a519a7fe..10fc9e6c79 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.test.tsx
+@@ -67,6 +67,17 @@ describe("ManagedRunPlanGraph", () => {
+ 		expect(screen.getByTestId("plan-graph-shape")).toHaveTextContent("Tasks 7 · steps 5 · side by side up to 2");
+ 	});
+ 
++	it("marks a task whose worker left something to decide until the owner has decided it", () => {
++		const left = (answer?: string, allowed = ["reopen_task", "answer_decision"]): ManagedRunTask[] => [{ id: "T01", state: "integrated", allowed_actions: allowed, open_issues: [{ text: "up or even?", owner_decides: true, owner_answer: answer }, { text: "not looked at" }] }];
++		const { node, rerender } = renderGraph({ tasks: left() });
++		expect(node("T01")).toHaveTextContent("needs you");
++		rerender(<ManagedRunPlanGraph plan={plan} tasks={left("even")} />);
++		expect(node("T01")).not.toHaveTextContent("needs you");
++		// Too late to decide it here: the final package shows it.
++		rerender(<ManagedRunPlanGraph plan={plan} tasks={left(undefined, ["reopen_task"])} />);
++		expect(node("T01")).not.toHaveTextContent("needs you");
++	});
++
+ 	it("names every node with its ID, goal, state, checks and what it waits for (T-PG5)", () => {
+ 		const report = {
+ 			errors: [{ code: "E-DEP-KIND", severity: "error", where: "task T03 depends_on T01", msg: "artifact calc-api names producer T09" }],
+diff --git a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+index 4f0fb3c34c..96a2ed31ff 100644
+--- a/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
++++ b/frontend/src/renderer/components/ManagedRunPlanGraph.tsx
+@@ -15,6 +15,7 @@ import type {
+ 	ManagedRunPlanTask,
+ 	ManagedRunTask,
+ } from "../hooks/useManagedRuns";
++import { taskNeedsOwner } from "../hooks/useManagedRuns";
+ import {
+ 	clampPlanGraphZoom,
+ 	comparePlanEdges,
+@@ -381,7 +382,7 @@ export function ManagedRunPlanGraph({ plan, base, preview, tasks, activities, ch
+ 									const errors = found.filter((issue) => issue.severity === "error").length;
+ 									const warnings = found.length - errors;
+ 									const kind = kinds.get(id);
+-									const needsYou = Boolean(state?.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification"));
++									const needsYou = taskNeedsOwner(state);
+ 									const ins = layout.ins.get(id) ?? [];
+ 									const outs = layout.outs.get(id) ?? [];
+ 									const rows = Math.max(ins.length, outs.length);
+@@ -522,7 +523,7 @@ function TaskDetail({ task, choice, plan, edges, isTask, state, activity, found,
+ 	const artifacts = (plan.artifacts ?? []).filter((artifact) => task.produces?.includes(artifact.id));
+ 	// The attempts a version ends are listed as "<task>/<attempt>"; the other lists name tasks.
+ 	const versionLists = VERSION_LISTS.filter(([name]) => preview?.[name]?.some((entry) => (name === "stop" ? planStoppedTask(entry) : entry) === task.id));
+-	const decides = Boolean(onShowTask && state?.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification"));
++	const decides = Boolean(onShowTask && taskNeedsOwner(state));
+ 	const heading = "mb-1 text-[11px] font-medium text-muted-foreground";
+ 	const pairs = "m-0 grid grid-cols-[max-content_1fr] gap-x-2.5 gap-y-0.5 [&_dd]:m-0 [&_dd]:min-w-0 [&_dd]:break-words [&_dt]:text-muted-foreground";
+ 	const list = "m-0 grid list-none gap-0.5 p-0";
+diff --git a/frontend/src/renderer/components/ManagedRunsView.test.tsx b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+index c137c1e092..f005b6b2a4 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.test.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.test.tsx
+@@ -3,7 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import { ManagedRunsView } from "./ManagedRunsView";
+-import { managedRunPlansQueryKey } from "../hooks/useManagedRuns";
++import { commandForTaskAction, managedRunPlansQueryKey } from "../hooks/useManagedRuns";
+ 
+ const mocks = vi.hoisted(() => ({
+ 	get: vi.fn(),
+@@ -1742,6 +1742,76 @@ describe("ManagedRunsView", () => {
+ 		expect(screen.queryByText(/^Settled by the planning agent/)).not.toBeInTheDocument();
+ 	});
+ 
++	// The owner decides what a finished task left to decide while the run goes
++	// on, one thing at a time, and can change it (B12 F86).
++	it("takes the owner's decision on what a worker left while the run goes on", async () => {
++		const user = userEvent.setup();
++		const round = "sums round up, keep that?";
++		const names = "short names?";
++		const left = (first?: string, allowed = ["reopen_task", "answer_decision"]) => [
++			{ id: "T01", state: "integrated", attempt_n: 1, last_seq: 12, allowed_actions: allowed,
++				open_issues: [{ text: round, owner_decides: true, owner_answer: first }, { text: names, owner_decides: true }, { text: "not looked at in Firefox" }] },
++			{ id: "T02", state: "implementing", attempt_n: 1, last_seq: 20, passed_on: [{ from: "T01", by: "worker", text: "src/a.js says 5", owner_decides: true, owner_answer: "it is 6" }] },
++		];
++		heldRun(left());
++		(mocks.details["run-a"] as ReturnType<typeof detail>).pendingDecisions = [{ scope: "task", taskId: "T01", kind: "owner_decision", reason: round, allowedActions: ["reopen_task", "answer_decision"] }] as never;
++		const view = renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		const waiting = (await screen.findByText("For you to decide (2)")).closest("details") as HTMLElement;
++		expect(waiting).toHaveTextContent("The run does not wait for this. Your decision goes to the tasks built on T01");
++		expect(screen.queryByText(/^Decided by you/)).not.toBeInTheDocument();
++		// It is decided in the row, so it is not listed a second time.
++		expect(screen.queryByText(/owner_decision/)).not.toBeInTheDocument();
++		const [first, second] = within(waiting).getAllByRole("textbox", { name: "Your decision for T01" });
++		expect(first).toHaveAccessibleDescription(round);
++		expect(second).toHaveAccessibleDescription(names);
++		const buttons = within(waiting).getAllByRole("button", { name: "Decide" });
++		expect(buttons[0]).toBeDisabled();
++		await user.type(first, " yes, keep it ");
++		expect(buttons[1]).toBeDisabled();
++		await user.click(buttons[0]);
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "answer_decision", payload: { task_id: "T01", decision: round, answer: "yes, keep it" } });
++		expect(mocks.post.mock.calls[0][1].body.payload).not.toHaveProperty("expected_seq");
++
++		// What another task's worker was told says what was decided.
++		await user.click(screen.getByText("Told what other tasks left (1)"));
++		expect(screen.getByText("(you decided: it is 6)")).toBeInTheDocument();
++		expect(screen.queryByText("(for you to decide)")).not.toBeInTheDocument();
++		view.unmount();
++
++		mocks.post.mockClear();
++		heldRun(left("yes, keep it"));
++		const again = renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByText("For you to decide (1)")).toBeInTheDocument();
++		const decided = screen.getByText("Decided by you (1)").closest("details") as HTMLElement;
++		expect(decided).toHaveTextContent(`${round}Your decision: yes, keep it`);
++		expect(within(decided).queryByRole("textbox")).not.toBeInTheDocument();
++		await user.click(within(decided).getByRole("button", { name: "Change" }));
++		const field = within(decided).getByRole("textbox", { name: "Your decision for T01" });
++		expect(field).toHaveValue("yes, keep it");
++		expect(within(decided).getByRole("button", { name: "Decide" })).toBeDisabled();
++		await user.clear(field);
++		await user.type(field, "no{Enter}");
++		expect(mocks.post.mock.calls[0][1].body).toMatchObject({ type: "answer_decision", payload: { task_id: "T01", decision: round, answer: "no" } });
++		again.unmount();
++
++		// Too late: it is read, not answered.
++		heldRun(left("yes, keep it", ["reopen_task"]));
++		renderView();
++		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
++		expect(await screen.findByText("For you to decide (1)")).toBeInTheDocument();
++		expect(screen.getByText("Decided by you (1)")).toBeInTheDocument();
++		expect(screen.queryByRole("textbox", { name: "Your decision for T01" })).not.toBeInTheDocument();
++		expect(screen.queryByRole("button", { name: "Change" })).not.toBeInTheDocument();
++		expect(screen.queryByText(/The run does not wait for this/)).not.toBeInTheDocument();
++
++		// Neither an empty decision nor one on nothing is sent.
++		const task = left()[0] as never;
++		expect(commandForTaskAction("decide", {} as never, task, " ", round)).toBeNull();
++		expect(commandForTaskAction("decide", {} as never, task, "yes")).toBeNull();
++	});
++
+ 	// What the workers left to the owner is not one line among many (B12 F80).
+ 	it("shows what the owner has to decide first, and where the result is approved", async () => {
+ 		const user = userEvent.setup();
+@@ -1751,6 +1821,7 @@ describe("ManagedRunsView", () => {
+ 				open_issues: ["T06: not looked at in Firefox"],
+ 				outside_findings: ["T02: src/core.js:12 (from T01) [major] rounds down"],
+ 				owner_decisions: ["T06: the sign button works during an error (src/core.js:530)", "T06: REQ-05 is not kept to the letter"],
++				decided: ["T01: round up? → yes"],
+ 			} } },
+ 		});
+ 		value.projection.tasks = [
+@@ -1766,7 +1837,7 @@ describe("ManagedRunsView", () => {
+ 		renderView();
+ 		await user.click(await screen.findByRole("button", { name: "Show details of run-a" }));
+ 		const risk = await screen.findByRole("region", { name: "Risk summary" });
+-		expect(within(risk).getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent)).toEqual(["For you to decide", "Defects in another task's files", "Left open by the workers"]);
++		expect(within(risk).getAllByRole("heading", { level: 4 }).map((heading) => heading.textContent)).toEqual(["For you to decide", "Decided by you on the way", "Defects in another task's files", "Left open by the workers"]);
+ 		const both = ["T06: the sign button works during an error (src/core.js:530)", "T06: REQ-05 is not kept to the letter"];
+ 		expect(within(within(risk).getByRole("list", { name: "For you to decide" })).getAllByRole("listitem").map((item) => item.textContent)).toEqual(both);
+ 		expect(risk).toHaveTextContent("Approving the result accepts them as they are");
+diff --git a/frontend/src/renderer/components/ManagedRunsView.tsx b/frontend/src/renderer/components/ManagedRunsView.tsx
+index ad4c34ac43..81bb13f6be 100644
+--- a/frontend/src/renderer/components/ManagedRunsView.tsx
++++ b/frontend/src/renderer/components/ManagedRunsView.tsx
+@@ -45,6 +45,7 @@ import {
+ 	useManagedRunRemote,
+ 	useManagedRuns,
+ 	useStartManagedRunPlan,
++	waitsForOwner,
+ 	type ManagedRunAction,
+ 	type ManagedRunApplyHint,
+ 	type ManagedRunApplyMode,
+@@ -52,6 +53,7 @@ import {
+ 	type ManagedRunCleanup,
+ 	type ManagedRunHost,
+ 	type ManagedRunMigration,
++	type ManagedRunOpenIssue,
+ 	type ManagedRunPlanDocument,
+ 	type ManagedRunPlanTask,
+ 	type ManagedRunProjection,
+@@ -304,7 +306,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	const allowed = RUN_ACTIONS.filter((action) => run.allowed_actions?.includes(action) && (action !== "resolve_hold" || run.phase === "held"));
+ 	// Decisions the task rows cannot take (no control for them here yet) are
+ 	// listed on their own; the others are decided in the row.
+-	const decidedInRow = new Set((projection.tasks ?? []).filter((task) => task.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification")).map((task) => task.id));
++	const decidedInRow = new Set((projection.tasks ?? []).filter((task) => task.allowed_actions?.some((action) => action === "resolve_hold" || action === "answer_clarification" || action === "answer_decision")).map((task) => task.id));
+ 	const taskDecisions = (detail.data?.pendingDecisions ?? []).filter((decision) => decision.scope === "task" && !decidedInRow.has(decision.taskId ?? ""));
+ 	const hostWaits = detail.data?.hostWaits ?? [];
+ 	// Requests the run's workers stopped their turn for (B15).
+@@ -352,14 +354,14 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 	}
+ 
+ 	// Giving a task up is confirmed first; the other task decisions go at once.
+-	function decideTask(action: ManagedRunTaskAction, task: ManagedRunTask, current: ManagedRunProjection, answer?: string) {
++	function decideTask(action: ManagedRunTaskAction, task: ManagedRunTask, current: ManagedRunProjection, answer?: string, decision?: string) {
+ 		if (action === "abandon" && abandon?.id !== task.id) {
+ 			command.reset();
+ 			setAbandon(task);
+ 			return;
+ 		}
+ 		setCleanupResult(null);
+-		command.mutate({ runId, command: commandForTaskAction(action, current, task, answer) }, { onSuccess: () => setAbandon(null) });
++		command.mutate({ runId, command: commandForTaskAction(action, current, task, answer, decision) }, { onSuccess: () => setAbandon(null) });
+ 	}
+ 
+ 	return (
+@@ -409,7 +411,7 @@ function ManagedRunDetailPanel({ runId, projectId }: { runId: string; projectId:
+ 				{!pending && !abandon && command.error ? <p role="alert" className="mb-2 rounded-md bg-destructive/10 px-3 py-2 text-destructive">{command.error.message}</p> : null}
+ 				{projection.tasks?.length ? (
+ 					<div className="divide-y divide-border">
+-						{projection.tasks.map((task) => <TaskRow key={task.id} rowId={taskRowId(runId, task.id)} task={task} activity={activities.find((activity) => activity.taskId === task.id)?.kind} waits={choices.has(task.id)} busy={command.isPending} onDecide={(action, answer) => decideTask(action, task, projection, answer)} />)}
++						{projection.tasks.map((task) => <TaskRow key={task.id} rowId={taskRowId(runId, task.id)} task={task} activity={activities.find((activity) => activity.taskId === task.id)?.kind} waits={choices.has(task.id)} busy={command.isPending} onDecide={(action, answer, decision) => decideTask(action, task, projection, answer, decision)} />)}
+ 					</div>
+ 				) : <p className="text-muted-foreground">{t("managedRuns.tasks.empty")}</p>}
+ 			</section>
+@@ -853,7 +855,7 @@ function PlanDecisions({ decisions, waiting }: { decisions?: string[]; waiting:
+ 	);
+ }
+ 
+-function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: string; task: ManagedRunTask; activity?: string; waits?: boolean; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string) => void }) {
++function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: string; task: ManagedRunTask; activity?: string; waits?: boolean; busy: boolean; onDecide: (action: ManagedRunTaskAction, answer?: string, decision?: string) => void }) {
+ 	const { t, i18n } = useTranslation();
+ 	const [answer, setAnswer] = useState("");
+ 	const [reason, setReason] = useState("");
+@@ -884,7 +886,7 @@ function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: stri
+ 			{task.choice && task.binding && !waits ? <p className="mt-1 break-words text-muted-foreground">{choiceRecordedText(t, task.choice, task.binding, i18n.language)}</p> : null}
+ 			{task.review ? <p className="mt-1 break-words text-muted-foreground">{reviewText(t, task.review)}</p> : null}
+ 			{task.passed_on?.length ? <PassedOn issues={task.passed_on} over={task.passed_over ?? 0} /> : null}
+-			{task.open_issues?.length ? <OpenIssues issues={task.open_issues} /> : null}
++			{task.open_issues?.length ? <OpenIssues task={task} issues={task.open_issues} busy={busy} onAnswer={task.allowed_actions?.includes("answer_decision") ? (decision, text) => onDecide("decide", text, decision) : undefined} /> : null}
+ 			{scope.length > 0 ? <p className="mt-1 text-muted-foreground">{t("managedRuns.task.scopeRequest", { paths: scope.join(", ") })}</p> : null}
+ 			{canResolve ? (
+ 				<div className="mt-2 max-w-xl">
+@@ -918,38 +920,67 @@ function TaskRow({ rowId, task, activity, waits, busy, onDecide }:{ rowId?: stri
+ 	);
+ }
+ 
++type AnswerDecision = (decision: string, answer: string) => void;
++
+ // What the worker said it left open (B12 F69): nothing acts on it, so the
+ // owner has to see it. What it says is the owner's to decide comes first and
+-// starts open (B12 F80); a long list of the rest starts folded.
+-function OpenIssues({ issues }: { issues: NonNullable<ManagedRunTask["open_issues"]> }) {
+-	const decisions = issues.filter((issue) => issue.owner_decides);
+-	const rest = issues.filter((issue) => !issue.owner_decides);
++// starts open (B12 F80), and is decided here while the run goes on (onAnswer,
++// B12 F86); what the owner decided stays with it. A long list of the rest
++// starts folded.
++function OpenIssues({ task, issues, busy, onAnswer }: { task: ManagedRunTask; issues: ManagedRunOpenIssue[]; busy: boolean; onAnswer?: AnswerDecision }) {
++	const waiting = issues.filter(waitsForOwner);
++	const decided = issues.filter((issue) => issue.owner_answer);
++	const rest = issues.filter((issue) => !issue.owner_decides && !issue.owner_answer);
+ 	return (
+ 		<>
+-			{decisions.length > 0 ? <IssueList issues={decisions} decisions /> : null}
+-			{rest.length > 0 ? <IssueList issues={rest} /> : null}
++			{waiting.length > 0 ? <IssueList kind="ownerDecisions" task={task} issues={waiting} busy={busy} onAnswer={onAnswer} /> : null}
++			{decided.length > 0 ? <IssueList kind="decided" task={task} issues={decided} busy={busy} onAnswer={onAnswer} /> : null}
++			{rest.length > 0 ? <IssueList kind="openIssues" task={task} issues={rest} busy={busy} /> : null}
+ 		</>
+ 	);
+ }
+ 
+-function IssueList({ issues, decisions = false }: { issues: NonNullable<ManagedRunTask["open_issues"]>; decisions?: boolean }) {
++function IssueList({ kind, task, issues, busy, onAnswer }: { kind: "ownerDecisions" | "decided" | "openIssues"; task: ManagedRunTask; issues: ManagedRunOpenIssue[]; busy: boolean; onAnswer?: AnswerDecision }) {
+ 	const { t } = useTranslation();
++	const waiting = kind === "ownerDecisions";
+ 	return (
+-		<details className="mt-1" open={decisions || issues.length <= 3}>
+-			<summary className={cn("cursor-pointer", decisions ? "text-warning" : "text-muted-foreground")}>{t(decisions ? "managedRuns.task.ownerDecisions" : "managedRuns.task.openIssues", { count: issues.length })}</summary>
+-			<ul className={cn("mt-1 list-none space-y-1 py-0 pl-3 pr-0", decisions ? "border-l-2 border-warning" : "border-l border-border")}>
+-				{issues.map((issue) => (
+-					<li key={issue.text} className="break-words">
+-						{issue.text}
+-						{issue.earlier ? <span className="text-muted-foreground"> {t("managedRuns.task.openIssues.earlier")}</span> : null}
+-						<ChangedSince changes={issue.changed_since} />
+-					</li>
+-				))}
++		<details className="mt-1" open={waiting || issues.length <= 3}>
++			<summary className={cn("cursor-pointer", waiting ? "text-warning" : "text-muted-foreground")}>{t(`managedRuns.task.${kind}`, { count: issues.length })}</summary>
++			{waiting && onAnswer ? <p className="mt-1 max-w-xl text-[11px] text-muted-foreground">{t("managedRuns.task.decision.hint", { task: task.id })}</p> : null}
++			<ul className={cn("mt-1 list-none space-y-1 py-0 pl-3 pr-0", waiting ? "border-l-2 border-warning" : "border-l border-border")}>
++				{issues.map((issue) => <IssueItem key={issue.text} task={task} issue={issue} busy={busy} onAnswer={onAnswer} />)}
+ 			</ul>
+ 		</details>
+ 	);
+ }
+ 
++function IssueItem({ task, issue, busy, onAnswer }: { task: ManagedRunTask; issue: ManagedRunOpenIssue; busy: boolean; onAnswer?: AnswerDecision }) {
++	const { t } = useTranslation();
++	const [answer, setAnswer] = useState(issue.owner_answer ?? "");
++	const [changing, setChanging] = useState(false);
++	const text = useId();
++	const answered = Boolean(issue.owner_answer);
++	return (
++		<li className="break-words">
++			<span id={text}>{issue.text}</span>
++			{issue.earlier ? <span className="text-muted-foreground"> {t("managedRuns.task.openIssues.earlier")}</span> : null}
++			<ChangedSince changes={issue.changed_since} />
++			{answered && !changing ? (
++				<p className="mt-0.5">
++					{t("managedRuns.task.decided.answer", { answer: issue.owner_answer })}
++					{onAnswer ? <Button size="sm" variant="ghost" className="ml-2 text-muted-foreground" aria-describedby={text} disabled={busy} onClick={() => setChanging(true)}>{t("managedRuns.task.decision.change")}</Button> : null}
++				</p>
++			) : null}
++			{onAnswer && (!answered || changing) ? (
++				<form className="my-1 flex max-w-xl items-center gap-2" onSubmit={(event) => { event.preventDefault(); onAnswer(issue.text, answer); setChanging(false); }}>
++					<Input aria-label={t("managedRuns.task.decision.label", { task: task.id })} aria-describedby={text} placeholder={t("managedRuns.task.decision.placeholder")} value={answer} onChange={(event) => setAnswer(event.target.value)} />
++					<Button type="submit" size="sm" variant="outline" disabled={busy || answer.trim() === "" || answer.trim() === issue.owner_answer}>{t("managedRuns.task.decision.send")}</Button>
++				</form>
++			) : null}
++		</li>
++	);
++}
++
+ // The files an issue names that tasks changed after it was written (B12 F73):
+ // it may be settled, which the run cannot tell.
+ function ChangedSince({ changes }: { changes?: ManagedRunFileChange[] }) {
+@@ -974,7 +1005,8 @@ function PassedOn({ issues, over }: { issues: ManagedRunPassedIssue[]; over: num
+ 							{issue.severity ? ` [${issue.severity}]` : ""}{issue.place ? ` ${issue.place}` : ""}:{" "}
+ 						</span>
+ 						{issue.text}
+-						{issue.owner_decides ? <span className="text-muted-foreground"> {t("managedRuns.task.ownerDecides")}</span> : null}
++						{issue.owner_answer ? <span className="text-muted-foreground"> {t("managedRuns.task.ownerDecided", { answer: issue.owner_answer })}</span>
++							: issue.owner_decides ? <span className="text-muted-foreground"> {t("managedRuns.task.ownerDecides")}</span> : null}
+ 						<ChangedSince changes={issue.changed_since} />
+ 					</li>
+ 				))}
+@@ -1457,8 +1489,9 @@ function RiskSummary({ risk, guidance }: { risk: Record<string, string[] | undef
+ 	const all = Object.entries(risk ?? {}).filter((entry): entry is [string, string[]] => Array.isArray(entry[1]) && entry[1].length > 0);
+ 	// Sentences for the owner, which nothing in the run acts on (B12 F69, F70, F77):
+ 	// one below the other, before the short flags. What the workers left to the
+-	// owner to decide is the first of them (B12 F80).
+-	const told = ([["owner_decisions", "managedRuns.risk.ownerDecisions"], ["outside_findings", "managedRuns.risk.outsideFindings"], ["open_issues", "managedRuns.risk.openIssues"],
++	// owner to decide is the first of them (B12 F80), what of it was decided on the
++	// way the next (B12 F86).
++	const told = ([["owner_decisions", "managedRuns.risk.ownerDecisions"], ["decided", "managedRuns.risk.decided"], ["outside_findings", "managedRuns.risk.outsideFindings"], ["open_issues", "managedRuns.risk.openIssues"],
+ 		["review_notes", "managedRuns.risk.reviewNotes"]] as const)
+ 		.map(([key, label]) => ({ key, label, values: risk?.[key] ?? [] }))
+ 		.filter((entry) => entry.values.length > 0);
+diff --git a/frontend/src/renderer/hooks/useManagedRuns.ts b/frontend/src/renderer/hooks/useManagedRuns.ts
+index 29d0c5c02d..12563bc724 100644
+--- a/frontend/src/renderer/hooks/useManagedRuns.ts
++++ b/frontend/src/renderer/hooks/useManagedRuns.ts
+@@ -15,8 +15,15 @@ export type ManagedRunWorkerWait = components["schemas"]["ControllersManagedRunW
+ /** A file and the tasks that changed it after the words it stands with were written (engine fact.FileChange). */
+ export type ManagedRunFileChange = { path: string; tasks: string[] };
+ 
++/**
++ * Something a task's worker left open (engine fact.OpenIssue): `owner_decides`
++ * marks what it says is the owner's to decide, `owner_answer` what the owner
++ * decided on it while the run went on, `earlier` what its last report no longer says.
++ */
++export type ManagedRunOpenIssue = { text: string; owner_decides?: boolean; owner_answer?: string; earlier?: boolean; changed_since?: ManagedRunFileChange[] };
++
+ /** Something another task's worker or review said about a file of this task (engine fact.PassedIssue). */
+-export type ManagedRunPassedIssue = { from: string; by: "worker" | "review"; severity?: string; place?: string; text: string; owner_decides?: boolean; changed_since?: ManagedRunFileChange[] };
++export type ManagedRunPassedIssue = { from: string; by: "worker" | "review"; severity?: string; place?: string; text: string; owner_decides?: boolean; owner_answer?: string; changed_since?: ManagedRunFileChange[] };
+ 
+ export type ManagedRunCommandType = components["schemas"]["ManagedRunCommandRequest"]["type"];
+ 
+@@ -34,8 +41,8 @@ export type ManagedRunTask = {
+ 	turn_open?: boolean;
+ 	/** Paths the worker asked to change beyond its write scope. */
+ 	scope_extension?: string[];
+-	/** What the attempt's worker said it left open; `owner_decides` marks what it says is the owner's to decide, `earlier` what its last report no longer says. */
+-	open_issues?: { text: string; owner_decides?: boolean; earlier?: boolean; changed_since?: ManagedRunFileChange[] }[];
++	/** What the attempt's worker said it left open. */
++	open_issues?: ManagedRunOpenIssue[];
+ 	/** What the attempt's worker was told at its start of what other tasks left in the files it may change; passed_over counts what there was more. */
+ 	passed_on?: ManagedRunPassedIssue[];
+ 	passed_over?: number;
+@@ -431,7 +438,16 @@ export function commandForAction(action: ManagedRunAction, projection: ManagedRu
+ }
+ 
+ /** What the owner can decide about one task from this screen. */
+-export type ManagedRunTaskAction = "retry" | "restart" | "abandon" | "approve_scope" | "answer" | "reopen" | "grant_budget";
++export type ManagedRunTaskAction = "retry" | "restart" | "abandon" | "approve_scope" | "answer" | "decide" | "reopen" | "grant_budget";
++
++/** Whether the owner has yet to decide an open issue. */
++export const waitsForOwner = (issue: ManagedRunOpenIssue): boolean => Boolean(issue.owner_decides && !issue.owner_answer);
++
++/** Whether the task has something the owner has to decide, or can decide while the run goes on. */
++export function taskNeedsOwner(task: Pick<ManagedRunTask, "allowed_actions" | "open_issues"> | undefined): boolean {
++	const can = (action: string) => task?.allowed_actions?.includes(action) ?? false;
++	return can("resolve_hold") || can("answer_clarification") || (can("answer_decision") && Boolean(task?.open_issues?.some(waitsForOwner)));
++}
+ 
+ /**
+  * The budget a held task ran out of, from its hold reason, and what one grant
+@@ -446,8 +462,10 @@ export function exhaustedBudget(task: ManagedRunTask): { bucket: string; delta:
+ /**
+  * The command for a task decision. expected_seq is the task's last fact the
+  * owner was shown: a decision about a task that moved on meanwhile is refused.
++ * "decide" answers one thing the worker left to the owner and names it by its
++ * text (decision) instead: the task may move on meanwhile.
+  */
+-export function commandForTaskAction(action: ManagedRunTaskAction, projection: ManagedRunProjection, task: ManagedRunTask, answer = ""): ManagedRunCommand | null {
++export function commandForTaskAction(action: ManagedRunTaskAction, projection: ManagedRunProjection, task: ManagedRunTask, answer = "", decision = ""): ManagedRunCommand | null {
+ 	const base = { task_id: task.id, expected_seq: task.last_seq ?? 0 };
+ 	switch (action) {
+ 		case "retry":
+@@ -462,6 +480,9 @@ export function commandForTaskAction(action: ManagedRunTaskAction, projection: M
+ 		case "answer":
+ 			if (answer.trim() === "") return null;
+ 			return { type: "answer_clarification", payload: { ...base, answer: answer.trim() } };
++		case "decide":
++			if (answer.trim() === "" || decision === "") return null;
++			return { type: "answer_decision", payload: { task_id: task.id, decision, answer: answer.trim() } };
+ 		case "reopen":
+ 			if (answer.trim() === "") return null;
+ 			return { type: "reopen_task", payload: { ...base, reason: answer.trim() } };
+diff --git a/frontend/src/renderer/i18n/de.json b/frontend/src/renderer/i18n/de.json
+index 26d37fea22..c140d2a3a1 100644
+--- a/frontend/src/renderer/i18n/de.json
++++ b/frontend/src/renderer/i18n/de.json
+@@ -3679,6 +3679,8 @@
+ 	"managedRuns.risk.guidance": "Unter dem Leitlinien-Snapshot {{digest}} erstellt.",
+ 	"managedRuns.risk.ownerDecisions": "Deine Entscheidung nötig",
+ 	"managedRuns.risk.ownerDecisions.hint": "Laut den Workern musst du über diese Punkte entscheiden. Wenn du das Ergebnis genehmigst, akzeptierst du sie im jetzigen Zustand. Um einen Punkt ändern zu lassen, öffne die genannte Aufgabe erneut.",
++	"managedRuns.risk.decided": "Unterwegs von dir entschieden",
++	"managedRuns.risk.decided.hint": "Was du entschieden hast, während der Lauf weiterging. Arbeit, die da schon fertig war, wurde dafür nicht geändert.",
+ 	"managedRuns.risk.openIssues": "Von den Workern offen gelassen",
+ 	"managedRuns.risk.openIssues.hint": "Der Lauf bearbeitet diese Punkte nicht. \"changed since\" nennt eine Datei, die spätere Aufgaben danach geändert haben; der Punkt kann also erledigt sein.",
+ 	"managedRuns.risk.outsideFindings": "Fehler in Dateien einer anderen Aufgabe",
+@@ -3716,6 +3718,14 @@
+ 	"managedRuns.task.scopeRequest": "Möchte ändern: {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "Deine Entscheidung nötig ({{count}})",
+ 	"managedRuns.task.ownerDecides": "(deine Entscheidung nötig)",
++	"managedRuns.task.decided": "Von dir entschieden ({{count}})",
++	"managedRuns.task.decided.answer": "Deine Entscheidung: {{answer}}",
++	"managedRuns.task.ownerDecided": "(von dir entschieden: {{answer}})",
++	"managedRuns.task.decision.label": "Deine Entscheidung für {{task}}",
++	"managedRuns.task.decision.placeholder": "Was du entscheidest…",
++	"managedRuns.task.decision.send": "Entscheiden",
++	"managedRuns.task.decision.change": "Ändern",
++	"managedRuns.task.decision.hint": "Der Lauf wartet nicht darauf. Deine Entscheidung geht an die Aufgaben, die auf {{task}} aufbauen, an den Reviewer und an den Worker, solange er noch arbeitet. Fertige Arbeit bleibt, wie sie ist: Um sie ändern zu lassen, öffne die Aufgabe erneut.",
+ 	"managedRuns.task.openIssues": "Vom Worker offen gelassen ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(aus einem früheren Bericht)",
+ 	"managedRuns.task.changedSince": "({{path}} seitdem geändert: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/en.json b/frontend/src/renderer/i18n/en.json
+index cfb37d8627..85531a7ba6 100644
+--- a/frontend/src/renderer/i18n/en.json
++++ b/frontend/src/renderer/i18n/en.json
+@@ -3660,6 +3660,8 @@
+ 	"managedRuns.risk.guidance": "Made under guidance snapshot {{digest}}.",
+ 	"managedRuns.risk.ownerDecisions": "For you to decide",
+ 	"managedRuns.risk.ownerDecisions.hint": "The workers say that these are yours to decide. Approving the result accepts them as they are. To have one changed, open the task it names again.",
++	"managedRuns.risk.decided": "Decided by you on the way",
++	"managedRuns.risk.decided.hint": "What you decided while the run went on. Work that was finished by then was not changed for it.",
+ 	"managedRuns.risk.openIssues": "Left open by the workers",
+ 	"managedRuns.risk.openIssues.hint": "The run does not act on these. \"changed since\" names a file that later tasks changed after the worker wrote this, so it may be settled.",
+ 	"managedRuns.risk.outsideFindings": "Defects in another task's files",
+@@ -3697,6 +3699,14 @@
+ 	"managedRuns.task.scopeRequest": "Asks to change: {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "For you to decide ({{count}})",
+ 	"managedRuns.task.ownerDecides": "(for you to decide)",
++	"managedRuns.task.decided": "Decided by you ({{count}})",
++	"managedRuns.task.decided.answer": "Your decision: {{answer}}",
++	"managedRuns.task.ownerDecided": "(you decided: {{answer}})",
++	"managedRuns.task.decision.label": "Your decision for {{task}}",
++	"managedRuns.task.decision.placeholder": "What you decide…",
++	"managedRuns.task.decision.send": "Decide",
++	"managedRuns.task.decision.change": "Change",
++	"managedRuns.task.decision.hint": "The run does not wait for this. Your decision goes to the tasks built on {{task}}, to its reviewer, and to its worker as long as that still works. Finished work stays as it is: to have it changed, open the task again.",
+ 	"managedRuns.task.openIssues": "The worker left open ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(from an earlier report)",
+ 	"managedRuns.task.changedSince": "({{path}} changed since: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/es.json b/frontend/src/renderer/i18n/es.json
+index 2c5c07eb03..15e3a4e2f7 100644
+--- a/frontend/src/renderer/i18n/es.json
++++ b/frontend/src/renderer/i18n/es.json
+@@ -3748,6 +3748,8 @@
+ 	"managedRuns.risk.guidance": "Realizado con la instantánea de directrices {{digest}}.",
+ 	"managedRuns.risk.ownerDecisions": "Te toca decidir",
+ 	"managedRuns.risk.ownerDecisions.hint": "Según los workers, estos puntos los debes decidir tú. Al aprobar el resultado los aceptas tal como están. Para cambiar uno, vuelve a abrir la tarea indicada.",
++	"managedRuns.risk.decided": "Decidido por ti sobre la marcha",
++	"managedRuns.risk.decided.hint": "Lo que decidiste mientras la ejecución continuaba. El trabajo que ya estaba terminado no se cambió por ello.",
+ 	"managedRuns.risk.openIssues": "Pendiente según los workers",
+ 	"managedRuns.risk.openIssues.hint": "La ejecución no actúa sobre estos puntos. \"changed since\" indica un archivo que otras tareas cambiaron después, así que puede estar resuelto.",
+ 	"managedRuns.risk.outsideFindings": "Defectos en archivos de otra tarea",
+@@ -3785,6 +3787,14 @@
+ 	"managedRuns.task.scopeRequest": "Pide cambiar: {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "Te toca decidir ({{count}})",
+ 	"managedRuns.task.ownerDecides": "(te toca decidir)",
++	"managedRuns.task.decided": "Decidido por ti ({{count}})",
++	"managedRuns.task.decided.answer": "Tu decisión: {{answer}}",
++	"managedRuns.task.ownerDecided": "(decidiste: {{answer}})",
++	"managedRuns.task.decision.label": "Tu decisión para {{task}}",
++	"managedRuns.task.decision.placeholder": "Lo que decides…",
++	"managedRuns.task.decision.send": "Decidir",
++	"managedRuns.task.decision.change": "Cambiar",
++	"managedRuns.task.decision.hint": "La ejecución no espera esta decisión. Se transmite a las tareas que se basan en {{task}}, al revisor y al worker mientras siga trabajando. El trabajo terminado queda como está: para cambiarlo, vuelve a abrir la tarea.",
+ 	"managedRuns.task.openIssues": "El worker dejó pendiente ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(de un informe anterior)",
+ 	"managedRuns.task.changedSince": "({{path}} cambiado después: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/fr.json b/frontend/src/renderer/i18n/fr.json
+index da55234961..bb7e84595f 100644
+--- a/frontend/src/renderer/i18n/fr.json
++++ b/frontend/src/renderer/i18n/fr.json
+@@ -3748,6 +3748,8 @@
+ 	"managedRuns.risk.guidance": "Réalisé avec l'instantané des consignes {{digest}}.",
+ 	"managedRuns.risk.ownerDecisions": "À vous de décider",
+ 	"managedRuns.risk.ownerDecisions.hint": "Selon les workers, ces points relèvent de votre décision. En approuvant le résultat, vous les acceptez en l'état. Pour en faire modifier un, rouvrez la tâche indiquée.",
++	"managedRuns.risk.decided": "Décidé par vous en cours de route",
++	"managedRuns.risk.decided.hint": "Ce que vous avez décidé pendant que l'exécution continuait. Le travail déjà terminé à ce moment-là n'a pas été modifié pour autant.",
+ 	"managedRuns.risk.openIssues": "Laissé en suspens par les workers",
+ 	"managedRuns.risk.openIssues.hint": "L'exécution ne traite pas ces points. \"changed since\" indique un fichier que des tâches ont modifié ensuite : le point est peut-être réglé.",
+ 	"managedRuns.risk.outsideFindings": "Défauts dans les fichiers d'une autre tâche",
+@@ -3785,6 +3787,14 @@
+ 	"managedRuns.task.scopeRequest": "Demande à modifier : {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "À vous de décider ({{count}})",
+ 	"managedRuns.task.ownerDecides": "(à vous de décider)",
++	"managedRuns.task.decided": "Décidé par vous ({{count}})",
++	"managedRuns.task.decided.answer": "Votre décision : {{answer}}",
++	"managedRuns.task.ownerDecided": "(vous avez décidé : {{answer}})",
++	"managedRuns.task.decision.label": "Votre décision pour {{task}}",
++	"managedRuns.task.decision.placeholder": "Ce que vous décidez…",
++	"managedRuns.task.decision.send": "Décider",
++	"managedRuns.task.decision.change": "Modifier",
++	"managedRuns.task.decision.hint": "L'exécution n'attend pas cette décision. Elle est transmise aux tâches qui s'appuient sur {{task}}, au relecteur, et au worker tant qu'il travaille encore. Le travail terminé reste tel quel : pour le faire modifier, rouvrez la tâche.",
+ 	"managedRuns.task.openIssues": "Laissé en suspens par le worker ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(d'un rapport précédent)",
+ 	"managedRuns.task.changedSince": "({{path}} modifié depuis : {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/ja.json b/frontend/src/renderer/i18n/ja.json
+index cb739f0d70..49d250d96b 100644
+--- a/frontend/src/renderer/i18n/ja.json
++++ b/frontend/src/renderer/i18n/ja.json
+@@ -3679,6 +3679,8 @@
+ 	"managedRuns.risk.guidance": "指針のスナップショット {{digest}} のもとで行われた作業です。",
+ 	"managedRuns.risk.ownerDecisions": "あなたが決めること",
+ 	"managedRuns.risk.ownerDecisions.hint": "作業者が、あなたの判断が必要だと書いたものです。結果を承認すると、今の状態のまま受け入れることになります。変更するには、先頭に示されたタスクを再開してください。",
++	"managedRuns.risk.decided": "途中で自分で決めたこと",
++	"managedRuns.risk.decided.hint": "実行が続いている間に決めた内容です。その時点で終わっていた作業は、このために変更されていません。",
+ 	"managedRuns.risk.openIssues": "作業者が残した問題",
+ 	"managedRuns.risk.openIssues.hint": "実行はこれらを処理しません。\"changed since\" は、作業者が書いた後に別のタスクが変更したファイルを示します。すでに解決している可能性があります。",
+ 	"managedRuns.risk.outsideFindings": "別のタスクのファイルにある欠陥",
+@@ -3716,6 +3718,14 @@
+ 	"managedRuns.task.scopeRequest": "変更を求めているパス: {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "あなたが決めること ({{count}})",
+ 	"managedRuns.task.ownerDecides": "(あなたが決めること)",
++	"managedRuns.task.decided": "自分で決めたこと ({{count}})",
++	"managedRuns.task.decided.answer": "決めた内容: {{answer}}",
++	"managedRuns.task.ownerDecided": "(決定済み: {{answer}})",
++	"managedRuns.task.decision.label": "{{task}} についての決定",
++	"managedRuns.task.decision.placeholder": "決めた内容を入力…",
++	"managedRuns.task.decision.send": "決める",
++	"managedRuns.task.decision.change": "変更",
++	"managedRuns.task.decision.hint": "実行はこの決定を待ちません。決めた内容は {{task}} を引き継ぐタスクとレビュアーに伝わり、作業者がまだ作業中なら作業者にも伝わります。終わった作業はそのままなので、変更するにはタスクを再開してください。",
+ 	"managedRuns.task.openIssues": "作業者が残した問題 ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(以前の報告)",
+ 	"managedRuns.task.changedSince": "({{path}} はその後に変更: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/ko.json b/frontend/src/renderer/i18n/ko.json
+index a7c15e3cd8..e6b22460f1 100644
+--- a/frontend/src/renderer/i18n/ko.json
++++ b/frontend/src/renderer/i18n/ko.json
+@@ -3679,6 +3679,8 @@
+ 	"managedRuns.risk.guidance": "지침 스냅숏 {{digest}}로 한 작업입니다.",
+ 	"managedRuns.risk.ownerDecisions": "직접 정할 것",
+ 	"managedRuns.risk.ownerDecisions.hint": "작업자가 사용자의 결정이 필요하다고 적은 것입니다. 결과를 승인하면 지금 상태 그대로 받아들이게 됩니다. 바꾸려면 앞에 적힌 태스크를 다시 여세요.",
++	"managedRuns.risk.decided": "도중에 직접 정한 것",
++	"managedRuns.risk.decided.hint": "실행이 이어지는 동안 정한 내용입니다. 그때 이미 끝난 작업은 이 때문에 바뀌지 않았습니다.",
+ 	"managedRuns.risk.openIssues": "작업자가 남긴 문제",
+ 	"managedRuns.risk.openIssues.hint": "실행은 이 문제들을 처리하지 않습니다. \"changed since\"는 작업자가 적은 뒤에 다른 태스크가 바꾼 파일이라는 뜻이므로, 이미 고쳐졌을 수 있습니다.",
+ 	"managedRuns.risk.outsideFindings": "다른 태스크 파일의 결함",
+@@ -3716,6 +3718,14 @@
+ 	"managedRuns.task.scopeRequest": "변경을 요청한 경로: {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "직접 정할 것 ({{count}})",
+ 	"managedRuns.task.ownerDecides": "(사용자가 정할 것)",
++	"managedRuns.task.decided": "직접 정한 것 ({{count}})",
++	"managedRuns.task.decided.answer": "정한 내용: {{answer}}",
++	"managedRuns.task.ownerDecided": "(사용자가 정함: {{answer}})",
++	"managedRuns.task.decision.label": "{{task}}에 대한 결정",
++	"managedRuns.task.decision.placeholder": "정한 내용을 입력…",
++	"managedRuns.task.decision.send": "정하기",
++	"managedRuns.task.decision.change": "바꾸기",
++	"managedRuns.task.decision.hint": "실행은 이 결정을 기다리지 않습니다. 정한 내용은 {{task}}에 이어지는 태스크와 리뷰어에게 전해지고, 작업자가 아직 일하고 있으면 작업자에게도 전해집니다. 이미 끝난 작업은 그대로이므로, 바꾸려면 태스크를 다시 여세요.",
+ 	"managedRuns.task.openIssues": "작업자가 남긴 문제 ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(앞선 보고)",
+ 	"managedRuns.task.changedSince": "({{path}}이(가) 그 뒤에 바뀜: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/pt-BR.json b/frontend/src/renderer/i18n/pt-BR.json
+index 25626afb0e..a20e559d9c 100644
+--- a/frontend/src/renderer/i18n/pt-BR.json
++++ b/frontend/src/renderer/i18n/pt-BR.json
+@@ -3748,6 +3748,8 @@
+ 	"managedRuns.risk.guidance": "Feito com o snapshot de diretrizes {{digest}}.",
+ 	"managedRuns.risk.ownerDecisions": "Você decide",
+ 	"managedRuns.risk.ownerDecisions.hint": "Segundo os workers, estes pontos dependem da sua decisão. Ao aprovar o resultado, você os aceita como estão. Para mudar um deles, reabra a tarefa indicada.",
++	"managedRuns.risk.decided": "Decidido por você no caminho",
++	"managedRuns.risk.decided.hint": "O que você decidiu enquanto a execução continuava. O trabalho que já estava concluído não foi alterado por isso.",
+ 	"managedRuns.risk.openIssues": "Deixado em aberto pelos workers",
+ 	"managedRuns.risk.openIssues.hint": "A execução não trata estes pontos. \"changed since\" indica um arquivo que outras tarefas mudaram depois, portanto pode já estar resolvido.",
+ 	"managedRuns.risk.outsideFindings": "Defeitos em arquivos de outra tarefa",
+@@ -3785,6 +3787,14 @@
+ 	"managedRuns.task.scopeRequest": "Pede para alterar: {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "Você decide ({{count}})",
+ 	"managedRuns.task.ownerDecides": "(você decide)",
++	"managedRuns.task.decided": "Decidido por você ({{count}})",
++	"managedRuns.task.decided.answer": "Sua decisão: {{answer}}",
++	"managedRuns.task.ownerDecided": "(você decidiu: {{answer}})",
++	"managedRuns.task.decision.label": "Sua decisão para {{task}}",
++	"managedRuns.task.decision.placeholder": "O que você decide…",
++	"managedRuns.task.decision.send": "Decidir",
++	"managedRuns.task.decision.change": "Alterar",
++	"managedRuns.task.decision.hint": "A execução não espera por esta decisão. Ela é repassada às tarefas que se baseiam em {{task}}, ao revisor e ao worker enquanto ele ainda estiver trabalhando. O trabalho concluído fica como está: para alterá-lo, reabra a tarefa.",
+ 	"managedRuns.task.openIssues": "O worker deixou em aberto ({{count}})",
+ 	"managedRuns.task.openIssues.earlier": "(de um relatório anterior)",
+ 	"managedRuns.task.changedSince": "({{path}} alterado depois: {{tasks}})",
+diff --git a/frontend/src/renderer/i18n/zh-CN.json b/frontend/src/renderer/i18n/zh-CN.json
+index 7a985d5915..808339c3a4 100644
+--- a/frontend/src/renderer/i18n/zh-CN.json
++++ b/frontend/src/renderer/i18n/zh-CN.json
+@@ -3661,6 +3661,8 @@
+ 	"managedRuns.risk.guidance": "基于指引快照 {{digest}} 完成。",
+ 	"managedRuns.risk.ownerDecisions": "需要您决定",
+ 	"managedRuns.risk.ownerDecisions.hint": "工作者认为这些需要由您决定。批准结果即表示按现状接受。如需更改，请重新打开所写的任务。",
++	"managedRuns.risk.decided": "您在途中的决定",
++	"managedRuns.risk.decided.hint": "运行继续期间您做出的决定。当时已完成的工作没有因此更改。",
+ 	"managedRuns.risk.openIssues": "工作者留下的问题",
+ 	"managedRuns.risk.openIssues.hint": "运行不会处理这些问题。\"changed since\" 表示写下之后有其他任务更改过该文件，因此问题可能已经解决。",
+ 	"managedRuns.risk.outsideFindings": "其他任务文件中的缺陷",
+@@ -3698,6 +3700,14 @@
+ 	"managedRuns.task.scopeRequest": "请求修改: {{paths}}",
+ 	"managedRuns.task.ownerDecisions": "需要您决定（{{count}}）",
+ 	"managedRuns.task.ownerDecides": "（需要您决定）",
++	"managedRuns.task.decided": "您已决定 ({{count}})",
++	"managedRuns.task.decided.answer": "您的决定：{{answer}}",
++	"managedRuns.task.ownerDecided": "（您已决定：{{answer}}）",
++	"managedRuns.task.decision.label": "您对 {{task}} 的决定",
++	"managedRuns.task.decision.placeholder": "输入您的决定…",
++	"managedRuns.task.decision.send": "决定",
++	"managedRuns.task.decision.change": "更改",
++	"managedRuns.task.decision.hint": "运行不会等待此决定。您的决定会告知基于 {{task}} 的任务和审查者；如果工作者仍在工作，也会告知工作者。已完成的工作保持不变：如需更改，请重新打开该任务。",
+ 	"managedRuns.task.openIssues": "工作者留下的问题（{{count}}）",
+ 	"managedRuns.task.openIssues.earlier": "（来自更早的报告）",
+ 	"managedRuns.task.changedSince": "（{{path}} 之后被更改：{{tasks}}）",

@@ -101,6 +101,8 @@ type Signal struct {
 	Changed bool `json:"changed,omitempty"`
 	// Report status when the worker ended without "done"
 	ReportStatus string `json:"report_status,omitempty"`
+	// Interrupted: its turn was cut short in its session, before any report.
+	Interrupted bool `json:"interrupted,omitempty"`
 	// Contract: the producer task to reopen
 	Producer string `json:"producer,omitempty"`
 	Detail   string `json:"detail,omitempty"`
@@ -319,6 +321,9 @@ func Decide(s Signal, c Class, led budget.Ledger, history []fact.Route) Decision
 			}
 		}
 		d.Action, d.Reason = fact.ActRequestReport, "worker stopped without a completion report"
+		if s.Interrupted {
+			d.Reason = "the worker's turn was cut short in its session"
+		}
 		return d
 	}
 	return hold("unclassified failure")

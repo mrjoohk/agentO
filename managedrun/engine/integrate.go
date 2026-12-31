@@ -527,11 +527,17 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 			if len(is.Since) > 0 {
 				text += " (changed since: " + fact.ChangedSince(is.Since) + ")"
 			}
-			if is.Decide {
+			switch {
+			case is.Answer != "":
+				// Below, with the answer.
+			case is.Decide:
 				ev.OwnerDecisions = append(ev.OwnerDecisions, text)
-			} else {
+			default:
 				ev.OpenIssues = append(ev.OpenIssues, text)
 			}
+		}
+		for _, w := range decidedOn(st, pt.ID) {
+			ev.Decided = append(ev.Decided, w.Question+" → "+fact.OneLine(w.Text))
 		}
 		var err error
 		if ev.OutsideFindings, err = c.findingLines(ctx, outsideOf(st, pt.ID), m.CurrentTip(), func(d review.Finding) string {
@@ -566,6 +572,7 @@ func (c *Controller) buildPackage(ctx context.Context, st *runState, finalPID st
 	}); ok {
 		if r := decodeResult(f); r != nil {
 			in.FinalValidationID, in.FinalTests = r.ID, r.TestCount
+			in.SlowerChecks = c.slowerChecks(st, finalPID, r)
 		}
 	}
 	if b := c.baselineResult(st, finalPID); b != nil {

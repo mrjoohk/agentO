@@ -118,13 +118,13 @@ func TestRenderBriefExtended(t *testing.T) {
 // dispute re-review too, which raises nothing new from them (B12 F81); those on
 // the tasks before it are settled and ask nothing of it (B12 F83).
 func TestRenderBriefOwnerWords(t *testing.T) {
-	b := Brief{TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb", OwnerNotes: []OwnerNote{{Text: "keep the values first"}, {Text: "old", BeforeReopen: true}},
+	b := Brief{TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb", OwnerNotes: []OwnerNote{{Text: "keep the values first"}, {Text: "old", BeforeReopen: true}, {On: "up or even?", Text: "even"}},
 		Decided: []string{"T01, when it was held: up"}}
-	const notes, finding, older, settled = "This task was held, and the owner let it go on", "one that is not followed is a finding", "which comes first)", "what it settles is settled"
+	const notes, finding, older, settled = "The owner said something on this task while the run worked", "one that is not followed is a finding", "which comes first)", "what it settles is settled"
 	for _, mode := range []string{ModeFull, ModeDelta, ModeDispute} {
 		b.Mode, b.Reopens = mode, nil
 		text := RenderBrief(b)
-		for _, want := range []string{notes, settled, "\"owner_notes\": [", "\"text\": \"keep the values first\"", "\"before_reopen\": true", "\"decided_before\": [", "T01, when it was held: up"} {
+		for _, want := range []string{notes, settled, "\"owner_notes\": [", "\"text\": \"keep the values first\"", "\"before_reopen\": true", "\"on\": \"up or even?\"", "\"decided_before\": [", "T01, when it was held: up"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s: the brief lacks %q:\n%s", mode, want, text)
 			}
@@ -269,7 +269,7 @@ func TestRenderBriefOutside(t *testing.T) {
 func TestRenderBriefReported(t *testing.T) {
 	b := Brief{Mode: ModeFull, TaskID: "T02", Goal: "g", Base: "aaa", Commit: "bbb", Reported: []string{"T01's review [major] src/a.js:62: hangs"}}
 	text := RenderBrief(b)
-	for _, want := range []string{"\"reported_before\": [", "T01's review [major] src/a.js:62: hangs", "They are claims, not requirements", "Do not report settling one as a change outside the task"} {
+	for _, want := range []string{"\"reported_before\": [", "T01's review [major] src/a.js:62: hangs", "They are claims, not requirements", "One marked \"the owner decided\" is settled by the answer with it", "Do not report settling one as a change outside the task"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the brief lacks %q:\n%s", want, text)
 		}

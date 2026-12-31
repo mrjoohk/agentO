@@ -60,6 +60,11 @@ func ownerWordsOn(st *runState, task string) []fact.OwnerWord {
 				// granted, paths opened.
 				continue
 			}
+		case fact.DecisionAnswered:
+			pl, _ := fact.Decode[fact.DecisionAnsweredPayload](f)
+			w.How, w.Question, w.Text = fact.SaidOnDecision, pl.Decision, strings.TrimSpace(pl.Answer)
+			// Another answer to the same thing stands for the one before it.
+			out = slices.DeleteFunc(out, func(o fact.OwnerWord) bool { return o.How == w.How && o.Question == w.Question })
 		default:
 			continue
 		}
@@ -88,10 +93,19 @@ func commandOf(st *runState, f fact.Fact) fact.Type {
 	return ""
 }
 
-// notesOn are the owner's words on the task's holds, oldest first. Its reopen
-// reasons and answers have places of their own (reopensOf, clarificationsOf).
+// notesOn are the owner's words on the task's holds and on what its worker left
+// to decide, oldest first. Its reopen reasons and the answers to its questions
+// have places of their own (reopensOf, clarificationsOf).
 func notesOn(st *runState, task string) []fact.OwnerWord {
-	return slices.DeleteFunc(ownerWordsOn(st, task), func(w fact.OwnerWord) bool { return w.How != fact.SaidOnHold })
+	return slices.DeleteFunc(ownerWordsOn(st, task), func(w fact.OwnerWord) bool {
+		return w.How != fact.SaidOnHold && w.How != fact.SaidOnDecision
+	})
+}
+
+// decidedOn are what the task's worker left to decide and the owner decided
+// while the run went on, since the task was last opened again.
+func decidedOn(st *runState, task string) []fact.OwnerWord {
+	return slices.DeleteFunc(ownerWordsOn(st, task), func(w fact.OwnerWord) bool { return w.How != fact.SaidOnDecision || w.Older })
 }
 
 // decidedBefore are the owner's words after the fact since on the tasks this

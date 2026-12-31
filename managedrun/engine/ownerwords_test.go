@@ -2,6 +2,9 @@ package engine_test
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -339,5 +342,188 @@ func TestE2EWordsOnSeveralTasksKeepTheirOrder(t *testing.T) {
 	last := w.worker.sends("T05")[0].Instruction
 	if got := section(last, decidedTitle); !strings.HasSuffix(got, "하며): fours") || strings.Contains(got, "ones") || strings.Contains(got, "twos") || section(last, passedOnTitle) != "" {
 		t.Errorf("T05 is told:\n%s", last)
+	}
+}
+
+func (w *world) decide(run, task, id, decision, answer string) error {
+	_, err := w.c.AnswerDecision(ctx, "owner", engine.AnswerDecisionCmd{ID: id, RunID: run, TaskID: task, Decision: decision, Answer: answer})
+	return err
+}
+
+// The owner decides what a finished task left to decide while the run goes on.
+// The tasks built on it are told, and one that may change the file it is about;
+// it asks nothing of the finished task, and the final package says what was
+// decided (B12 F86).
+func TestE2EADecisionIsMadeWhileTheRunGoesOn(t *testing.T) {
+	const round, five, open = "sums round up, keep that?", "src/t05.txt says 5, is it 6?", "say why in src/t05.txt?"
+	w := newWorld(t, 0, map[string]string{"src/t05.txt": "5\n"})
+	w.worker.scripts["T01"] = decides(map[string]string{"src/t01.txt": "2+2=4\n"}, round, five, open)
+	w.worker.scripts["T02"] = turns(stops(fact.ReportBlocked, "two ways"), done(writes(map[string]string{"src/t02.txt": "1+1=2\n"})))
+	w.worker.scripts["T03"] = done(writes(map[string]string{"src/t03.txt": "3+3=6\n"}))
+	w.worker.scripts["T04"] = turns(stops(fact.ReportBlocked, "two ways"), done(writes(map[string]string{"src/t04.txt": "4+4=8\n"})))
+	w.worker.scripts["T05"] = done(writes(map[string]string{"src/t05.txt": "6\n"}))
+	run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt"), after(task("T02", "add 1+1", "src/t02.txt"), "T01"),
+		after(task("T03", "add 3+3", "src/t03.txt"), "T02"), task("T04", "add 4+4", "src/t04.txt"), after(task("T05", "set 5", "src/t05.txt"), "T04")))
+	pr := w.settle(run)
+	tv := *pr.Task("T01")
+	said := w.factsOf(run, fact.CompletionReported)
+	var first int64
+	for _, f := range said {
+		if f.TaskID == "T01" {
+			first = f.Seq
+		}
+	}
+	if tv.State != fact.StateIntegrated || tv.DecideSince != first || !slices.Contains(tv.AllowedActions, fact.ActionAnswerDecision) || !slices.Contains(tv.AllowedActions, fact.ActionReopenTask) {
+		t.Fatalf("T01 left something to decide: %+v", tv)
+	}
+	if o := pr.Task("T02"); o.State != fact.StateHeld || slices.Contains(o.AllowedActions, fact.ActionAnswerDecision) {
+		t.Fatalf("T02 left nothing: %+v", o)
+	}
+
+	for _, bad := range []struct {
+		task, decision, answer string
+		want                   error
+	}{{"T01", "sums round up", "yes", engine.ErrStalePrecondition}, {"T02", round, "yes", engine.ErrStalePrecondition}, {"T01", round, " \n", engine.ErrInvalidCommand}, {"T09", round, "yes", engine.ErrInvalidCommand}} {
+		if err := w.decide(run, bad.task, "bad-"+bad.task+bad.answer, bad.decision, bad.answer); !errors.Is(err, bad.want) {
+			t.Errorf("%+v: %v", bad, err)
+		}
+	}
+	for i, d := range [][2]string{{round, "no, to even"}, {five, "yes,\nsix"}, {round, "yes, keep it"}} {
+		if err := w.decide(run, "T01", fmt.Sprint("d", i), d[0], d[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pr = w.settle(run)
+	now := pr.Task("T01")
+	if now.State != fact.StateIntegrated || now.LastSeq != tv.LastSeq || now.DecideSince != first || !slices.Contains(now.AllowedActions, fact.ActionAnswerDecision) ||
+		now.OpenIssues[0].Answer != "yes, keep it" || now.OpenIssues[1].Answer != "yes,\nsix" || now.OpenIssues[2].Answer != "" {
+		t.Fatalf("one is still open: %+v", now)
+	}
+	w.resolve(run, "T02", "h2", fact.DecisionRetry, "")
+	w.resolve(run, "T04", "h4", fact.DecisionRetry, "")
+	if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+
+	const kept = "- T01 (정해 달라고 남긴 것에 답하며): 정할 것: " + round + " / 소유자가 정함: yes, keep it"
+	if got := section(w.worker.sends("T02")[1].Instruction, decidedTitle); !strings.HasSuffix(got, kept) || !strings.Contains(got, five+" / 소유자가 정함: yes, six\n") || strings.Contains(got, "to even") {
+		t.Errorf("T02, which goes on, is told %q", got)
+	}
+	three := w.worker.sends("T03")[0].Instruction
+	if got := section(three, decidedTitle); !strings.HasSuffix(got, kept) || strings.Contains(got, "to even") {
+		t.Errorf("T03 is told %q", got)
+	}
+	if got := lines(pr.Task("T03").PassedOn); got != "T01's worker: "+open+" (for the owner to decide)" {
+		t.Errorf("T03 is told of what is still open: %q", got)
+	}
+	five5 := w.worker.sends("T05")[0].Instruction
+	if got := section(five5, passedOnTitle); !strings.HasSuffix(got, "- T01 작업자: "+open+" (소유자가 정할 것)\n- T01 작업자: "+five+" (소유자가 정함: yes, six)") || !strings.Contains(got, "그 답으로 정해졌다") || section(five5, decidedTitle) != "" {
+		t.Errorf("T05, which is not built on it but may change the file, is told %q", got)
+	}
+	for _, c := range w.reviewer.calls {
+		decided, reported := strings.Join(c.Brief.Decided, "|"), strings.Join(c.Brief.Reported, "|")
+		switch c.TaskID {
+		case "T02", "T03":
+			if !strings.HasSuffix(decided, `T01, on what its worker left to decide, "`+round+`": yes, keep it`) || strings.Contains(decided, "to even") {
+				t.Errorf("%s: the reviewer is told %q", c.TaskID, decided)
+			}
+		case "T05":
+			if reported != "T01's worker: "+open+" (for the owner to decide)|T01's worker: "+five+" (the owner decided: yes, six)" {
+				t.Errorf("T05: the reviewer is told %q", reported)
+			}
+		}
+	}
+
+	risk := packageOf(t, w, run).Risk
+	if got := strings.Join(risk.Decided, "|"); got != "T01: "+five+" → yes, six|T01: "+round+" → yes, keep it" {
+		t.Errorf("decided on the way: %q", got)
+	}
+	if got := strings.Join(risk.OwnerDecisions, "|"); got != "T01: "+open+" (changed since: src/t05.txt by T05)" {
+		t.Errorf("left to decide: %q", got)
+	}
+	if now = pr.Task("T01"); now.DecideSince != first || slices.Contains(now.AllowedActions, fact.ActionAnswerDecision) {
+		t.Errorf("the package holds it now: %+v", now)
+	}
+	if err := w.decide(run, "T01", "late", open, "no"); !errors.Is(err, engine.ErrInvalidState) || !strings.Contains(err.Error(), "reopen T01") {
+		t.Errorf("an answer the package does not hold: %v", err)
+	}
+	if err := w.approveApply(run, "A3"); err != nil {
+		t.Fatal(err)
+	}
+	if pr = w.settle(run); pr.Run.Phase != fact.PhaseApplied || slices.Contains(pr.Task("T01").AllowedActions, fact.ActionAnswerDecision) {
+		t.Fatalf("applied: %s, %+v", pr.Run.Phase, pr.Task("T01"))
+	}
+	if err := w.decide(run, "T01", "over", open, "no"); !errors.Is(err, engine.ErrInvalidState) || !strings.Contains(err.Error(), "run is applied") {
+		t.Errorf("an answer to a run that is over: %v", err)
+	}
+}
+
+// An answer to what a task at work left to decide goes with its next
+// instruction and to its reviewer. It leaves a hold as it is, and a decision on
+// the hold that was made before it is not a stale one (B12 F86).
+func TestE2EADecisionReachesTheTaskAtWork(t *testing.T) {
+	const which, names = "up or even?", "short names?"
+	w := newWorld(t, 0, nil)
+	w.worker.scripts["T01"] = turns(stops(fact.ReportBlocked, "the file is locked", which, names),
+		decides(map[string]string{"src/t01.txt": "2+2=4\n"}, "names, short ones?"), decides(map[string]string{"src/t01.txt": "2+2=4\nwhy\n"}, []string{}...))
+	w.reviewer.fn = says([]review.Finding{{ID: "F1", Severity: review.SevMajor, Path: "src/t01.txt", Line: 1, Quote: "2+2=4", Claim: "say why"}}, nil)
+	run := w.start(w.plan(task("T01", "add 2+2", "src/t01.txt")))
+	held := *w.settle(run).Task("T01")
+	if held.State != fact.StateHeld || held.DecideSince == 0 {
+		t.Fatalf("held: %+v", held)
+	}
+	if err := w.decide(run, "T01", "d", which, "even"); err != nil {
+		t.Fatal(err)
+	}
+	if tv := w.settle(run).Task("T01"); tv.State != fact.StateHeld || tv.HoldReason != held.HoldReason || tv.LastSeq != held.LastSeq || tv.DecideSince != held.DecideSince {
+		t.Fatalf("the answer resolves no hold: %+v", tv)
+	}
+	if _, err := w.c.ResolveHold(ctx, "owner", engine.ResolveHoldCmd{ID: "h", RunID: run, TaskID: "T01", ExpectedSeq: held.LastSeq, Decision: fact.DecisionRetry}); err != nil {
+		t.Fatal(err)
+	}
+	pr := w.settle(run)
+	if pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	sends := w.worker.sends("T01")
+	for i, s := range sends[1:] {
+		if got := section(s.Instruction, notesTitle); !strings.HasSuffix(got, "- 정할 것: "+which+" / 소유자가 정함: even") {
+			t.Errorf("instruction %d: the notes say %q", i+1, got)
+		}
+		if got := section(s.Instruction, "## 지금까지 owner_decisions에 적은 것"); strings.Contains(got, which) || !strings.Contains(got, "short") {
+			t.Errorf("instruction %d: still to decide %q", i+1, got)
+		}
+	}
+	for i, c := range w.reviewer.calls {
+		if n := c.Brief.OwnerNotes; len(n) != 1 || n[0] != (review.OwnerNote{On: which, Text: "even"}) {
+			t.Errorf("review %d is told %+v", i, n)
+		}
+	}
+	tv := pr.Task("T01")
+	if len(tv.OpenIssues) != 1 || tv.OpenIssues[0].Answer != "even" || tv.OpenIssues[0].Earlier || tv.DecideSince != 0 {
+		t.Errorf("what was decided stays with the task, the rest is settled: %+v", tv)
+	}
+	if risk := packageOf(t, w, run).Risk; strings.Join(risk.Decided, "|") != "T01: "+which+" → even" || len(risk.OwnerDecisions) != 0 {
+		t.Errorf("the package says %q, %q", risk.Decided, risk.OwnerDecisions)
+	}
+
+	// Opened again, the task is another matter: what was decided before is
+	// older than the reason, and nothing is open until its worker says so.
+	w.reopen(run, "T01", "r", "to even, with the reason")
+	if tv := w.projection(run).Task("T01"); tv.DecideSince != 0 || slices.Contains(tv.AllowedActions, fact.ActionAnswerDecision) {
+		t.Errorf("opened again: %+v", tv)
+	}
+	if err := w.decide(run, "T01", "gone", which, "up"); !errors.Is(err, engine.ErrStalePrecondition) {
+		t.Errorf("an answer to an attempt that is over: %v", err)
+	}
+	if pr = w.settle(run); pr.Run.Phase != fact.PhaseAwaitingApplyApproval {
+		t.Fatalf("phase %s %s", pr.Run.Phase, pr.Run.WaitReason)
+	}
+	again := w.worker.sends("T01")
+	if got := section(again[len(sends)].Instruction, notesTitle); !strings.Contains(got, "(다시 열기 전에 적음.") || !strings.HasSuffix(got, "정할 것: "+which+" / 소유자가 정함: even") {
+		t.Errorf("the notes after that say %q", got)
+	}
+	if risk := packageOf(t, w, run).Risk; len(risk.Decided) != 0 {
+		t.Errorf("the package says %q", risk.Decided)
 	}
 }

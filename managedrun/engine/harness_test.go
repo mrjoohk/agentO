@@ -43,7 +43,8 @@ var suiteRunValidations, _ = strconv.Atoi(os.Getenv("MANAGEDRUN_RUN_VALIDATIONS"
 // tests: it re-executes the test binary as a "test suite" that checks the
 // arithmetic in src/*.txt of the snapshot work tree and writes a JUnit
 // report. Each line "a+b=c" is a test; "global::budget" fails when the sum
-// of all c exceeds $CHECK_LIMIT.
+// of all c exceeds $CHECK_LIMIT. A line that ends in " slow N" is a test that
+// takes N seconds by the clock in $CHECK_CLOCK (slowClock).
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		return
@@ -86,7 +87,7 @@ func TestHelperProcess(t *testing.T) {
 	sort.Strings(files)
 	var sb strings.Builder
 	sb.WriteString(`<testsuite name="arith">`)
-	failed, total := false, 0
+	failed, total, slept := false, 0, 0
 	for _, f := range files {
 		fh, err := os.Open(f)
 		if err != nil {
@@ -105,12 +106,17 @@ func TestHelperProcess(t *testing.T) {
 				continue
 			}
 			total += c
-			id := filepath.ToSlash(f)
+			id, took := filepath.ToSlash(f), ""
+			if _, s, ok := strings.Cut(line, " slow "); ok {
+				n, _ := strconv.Atoi(s)
+				slept += n
+				took = fmt.Sprintf(` time="%d" file="%s"`, n, id)
+			}
 			if a+b != c {
 				failed = true
-				fmt.Fprintf(&sb, `<testcase classname="%s" name="line%d"><failure message="%d+%d is %d, not %d"/></testcase>`, id, n, a, b, a+b, c)
+				fmt.Fprintf(&sb, `<testcase classname="%s" name="line%d"%s><failure message="%d+%d is %d, not %d"/></testcase>`, id, n, took, a, b, a+b, c)
 			} else {
-				fmt.Fprintf(&sb, `<testcase classname="%s" name="line%d"/>`, id, n)
+				fmt.Fprintf(&sb, `<testcase classname="%s" name="line%d"%s/>`, id, n, took)
 			}
 		}
 		fh.Close()
@@ -122,6 +128,11 @@ func TestHelperProcess(t *testing.T) {
 		sb.WriteString(`<testcase classname="global" name="budget"/>`)
 	}
 	sb.WriteString(`</testsuite>`)
+	if clock := os.Getenv("CHECK_CLOCK"); clock != "" {
+		b, _ := os.ReadFile(clock)
+		at, _ := strconv.Atoi(string(b))
+		_ = os.WriteFile(clock, []byte(strconv.Itoa(at+slept)), 0o644)
+	}
 	_ = os.MkdirAll("build", 0o755)
 	_ = os.WriteFile(filepath.Join("build", "report.xml"), []byte(sb.String()), 0o644)
 	fmt.Printf("checked %d files, total %d\n", len(files), total)

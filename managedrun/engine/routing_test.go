@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/aoagents/agent-orchestrator/managedrun/fact"
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/review"
+	"github.com/aoagents/agent-orchestrator/managedrun/router"
 )
 
 func kinds(reqs []engine.WorkerRequest) string {
@@ -45,6 +47,54 @@ func TestE2EStallRequestsReportOnce(t *testing.T) {
 		if r.Class != "F-STALL" || r.Bucket != "" {
 			t.Fatalf("route: %+v", r)
 		}
+	}
+}
+
+// A turn the owner cut short in the worker's session (a command that hung) is
+// no finished work: the worker is told to finish it, not to change nothing
+// more, and the run goes on without a hold. Cut short again, the task is held
+// for the owner (B12 F87). A turn that ended with a report says nothing of it.
+func TestE2EInterruptedTurnIsFinished(t *testing.T) {
+	w := newWorld(t, 0, nil)
+	w.worker.scripts["T01"] = func(turn int, req engine.WorkerRequest) engine.WorkerOutcome {
+		if turn == 0 {
+			return engine.WorkerOutcome{Status: fact.ReportNone, Interrupted: true, DurationMS: 1000}
+		}
+		out := done(writes(map[string]string{"src/t01.txt": "2+2=4\n"}))(turn, req)
+		out.Interrupted = true
+		return out
+	}
+	w.worker.scripts["T02"] = func(int, engine.WorkerRequest) engine.WorkerOutcome {
+		return engine.WorkerOutcome{Status: fact.ReportNone, Interrupted: true, DurationMS: 1000}
+	}
+	run := w.start(w.plan(task("T01", "add", "src/t01.txt"), task("T02", "add too", "src/t02.txt")))
+	pr := w.settle(run)
+	sends := w.worker.sends("T01")
+	if tv := pr.Task("T01"); tv.State != fact.StateIntegrated || kinds(sends) != "start,report_request" {
+		t.Fatalf("T01: %+v, sends %s", tv, kinds(sends))
+	}
+	for _, want := range []string{"남은 일을 마저 끝낸 뒤 보고해라", router.CommandRule, "## 보고 형식"} {
+		if !strings.Contains(sends[1].Instruction, want) {
+			t.Fatalf("no %q in %s", want, sends[1].Instruction)
+		}
+	}
+	if strings.Contains(sends[1].Instruction, "코드는 더 바꾸지 말고") || !strings.Contains(sends[0].Instruction, router.CommandRule) {
+		t.Fatalf("instructions %s\n%s", sends[0].Instruction, sends[1].Instruction)
+	}
+	if r := routes(w, run, "T01"); len(r) != 1 || r[0].Reason != "the worker's turn was cut short in its session" || r[0].Bucket != "" {
+		t.Fatalf("routes %+v", r)
+	}
+	var cut []bool
+	for _, f := range w.factsOf(run, fact.CompletionReported) {
+		if f.TaskID == "T01" {
+			cut = append(cut, payload[fact.CompletionReportedPayload](t, f).Interrupted)
+		}
+	}
+	if !slices.Equal(cut, []bool{true, false}) {
+		t.Fatalf("turns of T01 cut short: %v", cut)
+	}
+	if tv := pr.Task("T02"); tv.State != fact.StateHeld || !strings.Contains(tv.HoldReason, "without a completion report twice") {
+		t.Fatalf("T02: %+v", tv)
 	}
 }
 
@@ -148,6 +198,11 @@ func TestE2EContextRotates(t *testing.T) {
 	}
 	if got := kinds(w.worker.sends("T01")); got != "start,rotate" {
 		t.Fatalf("sends: %s", got)
+	}
+	// The new session has not read what the one before was told of the time a
+	// validation takes (B12 F88).
+	if got := w.worker.sends("T01")[1].Instruction; !strings.Contains(got, checkTimeTitle) {
+		t.Errorf("the new session is told:\n%s", got)
 	}
 }
 

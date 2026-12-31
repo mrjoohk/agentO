@@ -50,6 +50,9 @@ type TaskEvidence struct {
 	// OpenIssues what else it said it left open, in its order.
 	OwnerDecisions []string
 	OpenIssues     []string
+	// Decided is what of it the owner decided while the run went on: "<what
+	// the worker wrote> → <the owner's answer>".
+	Decided []string
 	// OutsideFindings are defects the task's reviews found in what another
 	// task made: "<path>:<line> (<task>) [<severity>] <claim>".
 	OutsideFindings []string
@@ -77,7 +80,10 @@ type Input struct {
 	FinalValidationID string
 	BaselineTests     int
 	FinalTests        int
-	Unmanaged         []string
+	// SlowerChecks say by how much the run made the final validation slower,
+	// then which slow tests it added or slowed down; empty when it did not.
+	SlowerChecks []string
+	Unmanaged    []string
 	// Abandoned: "<task> (<requirement IDs>): <reason>".
 	Abandoned []string
 }
@@ -98,13 +104,15 @@ type Risk struct {
 	// Abandoned lists tasks the owner gave up (or that depended on one),
 	// with their requirement IDs: what this package does not deliver.
 	Abandoned []string `json:"abandoned_tasks"`
-	// OwnerDecisions, OpenIssues, OutsideFindings and ReviewNotes came later
-	// (B12 F80, F69, F70, F77). Without any they are left out, so that a package
-	// without them, and every one built before, has the digest it had.
+	// OwnerDecisions, Decided, OpenIssues, OutsideFindings, ReviewNotes and
+	// SlowerChecks came later (B12 F80, F86, F69, F70, F77, F88). Without any they are left
+	// out, so that a package without them, and every one built before, has the digest it had.
 	OwnerDecisions  []string `json:"owner_decisions,omitempty"`
+	Decided         []string `json:"decided,omitempty"`
 	OpenIssues      []string `json:"open_issues,omitempty"`
 	OutsideFindings []string `json:"outside_findings,omitempty"`
 	ReviewNotes     []string `json:"review_notes,omitempty"`
+	SlowerChecks    []string `json:"slower_checks,omitempty"`
 }
 
 // Package is the approval target.
@@ -165,6 +173,7 @@ func Build(in Input) (Package, error) {
 		r.ScopeExtensions = append(r.ScopeExtensions, prefixed(t.TaskID, t.ScopeExtensions)...)
 		r.ReusedValidations = append(r.ReusedValidations, prefixed(t.TaskID, t.ReusedValidations)...)
 		r.OwnerDecisions = append(r.OwnerDecisions, prefixed(t.TaskID, t.OwnerDecisions)...)
+		r.Decided = append(r.Decided, prefixed(t.TaskID, t.Decided)...)
 		r.OpenIssues = append(r.OpenIssues, prefixed(t.TaskID, t.OpenIssues)...)
 		r.OutsideFindings = append(r.OutsideFindings, prefixed(t.TaskID, t.OutsideFindings)...)
 		r.ReviewNotes = append(r.ReviewNotes, prefixed(t.TaskID, t.ReviewNotes)...)
@@ -175,6 +184,7 @@ func Build(in Input) (Package, error) {
 	if in.FinalTests != in.BaselineTests {
 		r.TestCountChanges = append(r.TestCountChanges, fmt.Sprintf("executed tests %d -> %d", in.BaselineTests, in.FinalTests))
 	}
+	r.SlowerChecks = append(r.SlowerChecks, in.SlowerChecks...)
 	r.UnmanagedActivity = append(r.UnmanagedActivity, in.Unmanaged...)
 	r.Abandoned = append(r.Abandoned, in.Abandoned...)
 	r.ProtectedPathChanges = sortedOrEmpty(r.ProtectedPathChanges)
@@ -190,6 +200,7 @@ func Build(in Input) (Package, error) {
 	r.ReviewIndependence = sortedOrEmpty(r.ReviewIndependence)
 	r.Abandoned = sortedOrEmpty(r.Abandoned)
 	sort.Strings(r.OwnerDecisions)
+	sort.Strings(r.Decided)
 	sort.Strings(r.OpenIssues)
 	sort.Strings(r.OutsideFindings)
 	sort.Strings(r.ReviewNotes)
@@ -233,9 +244,11 @@ func Render(p Package) string {
 		items []string
 	}{
 		{"소유자가 정할 것(작업자가 적음, 적용하면 지금 상태 그대로 받아들임)", p.Risk.OwnerDecisions},
+		{"소유자가 도중에 정한 것", p.Risk.Decided},
 		{"작업자가 남긴 문제(확인하지 못한 것 포함)", p.Risk.OpenIssues},
 		{"다른 태스크의 결함(리뷰가 찾음)", p.Risk.OutsideFindings},
 		{"승인한 리뷰의 가벼운 지적(고치지 않음)", p.Risk.ReviewNotes},
+		{"느려진 검증(후보마다, 통합할 때마다, 다음 Run에서도 되풀이됨)", p.Risk.SlowerChecks},
 		{"보호 경로 변경", p.Risk.ProtectedPathChanges},
 		{"시험 수 변화", p.Risk.TestCountChanges},
 		{"skip 표식", p.Risk.SkipMarkers},

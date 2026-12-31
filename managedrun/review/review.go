@@ -117,8 +117,10 @@ type Brief struct {
 	// owner's words, or the contract defect a consumer reported. The worker
 	// was told to resolve them, so the review checks that it did.
 	Reopens []Reopen `json:"reopened_because,omitempty"`
-	// OwnerNotes are the owner's words when the task was held, oldest first
-	// (B12 F81). The worker was told to follow them.
+	// OwnerNotes are the owner's words when the task was held (B12 F81) and on
+	// what its worker left to decide (B12 F86), oldest first. The worker was told
+	// to follow them, or was done before they came: a change that does not
+	// follow one is sent back either way.
 	OwnerNotes []OwnerNote `json:"owner_notes,omitempty"`
 	// Decided are the owner's words on the tasks this one is built on, one
 	// line each, oldest first (B12 F83). They are settled, and ask nothing of
@@ -153,8 +155,11 @@ type Reopen struct {
 	Reason string `json:"reason"`
 }
 
-// OwnerNote is what the owner said when the task was held.
+// OwnerNote is what the owner said when the task was held, or on what its
+// worker left for the owner to decide.
 type OwnerNote struct {
+	// On is what the worker had left to decide; empty for a word on a hold.
+	On   string `json:"on,omitempty"`
 	Text string `json:"text"`
 	// BeforeReopen is true for one older than the last time the owner opened
 	// the task again: the reason for that comes first.

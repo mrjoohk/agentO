@@ -9,6 +9,7 @@ import (
 
 	"github.com/aoagents/agent-orchestrator/managedrun/plan"
 	"github.com/aoagents/agent-orchestrator/managedrun/planner"
+	"github.com/aoagents/agent-orchestrator/managedrun/testresult"
 )
 
 func request() planner.Request {
@@ -415,5 +416,31 @@ func TestBriefTellsTheSupply(t *testing.T) {
 	text = brief(func(d *planner.Defaults) { d.Workers[0].Supply = "plenty" })
 	if strings.Contains(text, "plenty") || !strings.Contains(text, "its first worker must be of another") {
 		t.Error("without the rule the brief speaks of what is left")
+	}
+}
+
+// The planning agent is told how long a validation takes and which tests make
+// it so, and to leave room for a slow test to be put apart (B12 F88).
+func TestBriefTellsWhatAValidationTakes(t *testing.T) {
+	r, _ := request().Normalize()
+	d := defaults()
+	d.Profiles = []planner.ProfileInfo{{ID: "native", Checks: []string{"unit", "lint"}}, {ID: "other", Checks: []string{"unit"}}}
+	d.ValidationProfile = "native"
+	d, err := d.Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := planner.RenderBrief(planner.Brief{Request: r, Defaults: d})
+	if !strings.Contains(plain, "- validation profile native, checks: unit, lint\n") || strings.Contains(plain, "slow test:") ||
+		!strings.Contains(plain, "a slow test costs its time dozens of times in a run") || !strings.Contains(plain, "let the task's write_scope allow that file") ||
+		!strings.Contains(plain, "Add no task to make the checks faster unless asked.") {
+		t.Fatalf("with no time known:\n%s", plain)
+	}
+	d.Profiles[0].Taken = testresult.Taken{Time: 36_720 * time.Millisecond, Slow: []testresult.Slow{
+		{ID: "ui::two\nmillion " + strings.Repeat("x", 200), File: "tests/ui.test.js", DurationMS: 8140}, {ID: "core::pi", DurationMS: 1000}}}
+	text := planner.RenderBrief(planner.Brief{Request: r, Defaults: d})
+	if !strings.Contains(text, "- validation profile native, checks: unit, lint; running them once took 36.7 s the last time\n"+
+		"  - slow test: ui::two million "+strings.Repeat("x", 144)+"… in tests/ui.test.js, 8.1 s\n  - slow test: core::pi, 1.0 s\n- validation profile other, checks: unit\n") {
+		t.Fatalf("with its time:\n%s", text)
 	}
 }
