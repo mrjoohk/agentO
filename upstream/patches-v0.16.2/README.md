@@ -16,7 +16,7 @@ v0.14.7용 patch 87개(`../patches`)의 결과를 v0.16.2에 옮기고 기능별
 | `p08_frontend` | 관리 실행 화면, 사이드바, 번역 |
 | `p09_managed_run_owners_word_screen` | v0.14.7의 b100(F81~F85): 멈춘 worker의 말, 메모와 "처음부터 다시", 계획 에이전트가 정한 것을 화면에 보임 |
 | `p10_managed_run_decisions_while_the_run_goes_on` | v0.14.7의 b101(F86): 정할 것이 적힌 때 알리고, Run이 도는 동안 화면에서 답함 |
-| `p11_managed_run_notices_outlive_a_restart` | v0.14.7의 b102(F89): 관리 실행의 알림은 그 결정이 끝날 때만 닫힘. v0.16.2가 새로 만든 "답을 받은 세션" 조회에 맞춤 |
+| `p11_managed_run_notices_outlive_a_restart` | v0.14.7의 b102(F89): 관리 실행의 알림은 그 결정이 끝날 때만 닫힘. 세션이 아직 답을 기다려도 닫힘(v0.16.2의 세션 쪽 닫기는 그때 미룸) |
 | `p12_managed_run_a_long_command_is_told` | v0.14.7의 b103(F87): 오래 도는 worker의 명령을 보이고 알림 |
 | `p13_managed_run_slower_validation_is_told` | v0.14.7의 b104(F88): 검증 시간을 계획 에이전트가 듣고, 느려진 것을 최종 패키지에 보임 |
 
