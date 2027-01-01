@@ -424,6 +424,8 @@ PowerShell에서(`cd K:\01.workspace\AI_workspace\agentO\b12`). 실행 정책 �
 | F91 | 28차에서 봄(2026-12-31, 6.156). 리뷰가 드문 경우를 계속 찾아 수정이 끝나지 않는다. worker가 "소유자가 정할 것"으로 적은 것도 리뷰어가 막아, 답이 오기 전에 고칠 기회를 다 쓴다(T02가 여섯 번 판정받음, 53분쯤) | 열림. v0.16.2로 옮긴 뒤 고친다(CL-209) |
 | F92 | 28차에서 봄(2026-12-31, 6.156). 일을 마친 Claude worker의 세션이 하나에 약 410 MB를 계속 쥐고(17절의 F17과 같은 뿌리), 검증이 메모리를 20.6분 기다려도 알리지 않는다 | 열림 |
 | F93 | 28차에서 봄(2026-12-31, 6.156). 정할 것이 여럿이어도 알림은 첫 하나만 말하고, 목록이 바뀌어도 그대로이며, 멈춤의 알림은 까닭을 말하지 않는다 | 열림 |
+| F94 | v0.16.2를 포장하며 봄(2026-12-31, 6.158). 포장한 AgentO가 원본 저장소의 최소 버전을 읽어, 원본이 그 값을 올리면 "지원이 끝났다"는 창과 함께 앱이 꺼진다. v0.14.7에도 있다 | 고침(2026-12-31, p14, 6.158): 업데이트 채널이 없는 앱은 묻지 않는다. `main`의 v0.14.7용 patch에는 넣지 않음 |
+| F95 | v0.16.2 앱을 띄우며 봄(2026-12-31, 6.158). 앱 안에 원본의 이름("Orchestrator"), 클라우드 로그인과 안내, "Star Us"가 남아 있고 `api.aoagents.dev`의 공개 안내를 읽는다. AgentO의 버전 번호가 따로 없어 다시 만들어도 0.16.0이다 | 열림: 설치 파일(순서 6) 전에 정한다 |
 
 ## 20. 10차 실측(통합 충돌 해결 CL-104) — 준비 2026-11-28
 
@@ -568,6 +570,14 @@ AO 작업본에서 AgentO fork를 Windows 앱으로 묶는다. fork는 원본 AO
    - 임시 홈 폴더를 만들어 `USERPROFILE`과 `HOME`으로 주고, 그 안에 `Downloads`·`Desktop` 같은 표준 폴더를 먼저 만든다. 없으면 앱의 시작이 멈춘다. 데이터 폴더에 빈 파일 `telemetry_opt_out`을 두고 `b12.ps1`과 같은 daemon 변수를 끈다.
    - `out/AgentO-win32-x64/agento.exe`를 `--remote-debugging-port`(127.0.0.1만)로 띄우고 그 포트로 화면을 조작한다. Run은 대상 브랜치마다 하나만 만들 수 있다.
    - 취소는 구독을 쓰지 않는다. "Approve plan"은 worker를 시작하므로 사용자에게 먼저 묻는다. 증명과 키의 값은 출력하지 않는다.
+9. v0.16.2(브랜치 `v0.16.2-b104`, 6.158):
+   - Node 24로 돌린다. 더 새 Node면 포장이 거부된다(그 판에서는 앱 없이 성공한 것처럼 끝난다).
+   - 포장은 `node_modules` 안에서 `better-sqlite3`를 다시 컴파일한다. 다른 작업 트리와 링크로 나눠 쓰는 `node_modules`에서 포장하지 않는다: 작업 트리와 의존성의 사본을 따로 만든다(약 5분, 폴더 약 4 GB).
+   - 회귀 스크립트가 깐 의존성을 복사했으면 `mklink /J frontend\node_modules\@aoagents\product-ui packages\product-ui`를 먼저 만든다. 없으면 "Failed to locate module @aoagents/product-ui"로 멈춘다.
+   - 내려받는 단계는 따로 먼저 돌릴 수 있다: `build-daemon`, `prepare-agent-browser`, `build-acp-runtime`(`frontend/scripts`). `make`는 있는 것을 다시 받지 않는다.
+   - 앱에 git이 보이지 않으면(PATH) 안내 창이 화면을 막는다. 처음 켜면 도구와 harness를 고르는 화면이 먼저 나온다("Skip setup").
+   - 창을 닫아도 앱과 daemon은 트레이에 남는다. 끝내려면 트레이에서 종료한다. 시험에서는 디버그 포트의 `Browser.close`를 쓴다. 화면 안에서 `window.close()`를 부르지 않는다(종료 중 예외 창에서 멈춤).
+   - 부르는 주소는 `--log-net-log=<파일>`로 남긴다(Chromium의 것만. 앱의 Node 쪽은 `Get-NetTCPConnection`으로 본다).
 
 ## 24. 13차 실측(실제 worker·리뷰어 Run을 화면으로, 메모리 대기, F21, 화면의 A3) — 2026-12-19
 

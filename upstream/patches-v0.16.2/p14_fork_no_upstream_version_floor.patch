@@ -1,0 +1,54 @@
+diff --git a/frontend/src/main/desktop-version-floor.test.ts b/frontend/src/main/desktop-version-floor.test.ts
+index 08c2564861..2294e8352d 100644
+--- a/frontend/src/main/desktop-version-floor.test.ts
++++ b/frontend/src/main/desktop-version-floor.test.ts
+@@ -13,7 +13,12 @@ describe("checkDesktopVersionFloor", () => {
+     floor?: { min?: string; latest?: string; downloadUrl?: string };
+     fetchError?: boolean;
+     fetchStatus?: number;
++    fork?: boolean;
+   } = {}) {
++    vi.doMock("../shared/app-variant", async (importOriginal) => {
++      const actual = await importOriginal<typeof import("../shared/app-variant")>();
++      return options.fork ? { ...actual, APP_VARIANT: actual.AGENTO_APP_VARIANT } : actual;
++    });
+     const dialog = { showMessageBox: vi.fn(() => Promise.resolve({ response: 1 })) };
+     const shellMock = { openExternal: vi.fn(() => Promise.resolve()) };
+     const quit = vi.fn();
+@@ -47,6 +52,14 @@ describe("checkDesktopVersionFloor", () => {
+     expect(fetchMock).not.toHaveBeenCalled();
+   });
+ 
++  it("asks nothing and quits nothing in a build without a release channel", async () => {
++    const { mod, dialog, quit, fetchMock } = await importModule({ fork: true, floor: { min: "99.0.0", latest: "99.0.0" } });
++    await mod.checkDesktopVersionFloor();
++    expect(fetchMock).not.toHaveBeenCalled();
++    expect(dialog.showMessageBox).not.toHaveBeenCalled();
++    expect(quit).not.toHaveBeenCalled();
++  });
++
+   it("does nothing when floor is empty", async () => {
+     const { mod, dialog } = await importModule({ floor: { min: "", latest: "" } });
+     await mod.checkDesktopVersionFloor();
+diff --git a/frontend/src/main/desktop-version-floor.ts b/frontend/src/main/desktop-version-floor.ts
+index 703f9d28f1..f5d136cdb4 100644
+--- a/frontend/src/main/desktop-version-floor.ts
++++ b/frontend/src/main/desktop-version-floor.ts
+@@ -1,5 +1,6 @@
+ import { app, dialog, shell, type BaseWindow, type MessageBoxOptions } from "electron";
+ import semver from "semver";
++import { APP_VARIANT } from "../shared/app-variant";
+ 
+ const FLOOR_URL =
+   "https://raw.githubusercontent.com/Untrivial-ai/agent-orchestrator/main/desktop-version-floor.json";
+@@ -65,7 +66,9 @@ async function requireUpdate(options: FloorOptions, running: string, minVersion:
+ }
+ 
+ export async function checkDesktopVersionFloor(options: FloorOptions = {}): Promise<void> {
+-  if (!app.isPackaged) return;
++  // The floor and its download belong to the upstream releases. A build without
++  // a release channel must not be told to install them, nor be quit by them.
++  if (!app.isPackaged || !APP_VARIANT.updates) return;
+   let floor: Floor;
+   try {
+     const response = await fetch(FLOOR_URL, {

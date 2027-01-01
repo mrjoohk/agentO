@@ -19,5 +19,6 @@ v0.14.7용 patch 87개(`../patches`)의 결과를 v0.16.2에 옮기고 기능별
 | `p11_managed_run_notices_outlive_a_restart` | v0.14.7의 b102(F89): 관리 실행의 알림은 그 결정이 끝날 때만 닫힘. 세션이 아직 답을 기다려도 닫힘(v0.16.2의 세션 쪽 닫기는 그때 미룸) |
 | `p12_managed_run_a_long_command_is_told` | v0.14.7의 b103(F87): 오래 도는 worker의 명령을 보이고 알림 |
 | `p13_managed_run_slower_validation_is_told` | v0.14.7의 b104(F88): 검증 시간을 계획 에이전트가 듣고, 느려진 것을 최종 패키지에 보임 |
+| `p14_fork_no_upstream_version_floor` | 새로 만든 것(F94): 포장한 AgentO가 원본 저장소의 최소 버전을 묻지 않음. 원본이 그 값을 올려도 "지원이 끝났다"는 창이 뜨거나 앱이 꺼지지 않는다 |
 
-엔진(`managedrun/`)은 patch에 없다. `managedrun/scripts/package_check.sh`가 깨끗한 작업 트리에 patch를 적용하고 엔진 사본을 놓은 뒤 빌드·시험한다. 다음 변경은 `p14_`부터 위에 쌓는다.
+엔진(`managedrun/`)은 patch에 없다. `managedrun/scripts/package_check.sh`가 깨끗한 작업 트리에 patch를 적용하고 엔진 사본을 놓은 뒤 빌드·시험한다. 다음 변경은 `p15_`부터 위에 쌓는다.
